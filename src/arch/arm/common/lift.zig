@@ -34,6 +34,8 @@ const TranslateError = emu.engine.TranslateError;
 const decode = @import("decode.zig");
 const decode_a32 = @import("decode_a32.zig");
 const neon = @import("neon.zig");
+const crypto = @import("../a64/crypto.zig");
+const interp = ir.interp;
 const dsp_lift = @import("dsp_lift.zig");
 const vfp_lift = @import("vfp_lift.zig");
 const Insn = decode.Insn;
@@ -50,6 +52,12 @@ const ShiftType = decode.ShiftType;
 /// its helpers work on. Fields a profile does not have are null.
 pub const Layout = struct {
     r: u32,
+    /// Bytes from one of r0-r14 to the next: 4, or 8 where they are the
+    /// low words of 64-bit registers (AArch32 at EL0 on an AArch64 core,
+    /// r0-r14 over x0-x14: PLAN.md M25 EL-2).
+    stride: u32 = 4,
+    /// Where r15 lives, if not after r14 (the AArch64 core's PC).
+    pc: ?u32 = null,
     nf: u32,
     zf: u32,
     cf: u32,
@@ -142,7 +150,8 @@ pub const HelperId = enum(u32) {
     bx_write_pc,
     /// (pc, encoding): stop on an instruction ladybug cannot run.
     undefined_insn,
-    /// (pc): SVC. The lifter has already pointed PC at the next instruction.
+    /// (pc, imm): SVC. The lifter has already pointed PC at the next
+    /// instruction.
     svc,
     /// (pc): WFI. Likewise.
     wfi,
@@ -228,10 +237,20 @@ pub const HelperId = enum(u32) {
     /// (cpsr, target): RFE -- CPSR = `cpsr` (the instruction set too),
     /// then branch to `target`.
     rfe,
-    /// (pc): WFE or YIELD on one of several cores: its turn ends (A
-    /// profile, `Target.smp`).
+    /// (pc, hint): the A profile's hints -- YIELD (1) on one of several
+    /// cores, its turn ends (`Target.smp`); WFE (2), SEV (4), SEVL (5) as
+    /// QEMU 11's helpers have them (PLAN.md M30 EX-4).
     yield,
+    /// (accumulator, data, bytes | castagnoli << 8) -> value: ARMv8-A's
+    /// CRC32 and CRC32C (`crc32Helper`, the same for every core). Pure.
+    crc32,
 };
+
+/// `HelperId.crc32`, which needs nothing of the core.
+pub fn crc32Helper(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+    _ = ctx;
+    return crypto.crc32(@truncate(args[0]), args[1], @truncate(args[2] & 0xf), args[2] >> 8 & 1 != 0);
+}
 
 const G = struct {
     r: [16]TempRef,
@@ -250,7 +269,8 @@ const reg_names = [16][]const u8{ "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7"
 fn globals(b: *Block, l: Layout) !G {
     var g: G = undefined;
     for (0..16) |i| {
-        g.r[i] = try b.addGlobal(reg_names[i], .i32, l.r + @as(u32, @intCast(i)) * 4);
+        const at = if (i == 15 and l.pc != null) l.pc.? else l.r + @as(u32, @intCast(i)) * l.stride;
+        g.r[i] = try b.addGlobal(reg_names[i], .i32, at);
     }
     g.nf = try b.addGlobal("NF", .i32, l.nf);
     g.zf = try b.addGlobal("ZF", .i32, l.zf);
@@ -562,14 +582,21 @@ const L = struct {
     /// BXWritePC / LoadWritePC: interworking, and exception return.
     fn bxTo(self: *L, v: TempRef) !Flow {
         try self.call(.bx_write_pc, null, &.{ v, try self.c(self.pc) }, .{});
-        try self.b.exitTb(0);
+        // On an A-profile core the helper only writes PC and the T bit: the
+        // next block is found by PC (and mode), as QEMU's gen_bx does
+        // (DISAS_JUMP), so a return or an interworking call chains through
+        // the jump cache (PLAN.md M30 SP-4). M-profile's may return from an
+        // exception.
+        if (self.a_arch != null) {
+            try self.b.emit(.{ .op = .lookup_and_goto_ptr });
+        } else try self.b.exitTb(0);
         return .jumped;
     }
 
     fn writeReg(self: *L, r: u4, v: TempRef) !Flow {
         if (r == 15) {
             // ARMv7 A32 data processing interworks (ALUWritePC).
-            if (self.arm and self.a_arch == .v7a) return self.bxTo(v);
+            if (self.arm and self.a_arch != null and self.a_arch.?.atLeast(.v7a)) return self.bxTo(v);
             return self.branchTo(v);
         }
         try self.setReg(r, v);
@@ -694,6 +721,22 @@ const L = struct {
     fn fpLoadStore(self: *L) !Flow {
         const l = self.i.fp.ls;
         try self.fpCheck();
+        if (l.hp) {
+            // VLDR/VSTR.16: one aligned halfword, zero-extended into Sd /
+            // Sd's bottom half (QEMU's MO_UW | MO_ALIGN).
+            const base = if (l.rn == 15) try self.c(self.pcRead() & ~@as(u32, 3)) else try self.reg(l.rn);
+            const addr = try self.bin(.add, base, try self.c(@bitCast(l.offset)));
+            const mo = ir.MemOp{ .size = .w, .align_required = true };
+            const v = try self.tmp();
+            if (l.load) {
+                try self.b.guestLoad(.i32, v, addr, mo);
+                try self.b.storeState(.i32, v, self.fpWord(l.first), .{ .size = .l });
+            } else {
+                try self.b.loadState(.i32, v, self.fpWord(l.first), .{ .size = .l });
+                try self.b.guestStore(.i32, addr, v, mo);
+            }
+            return .next;
+        }
         const per: u32 = if (l.dp) 2 else 1;
         const first_word: u32 = @as(u32, l.first) * per;
         const words: u32 = @as(u32, l.count) * per;
@@ -742,6 +785,15 @@ const L = struct {
         if (!sys) try self.fpCheck();
         switch (self.i.fp.xfer) {
             .core_single => |x| return self.fpMove(x.to_core, x.rt, x.s),
+            .core_half => |x| {
+                const v = try self.tmp();
+                if (x.to_core) {
+                    try self.b.loadState(.i32, v, self.fpWord(x.s), .{ .size = .l });
+                    return self.writeReg(x.rt, try self.bin(.bit_and, v, try self.c(0xffff)));
+                }
+                try self.b.storeState(.i32, try self.bin(.bit_and, try self.reg(x.rt), try self.c(0xffff)), self.fpWord(x.s), .{ .size = .l });
+                return .next;
+            },
             .core_scalar => |x| return self.fpMove(x.to_core, x.rt, @as(u32, x.d) * 2 + x.index),
             .core_pair => |x| {
                 const w0: u32 = if (x.dp) @as(u32, x.m) * 2 else x.m;
@@ -993,9 +1045,18 @@ const L = struct {
             .clz, .rbit, .rev, .rev16, .revsh, .sxtb, .sxth, .uxtb, .uxth, .sxtab, .sxtah, .uxtab, .uxtah => self.bitops(),
             .bfi, .bfc, .ubfx, .sbfx, .ssat, .usat, .movw, .movt, .adr => self.fields(),
             .ldr, .ldrb, .ldrh, .ldrsb, .ldrsh => self.load(),
-            .ldrex, .ldrexb, .ldrexh, .ldrexd, .ldaex, .ldaexb, .ldaexh => self.loadExclusive(),
+            .ldrex, .ldrexb, .ldrexh, .ldrexd, .ldaex, .ldaexb, .ldaexh, .ldaexd => self.loadExclusive(),
             .str, .strb, .strh => self.store(),
-            .strex, .strexb, .strexh, .strexd, .stlex, .stlexb, .stlexh => self.storeExclusive(),
+            .strex, .strexb, .strexh, .strexd, .stlex, .stlexb, .stlexh, .stlexd => self.storeExclusive(),
+            .crc32 => blk: {
+                // Rd = CRC32(Rn, Rm's low 1, 2 or 4 bytes).
+                const sz = i.imm & 3;
+                const how = (@as(u32, 1) << @intCast(sz)) | ((i.imm >> 2) << 8);
+                const data = try self.reg(i.rm);
+                const r = try self.tmp();
+                try self.call(.crc32, r, &.{ try self.reg(i.rn), data, try self.c(how) }, .{ .pure = true, .reads_globals = false, .writes_globals = false });
+                break :blk self.writeReg(i.rd, r);
+            },
             .lda, .ldab, .ldah, .stl, .stlb, .stlh => self.acquireRelease(),
             .tt => self.testTarget(),
             .sg => blk: {
@@ -1144,17 +1205,28 @@ const L = struct {
                 try self.call(.setend, null, &.{try self.c(i.imm)}, .{ .writes_globals = false });
                 break :blk .end;
             },
+            // YIELD on one of several cores ends its turn (QEMU's
+            // DISAS_YIELD); WFE on the A profile from ARMv6K (QEMU's
+            // DISAS_WFE: helper_wfe, then the TB ends), on one core or
+            // several. SEV and SEVL set event registers and go on
+            // (helper_sev, gen_event_reg). PLAN.md M30 EX-4.
             .yield, .wfe => blk: {
-                if (!self.smp) break :blk .next;
+                const wfe = i.op == .wfe and self.a_arch != null and self.a_arch.?.atLeast(.v7a);
+                if (!self.smp and !wfe) break :blk .next;
                 try self.b.movi(.i32, self.g.r[15], self.next);
-                try self.call(.yield, null, &.{try self.c(self.pc)}, .{});
+                try self.call(.yield, null, &.{ try self.c(self.pc), try self.c(if (i.op == .wfe) 2 else 1) }, .{});
                 try self.b.exitTb(0);
                 break :blk .jumped;
             },
-            .it, .nop, .sev, .pld, .dmb, .dsb => .next,
+            .sev, .sevl => blk: {
+                if (self.a_arch == null or !self.a_arch.?.atLeast(.v7a)) break :blk .next;
+                try self.call(.yield, null, &.{ try self.c(self.pc), try self.c(if (i.op == .sev) 4 else 5) }, .{});
+                break :blk .next;
+            },
+            .it, .nop, .pld, .dmb, .dsb => .next,
             // ISB: whatever came before must be visible to the next fetch,
             // so end the block.
-            .isb => .end,
+            .isb, .sb => .end,
             .wfi => blk: {
                 try self.b.movi(.i32, self.g.r[15], self.next);
                 try self.call(.wfi, null, &.{try self.c(self.pc)}, .{});
@@ -1172,7 +1244,7 @@ const L = struct {
             .svc => blk: {
                 // The exception returns to the next instruction.
                 try self.b.movi(.i32, self.g.r[15], self.next);
-                try self.call(.svc, null, &.{try self.c(self.pc)}, .{});
+                try self.call(.svc, null, &.{ try self.c(self.pc), try self.c(i.imm) }, .{});
                 try self.b.exitTb(0);
                 break :blk .jumped;
             },

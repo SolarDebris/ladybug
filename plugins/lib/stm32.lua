@@ -1,0 +1,908 @@
+-- stm32.lua: the model library's STM32 blocks (PLAN.md M28 RH-1;
+-- plugins/lib/manifest.json says which part each matches and what it leaves
+-- out). Grown from tests/firmware/plugins/stm32.lua (RCC, USART, the
+-- register file) and AG-7's STM32G4 trial model (the G4 RCC); PWR, FLASH,
+-- GPIO and TIM are new.
+--
+--   rcc    args.family f1 | f4 (F2/F4/F7) | l4 (L4/L4+/WB) | g4: reset values
+--          from the reference manuals, every ready bit following its enable
+--          bit (HSI, HSE, PLL, PLLI2S/SAI1, PLLSAI/SAI2, LSE, LSI, HSI48,
+--          MSI), CFGR.SWS following SW
+--   pwr    args.family f4: CSR ODRDY/ODSWRDY follow CR ODEN/ODSWEN, VOSRDY
+--          and BRR set; l4 (L4/G4/WB): SR2.VOSF clear, REGLPF following
+--          CR1.LPR; f1: storage
+--   flash  args.family f1 | f4 | l4 (L4/G4): ACR kept (HAL reads LATENCY
+--          back), SR never busy, CR.LOCK cleared by the key sequence
+--   gpio   args.layout v1 (F1: CRL/CRH) | v2 (everything else: MODER...):
+--          BSRR/BRR into ODR; IDR reads ODR for output pins, else
+--          args.idr's bit, else the pull-up
+--   usart  args.layout v1 (F1/F2/F4: SR/DR) | v2 (F0/F3/F7/L4/G4/H7:
+--          ISR/RDR/TDR): transmit to the console at once (TXE, TC always
+--          set; TEACK/REACK follow TE/RE), receive from args.rx = "console"
+--          (default) | "fuzz" | "none"; the interrupt for TXE/TC/RXNE
+--   tim    a general-purpose timer: CNT counts at the CPU clock divided by
+--          PSC+1 (args.insns_per_tick, default 1) up to ARR; UIF and the
+--          update interrupt when it wraps; compare channels, capture and
+--          the down/centre modes are storage
+--   regfile the register file of tests/firmware/plugins/stm32.lua
+--   i2c    args.layout v1 (F1/F2/F4) | v2 (F0/F3/F7/L4/G4/H7): a bus master
+--          with busdev.lua's devices (args.devices) -- the SB/ADDR/TXE/
+--          RXNE/BTF event flow HAL polls (v1), the NBYTES/RELOAD/AUTOEND
+--          transfers (v2); NACK for an absent address; the interrupts
+--   spi    args.layout v1 | v2 (the RX FIFO, FRXTH, DS): full-duplex master
+--          transfers with busdev.lua's devices, chip select from a GPIO pin
+--          of this script's gpio model (args.devices[].cs = "PA4")
+
+local function merge(old, offset, size, value)
+  if size >= 4 then return value & 0xffffffff end
+  local sh = (offset & 3) * 8
+  local mask = ((size == 1) and 0xff or 0xffff) << sh
+  return (old & ~mask) | ((value << sh) & mask)
+end
+local function extract(word, offset, size)
+  if size >= 4 then return word end
+  return (word >> ((offset & 3) * 8)) & ((1 << (size * 8)) - 1)
+end
+local function num(v) return math.tointeger(v) or tonumber(v) end
+
+-- ---------------- regfile ----------------
+local regfile = {}
+local function rf_new(args)
+  local self = { size = (num(args.size) or 0x400) & ~3,
+                 fill = num(args.fill) or 0,
+                 regs = {}, init = {},
+                 set = args.set or {}, clear = args.clear or {}, w1c = args.w1c or {},
+                 mirror = args.mirror or {}, mirror_field = args.mirror_field or {} }
+  for off = 0, self.size - 4, 4 do self.init[off] = self.fill end
+  for k, v in pairs(args.init or {}) do self.init[num(k)] = num(v) end
+  return self
+end
+local numkey
+local function rf_plain(self, w)
+  return not (numkey(self.set, w) or numkey(self.clear, w) or numkey(self.w1c, w))
+end
+function regfile.create(dev, args) local s = rf_new(args); regfile.reset(s, dev); return s end
+function regfile.reset(self, dev, kind)
+  self.regs = {}
+  for off = 0, self.size - 4, 4 do self.regs[off] = self.init[off] or self.fill end
+  -- The write fast path: rule-free words are plain storage on the host
+  -- (unless a model reads one register to answer another: no_fast).
+  self.fast = not self.no_fast and #self.mirror == 0 and #self.mirror_field == 0
+  if self.fast then
+    for off = 0, self.size - 4, 4 do
+      if rf_plain(self, off) then dev:shadow(off, self.regs[off]); dev:write_shadow(off) end
+    end
+  end
+end
+numkey = function(t, w)
+  return t[w] or t[string.format("0x%x", w)] or t[tostring(w)]
+end
+local function rf_value(self, w)
+  local v = self.regs[w] or 0
+  for _, m in ipairs(self.mirror) do if m[1] == w then local bit = (v >> m[2]) & 1; v = (v & ~(1 << m[3])) | (bit << m[3]) end end
+  for _, m in ipairs(self.mirror_field) do if m[1] == w then local f = (v >> m[2]) & 3; v = (v & ~(3 << m[3])) | (f << m[3]) end end
+  local sv = numkey(self.set, w); if sv then v = v | sv end
+  local cv = numkey(self.clear, w); if cv then v = v & ~cv end
+  return v & 0xffffffff
+end
+function regfile.read(self, dev, offset, size)
+  local w = offset & ~3
+  if w + 4 > self.size then return 0 end
+  local fv = self.fast and dev:shadowed(w)
+  if fv then return extract(fv, offset, size) end
+  return extract(rf_value(self, w), offset, size)
+end
+function regfile.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  if w + 4 > self.size then return end
+  local nv = merge(self.regs[w] or 0, offset, size, value)
+  local wc = numkey(self.w1c, w)
+  if wc then local written = merge(0, offset, size, value); nv = (nv & ~wc) | ((self.regs[w] or 0) & wc & ~written) end
+  self.regs[w] = nv & 0xffffffff
+end
+
+-- A regfile-based model: `setup(self, args)` adds its rules.
+local function rule_model(setup)
+  local m = {}
+  function m.create(dev, args)
+    local s = rf_new(args)
+    local why = setup(s, args)
+    if why then dev:log(why); return nil end
+    regfile.reset(s, dev)
+    return s
+  end
+  m.read, m.write, m.reset = regfile.read, regfile.write, regfile.reset
+  return m
+end
+local function ini(s, o, v) s.init[o] = v end
+local function mir(s, o, a, b) s.mirror[#s.mirror + 1] = { o, a, b } end
+local function fld(s, o, a, b) s.mirror_field[#s.mirror_field + 1] = { o, a, b } end
+
+-- ---------------- rcc ----------------
+local rcc = rule_model(function(s, args)
+  local fam = args.family or "f4"
+  local cfgr, bdcr, csr
+  if fam == "f1" then
+    cfgr, bdcr, csr = 0x04, 0x20, 0x24
+    ini(s, 0x00, 0x83); ini(s, 0x24, 0x0c000000); mir(s, 0x00, 0, 1)
+  elseif fam == "f4" then
+    cfgr, bdcr, csr = 0x08, 0x70, 0x74
+    ini(s, 0x00, 0x83); ini(s, 0x04, 0x24003010); ini(s, 0x74, 0x0e000000); ini(s, 0x84, 0x24003000); mir(s, 0x00, 0, 1)
+  elseif fam == "l4" then
+    cfgr, bdcr, csr = 0x08, 0x90, 0x94
+    ini(s, 0x00, 0x63); ini(s, 0x0c, 0x1000); ini(s, 0x94, 0x0c000600); mir(s, 0x00, 0, 1); mir(s, 0x00, 8, 10); mir(s, 0x98, 0, 1)
+  elseif fam == "g4" then
+    -- RM0440 7.4: CR 0x500 (HSION, HSIRDY), ICSCR HSITRIM 64, CFGR SW=SWS=HSI16,
+    -- PLLCFGR 0x1000, CSR 0x0c000000; CRRCR (0x98) HSI48ON -> HSI48RDY.
+    cfgr, bdcr, csr = 0x08, 0x90, 0x94
+    ini(s, 0x00, 0x500); ini(s, 0x04, 0x40000000); ini(s, 0x08, 0x5); ini(s, 0x0c, 0x1000); ini(s, 0x94, 0x0c000000)
+    mir(s, 0x00, 8, 10); mir(s, 0x98, 0, 1)
+  else
+    return "rcc: args.family must be f1, f4, l4 or g4, not " .. tostring(fam)
+  end
+  mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27); mir(s, 0x00, 28, 29)
+  fld(s, cfgr, 0, 2); mir(s, bdcr, 0, 1); mir(s, csr, 0, 1)
+end)
+
+-- ---------------- pwr ----------------
+local pwr = rule_model(function(s, args)
+  local fam = args.family or "f4"
+  if fam == "f4" then
+    -- RM0090 5.4: CR VOS (reset 0xc000), ODEN 16, ODSWEN 17; CSR ODRDY 16,
+    -- ODSWRDY 17, VOSRDY 14, BRR 3 following BRE 9.
+    ini(s, 0x00, 0xc000)
+    s.set[0x4] = 1 << 14
+    s.mirror_cr = true
+  elseif fam == "l4" or fam == "g4" then
+    -- RM0351/RM0440: CR1 VOS range 1 (0x200); SR2 (0x14) VOSF clear,
+    -- REGLPF following CR1.LPR (14); G4 CR5 (0x80) R1MODE (0x100).
+    ini(s, 0x00, 0x200); ini(s, 0x80, 0x100)
+    s.clear[0x14] = 1 << 10
+  elseif fam ~= "f1" then
+    return "pwr: args.family must be f1, f4, l4 or g4, not " .. tostring(fam)
+  end
+  s.family = fam
+  s.no_fast = true
+end)
+-- The cross-register rules (a bit of one register following another's) are
+-- more than the register file's same-word mirrors.
+local pwr_read = pwr.read
+function pwr.read(self, dev, offset, size)
+  local w = offset & ~3
+  if self.family == "f4" and w == 0x4 then
+    local cr, csr = self.regs[0] or 0, self.regs[4] or 0
+    local v = (csr & ~0x00034008) | (1 << 14) | (cr & 0x30000) | (((csr >> 9) & 1) << 3)
+    return extract(v, offset, size)
+  end
+  if (self.family == "l4" or self.family == "g4") and w == 0x14 then
+    local v = ((self.regs[0] or 0) >> 14 & 1) << 9
+    return extract(v, offset, size)
+  end
+  return pwr_read(self, dev, offset, size)
+end
+
+-- ---------------- flash ----------------
+local FLASH = {
+  -- keyr, sr, cr, the LOCK bit, cr's reset value
+  f1 = { keyr = 0x04, sr = 0x0c, cr = 0x10, lock = 1 << 7, cr_reset = 0x80 },
+  f4 = { keyr = 0x04, sr = 0x0c, cr = 0x10, lock = 1 << 31, cr_reset = 0x80000000 },
+  l4 = { keyr = 0x08, sr = 0x10, cr = 0x14, lock = 1 << 31, cr_reset = 0xc0000000 },
+}
+FLASH.g4 = FLASH.l4
+local flash = {}
+function flash.create(dev, args)
+  local lay = FLASH[args.family or "f4"]
+  if not lay then dev:log("flash: args.family must be f1, f4, l4 or g4"); return nil end
+  local s = { lay = lay, regs = {}, keys = 0, acr_reset = num(args.acr) or (args.family == "g4" and 0x600 or 0) }
+  flash.reset(s, dev)
+  return s
+end
+function flash.reset(self, dev, kind)
+  self.regs = { [0] = self.acr_reset, [self.lay.cr] = self.lay.cr_reset }
+  self.keys = 0
+end
+function flash.read(self, dev, offset, size)
+  local w = offset & ~3
+  if w == self.lay.sr then return 0 end -- never busy, no errors
+  return extract(self.regs[w] or 0, offset, size)
+end
+function flash.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  local lay = self.lay
+  if w == lay.keyr then
+    if value == 0x45670123 then self.keys = 1
+    elseif value == 0xcdef89ab and self.keys == 1 then
+      self.regs[lay.cr] = (self.regs[lay.cr] or 0) & ~lay.lock; self.keys = 0
+    else self.keys = 0 end
+    return
+  end
+  if w == lay.sr then return end -- write-1-to-clear flags: none are ever set
+  self.regs[w] = merge(self.regs[w] or 0, offset, size, value)
+end
+
+-- ---------------- gpio ----------------
+local gpio_register, spi_pins_changed -- the bus section below
+local gpio = {}
+function gpio.create(dev, args)
+  local v1 = (args.layout or "v2") == "v1"
+  local s = { v1 = v1, idr_in = num(args.idr), regs = {},
+              moder_reset = num(args.moder) or 0, pupdr_reset = num(args.pupdr) or 0 }
+  gpio.reset(s, dev)
+  gpio_register(dev, s)
+  s.letter = dev.name:lower():match("^gpio(%a)$") or dev.name:lower():match("^port(%a)$")
+  return s
+end
+function gpio.reset(self, dev, kind)
+  if self.v1 then
+    self.regs = { [0x0] = 0x44444444, [0x4] = 0x44444444 }
+  else
+    self.regs = { [0x0] = self.moder_reset, [0xc] = self.pupdr_reset }
+  end
+end
+local function gpio_odr(self) return self.v1 and 0xc or 0x14 end
+local function gpio_idr(self)
+  local odr = self.regs[gpio_odr(self)] or 0
+  local out, pull = 0, 0
+  if self.v1 then
+    for pin = 0, 15 do
+      local cfg = ((self.regs[pin < 8 and 0 or 4] or 0) >> ((pin % 8) * 4)) & 0xf
+      if cfg & 3 ~= 0 then out = out | (1 << pin)
+      elseif cfg == 8 then pull = pull | (((odr >> pin) & 1) << pin) end -- input pull-up/down: ODR picks
+    end
+  else
+    local moder, pupdr = self.regs[0] or 0, self.regs[0xc] or 0
+    for pin = 0, 15 do
+      local mode = (moder >> (pin * 2)) & 3
+      if mode == 1 or mode == 2 then out = out | (1 << pin) end
+      if ((pupdr >> (pin * 2)) & 3) == 1 then pull = pull | (1 << pin) end
+    end
+  end
+  local inputs = self.idr_in or pull
+  return ((odr & out) | (inputs & ~out)) & 0xffff
+end
+function gpio.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v
+  if (self.v1 and w == 0x8) or (not self.v1 and w == 0x10) then v = gpio_idr(self)
+  elseif (self.v1 and (w == 0x10 or w == 0x14)) or (not self.v1 and (w == 0x18 or w == 0x28)) then v = 0 -- write-only
+  else v = self.regs[w] or 0 end
+  return extract(v, offset, size)
+end
+function gpio.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  local odr = gpio_odr(self)
+  local bsrr, brr = self.v1 and 0x10 or 0x18, self.v1 and 0x14 or 0x28
+  if w == bsrr then
+    local v = merge(0, offset, size, value)
+    self.regs[odr] = ((self.regs[odr] or 0) | (v & 0xffff)) & ~(v >> 16)
+  elseif w == brr then
+    self.regs[odr] = (self.regs[odr] or 0) & ~(value & 0xffff)
+  elseif (self.v1 and w == 0x8) or (not self.v1 and w == 0x10) then
+    -- IDR is read-only
+  else
+    self.regs[w] = merge(self.regs[w] or 0, offset, size, value)
+  end
+  if self.letter then spi_pins_changed(self.letter) end
+end
+
+-- ---------------- the GPIO registry (for chip selects) ----------------
+-- Every GPIO instance of this script, by lower-case name ("gpioa") and by
+-- port letter ("a"), so a SPI controller's args.devices[].cs = "PA4" finds
+-- pin 4 of GPIOA. Module-level on purpose: the instances' `self` tables
+-- keep their identity across a snapshot restore, so the registry stays
+-- valid; it holds no state of its own.
+local GPIOS = {}
+-- SPI controllers watching a port's ODR: port name -> { [spi self] = dev }.
+local CS_WATCH = {}
+gpio_register = function(dev, s)
+  local n = dev.name:lower()
+  GPIOS[n] = s
+  local letter = n:match("^gpio(%a)$") or n:match("^port(%a)$")
+  if letter then GPIOS[letter] = s end
+end
+-- "PA4" -> the port's GPIO table and the pin, or nil.
+local function pin_ref(spec)
+  if type(spec) ~= "string" then return nil end
+  local letter, pin = spec:lower():match("^p(%a)(%d+)$")
+  if not letter then return nil end
+  return letter, tonumber(pin)
+end
+-- A pin's level (gpio_idr: an output pin reads its ODR bit).
+local function pin_level(letter, pin)
+  local g = GPIOS[letter]
+  if not g then return 1 end
+  return (gpio_idr(g) >> pin) & 1
+end
+
+local busdev = require("busdev")
+
+-- ---------------- i2c ----------------
+-- args.layout v1 (F1/F2/F4/L1: CR1/CR2/SR1/SR2/DR) | v2 (F0/F3/F7/L4/G4/H7:
+-- CR2 transfers, ISR/ICR, TXDR/RXDR); args.devices: busdev specs;
+-- args.log: a hwtrace line per transaction. irq line 0 event, 1 error.
+local i2c = {}
+function i2c.create(dev, args)
+  local s = { v2 = (args.layout or "v1") == "v2", devices = {}, log = args.log and true or false,
+              transactions = 0, nacks = 0 }
+  for i, spec in ipairs(args.devices or {}) do s.devices[i] = busdev.new(spec, dev) end
+  i2c.reset(s, dev)
+  return s
+end
+function i2c.reset(self, dev, kind)
+  self.r = {}
+  self.cur = nil       -- index of the addressed device
+  self.read = false
+  self.txn = nil       -- { addr7, op, data } for the trace
+  if self.v2 then
+    self.isr = 1       -- TXE
+    self.rxdr = 0
+    self.left = 0
+  else
+    self.sr1, self.sr2 = 0, 0
+    self.dr = 0
+    self.rx = {}       -- received bytes not yet read: DR, then the shift register
+    self.sr1_read = false
+    self.nacked, self.pos_used = false, false
+    self.stop_req = false
+  end
+end
+
+local function i2c_find(self, a)
+  for i, d in ipairs(self.devices) do if busdev.i2c_match(d, a) then return i end end
+  return nil
+end
+local function txn_flush(self, dev)
+  local t = self.txn
+  if not t then return end
+  self.txn = nil
+  if self.log then dev:log(busdev.trace_line("i2c", t.op, t.addr, t.data, dev:icount())) end
+end
+local function i2c_begin(self, dev, a, read)
+  txn_flush(self, dev)
+  self.transactions = self.transactions + 1
+  self.txn = { addr = a, op = read and "r" or "w", data = {} }
+  local idx = i2c_find(self, a)
+  self.read = read
+  if idx and busdev.i2c_start(self.devices[idx], dev, read, a) then
+    self.cur = idx
+    return true
+  end
+  self.cur = nil
+  self.nacks = self.nacks + 1
+  self.txn.nack = true
+  return false
+end
+local function i2c_put(self, dev, b)
+  if self.txn then local d = self.txn.data; d[#d + 1] = b end
+  if not self.cur then return false end
+  return busdev.i2c_write(self.devices[self.cur], dev, b)
+end
+local function i2c_get(self, dev)
+  local v = self.cur and busdev.i2c_read(self.devices[self.cur], dev) or 0xff
+  if self.txn then local d = self.txn.data; d[#d + 1] = v end
+  return v
+end
+local function i2c_end(self, dev)
+  if self.cur then busdev.i2c_stop(self.devices[self.cur], dev) end
+  self.cur = nil
+  txn_flush(self, dev)
+end
+
+-- v1 ------------------------------------------------------------------
+local SB, ADDR, BTF, STOPF, RXNE1, TXE1, AF = 1, 2, 4, 16, 64, 128, 1024
+local MSL, BUSY, TRA = 1, 2, 4
+local function v1_irq(self, dev)
+  local cr2 = self.r[0x04] or 0
+  local ev = (cr2 & 0x200) ~= 0 and (self.sr1 & (SB | ADDR | BTF | STOPF)) ~= 0
+  if (cr2 & 0x600) == 0x600 and (self.sr1 & (TXE1 | RXNE1)) ~= 0 then ev = true end
+  dev:irq(0, ev)
+  dev:irq(1, (cr2 & 0x100) ~= 0 and (self.sr1 & 0xdf00) ~= 0)
+end
+-- Receive one byte from the device into the data register or the shift
+-- register (BTF), unless the last one was NACKed or a STOP is pending.
+local function v1_fetch(self, dev)
+  if self.nacked or self.stop_req or #self.rx >= 2 or not self.read then return end
+  local cr1 = self.r[0] or 0
+  self.rx[#self.rx + 1] = i2c_get(self, dev)
+  if (cr1 & 0x400) == 0 then
+    -- ACK clear: this byte is NACKed -- unless POS defers it to the next.
+    if (cr1 & 0x800) ~= 0 and not self.pos_used then self.pos_used = true else self.nacked = true end
+  end
+end
+local function v1_flags(self)
+  local sr1 = self.sr1 & ~(RXNE1 | BTF)
+  if self.read and self.sr1 & ADDR == 0 and self.sr2 & MSL ~= 0 then
+    if #self.rx >= 1 then sr1 = sr1 | RXNE1 end
+    if #self.rx >= 2 then sr1 = sr1 | BTF end
+  elseif not self.read and self.sr2 & MSL ~= 0 and self.sr1 & (SB | ADDR) == 0 then
+    sr1 = sr1 | TXE1 | BTF
+  end
+  self.sr1 = sr1
+end
+local function v1_read(self, dev, w)
+  if w == 0x10 then
+    local v = self.dr
+    if self.read and #self.rx > 0 then
+      v = table.remove(self.rx, 1)
+      self.dr = v
+      v1_fetch(self, dev)
+    end
+    v1_flags(self); v1_irq(self, dev)
+    return v
+  elseif w == 0x14 then
+    if self.read and #self.rx == 1 and self.sr1 & ADDR == 0 and self.sr2 & MSL ~= 0 then v1_fetch(self, dev) end
+    v1_flags(self)
+    self.sr1_read = true
+    return self.sr1
+  elseif w == 0x18 then
+    if self.sr1_read and self.sr1 & ADDR ~= 0 then
+      -- SR1 then SR2 clears ADDR: the data phase starts.
+      self.sr1 = self.sr1 & ~ADDR
+      if self.read then v1_fetch(self, dev) end
+      v1_flags(self); v1_irq(self, dev)
+    end
+    self.sr1_read = false
+    return self.sr2
+  end
+  return self.r[w] or 0
+end
+local function v1_write(self, dev, w, value)
+  if w == 0x00 then
+    local cr1 = value & 0xffff
+    if cr1 & 0x8000 ~= 0 then i2c.reset(self, dev); self.r[0] = cr1 & 0x8000; return end
+    if cr1 & 1 == 0 then -- PE off: the peripheral resets its flags
+      self.sr1, self.sr2, self.rx = 0, 0, {}
+      self.r[0] = cr1
+      return
+    end
+    if cr1 & 0x100 ~= 0 then -- START (or a repeated START)
+      if self.cur and not self.read then busdev.i2c_stop(self.devices[self.cur], dev) end
+      self.sr1 = (self.sr1 & ~(TXE1 | BTF | RXNE1 | AF)) | SB
+      self.sr2 = MSL | BUSY
+      self.rx, self.nacked, self.pos_used, self.stop_req = {}, false, false, false
+      cr1 = cr1 & ~0x100
+    end
+    if cr1 & 0x200 ~= 0 then -- STOP
+      if self.sr2 & MSL ~= 0 then
+        if self.read and #self.rx > 0 then self.stop_req = true end
+        i2c_end(self, dev)
+        self.sr2 = 0
+        self.sr1 = self.sr1 & ~(TXE1 | BTF | SB | ADDR | AF)
+      end
+      cr1 = cr1 & ~0x200
+    end
+    self.r[0] = cr1
+    v1_flags(self); v1_irq(self, dev)
+    return
+  elseif w == 0x10 then
+    self.dr = value & 0xff
+    if self.sr1 & SB ~= 0 then
+      self.sr1 = self.sr1 & ~SB
+      local a, read = (value >> 1) & 0x7f, (value & 1) ~= 0
+      if i2c_begin(self, dev, a, read) then
+        self.sr1 = self.sr1 | ADDR
+        self.sr2 = MSL | BUSY | (read and 0 or TRA)
+      else
+        self.sr1 = self.sr1 | AF
+      end
+      self.read = read
+    elseif self.sr2 & MSL ~= 0 and not self.read then
+      if not i2c_put(self, dev, value & 0xff) then self.sr1 = self.sr1 | AF end
+    end
+    v1_flags(self); v1_irq(self, dev)
+    return
+  elseif w == 0x14 then
+    -- rc_w0 error flags
+    self.sr1 = self.sr1 & (value | 0xff)
+    v1_irq(self, dev)
+    return
+  end
+  self.r[w] = value & 0xffff
+  if w == 0x04 then v1_irq(self, dev) end
+end
+
+-- v2 ------------------------------------------------------------------
+local TXE2, TXIS, RXNE2, NACKF, STOPF2, TC, TCR = 1, 2, 4, 16, 32, 64, 128
+local BUSY2, DIR = 1 << 15, 1 << 16
+local function v2_irq(self, dev)
+  local cr1 = self.r[0] or 0
+  local isr = self.isr
+  local ev = ((cr1 & 2) ~= 0 and isr & TXIS ~= 0) or ((cr1 & 4) ~= 0 and isr & RXNE2 ~= 0)
+    or ((cr1 & 16) ~= 0 and isr & NACKF ~= 0) or ((cr1 & 32) ~= 0 and isr & STOPF2 ~= 0)
+    or ((cr1 & 64) ~= 0 and isr & (TC | TCR) ~= 0)
+  dev:irq(0, ev)
+  dev:irq(1, (cr1 & 128) ~= 0 and isr & 0x1f00 ~= 0)
+end
+local function v2_stop(self, dev)
+  i2c_end(self, dev)
+  self.isr = (self.isr & ~(BUSY2 | TXIS | TC | TCR | DIR)) | STOPF2 | TXE2
+  self.left = 0
+end
+-- The current NBYTES chunk is done: reload, stop (AUTOEND) or wait (TC).
+local function v2_chunk_done(self, dev)
+  local cr2 = self.r[0x04] or 0
+  if cr2 & (1 << 24) ~= 0 then self.isr = self.isr | TCR
+  elseif cr2 & (1 << 25) ~= 0 then v2_stop(self, dev)
+  else self.isr = self.isr | TC end
+end
+local function v2_next(self, dev)
+  self.isr = self.isr & ~(TXIS | RXNE2)
+  if self.left <= 0 then v2_chunk_done(self, dev); return end
+  if self.read then
+    self.rxdr = i2c_get(self, dev)
+    self.isr = self.isr | RXNE2
+  else
+    self.isr = self.isr | TXIS
+  end
+end
+local function v2_cr2(self, dev, value)
+  self.r[0x04] = value & 0x07ff07ff -- START, STOP and NACK are not kept
+  local nbytes = (value >> 16) & 0xff
+  if value & (1 << 13) ~= 0 then -- START: a new address phase
+    local a = (value >> 1) & 0x7f
+    local read = (value & (1 << 10)) ~= 0
+    self.isr = (self.isr & ~(TC | TCR | STOPF2 | NACKF)) | BUSY2 | (read and DIR or 0)
+    if not read and self.cur then busdev.i2c_stop(self.devices[self.cur], dev) end
+    if i2c_begin(self, dev, a, read) then
+      self.left = nbytes
+      v2_next(self, dev)
+    else
+      -- NACK on the address: the hardware sends a STOP.
+      self.isr = self.isr | NACKF
+      v2_stop(self, dev)
+    end
+  elseif self.isr & TCR ~= 0 then -- a reload with the new NBYTES
+    self.isr = self.isr & ~TCR
+    self.left = nbytes
+    v2_next(self, dev)
+  end
+  if value & (1 << 14) ~= 0 and self.isr & BUSY2 ~= 0 then v2_stop(self, dev) end
+  v2_irq(self, dev)
+end
+local function v2_read(self, dev, w)
+  if w == 0x18 then return self.isr
+  elseif w == 0x24 then
+    local v = self.rxdr
+    if self.isr & RXNE2 ~= 0 then
+      self.left = self.left - 1
+      v2_next(self, dev)
+      v2_irq(self, dev)
+    end
+    return v
+  end
+  return self.r[w] or 0
+end
+local function v2_write(self, dev, w, value)
+  if w == 0x00 then
+    self.r[0] = value
+    if value & 1 == 0 then i2c.reset(self, dev); self.r[0] = value end
+    v2_irq(self, dev)
+  elseif w == 0x04 then v2_cr2(self, dev, value)
+  elseif w == 0x18 then
+    if value & TXE2 ~= 0 then self.isr = self.isr | TXE2 end -- flush TXDR
+  elseif w == 0x1c then
+    self.isr = self.isr & ~(value & 0x3f38) -- ADDRCF NACKCF STOPCF BERRCF ARLOCF OVRCF ...
+    v2_irq(self, dev)
+  elseif w == 0x28 then
+    if self.isr & TXIS ~= 0 and not self.read then
+      if not i2c_put(self, dev, value & 0xff) then
+        self.isr = self.isr | NACKF
+        v2_stop(self, dev)
+      else
+        self.left = self.left - 1
+        v2_next(self, dev)
+      end
+      v2_irq(self, dev)
+    end
+  else
+    self.r[w] = value & 0xffffffff
+  end
+end
+
+function i2c.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v = self.v2 and v2_read(self, dev, w) or v1_read(self, dev, w)
+  return extract(v, offset, size)
+end
+function i2c.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  local old = self.r[w] or 0
+  if self.v2 then
+    if w == 0x18 then old = self.isr end
+    v2_write(self, dev, w, merge(old, offset, size, value))
+  else
+    if w == 0x10 then v1_write(self, dev, w, value & 0xff); return end
+    v1_write(self, dev, w, merge(old, offset, size, value))
+  end
+end
+
+-- ---------------- spi ----------------
+-- args.layout v1 (F1/F2/F4: 8/16-bit DFF, one data register) | v2
+-- (F0/F3/F7/L4/G4/H7: DS data size, the 32-bit RX FIFO, FRXTH);
+-- args.devices: busdev specs with "cs" = "PA4" (a GPIO pin, active low:
+-- the device is selected while the pin is low) and, for a display, "dc";
+-- a device with no cs is selected while SPE is set. irq line 0.
+local spi = {}
+local SPI_DEV = {} -- spi self -> its dev, for the chip-select watcher
+function spi.create(dev, args)
+  local s = { v2 = (args.layout or "v1") == "v2", devices = {}, log = args.log and true or false,
+              frames = 0 }
+  for i, spec in ipairs(args.devices or {}) do
+    local d = busdev.new(spec, dev)
+    s.devices[i] = d
+    local letter = pin_ref(spec.cs)
+    if letter then
+      CS_WATCH[letter] = CS_WATCH[letter] or {}
+      local w = CS_WATCH[letter]
+      w[#w + 1] = s
+    end
+  end
+  SPI_DEV[s] = dev
+  spi.reset(s, dev)
+  return s
+end
+function spi.reset(self, dev, kind)
+  self.r = { [0x04] = self.v2 and 0x0700 or 0, [0x10] = 7 }
+  self.rx = {}
+  self.ovr = false
+  for _, d in ipairs(self.devices) do d.selected = false end
+end
+local function spi_enabled(self) return ((self.r[0] or 0) & 0x40) ~= 0 end
+-- Re-evaluate every device's chip select; a change selects or deselects it.
+local function spi_cs(self, dev)
+  for _, d in ipairs(self.devices) do
+    local on
+    local letter, pin = pin_ref(d.cs)
+    if letter then on = pin_level(letter, pin) == 0 else on = spi_enabled(self) end
+    if on ~= (d.selected or false) then
+      if not on and self.txn then
+        -- One chip-select period is one transaction, for args.log.
+        local t = self.txn
+        self.txn = nil
+        local m, s = {}, {}
+        for i, v in ipairs(t.mosi) do m[i] = tostring(v) end
+        for i, v in ipairs(t.miso) do s[i] = tostring(v) end
+        dev:log(string.format('hwtrace {"bus": "spi", "mosi": [%s], "miso": [%s], "t": %d}',
+          table.concat(m, ", "), table.concat(s, ", "), dev:icount()))
+      end
+      busdev.spi_select(d, dev, on)
+    end
+  end
+end
+local function spi_frame_bytes(self)
+  if self.v2 then return (((self.r[0x04] or 0x700) >> 8) & 0xf) >= 8 and 2 or 1 end
+  return ((self.r[0] or 0) & 0x800) ~= 0 and 2 or 1
+end
+local function spi_xfer(self, dev, value, nbytes)
+  spi_cs(self, dev)
+  local out = 0
+  for k = nbytes - 1, 0, -1 do
+    local b = (value >> (k * 8)) & 0xff
+    local r = 0xff
+    for _, d in ipairs(self.devices) do
+      if d.selected then
+        local dc
+        if d.dc then local l, p = pin_ref(d.dc); dc = l and pin_level(l, p) == 1 end
+        r = r & busdev.spi_xfer(d, dev, b, dc)
+      end
+    end
+    out = (out << 8) | r
+    if self.log then
+      local sel = false
+      for _, d in ipairs(self.devices) do sel = sel or d.selected end
+      if sel then
+        local t = self.txn
+        if not t then t = { mosi = {}, miso = {} }; self.txn = t end
+        t.mosi[#t.mosi + 1] = b
+        t.miso[#t.miso + 1] = r
+      end
+    end
+  end
+  self.frames = self.frames + 1
+  return out
+end
+local function spi_irq(self, dev)
+  local cr2 = self.r[0x04] or 0
+  local rxne = #self.rx > 0
+  dev:irq(0, ((cr2 & 0x40) ~= 0 and rxne) or (cr2 & 0x80) ~= 0 or ((cr2 & 0x20) ~= 0 and self.ovr))
+end
+local function spi_sr(self)
+  local n = 0
+  for _, e in ipairs(self.rx) do n = n + e[2] end
+  local sr = 2 -- TXE: the transmit side is always empty
+  local frxth = ((self.r[0x04] or 0) & 0x1000) ~= 0
+  if #self.rx > 0 and (not self.v2 or frxth or n >= 2) then sr = sr | 1 end
+  if self.ovr then sr = sr | 0x40 end
+  if self.v2 then
+    local lvl = n == 0 and 0 or (n == 1 and 1 or (n <= 3 and 2 or 3))
+    sr = sr | (lvl << 9)
+  end
+  return sr
+end
+function spi.read(self, dev, offset, size)
+  local w = offset & ~3
+  if w == 0x08 then
+    local sr = spi_sr(self)
+    if self.ovr and #self.rx == 0 then self.ovr = false end -- DR then SR clears OVR
+    return extract(sr, offset, size)
+  elseif w == 0x0c then
+    if #self.rx == 0 then return 0 end
+    -- A narrow read takes a byte from the FIFO; a 16-bit read two.
+    local e = table.remove(self.rx, 1)
+    local v = e[1]
+    if self.v2 and size >= 2 and e[2] == 1 and #self.rx > 0 then
+      v = v | (table.remove(self.rx, 1)[1] << 8)
+    end
+    spi_irq(self, dev)
+    return v
+  end
+  return extract(self.r[w] or 0, offset, size)
+end
+function spi.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  if w == 0x0c then
+    if not spi_enabled(self) then return end
+    local n = spi_frame_bytes(self)
+    if self.v2 and n == 1 and size >= 2 then
+      -- A 16-bit write of 8-bit frames packs two frames.
+      for k = 0, 1 do
+        local r = spi_xfer(self, dev, (value >> (k * 8)) & 0xff, 1)
+        if #self.rx >= 4 then self.ovr = true else self.rx[#self.rx + 1] = { r, 1 } end
+      end
+    else
+      local r = spi_xfer(self, dev, value & ((1 << (n * 8)) - 1), n)
+      local depth = self.v2 and 4 or 1
+      if #self.rx >= depth then self.ovr = true else self.rx[#self.rx + 1] = { r, n } end
+    end
+    spi_irq(self, dev)
+    return
+  elseif w == 0x08 then
+    -- CRCERR is rc_w0; OVR clears by reading DR then SR (approximated: a
+    -- read of SR with the FIFO empty).
+    return
+  end
+  self.r[w] = merge(self.r[w] or 0, offset, size, value)
+  if w == 0x00 then spi_cs(self, dev) end
+  spi_irq(self, dev)
+end
+-- Called by a GPIO write on a port some device's chip select is on.
+spi_pins_changed = function(letter)
+  local watch = CS_WATCH[letter]
+  if not watch then return end
+  for _, s in ipairs(watch) do spi_cs(s, SPI_DEV[s]) end
+end
+
+-- ---------------- usart ----------------
+local TXE, TC, RXNE = 1 << 7, 1 << 6, 1 << 5
+local usart = {}
+function usart.create(dev, args)
+  local lay = args.layout or "v1"
+  if lay ~= "v1" and lay ~= "v2" then dev:log("usart: args.layout must be v1 or v2"); return nil end
+  return { v2 = (lay == "v2"), rx = args.rx or "console",
+           cr1 = 0, cr2 = 0, cr3 = 0, brr = 0, gtpr = 0, rtor = 0, presc = 0, rxdata = 0, rxne = false }
+end
+function usart.reset(self, dev, kind)
+  self.cr1, self.cr2, self.cr3, self.brr, self.gtpr, self.rtor, self.presc, self.rxdata, self.rxne = 0, 0, 0, 0, 0, 0, 0, 0, false
+end
+local function ue(self) if self.v2 then return (self.cr1 & 1) ~= 0 else return (self.cr1 >> 13 & 1) ~= 0 end end
+local function te(self) return (self.cr1 >> 3 & 1) ~= 0 end
+local function re(self) return (self.cr1 >> 2 & 1) ~= 0 end
+local function poll_rx(self, dev)
+  if self.rxne or not ue(self) or not re(self) then return end
+  local b
+  if self.rx == "fuzz" then b = dev:fuzz_input(1)
+  elseif self.rx == "console" then b = dev:console_read() end
+  if b then self.rxdata = b & 0x1ff; self.rxne = true end
+end
+local function status(self)
+  local s = TXE | TC | (self.rxne and RXNE or 0)
+  if self.v2 then if te(self) then s = s | (1 << 21) end; if re(self) then s = s | (1 << 22) end end
+  return s
+end
+local function usart_irq(self, dev)
+  local s, c = status(self), self.cr1
+  local lvl = ((s & TXE) ~= 0 and (c & (1 << 7)) ~= 0) or ((s & TC) ~= 0 and (c & (1 << 6)) ~= 0) or ((s & RXNE) ~= 0 and (c & (1 << 5)) ~= 0)
+  dev:irq(0, lvl and ue(self))
+end
+local function tx(self, dev, value) if ue(self) and te(self) then dev:console_write(string.char(value & 0xff)) end end
+function usart.read(self, dev, offset, size)
+  local w = offset & ~3; local v = 0; poll_rx(self, dev)
+  if not self.v2 then
+    if w == 0x00 then v = status(self) elseif w == 0x04 then v = self.rxdata; self.rxne = false
+    elseif w == 0x08 then v = self.brr elseif w == 0x0c then v = self.cr1 elseif w == 0x10 then v = self.cr2
+    elseif w == 0x14 then v = self.cr3 elseif w == 0x18 then v = self.gtpr end
+  else
+    if w == 0x00 then v = self.cr1 elseif w == 0x04 then v = self.cr2 elseif w == 0x08 then v = self.cr3
+    elseif w == 0x0c then v = self.brr elseif w == 0x10 then v = self.gtpr elseif w == 0x14 then v = self.rtor
+    elseif w == 0x1c then v = status(self) elseif w == 0x24 then v = self.rxdata; self.rxne = false
+    elseif w == 0x2c then v = self.presc end
+  end
+  usart_irq(self, dev)
+  return extract(v, offset, size)
+end
+function usart.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  if not self.v2 then
+    if w == 0x04 then tx(self, dev, value) elseif w == 0x08 then self.brr = merge(self.brr, offset, size, value)
+    elseif w == 0x0c then self.cr1 = merge(self.cr1, offset, size, value) elseif w == 0x10 then self.cr2 = merge(self.cr2, offset, size, value)
+    elseif w == 0x14 then self.cr3 = merge(self.cr3, offset, size, value) elseif w == 0x18 then self.gtpr = merge(self.gtpr, offset, size, value) end
+  else
+    if w == 0x00 then self.cr1 = merge(self.cr1, offset, size, value) elseif w == 0x04 then self.cr2 = merge(self.cr2, offset, size, value)
+    elseif w == 0x08 then self.cr3 = merge(self.cr3, offset, size, value) elseif w == 0x0c then self.brr = merge(self.brr, offset, size, value)
+    elseif w == 0x10 then self.gtpr = merge(self.gtpr, offset, size, value) elseif w == 0x14 then self.rtor = merge(self.rtor, offset, size, value)
+    elseif w == 0x18 then if (value & 8) ~= 0 then self.rxne = false end
+    elseif w == 0x28 then tx(self, dev, value) elseif w == 0x2c then self.presc = value & 0xf end
+  end
+  usart_irq(self, dev)
+end
+
+-- ---------------- tim ----------------
+-- CR1 0x00 (CEN 0), DIER 0x0c (UIE 0), SR 0x10 (UIF 0, rc_w0), EGR 0x14
+-- (UG 0), CNT 0x24, PSC 0x28, ARR 0x2c; the rest storage.
+local tim = {}
+function tim.create(dev, args)
+  local s = { ipt = num(args.insns_per_tick) or 1, regs = {}, base = 0, frozen = 0 }
+  if s.ipt < 1 then s.ipt = 1 end
+  tim.reset(s, dev)
+  return s
+end
+function tim.reset(self, dev, kind)
+  self.regs = { [0x2c] = num(self.arr_reset) or 0xffff }
+  self.base, self.frozen = 0, 0
+  dev:cancel(0)
+end
+local function tim_period(self) return ((self.regs[0x28] or 0) + 1) * self.ipt end
+local function tim_running(self) return ((self.regs[0] or 0) & 1) ~= 0 end
+local function tim_span(self) return (self.regs[0x2c] or 0xffff) + 1 end
+local function tim_count(self, dev)
+  if not tim_running(self) then return self.frozen end
+  return ((dev:icount() - self.base) // tim_period(self)) % tim_span(self)
+end
+local function tim_irq(self, dev)
+  dev:irq(0, ((self.regs[0x10] or 0) & (self.regs[0x0c] or 0) & 1) ~= 0)
+end
+local function tim_schedule(self, dev)
+  if not tim_running(self) then dev:cancel(0) return end
+  local per, span = tim_period(self), tim_span(self)
+  local n = (dev:icount() - self.base) // (per * span)
+  dev:schedule(0, self.base + (n + 1) * per * span)
+end
+local function tim_restart(self, dev, cnt)
+  self.base = dev:icount() - cnt * tim_period(self)
+end
+function tim.tick(self, dev, key, now)
+  self.regs[0x10] = (self.regs[0x10] or 0) | 1
+  tim_irq(self, dev)
+  tim_schedule(self, dev)
+end
+function tim.read(self, dev, offset, size)
+  local w = offset & ~3
+  if w == 0x24 then return extract(tim_count(self, dev), offset, size) end
+  if w == 0x14 then return 0 end
+  return extract(self.regs[w] or 0, offset, size)
+end
+function tim.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  local cnt = tim_count(self, dev)
+  if w == 0x10 then
+    self.regs[0x10] = (self.regs[0x10] or 0) & merge(0xffffffff, offset, size, value) -- rc_w0
+  elseif w == 0x14 then
+    if (value & 1) ~= 0 then cnt = 0; tim_restart(self, dev, 0); self.frozen = 0 end
+  elseif w == 0x24 then
+    cnt = value & 0xffffffff; self.frozen = cnt; tim_restart(self, dev, cnt)
+  else
+    local was = tim_running(self)
+    self.regs[w] = merge(self.regs[w] or 0, offset, size, value)
+    if w == 0 then
+      if tim_running(self) and not was then tim_restart(self, dev, self.frozen)
+      elseif was and not tim_running(self) then self.frozen = cnt end
+    elseif w == 0x28 or w == 0x2c then
+      tim_restart(self, dev, cnt % tim_span(self))
+    end
+  end
+  tim_irq(self, dev)
+  tim_schedule(self, dev)
+end
+
+return { name = "lib-stm32", models = { rcc = rcc, pwr = pwr, flash = flash, gpio = gpio, usart = usart, tim = tim, regfile = regfile,
+  i2c = i2c, spi = spi } }

@@ -6,15 +6,15 @@
 const std = @import("std");
 
 const emu = @import("../../emu.zig");
-const loader = @import("../../loader.zig");
-const session = @import("../../session.zig");
+const loader = @import("../../core/loader.zig");
+const session = @import("../../core/session.zig");
 const Setup = session.Setup;
 const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const disas = @import("disas.zig");
 const cpu_mod = @import("cpu.zig");
 const esp32c3 = @import("esp32c3.zig");
-const regs = @import("../../gdbstub/regs.zig");
+const regs = @import("../../frontend/gdbstub/regs.zig");
 
 /// The frontend of an `XLEN`-bit hart.
 pub fn For(comptime XLEN: u8) type {
@@ -99,6 +99,9 @@ pub fn For(comptime XLEN: u8) type {
                 return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
             };
             errdefer cpu.destroy(gpa);
+            // Each raise of a PLIC source pends it, a line already high too
+            // (sifive_plic_irq_request; PLAN.md M29 EX-2).
+            if (cpu.cfg.plic_base != null) b.s.sys.repeat_raises = true;
             b.adopt(@This(), cpu);
             try b.loadImage(@This(), cpu, kernel_at);
             errdefer b.s.image.deinit();
@@ -186,7 +189,7 @@ pub fn For(comptime XLEN: u8) type {
             try disas.listing(w, bytes, @truncate(addr));
         }
 
-        /// The GDB stub's registers (src/gdbstub/regs.zig): GDB's RISC-V cpu
+        /// The GDB stub's registers (src/frontend/gdbstub/regs.zig): GDB's RISC-V cpu
         /// feature in the ABI names, the machine- and supervisor-mode CSRs that
         /// hold state (GDB numbers CSR n as 65 + n), and the privilege level
         /// (the virtual feature's `priv`).

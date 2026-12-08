@@ -62,6 +62,14 @@ pub const Config = struct {
     /// (XCHAL_UNALIGNED_LOAD_HW, no exception option): only the ops QEMU
     /// marks MO_ALIGN (L32AI, S32RI, S32C1I) have their address rounded down.
     unaligned_hw: bool = false,
+    /// The ESP32-S3's TIE (PLAN.md M23, ESP-3): the vector unit's
+    /// instructions as the fork's libisa tables decode them
+    /// (gen/tie_esp32s3.zig) and translate_tie_esp32s3.c executes them (tie.zig);
+    /// an encoding those tables do not decode is illegal, and format_32's
+    /// (op0 14, 15) are 4 bytes long.
+    tie: bool = false,
+    /// SALT, SALTU (LX7).
+    salt: bool = false,
     /// MEMCTL's writable bits (null: no MEMCTL).
     memctl_mask: ?u32 = null,
     coprocessor: bool,
@@ -161,6 +169,7 @@ pub const SR = struct {
     pub const EPS2 = 194;
     pub const CONFIGID1 = 208;
     pub const EXCSAVE1 = 209;
+    pub const ERACCESS = 95;
     pub const CPENABLE = 224;
     pub const INTSET = 226;
     pub const INTCLEAR = 227;
@@ -379,7 +388,23 @@ pub const esp32: Config = .{
     .sysram = 0x3ffae000,
 };
 
-pub const all = [_]Config{ dc233c, lx106, esp32 };
+/// Espressif's fork's esp32s3 core (target/xtensa/core-esp32s3/core-isa.h),
+/// as `-M esp32s3` runs it on both CPUs (PLAN.md M23, ESP-3): the ESP32's
+/// LX6 options but for the double-precision accelerator's user registers and
+/// EXPSTATE, plus LX7's SALT/SALTU and ERACCESS, and the TIE (the vector
+/// unit: Q0-Q7, the accumulators, the GPIO_OUT state).
+pub const esp32s3: Config = blk: {
+    var c = esp32;
+    c.name = "esp32s3";
+    c.expstate = false;
+    c.tie = true;
+    c.salt = true;
+    c.configid = .{ 0xc2f0fffe, 0x23090f1f };
+    c.srs = esp32.srs ++ &[_]u8{SR.ERACCESS};
+    break :blk c;
+};
+
+pub const all = [_]Config{ dc233c, lx106, esp32, esp32s3 };
 
 pub fn named(name: []const u8) ?Config {
     inline for (all) |c| if (std.mem.eql(u8, c.name, name)) return c;

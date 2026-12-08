@@ -1,9 +1,10 @@
 //! `ladybug` -- command-line front end.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const ladybug = @import("ladybug");
-const hostprof = @import("hostprof.zig");
+const hostprof = @import("frontend/hostprof.zig");
 
 const cli = ladybug.cli;
 const loader = ladybug.loader;
@@ -46,10 +47,36 @@ const usage =
     \\                  entry, and for a raw image the base finder's guesses
     \\  mcp             an MCP server on stdio: one machine per session, to
     \\                  open, run, inspect, model and diff (docs/mcp.md)
+    \\  identify IMAGE [--json]
+    \\                  name a stripped image's library functions (newlib,
+    \\                  libgcc, STM32 HAL, ESP-IDF, FreeRTOS) from
+    \\                  signatures (`ladybug identify --help`)
+    \\  triage IMAGE [--svd F] [--json]
+    \\                  what an image is: architecture, base, entry, vectors,
+    \\                  RTOS/SDK and version, compiler, strings, and which
+    \\                  functions touch which device registers (static)
     \\  diff -M MACHINE IMAGE --ref REF
     \\                  run IMAGE on ladybug and on a reference (QEMU, an
     \\                  oracle, a recorded trace) and report the first
-    \\                  divergence as JSON (`ladybug diff --help`)
+    \\                  divergence as JSON (`ladybug diff --help`); --ref
+    \\                  hw:FILE against device accesses recorded on hardware
+    \\  hwtrace import --from FORMAT IN -o OUT | hwtrace info FILE
+    \\                  recorded hardware (docs/hw-trace.md): convert a
+    \\                  debugger log, an ITM/SWO capture or a logic
+    \\                  analyser's export, and summarise one
+    \\  model --from-log REC [-o DRAFT.lua] [-M MACHINE] [--check IMAGE]
+    \\                  draft a Lua device model from a recording: register
+    \\                  map, read values, status bits, the interrupt
+    \\                  (docs/hw-trace.md; `ladybug model --help`)
+    \\  bdiff -M MACHINE OLD NEW [--console-in F] [--input F]
+    \\                  run two versions of a firmware on the same input,
+    \\                  align them by function, and report where control
+    \\                  flow, device accesses or output diverge as JSON
+    \\                  (`ladybug bdiff --help`)
+    \\  ci [--config ladybug-ci.json] [--base OLD | --base-ref REF]
+    \\                  a firmware project's checks, and bdiff against a
+    \\                  pull request's base, as Markdown (a GitHub step
+    \\                  summary, a PR comment) and JSON (docs/ci.md)
     \\
     \\  -h, --help      show this message
     \\  -V, --version   show the version
@@ -80,6 +107,14 @@ const usage =
     \\                         keyframes (default 100000)
     \\      --script FILE.lua  run an analysis script (docs/instrumentation.md);
     \\                         may be repeated
+    \\      --mmio-log FILE    every device access to FILE as hw-trace JSON lines
+    \\                         (docs/hw-trace.md); --mmio-log-range LO-HI (or
+    \\                         LO+LEN, repeatable) keeps only those addresses;
+    \\                         exception entries and returns are lines too
+    \\      --hle LIB[:FN,...] replace functions with high-level handlers
+    \\                         (docs/hle.md): LIB a library in plugins/hle/ or
+    \\                         a .lua file; FN a symbol, SYM=HANDLER or
+    \\                         0xADDR=HANDLER (none: all it has); repeatable
     \\      --coverage FILE    write block coverage in drcov format (Lighthouse)
     \\      --profile          report where the instructions went, by function
     \\      --max-insns N      stop after N instructions
@@ -123,6 +158,10 @@ const usage =
     \\      --mmio-stats       print per-register MMIO access stats at exit
     \\      --triage           on a crash, taint-track and report whether the
     \\                         input steered the faulting address or PC
+    \\      --sanitize         fuzz --sanitize's checks (heap redzones and
+    \\                         quarantine, stack guards, null page, code
+    \\                         writes), armed from the start point: replays a
+    \\                         sanitizer find (stop: sanitizer ..., exit 1)
     \\      --vector-table ADDR  override the machine file's vector table
     \\      --base ADDR|auto   where a raw image goes (default: the machine's
     \\                         flash); auto: find it from the image's pointers
@@ -135,6 +174,15 @@ const usage =
     \\                         register, with poll loops, read-backs and
     \\                         read-once registers found (JSON, docs/json.md)
     \\      --svd FILE         a CMSIS-SVD file naming the report's registers
+    \\      --names FILE       `ladybug identify`/`triage` --json output: its
+    \\                         function names name pcs in --json and the
+    \\                         report, beside the image's own symbols
+    \\      --taint SPEC       a data-flow source (repeatable): console, fuzz,
+    \\                         devices, mmio:ADDR[+LEN], mem:ADDR+LEN[:bytes]
+    \\      --taint-branch ADDR  say what decides the condition at ADDR (a
+    \\                         number or SYMBOL[+OFF]; repeatable)
+    \\      --dataflow FILE    where the sources reach and what they decide,
+    \\                         as JSON (docs/json.md, ladybug.dataflow/1)
     \\      --stop-on unmodelled  stop (exit 4) at the first access that no
     \\                         device or memory region claims
     \\
@@ -148,7 +196,8 @@ const usage =
     \\                         rv32imac/rv64imac (RV32IMAC, RV64IMAC),
     \\                         rv32gc/rv64gc (plus F, D, Zba, Zbb, Zbc, Zbs,
     \\                         Zicond),
-    \\                         xtensa-dc233c/xtensa-lx106/xtensa-esp32 (Xtensa) or
+    \\                         xtensa-dc233c/xtensa-lx106/xtensa-esp32/
+    \\                         xtensa-esp32s3 (Xtensa) or
     \\                         x86-16/x86-32/x86-64 (real, protected and
     \\                         long mode code); what the profile lacks
     \\                         shows as undefined [default: armv7m]
@@ -226,6 +275,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const io = init.io;
     hostprof.start();
+    heapTopPad();
 
     var out_buf: [4096]u8 = undefined;
     var out_file: Io.File.Writer = .init(.stdout(), io, &out_buf);
@@ -245,6 +295,23 @@ pub fn main(init: std.process.Init) !void {
     hostprof.finish();
     std.process.exit(code);
 }
+
+/// glibc's malloc moves its heap's top by brk 128 KiB at a time, up as
+/// it fills and down again as soon as the top 128 KiB are free. A
+/// translation keeps freeing what the last one made (a Linux guest drops
+/// its blocks on every exec, the cache on a flush), so the top went down
+/// and back up through the run, each time a syscall and the pages faulted
+/// in afresh: 8% of the secure chain's samples were in malloc, most on its
+/// first store into a chunk carved from a top it had just grown (PLAN.md
+/// M30 SP-4). A 64 MiB pad makes each move of the top 64 MiB. Address
+/// space, not memory: the pages are only touched as they are used.
+fn heapTopPad() void {
+    if (comptime !(builtin.os.tag == .linux and builtin.abi.isGnu() and builtin.link_libc)) return;
+    const M_TOP_PAD: c_int = -2;
+    _ = mallopt(M_TOP_PAD, 64 << 20);
+}
+
+extern "c" fn mallopt(param: c_int, value: c_int) c_int;
 
 fn dispatch(
     gpa: std.mem.Allocator,
@@ -278,17 +345,21 @@ fn dispatch(
             try out.print("ladybug {s}\n", .{ladybug.version});
             break :blk 0;
         },
-        .run => cmdRun(gpa, io, rest, out, err),
-        .info => cmdInfo(gpa, rest, out, err),
+        // KVM is Linux's: a build for another host (PLAN.md M28 PK-1) says so
+        // rather than make Linux syscalls there.
+        .run => if (ladybug.host.is_linux) cmdRun(gpa, io, rest, out, err) else kvmOnly(err),
+        .info => if (ladybug.host.is_linux) cmdInfo(gpa, rest, out, err) else kvmOnly(err),
         .snapshot => cmdSnapshot(gpa, io, rest, out, err),
         .trace => cmdTrace(gpa, io, rest, out, err),
         .disas => cmdDisas(gpa, io, rest, out, err),
         .emu => cmdEmu(gpa, io, rest, out, err),
-        .fuzz => @import("fuzz_cli.zig").run(gpa, io, rest, out, err),
+        .fuzz => @import("fuzz/fuzz_cli.zig").run(gpa, io, rest, out, err),
         .inspect => ladybug.inspect.run(gpa, io, rest, out, err),
         .scaffold => ladybug.scaffold.run(gpa, io, rest, out, err),
-        .kvmcheck => cmdKvmcheck(gpa, io, rest, out, err),
-        // Python over the C API (src/pylaunch.zig): an MCP server on stdio,
+        .identify => ladybug.identify.run(gpa, io, rest, out, err),
+        .triage => ladybug.triage.run(gpa, io, rest, out, err),
+        .kvmcheck => if (ladybug.host.is_linux) cmdKvmcheck(gpa, io, rest, out, err) else kvmOnly(err),
+        // Python over the C API (src/frontend/pylaunch.zig): an MCP server on stdio,
         // and the first divergence from a reference.
         .mcp => blk: {
             out.flush() catch {};
@@ -298,7 +369,31 @@ fn dispatch(
             out.flush() catch {};
             break :blk ladybug.pylaunch.exec(gpa, io, env, .diff, rest, err);
         },
+        // Recorded hardware (PLAN.md M28 IO-4): import and summarise.
+        .hwtrace => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .hwtrace, rest, err);
+        },
+        .bdiff => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .bdiff, rest, err);
+        },
+        // A firmware project's checks in CI (PLAN.md M31 RE-1).
+        .ci => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .ci, rest, err);
+        },
+        // A draft model from a recording (PLAN.md M31 RE-2).
+        .model => blk: {
+            out.flush() catch {};
+            break :blk ladybug.pylaunch.exec(gpa, io, env, .model, rest, err);
+        },
     };
+}
+
+fn kvmOnly(err: *Io.Writer) !u8 {
+    try err.writeAll("ladybug: this command runs a guest under KVM, which needs a Linux host; `emu`, `fuzz` and the static tools work here\n");
+    return 3;
 }
 
 fn cmdRun(
@@ -522,7 +617,7 @@ fn disasTo(
         .mips32r2el => .mipsel,
         .rv32imac, .rv32gc => .riscv32,
         .rv64imac, .rv64gc => .riscv64,
-        .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32 => .xtensa,
+        .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32, .xtensa_esp32s3 => .xtensa,
         .x86_16, .x86_32, .x86_64 => .x86,
         else => .arm,
     };
@@ -572,6 +667,10 @@ fn disasTo(
             try ladybug.xtensa.disas.listing(ladybug.xtensa.config.esp32, out, seg.data, @truncate(seg.addr));
             continue;
         }
+        if (opts.arch == .xtensa_esp32s3) {
+            try ladybug.xtensa.disas.listing(ladybug.xtensa.config.esp32s3, out, seg.data, @truncate(seg.addr));
+            continue;
+        }
         if (opts.arch == .x86_16 or opts.arch == .x86_32 or opts.arch == .x86_64) {
             const x86 = ladybug.x86;
             const mode: x86.decode.Mode = switch (opts.arch) {
@@ -591,7 +690,7 @@ fn disasTo(
             .armv8m_base => .v8m_base,
             .armv8m_main => .v8m_main,
             .armv81m_main => .v81m_main,
-            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .rv32gc, .rv64gc, .x86_16, .x86_32, .x86_64, .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32 => unreachable,
+            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .rv32gc, .rv64gc, .x86_16, .x86_32, .x86_64, .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32, .xtensa_esp32s3 => unreachable,
         };
         try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
     }
@@ -693,9 +792,13 @@ fn writeEmuJson(
         .console_dropped = js.console.dropped,
         .mmio_report = if (opts.mmio_report.len > 0) opts.mmio_report else null,
         .snapshot = if (opts.snapshot_out.len > 0) opts.snapshot_out else null,
+        .hle = if (hle_live) |h| h.part() else null,
     });
     js.written = true;
 }
+
+/// The run's high-level handlers, for the JSON written at its end.
+var hle_live: ?*ladybug.hle.Hle = null;
 
 fn emuRun(
     gpa: std.mem.Allocator,
@@ -827,6 +930,16 @@ fn emuRun(
     var syms: ?AgentJson.Symbols = null;
     defer if (syms) |*x| x.deinit();
     if (js != null or opts.mmio_report.len > 0) syms = try AgentJson.Symbols.init(gpa, &s.image, std.mem.eql(u8, s.traceArch().arch, "arm-m"));
+    // `--names`: identify's or triage's names, for a stripped image.
+    var names_arena = std.heap.ArenaAllocator.init(gpa);
+    defer names_arena.deinit();
+    if (opts.names.len > 0) if (syms) |*sy| {
+        const n = ladybug.identify.namesFromJson(names_arena.allocator(), io, opts.names) catch |e| {
+            try err.print("ladybug: --names {s}: {t}\n", .{ opts.names, e });
+            return 2;
+        };
+        try sy.addNames(n);
+    };
     var recent = AgentJson.Recent{};
     if (js != null) s.addBlockHook(.{ .ctx = &recent, .func = AgentJson.Recent.hook });
     watch.on_hit = .{ .ctx = s, .func = struct {
@@ -835,6 +948,33 @@ fn emuRun(
             sess.requestStop();
         }
     }.f };
+
+    // `--sanitize` (PLAN.md M28 FZ-4): the fuzzer's checks on this run,
+    // tracking allocations from the boot and armed from the start point,
+    // so a sanitizer find replays.
+    var san_impl: ladybug.fuzz_abi.Impl = undefined;
+    var san_chain: ladybug.fuzz_abi.Attached = undefined;
+    var san_funcs: []ladybug.emu.sanitizer.Func = &.{};
+    var san_code: [][2]u64 = &.{};
+    var san: ?*ladybug.emu.sanitizer.Sanitizer = null;
+    defer if (san) |p| {
+        p.deinit();
+        gpa.destroy(p);
+        gpa.free(san_funcs);
+        gpa.free(san_code);
+    };
+    if (opts.sanitize) {
+        san_impl = ladybug.fuzz_abi.Impl.init(s) orelse {
+            try err.print("ladybug: --sanitize needs a calling convention, and this core ({s}) has none here\n", .{s.traceArch().arch});
+            return EXIT_SETUP;
+        };
+        san = try ladybug.fuzz_abi.sanitizer(gpa, s, san_impl.abi(), &san_funcs, &san_code);
+        san_chain = .{ .san = san.?, .abi = san_impl.abi() };
+        ladybug.fuzz_abi.attach(s, san.?, &san_chain) catch {
+            try err.print("ladybug: --sanitize drives one core; this machine has {d}\n", .{s.coreCount()});
+            return EXIT_SETUP;
+        };
+    }
 
     // The fuzz input: read now, but fed only after any --start point, so a
     // crash input replays exactly what `fuzz` ran (the boot before the start
@@ -861,7 +1001,7 @@ fn emuRun(
         };
         s.sys.space.console_in.reset(console_data);
     }
-    // Console input with a timeline (src/emu/input_log.zig): replayed from
+    // Console input with a timeline (src/emu/io/input_log.zig): replayed from
     // a log, recorded to one, or live -- which keeps it in memory, so the
     // debugger's reverse execution feeds the input at the times it came.
     const InputLog = ladybug.emu.input_log;
@@ -1043,6 +1183,15 @@ fn emuRun(
             return EXIT_SETUP;
         };
     }
+    // High-level emulation of functions (PLAN.md M28 RH-2): the machine
+    // file's "hle" entries and --hle, through the same core.
+    const hle = ladybug.hle.Hle.fromMachine(gpa, io, s, &instr, opts.machine, opts.hles(), console, err) catch |e| {
+        if (e != error.SetupFailed) try err.print("ladybug: hle: {t}\n", .{e});
+        return EXIT_SETUP;
+    };
+    defer if (hle) |h| h.destroy();
+    hle_live = hle;
+    defer hle_live = null;
     try instr.attach();
 
     // The peripheral report and `--stop-on unmodelled` (PLAN.md M27 AG-2):
@@ -1081,6 +1230,39 @@ fn emuRun(
         try s.sys.space.addHook(stats.hook());
     }
 
+    // --mmio-log: every device access as hw-trace lines (PLAN.md M28 IO-4).
+    var mlog_ranges: [16]ladybug.emu.mmio_log.Range = undefined;
+    var mlog_file: ?Io.File = null;
+    var mlog_buf: [1 << 16]u8 = undefined;
+    var mlog_writer: Io.File.Writer = undefined;
+    var mlog: ladybug.emu.mmio_log.MmioLog = undefined;
+    defer if (mlog_file) |f| {
+        mlog_writer.interface.flush() catch {};
+        f.close(io);
+    };
+    if (opts.mmio_log.len > 0) {
+        for (opts.mmioLogRanges(), 0..) |r, k| {
+            mlog_ranges[k] = ladybug.emu.mmio_log.parseRange(r) orelse {
+                try err.print("ladybug: --mmio-log-range {s}: give LO-HI or LO+LEN\n", .{r});
+                return EXIT_SETUP;
+            };
+        }
+        const f = Io.Dir.cwd().createFile(io, opts.mmio_log, .{}) catch |e| {
+            try err.print("ladybug: --mmio-log {s}: {t}\n", .{ opts.mmio_log, e });
+            return EXIT_SETUP;
+        };
+        mlog_file = f;
+        mlog_writer = .init(f, io, &mlog_buf);
+        mlog = ladybug.emu.mmio_log.MmioLog.init(&s.sys.space, &mlog_writer.interface, mlog_ranges[0..opts.mmio_log_range_len]);
+        mlog.clock = s.sys.clock.src;
+        try mlog.header();
+        try s.sys.space.addHook(mlog.hook());
+        // Exception entries and returns as lines too (PLAN.md M31 RE-2),
+        // passed on to whatever sink was there (a binary trace's).
+        mlog.next = s.eventSink();
+        s.setEventSink(mlog.eventSink());
+    }
+
     // Crash triage: attach a taint tracker so the fault, if any, can be traced
     // back to the input. Off the hot path -- only this opt-in replay pays for
     // it. The shadow arrays live until after the run below.
@@ -1104,6 +1286,37 @@ fn emuRun(
         gpa.free(temp_taint);
     };
 
+    // A data-flow query (M28 AN-1): the label plane over the same tracker.
+    const want_flow = opts.dataflow.len > 0 or opts.taints().len > 0 or opts.taintBranches().len > 0;
+    var flow: ?ladybug.dataflow.DataFlow = null;
+    if (want_flow) {
+        if (opts.triage) {
+            try err.writeAll("ladybug: --triage and a data-flow query (--taint, --dataflow) both track taint: give one\n");
+            return 2;
+        }
+        if (opts.dataflow.len == 0) {
+            try err.writeAll("ladybug: --taint and --taint-branch need --dataflow FILE for the report\n");
+            return 2;
+        }
+        flow = ladybug.dataflow.DataFlow.init(gpa, s);
+        for (opts.taints()) |t| {
+            const spec = ladybug.dataflow.Spec.parse(t) catch {
+                try err.print("ladybug: --taint {s}: expected console, fuzz, devices, mmio:ADDR[+LEN] or mem:ADDR+LEN[:bytes]\n", .{t});
+                return 2;
+            };
+            try flow.?.addSource(spec);
+        }
+        for (opts.taintBranches()) |b| {
+            const pc = flowAddr(s, b) orelse {
+                try err.print("ladybug: --taint-branch {s}: not a number, and the image has no such symbol\n", .{b});
+                return 2;
+            };
+            try flow.?.addBranch(pc);
+        }
+        try flow.?.attach();
+    }
+    defer if (flow) |*f| f.deinit();
+
     // The budget is a limit on the instructions retired, which a restored
     // snapshot carries.
     var budget: ?u64 = if (opts.max_insns) |m| m -| s.retired() else null;
@@ -1125,6 +1338,7 @@ fn emuRun(
         },
         .stop, .output => {},
     };
+    if (san) |p| p.armed = true;
     const stop = if (opts.gdb.len > 0) blk: {
         const r = ladybug.emu_debug.runGdb(gpa, io, s, opts.gdb, opts.break_buf[0..opts.break_len], opts.max_insns, console, &gate, opts.keyframe_every, err) catch |e| {
             out.flush() catch {};
@@ -1182,6 +1396,19 @@ fn emuRun(
     // What ended the run, beyond the engine's stop.
     const cause: AgentJson.Cause = if (report) |*r| (if (r.unmodelled) |u| .{ .unmodelled = u } else .none) else .none;
     const cause_all: AgentJson.Cause = if (cause != .none) cause else if (marker) |m| .{ .marker = .{ .action = @tagName(m.action), .text = m.text } } else .none;
+    if (flow) |*f| {
+        f.detach();
+        var fbytes: Io.Writer.Allocating = .init(gpa);
+        defer fbytes.deinit();
+        var fsyms = try AgentJson.Symbols.init(gpa, &s.image, std.mem.eql(u8, s.traceArch().arch, "arm-m"));
+        defer fsyms.deinit();
+        try f.writeJson(&fbytes.writer, &fsyms, true);
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = opts.dataflow, .data = fbytes.written() }) catch |e| {
+            try err.print("ladybug: cannot write '{s}': {t}\n", .{ opts.dataflow, e });
+            return EXIT_SETUP;
+        };
+        try err.print("dataflow: {d} source(s), {d} decision(s) they reach -> {s}\n", .{ f.labels.items.len + f.other, f.decisions.count(), opts.dataflow });
+    }
     if (report) |*r| if (opts.mmio_report.len > 0) {
         const rctx = ladybug.emu.mmio_report.Report.Context{
             .syms = if (syms) |*x| x else null,
@@ -1206,6 +1433,7 @@ fn emuRun(
         if (t.evictions != 0) try err.print("cache: {d} eviction(s) of the blocks not current\n", .{t.evictions});
         if (t.remaps != 0) try err.print("translation: {d} remap(s), {d} block recheck(s)\n", .{ t.remaps, t.rechecks });
         try err.print("jit: {d} block(s) compiled, {d} byte(s) of machine code in the cache, {d} reset(s), {d} chained block run(s)\n", .{ t.jit_blocks, t.jit_bytes, t.jit_resets, t.chained });
+        if (t.patches != 0) try err.print("jit: {d} jump(s) patched, {d} chained block run(s) through them\n", .{ t.patches, t.patched });
     }
     // The same words recording and replaying: stderr is in the trace.
     if (timeline.ended and stop == .requested) try err.writeAll("input: the console input log ends here\n");
@@ -1215,7 +1443,12 @@ fn emuRun(
         .end => "end-output",
         .stop => "snapshot-output",
     }, std.zig.fmtString(m.text) });
-    switch (cause) {
+    const finding = if (san) |p| p.finding else null;
+    if (finding) |f| {
+        // As `fuzz` words it, so a replay can be compared with the find.
+        try err.writeAll("sanitizer ");
+        try f.describe(err);
+    } else switch (cause) {
         // `--stop-on unmodelled` stopped it: the access, not the budget
         // the stop spent to end the run.
         .unmodelled => |u| try err.print("unmodelled {s} {d} bytes at 0x{x:0>8} at pc=0x{x:0>8}", .{ u.kind, u.size, u.addr, u.pc }),
@@ -1260,7 +1493,8 @@ fn emuRun(
     }
     // AgentJson.exitFor is exitFor plus the markers and the unmodelled
     // stop (exit 4): the same statuses the text run always gave.
-    const code = AgentJson.exitFor(stop, cause_all);
+    // A sanitizer finding is a crash: exit 1, as `fuzz` counts it.
+    const code = if (finding != null) EXIT_GUEST_FAULT else AgentJson.exitFor(stop, cause_all);
     if (js) |j| try writeEmuJson(j, s, opts, image_path, stop, cause_all, code, if (syms) |*x| x else null, &recent);
     return code;
 }
@@ -1453,6 +1687,7 @@ fn cmdSnapshot(
         try err.writeAll("ladybug: usage: ladybug snapshot <file> | snapshot info FILE | snapshot diff A B\n");
         return 2;
     }
+    if (!ladybug.host.is_linux) return kvmOnly(err);
     const bytes = Io.Dir.cwd().readFileAlloc(io, args[0], gpa, .unlimited) catch |e| {
         try err.print("ladybug: cannot read '{s}': {t}\n", .{ args[0], e });
         return 1;
@@ -1707,4 +1942,19 @@ fn kvmcheckUsage(err: *Io.Writer, arg: []const u8) !u8 {
     if (arg.len > 0) try err.print("ladybug: kvmcheck: '{s}'\n", .{arg});
     try err.writeAll("usage: ladybug kvmcheck -M MACHINE IMAGE (--tenths [--to-end] | --at N [--at N]...) [--snapshot-out FILE] [--max-steps N] [-v]\n");
     return 2;
+}
+
+/// A data-flow query's address: a number, or SYMBOL[+OFF] (a Thumb
+/// symbol's bit 0 dropped: a pc is even).
+fn flowAddr(s: *ladybug.session.Session, text: []const u8) ?u64 {
+    if (std.fmt.parseInt(u64, text, 0)) |v| return v else |_| {}
+    var name = text;
+    var off: u64 = 0;
+    if (std.mem.lastIndexOfScalar(u8, text, '+')) |i| {
+        off = std.fmt.parseInt(u64, std.mem.trim(u8, text[i + 1 ..], " "), 0) catch return null;
+        name = std.mem.trim(u8, text[0..i], " ");
+    }
+    const base = s.symbol(name) orelse return null;
+    const thumb = std.mem.eql(u8, s.traceArch().arch, "arm-m");
+    return (if (thumb) base & ~@as(u64, 1) else base) + off;
 }

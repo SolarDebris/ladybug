@@ -119,10 +119,19 @@ pub const Run = struct {
     in_insn: bool = false,
     exit: Exit = .{ .exit_tb = 0 },
     err: ?Err = null,
-    /// Machine code (`ir.jit`) takes `insn_start`'s inline path only when
-    /// this is false: no budget, no retire hook.
-    jit_slow: bool = false,
+    /// Machine code (`ir.jit`) only. It keeps the budget in a register
+    /// while it runs and writes it back through `left` around every call
+    /// and at its exit: the `Env`'s budget, or `spare_left` when there is
+    /// none. It takes `insn_start`'s inline path only while `slow` reads
+    /// false: the `Env`'s exit request, or a constant (true when a retire
+    /// hook wants every instruction's step).
+    left: *u64 = undefined,
+    spare_left: u64 = std.math.maxInt(u64),
+    slow: *const bool = undefined,
 };
+
+/// `Code.sites`: no patchable jump for that exit.
+pub const no_site = std.math.maxInt(u32);
 
 pub const Code = struct {
     ops: []Op,
@@ -142,6 +151,10 @@ pub const Code = struct {
     /// is still in generation `jit_gen`. Its bytes belong to the cache.
     jit: ?*const Entry = null,
     jit_gen: u32 = 0,
+    /// Per direct exit (`goto_tb` 0 and 1), where in the machine code its
+    /// patchable jump is (`ir.jit.site_len` bytes from `jit`), or
+    /// `no_site`: the slot is not in the block, or is in it more than once.
+    sites: [2]u32 = .{ no_site, no_site },
     /// Runs in this form since it was compiled (or since its machine code
     /// went with a cache reset), up to the JIT's threshold.
     runs: u32 = 0,

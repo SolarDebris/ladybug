@@ -1,0 +1,161 @@
+# ladybug in CI (PLAN.md M31 RE-1, docs/ci.md): run a firmware project's
+# ladybug checks on a push or a pull request and, on a pull request,
+# `ladybug bdiff` of the base build against this one; the result as the
+# job's step summary, a comment on the pull request and JSON.
+#
+#   - uses: OWNER/ladybug/tools/action@REF
+#     with:
+#       config: ladybug-ci.json
+#
+# Everything is `ladybug ci` (python/ladybug/ci.py): this file only gets a
+# ladybug and passes the inputs on, so the same run works on a laptop.
+name: ladybug ci
+description: Run a firmware's ladybug checks and a behavioural diff against the pull request's base, and post the result.
+author: ladybug
+branding:
+  icon: cpu
+  color: green
+
+inputs:
+  config:
+    description: The checks file (ladybug.ci-config/1), relative to the working directory.
+    default: ladybug-ci.json
+  image:
+    description: This build's firmware image, if not the checks file's `image`.
+    default: ''
+  machine:
+    description: The machine file, if not the checks file's `machine`.
+    default: ''
+  build:
+    description: "'true': run the checks file's `build` command first (and always in the base's worktree)."
+    default: 'true'
+  base-ref:
+    description: A git ref or commit to bdiff against (checked out in a worktree and built). Empty on a push.
+    default: ${{ github.event.pull_request.base.sha }}
+  base-image:
+    description: Instead of base-ref, a base image your own steps built.
+    default: ''
+  base-checks:
+    description: "'true': run the checks on the base too, so a check that newly fails is called a regression."
+    default: 'true'
+  comment:
+    description: "'true': post the summary on the pull request (edited on later pushes)."
+    default: 'true'
+  fail-on-check:
+    description: "'true': fail the step when a check fails (exit 1). Errors (exit 2, 3) always fail it."
+    default: 'true'
+  out:
+    description: Where result.json, summary.md and the logs go.
+    default: ladybug-ci-out
+  ladybug:
+    description: >
+      Which ladybug: a ladybug binary; a release tarball, wheel or directory
+      (a path or an https URL; tools/setup.sh --from); or empty to build this
+      action's own checkout with Zig 0.16 (on the PATH).
+    default: ''
+  docker-image:
+    description: Run `ladybug ci` in this image instead (tools/docker/build.sh's; it has QEMU for `diff` references).
+    default: ''
+  github-token:
+    description: The token the comment is posted with (needs pull-requests or issues write).
+    default: ${{ github.token }}
+
+outputs:
+  result:
+    description: The path of result.json (ladybug.ci/1).
+    value: ${{ steps.ci.outputs.result }}
+  summary:
+    description: The path of summary.md.
+    value: ${{ steps.ci.outputs.summary }}
+  passed:
+    description: "'true' when every check passed."
+    value: ${{ steps.ci.outputs.passed }}
+  diverged:
+    description: "'true' when bdiff found the base and this build behave differently."
+    value: ${{ steps.ci.outputs.diverged }}
+
+runs:
+  using: composite
+  steps:
+    - name: Get ladybug
+      id: get
+      shell: bash
+      env:
+        LB_FROM: ${{ inputs.ladybug }}
+        LB_DOCKER: ${{ inputs.docker-image }}
+        SRC: ${{ github.action_path }}/../..
+      run: |
+        set -euo pipefail
+        if [[ -n "$LB_DOCKER" ]]; then echo "lb=" >> "$GITHUB_OUTPUT"; exit 0; fi
+        dest="$RUNNER_TEMP/ladybug"
+        if [[ -n "$LB_FROM" && -f "$LB_FROM" && -x "$LB_FROM" && "$LB_FROM" != *.whl && "$LB_FROM" != *.tar.gz ]]; then
+          echo "lb=$(realpath "$LB_FROM")" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        from="$LB_FROM"
+        if [[ "$from" == https://* ]]; then
+          mkdir -p "$RUNNER_TEMP/ladybug-dl"
+          curl -fsSL "$from" -o "$RUNNER_TEMP/ladybug-dl/$(basename "$from")"
+          from="$RUNNER_TEMP/ladybug-dl/$(basename "$from")"
+        fi
+        if [[ -z "$from" ]]; then
+          command -v zig >/dev/null || { echo "::error::ladybug: no 'ladybug' input and no zig on the PATH to build one (Zig 0.16)"; exit 3; }
+          "$SRC/tools/setup.sh" --prefix "$dest" --mcp none
+          echo "lb=$dest/bin/ladybug" >> "$GITHUB_OUTPUT"
+        elif [[ "$from" == *.tar.gz ]]; then
+          "$SRC/tools/setup.sh" --from "$from" --prefix "$dest" --mcp none
+          echo "lb=$dest/bin/ladybug" >> "$GITHUB_OUTPUT"
+        else
+          "$SRC/tools/setup.sh" --from "$from" --venv "$dest" --mcp none
+          echo "lb=$dest/bin/ladybug" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Fetch the base
+      if: inputs.base-ref != '' && inputs.base-image == ''
+      shell: bash
+      env:
+        BASE: ${{ inputs.base-ref }}
+      run: |
+        # actions/checkout fetches one commit by default.
+        git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE"
+
+    - name: ladybug ci
+      id: ci
+      shell: bash
+      env:
+        LB: ${{ steps.get.outputs.lb }}
+        LB_DOCKER: ${{ inputs.docker-image }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        IN_CONFIG: ${{ inputs.config }}
+        IN_IMAGE: ${{ inputs.image }}
+        IN_MACHINE: ${{ inputs.machine }}
+        IN_BUILD: ${{ inputs.build }}
+        IN_BASE_REF: ${{ inputs.base-ref }}
+        IN_BASE_IMAGE: ${{ inputs.base-image }}
+        IN_BASE_CHECKS: ${{ inputs.base-checks }}
+        IN_COMMENT: ${{ inputs.comment }}
+        IN_FAIL: ${{ inputs.fail-on-check }}
+        IN_OUT: ${{ inputs.out }}
+      run: |
+        set -uo pipefail
+        args=(ci --config "$IN_CONFIG" --out "$IN_OUT")
+        [[ -n "$IN_IMAGE" ]] && args+=(--image "$IN_IMAGE")
+        [[ -n "$IN_MACHINE" ]] && args+=(--machine "$IN_MACHINE")
+        [[ "$IN_BUILD" == true ]] && args+=(--build)
+        if [[ -n "$IN_BASE_IMAGE" ]]; then args+=(--base "$IN_BASE_IMAGE")
+        elif [[ -n "$IN_BASE_REF" ]]; then args+=(--base-ref "$IN_BASE_REF"); fi
+        [[ "$IN_BASE_CHECKS" == true && ( -n "$IN_BASE_IMAGE" || -n "$IN_BASE_REF" ) ]] && args+=(--base-checks)
+        [[ "$IN_COMMENT" == true ]] && args+=(--comment)
+        if [[ -n "$LB_DOCKER" ]]; then
+          # The workspace and the runner's files (event, step summary,
+          # outputs) at the same paths inside; files written as the runner.
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -w "$PWD" \
+            -e HOME=/tmp -e GITHUB_TOKEN -e GITHUB_REPOSITORY -e GITHUB_EVENT_PATH -e GITHUB_API_URL \
+            -e GITHUB_SHA -e GITHUB_STEP_SUMMARY -e GITHUB_OUTPUT \
+            "$LB_DOCKER" "${args[@]}"
+        else
+          "$LB" "${args[@]}"
+        fi
+        rc=$?
+        if [[ $rc -eq 1 && "$IN_FAIL" != true ]]; then rc=0; fi
+        exit $rc

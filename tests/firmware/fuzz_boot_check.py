@@ -34,6 +34,9 @@ after the same number of instructions, which an exec that inherited state
 from the execs before it would not. The seed packet replays to the next
 prompt. Each campaign's executions per second are printed.
 
+esp32c3-cmplog (PLAN.md M28 FZ-3) is the ESP-IDF campaign again from an
+all-zero packet with --cmplog, checked the same way.
+
 Skipped (exit 2) when neither target's images are present; a target
 without its images is skipped by itself.
 """
@@ -78,6 +81,11 @@ TARGETS = {
         "max_insns": 5_000_000,
     },
 }
+# PLAN.md M28 FZ-3: the ESP-IDF app from an all-zero packet with --cmplog
+# (without it, nothing in 20,000 execs). The Linux target is not: an exec
+# there is ~190k instructions of kernel, whose compares fill the log
+# before the program's (a filter to the target's pages would be needed).
+TARGETS["esp32c3-cmplog"] = dict(TARGETS["esp32c3"], packet=bytes(48), extra=["--cmplog"])
 
 # The boot snapshot's instruction count; the first crash's exec, its
 # instructions, its stop, and the crash input's SHA-1 prefix -- as
@@ -85,8 +93,12 @@ TARGETS = {
 # or the target moves them, and they are then re-recorded deliberately
 # (--record prints them).
 EXPECT = {
-    "linux": (530533350, 215, 189519, 'crash-output "unhandled signal", requested at pc=0xc055e1a0', "15cfbf4d6e0d"),
+    # linux's crash run re-recorded for PLAN.md M29 EX-2: the PLIC pends a
+    # source on each raise and not at a claim, as QEMU's (t_plic2), so the
+    # console's receive interrupts come as on QEMU (189519 before).
+    "linux": (530533350, 215, 184355, 'crash-output "unhandled signal", requested at pc=0xc055e1a0', "15cfbf4d6e0d"),
     "esp32c3": (2592807, 440, 4034, "unmapped-fetch 0x00000000", "4a2c46681202"),
+    "esp32c3-cmplog": (2592807, 1369, 4105, "unmapped-fetch 0x5f1ce198", "f940e559152c"),
 }
 
 
@@ -108,11 +120,11 @@ def campaign(lb, t, snap, out):
     corpus = os.path.join(out, "seeds")
     os.makedirs(corpus)
     with open(os.path.join(corpus, "packet"), "wb") as f:
-        f.write(PACKET)
+        f.write(t.get("packet", PACKET))
     r = sh([lb, "fuzz", "--machine", t["machine"], t["image"], "--start", "snapshot:" + snap,
             "--console-input", "--end-output", PROMPT] + t["flags"] +
            ["--corpus", corpus, "--out", os.path.join(out, "out"), "--seed", str(t["seed"]),
-            "--iters", str(t["iters"]), "--max-insns", str(t["max_insns"]), "--stop-on-crash"])
+            "--iters", str(t["iters"]), "--max-insns", str(t["max_insns"]), "--stop-on-crash"] + t.get("extra", []))
     text = r.stdout.decode(errors="replace")
     err = r.stderr.decode(errors="replace")
     m = re.search(r"first crash: exec (\d+), (\d+) instructions, stop: (.*)", text)
@@ -173,11 +185,13 @@ def check(lb, name, tmp, record):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
-    ap.add_argument("--only", help="comma-separated targets (linux, esp32c3)")
+    ap.add_argument("--only", help="comma-separated targets (linux, esp32c3, esp32c3-cmplog)")
     ap.add_argument("--keep", help="keep the work here")
     ap.add_argument("--record", action="store_true", help="print the numbers to record in EXPECT")
     a = ap.parse_args()
     names = a.only.split(",") if a.only else list(TARGETS)
+    if "--cmplog" not in sh([a.ladybug, "fuzz", "--help"]).stdout.decode():
+        names = [n for n in names if not n.endswith("-cmplog")]
     present = [n for n in names if all(os.path.exists(p) for p in [TARGETS[n]["image"]] + TARGETS[n]["needs"])]
     for n in names:
         if n not in present:

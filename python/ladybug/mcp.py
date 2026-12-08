@@ -1,6 +1,8 @@
 """`ladybug mcp`: an MCP server on stdio (PLAN.md M27 AG-4, docs/mcp.md).
 
-One machine per server process, driven through the bindings (the C API):
+Machines driven through the bindings (the C API) -- one opened by `open`,
+others by `machines`, and forks of either (M28 AG-8: `fork`, `compare`,
+`keep`; a fork is a child process, a copy-on-write image of the machine):
 open it, run it (by count, to a pc or symbol, to console text, to the
 next access no model owns), step, read and write registers and memory,
 disassemble, look up symbols, set breakpoints and watchpoints, snapshot
@@ -49,7 +51,12 @@ RUN_LOG_CAP = 4 << 10
 
 INSTRUCTIONS = """\
 ladybug emulates firmware (ARM, MIPS, RISC-V, Xtensa, x86) and executes what
-QEMU executes. One machine per session. The rehosting loop
+QEMU executes. One machine per session, plus forks: `fork` copies a machine
+N ways (copy-on-write, in parallel processes) to try candidate models,
+`compare` runs them to a goal and ranks them, `keep` keeps the best; every
+tool takes `target` to pick one. `dataflow` says where an input reaches and
+what decides a branch; `reverse` goes back in time (who last wrote a byte,
+a register N instructions ago). The rehosting loop
 (.claude/skills/rehost/SKILL.md in the ladybug repository): `open` an image
 (with a machine file, or let it scaffold one), `snapshot` the start, `run`
 with until_unmodelled to find the next device the firmware needs, read
@@ -209,22 +216,195 @@ TOOLS = [
           "snapshot restore, run.",
           {"keep_state": {"type": "boolean"}, "plugins": {"type": "array", "items": {"type": "string"}}}),
     _tool("scaffold", "Scaffold models",
-          "Write starting Lua models for the devices the report saw unmodelled (`ladybug scaffold --report`), "
-          "extending the open machine file, into `out` (a new directory). Returns ladybug.scaffold/1; edit the "
-          "models, then `open` out/machine.json (or `reload` if you wrote into the machine's own plugins).",
-          {"out": {"type": "string"}, "svd": {"type": "string"}, "force": {"type": "boolean"}},
+          "Write models for the devices the report saw unmodelled (`ladybug scaffold --report`), extending the "
+          "open machine file, into `out` (a new directory): a model from the peripheral library (plugins/lib) "
+          "where one matches the part's family (`plugins[].library`, with what it covers and leaves out), a "
+          "starting Lua stub with the report's guesses for the rest. Returns ladybug.scaffold/1; edit the "
+          "stubs, then `open` out/machine.json (or `reload` if you wrote into the machine's own plugins). "
+          "library=false: stubs only. family: stm32f4, stm32g4, nrf51, esp32c3, fe310, ... (default: the "
+          "SVD's device, else the image's strings).",
+          {"out": {"type": "string"}, "svd": {"type": "string"}, "force": {"type": "boolean"},
+           "library": {"type": "boolean"}, "family": {"type": "string"}},
           required=["out"]),
+    _tool("hle", "Replace functions with handlers",
+          "High-level emulation (docs/hle.md): replace firmware functions with Lua handlers that read the "
+          "arguments and set the result by the calling convention, so the call returns without its body -- "
+          "and the devices it drives need no model. `library`: a shipped handler library (stm32_hal, nrf_sdk, "
+          "esp_idf, libc) or a .lua file; `functions`: symbols, SYMBOL=HANDLER or 0xADDR=HANDLER (default: "
+          "every handler whose symbol the image has); `args`: the library's args; `symbols`: an ELF to take "
+          "the addresses from (a raw image's app ELF). Adds the entry to the session's machine (a copy in the "
+          "session directory) and reloads it, keeping the state unless keep_state=false. A run's result then "
+          "has `hle`: each function's calls.",
+          {"library": {"type": "string"}, "functions": {"type": "array", "items": {"type": "string"}},
+           "args": {"type": "object"}, "symbols": {"type": "string"}, "keep_state": {"type": "boolean"}},
+          required=["library"]),
     _tool("diff", "Diff against a reference",
           "Run the open machine's image from reset on ladybug and on a reference and report the first divergence "
           "(ladybug.diff/1): the instruction index, pc, both register states, the device accesses before it, the "
           "instructions leading up to it. reference: qemu:PRESET (riscv, mips, a32, v7a, a64, v6m, x86, xtensa, "
           "...), qemu-m:BOARD (a Cortex-M QEMU board), esp32c3, esp32, oracle:SCRIPT, or trace:FILE (a recorded "
-          "text or binary trace).",
+          "text or binary trace); or hw:FILE, device accesses recorded on real hardware (docs/hw-trace.md: "
+          "`hwtrace` imports one), compared per register and per bus transaction (ladybug.hw-diff/1: the first "
+          "read-value, write-value or path divergence; strict=true also counts a poll that saw other values).",
           {"reference": {"type": "string"}, "max_insns": {"type": "integer", "minimum": 1},
            "window": {"type": "integer", "minimum": 0}, "last": {"type": "integer", "minimum": 0},
-           "oracle_args": {"type": "string"}, "timeout": {"type": "number"}},
+           "oracle_args": {"type": "string"}, "timeout": {"type": "number"}, "strict": {"type": "boolean"}},
           required=["reference"], read_only=True),
+    # PLAN.md M28 FZ-3..5: a fuzzing campaign on the open machine's image.
+    _tool("fuzz", "Fuzz the firmware",
+          "Run a `ladybug fuzz` campaign on the open machine's image and machine file (a separate process; the "
+          "session's machine is not touched) and triage its crashes: deduplicated by stop kind and backtrace, each "
+          "minimised and classified (bad-pc, write-what-where, read-out-of-bounds, the sanitizer's "
+          "heap-buffer-overflow, use-after-free, double-free, ...). Returns the ladybug.fuzz/1 object: execs, "
+          "edges, first_crash, and `crashes` (one per bucket: class, count, stop, backtrace, sanitizer report, "
+          "the input and minimised input files). The input is the fuzz stream (unmapped reads under "
+          "\"unmapped\": \"fuzz\", UARTs with \"rx\": \"fuzz\").",
+          {"seeds": {"type": "array", "items": {"type": "string"},
+                     "description": "Seed inputs as hex strings (default: one zero byte)."},
+           "corpus": {"type": "string", "description": "A directory of seed files, instead of `seeds`."},
+           "iters": {"type": "integer", "minimum": 1, "description": "Execs (default 10000)."},
+           "seed": {"type": "integer", "description": "The mutator's seed: the same seed, corpus and budget find the same crashes."},
+           "max_insns": {"type": "integer", "minimum": 1, "description": "Instructions per input before a hang (default 100000)."},
+           "start": {"type": "string", "description": "entry (default), pc=ADDR or pc=SYMBOL, mmio=REGION, snapshot:FILE."},
+           "cmplog": {"type": "boolean", "description": "Input-to-state mutation from logged compares (gets past magic values)."},
+           "sanitize": {"type": "boolean", "description": "Heap redzones and quarantine (allocators by symbol), stack guards, null-page and code-write checks."},
+           "stop_on_crash": {"type": "boolean"},
+           "out": {"type": "string", "description": "The campaign's directory (default: a fresh one in the session's)."},
+           "timeout": {"type": "number", "description": "Seconds before the campaign is killed (default 900)."}},
+          read_only=True),
+    # PLAN.md M28 RH-3/RH-4: static analysis, no machine needed.
+    _tool("identify", "Identify library functions",
+          "Name the library functions of a (stripped) image by signature: newlib, libgcc, STM32 HAL, ESP-IDF and its "
+          "FreeRTOS (`ladybug identify --json`, ladybug.identify/1): address, name, library, how each was found, "
+          "with precision about 0.99 on this repository's images. `image` defaults to the open machine's. "
+          "No machine needs to be open.",
+          {"image": {"type": "string"}, "arch": {"type": "string", "description": "thumb, arm, riscv32, ... (default: from the image)"},
+           "base": {"type": "string", "description": "A raw image's base (default: the base finder)."},
+           "sigs": {"type": "array", "items": {"type": "string"}, "description": "More signature files (tools/sigs/gen_sigs.py)."}},
+          read_only=True),
+    _tool("triage", "Triage an image",
+          "What a firmware image is, without running it (`ladybug triage --json`, ladybug.triage/1): architecture, "
+          "base, entry, vector table, RTOS/SDK and their versions, compiler, interesting strings, identify's names, and "
+          "the static device map -- which functions read or write which device registers (Cortex-M, RISC-V). The "
+          "rehosting loop's first step: it says which devices the firmware will need before the first run. "
+          "`image` defaults to the open machine's; `svd` names registers. No machine needs to be open. "
+          "functions_limit (default 60) trims the device map's per-function list (the totals stay).",
+          {"image": {"type": "string"}, "svd": {"type": "string"}, "arch": {"type": "string"},
+           "base": {"type": "string"}, "functions_limit": {"type": "integer", "minimum": 0}},
+          read_only=True),
+    # PLAN.md M28 IO-4: recorded hardware.
+    _tool("hwtrace", "Import or summarise a hardware recording",
+          "Device accesses the user recorded on real hardware (docs/hw-trace.md; ladybug never drives "
+          "hardware). action=import converts `input` (format: csv, openocd, gdb, itm, saleae-i2c, saleae-spi) "
+          "to a ladybug.hw-trace/1 file at `output` (itm: `dwt` maps comparator numbers to the addresses they "
+          "watched, {\"0\": \"0x40011004\"}); action=info summarises `input` (ladybug.hw-trace-info/1: the "
+          "registers, windows, the busiest, I2C addresses). Then `diff` with reference hw:FILE, or the replay "
+          "model (plugins/lib/replay.lua) answers a device from it.",
+          {"action": {"type": "string", "enum": ["import", "info"]}, "input": {"type": "string"},
+           "format": {"type": "string"}, "output": {"type": "string"}, "device": {"type": "string"},
+           "dwt": {"type": "object"}},
+          required=["action", "input"]),
+    # PLAN.md M31 RE-2: a draft model from a recording.
+    _tool("model_from_log", "Draft a device model from a recording",
+          "`ladybug model --from-log` (ladybug.model-draft/1, docs/hw-trace.md): from a ladybug.hw-trace/1 "
+          "recording (`emu --mmio-log`, or hwtrace import of a debugger log or ITM capture), draft a Lua model "
+          "of each device window -- per register the bits a read echoes from the last write, fixed bits, a "
+          "counter, status bits that follow an event (v0 for K reads after it, then v1), a console register, "
+          "and the recording replayed only for the bits no rule explains; the interrupt from the recording's "
+          "exception records (raised after a trigger access, periodically, or at the recorded instants). "
+          "`machine` (default: the open machine's) names the windows and registers; `window` "
+          "([NAME=]LO+LEN, repeatable) picks devices. load=true puts the draft in place of the window's "
+          "peripheral in the open machine and reloads it (fresh state); check=true runs the open machine's "
+          "image on the drafted machine against the recording (the first divergence, and the polls the draft "
+          "leaves stuck: what to edit). Each register's `rule` says what it does in words; edit the Lua's "
+          "REGS table to change it.",
+          {"recording": {"type": "string"}, "output": {"type": "string", "description": "The draft's Lua file."},
+           "machine": {"type": "string"}, "window": {"type": "array", "items": {"type": "string"}},
+           "name": {"type": "string"}, "load": {"type": "boolean"}, "check": {"type": "boolean"},
+           "max_insns": {"type": "integer", "minimum": 1}},
+          required=["recording"]),
+    # PLAN.md M28 IO-3: a USB device controller over USB/IP.
+    _tool("usb", "Enumerate the firmware's USB device",
+          "Run the open machine's image with its USB device controller (a peripheral with a \"usb\" port, or "
+          "the library's stm32_otg.lua) exported over USB/IP, and enumerate it as a host does (docs/devices.md): "
+          "devlist (what OP_REQ_DEVLIST says), enumeration (each control transfer and its status, the device "
+          "descriptor, the configuration's interfaces and endpoints, the strings, SET_CONFIGURATION, a request "
+          "the device should STALL), with cdc=true a CDC-ACM session (line coding, echoes of `messages` through "
+          "the bulk endpoints, an unlinked IN), then the run's emu --json usb, stop and console. `record` writes "
+          "the session's URBs as a fuzz seed for \"usb\": {\"fuzz\": true}.",
+          {"peripheral": {"type": "string", "description": "The controller's peripheral name (default: found)."},
+           "cdc": {"type": "boolean"},
+           "messages": {"type": "array", "items": {"type": "string"}, "description": "Texts to echo (cdc)."},
+           "record": {"type": "string", "description": "Write the session as a fuzz seed here."},
+           "timeout": {"type": "number", "description": "Seconds per USB/IP request (default 60)."}}),
+    # PLAN.md M28 PK-3: two versions of a firmware on the same input.
+    _tool("bdiff", "Diff two firmware versions' behaviour",
+          "Patch analysis (`ladybug bdiff`, ladybug.bdiff/1): run two versions of a firmware under ladybug on the same "
+          "input and report where their behaviour parts -- aligned by function name (the images' symbols, else "
+          "`identify`'s for stripped images), never by address. control_flow.divergences: each place the runs part "
+          "(kind call: a different function next, with `in` the caller; path: a different branch inside one function, "
+          "with `branch` the instruction where; ended), then where they resynced; per-function call and instruction "
+          "counts that differ, and functions only one ran. device: the device accesses only one made, by function, "
+          "and the first that differs. output: the console's first differing byte and a line diff. "
+          "`old` defaults to the open machine's image and `machine` to its machine file. No machine needs to be open "
+          "if both are given.",
+          {"old": {"type": "string", "description": "The first version (default: the open machine's image)."},
+           "new": {"type": "string", "description": "The second version."},
+           "machine": {"type": "string", "description": "The machine file for both (default: the open machine's)."},
+           "machine_b": {"type": "string", "description": "A different machine file for the second version."},
+           "console_in": {"type": "string", "description": "The console input both runs receive (text)."},
+           "console_in_file": {"type": "string", "description": "... or a file of it."},
+           "input_hex": {"type": "string", "description": "The fuzz-stream input both read (hex), as emu --input."},
+           "input_file": {"type": "string", "description": "... or a file of it."},
+           "max_insns": {"type": "integer", "minimum": 1, "description": "Per run (default 1000000)."},
+           "align": {"type": "string", "enum": ["auto", "symbols", "identify"]},
+           "limit": {"type": "integer", "minimum": 1, "description": "Most rows per list (default 30)."},
+           "timeout": {"type": "number"}},
+          required=["new"], read_only=True),
     _tool("close", "Close the machine", "Close the open machine.", destructive=True),
+    # M28 AN-1: data-flow queries over the taint tracker's labels.
+    _tool("dataflow", "Data-flow query",
+          "Where does an input reach, and what decides a branch: run (as `run`, with its arguments) while "
+          "tracking taint from `sources` -- console (the bytes the UART hands the firmware, a label per byte), "
+          "fuzz (the fuzz input), devices (every device register read), mmio:ADDR[+LEN] (those registers), "
+          "mem:ADDR+LEN[:bytes] (memory as it is now; :bytes for a label per byte); default console, fuzz, "
+          "devices. Returns the run's stop and a ladybug.dataflow/1 report: `decisions` (every condition a source "
+          "reached: pc, symbol, executions, which sources, the last compared values), `branches` (for each address "
+          "in `branches`: what decides it, or that no source does), `pointers` (loads/stores through "
+          "input-derived addresses), `jumps` (input-steered pc), `device_writes` (input reaching a device), "
+          "`memory` (where the input landed), `registers` (tainted at the end). Snapshot first to ask again from "
+          "the same place: the run moves the machine on. Runs about 5-10x slower while tracking.",
+          {"sources": {"type": "array", "items": {"type": "string"}},
+           "branches": {"type": "array", "items": ADDR},
+           "max_insns": {"type": "integer", "minimum": 1},
+           "until_pc": ADDR,
+           "until_output": {"type": "string"},
+           "console_in": {"type": "string", "description": "Bytes to give the UART before running."},
+           "limit": {"type": "integer", "minimum": 1, "description": "At most this many decisions, pointers, ... (default 50 each)."}}),
+    # M28 AN-2: reverse execution over the C API's timeline.
+    _tool("reverse", "Reverse execution",
+          "Go back in time (M12.SI's reverse execution, docs/mcp.md). `start` keeps a timeline from now on "
+          "(keyframes every `keyframe_every` instructions, default 1,000,000, and a log of every store; runs get "
+          "slower). Then: `last_write` -- when was [address, address+size) last written, by which instruction "
+          "(`count` writes, newest first; goto=true puts the machine just after the newest); `registers` -- the "
+          "registers (all, or `names`) `ago` instructions ago or `at` instruction N, the machine left where it "
+          "is; `memory` -- `size` bytes at `address` `ago`/`at` the same way; `last_change` -- the last "
+          "instruction that changed `register` (at most `max_back` instructions back, default 10,000,000); "
+          "`goto` -- put the machine at instruction `at` (or `ago` back) and leave it there; `status`; `stop`. "
+          "Instruction N is the state after N instructions retired (`retired` in every result). Editing "
+          "registers, memory or console input drops the timeline's future; a snapshot restore, reset or reload "
+          "starts it again from there.",
+          {"action": {"type": "string", "enum": ["start", "status", "stop", "last_write", "registers", "memory",
+                                                 "last_change", "goto"]},
+           "keyframe_every": {"type": "integer", "minimum": 1},
+           "address": ADDR, "size": {"type": "integer", "minimum": 1, "maximum": 65536},
+           "count": {"type": "integer", "minimum": 1, "maximum": 4096},
+           "names": {"type": "array", "items": {"type": "string"}},
+           "register": {"type": "string"},
+           "ago": {"type": "integer", "minimum": 0}, "at": {"type": "integer", "minimum": 0},
+           "max_back": {"type": "integer", "minimum": 1},
+           "goto": {"type": "boolean"}},
+          required=["action"]),
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
@@ -252,6 +432,7 @@ class Session:
         self.watches: dict[int, dict] = {}
         self.generation = 0
         self.scaffold: dict | None = None
+        self.timeline_every: int | None = None
         self.own_dir = workdir is None
         self.dir = workdir or tempfile.mkdtemp(prefix="ladybug-mcp-")
 
@@ -336,6 +517,8 @@ class Session:
                 m.report_enable(a.get("svd"))
             for pc in self.breaks:
                 m.add_breakpoint(pc)
+            if self.timeline_every:
+                m.timeline_enable(self.timeline_every)
             old = self.watches
             self.watches = {}
             for w in old.values():
@@ -449,6 +632,7 @@ class Session:
         self.breaks.clear()
         self.watches.clear()
         self.generation = 0
+        self.timeline_every = None
         self._build()
         r = self.info()
         if scaffold is not None:
@@ -811,7 +995,50 @@ class Session:
             with open(machine, "w") as f:
                 f.write(self.args["machine_json"])
         return run_scaffold(self.args["image"], out, svd=a.get("svd") or self.args.get("svd"), report=rep,
-                            machine=machine, force=bool(a.get("force")))
+                            machine=machine, force=bool(a.get("force")), library=a.get("library", True),
+                            family=a.get("family"))
+
+    def t_hle(self, a):
+        self.live()
+        lib = a["library"]
+        if "/" in lib or lib.endswith(".lua"):
+            lib = os.path.abspath(lib)
+            if not os.path.exists(lib):
+                raise ToolError(f"no handler library {lib!r}")
+        entry = {"library": lib}
+        if a.get("functions"):
+            entry["functions"] = [str(f) for f in a["functions"]]
+        if a.get("args"):
+            entry["args"] = a["args"]
+        if a.get("symbols"):
+            entry["symbols"] = os.path.abspath(a["symbols"])
+        old = dict(self.args)
+        if self.args.get("machine_json") is not None:
+            mach, base = json.loads(self.args["machine_json"]), os.getcwd()
+        else:
+            with open(self.args["machine"]) as f:
+                mach = json.load(f)
+            base = os.path.dirname(os.path.abspath(self.args["machine"]))
+        absolutise_machine(mach, base)
+        mach.setdefault("hle", []).append(entry)
+        self.snap_seq += 1
+        path = os.path.join(self.dir, f"machine-hle-{self.snap_seq}.json")
+        with open(path, "w") as f:
+            json.dump(mach, f, indent=1)
+        self.args["machine"], self.args["machine_json"] = path, None
+        try:
+            r = self.t_reload({"keep_state": a.get("keep_state", True)})
+        except ToolError as e:
+            # Put the machine back as it was, and say why.
+            self.args = old
+            try:
+                self.t_reload({"keep_state": False})
+            except ToolError:
+                pass
+            raise ToolError(f"hle: {e}") from None
+        r["hle"] = mach["hle"]
+        r["machine_file"] = path
+        return r
 
     def t_diff(self, a):
         self.live()
@@ -822,6 +1049,18 @@ class Session:
             machine = os.path.join(self.dir, "machine_json.json")
             with open(machine, "w") as f:
                 f.write(self.args["machine_json"])
+        if a["reference"].startswith("hw:"):
+            from . import hwtrace
+            try:
+                obj = hwtrace.diff_reference(self.args["image"], a["reference"][3:], machine=machine,
+                                             lb=D.ladybug_binary(), plugins=self.args.get("plugins") or (),
+                                             max_insns=parse_int(a.get("max_insns", 100_000), "max_insns"),
+                                             timeout=float(a.get("timeout", 900)), strict=bool(a.get("strict")))
+            except (hwtrace.TraceError, D.DiffError, OSError) as e:
+                raise ToolError(f"diff: {e}") from None
+            if obj.get("error"):
+                raise ToolError(f"diff: {obj['error']}")
+            return obj
         obj = D.diff(self.args["image"], a["reference"], machine=machine, plugins=self.args.get("plugins") or (),
                      max_insns=parse_int(a.get("max_insns", 100_000), "max_insns"),
                      window=parse_int(a.get("window", 64), "window"), last=parse_int(a.get("last", 16), "last"),
@@ -831,11 +1070,421 @@ class Session:
             raise ToolError(f"diff: {obj['error']}")
         return obj
 
+    def t_fuzz(self, a):
+        """PLAN.md M28 FZ-5: `ladybug fuzz --json` (triage on) on the open
+        machine's image and machine file."""
+        self.live()
+        from .diff import DiffError, ladybug_binary
+
+        try:
+            lb = ladybug_binary()
+        except DiffError as e:
+            raise ToolError(str(e)) from None
+        machine = self.args.get("machine")
+        if machine is None:
+            machine = os.path.join(self.dir, "machine_json.json")
+            with open(machine, "w") as f:
+                f.write(self.args["machine_json"])
+        self.fuzz_seq = getattr(self, "fuzz_seq", 0) + 1
+        out = a.get("out") or os.path.join(self.dir, f"fuzz-{self.fuzz_seq}")
+        corpus = a.get("corpus")
+        if corpus is None:
+            corpus = out + ".seeds"
+            os.makedirs(corpus, exist_ok=True)
+            for i, s in enumerate(a.get("seeds") or ["00"]):
+                with open(os.path.join(corpus, f"seed-{i:04d}"), "wb") as f:
+                    f.write(parse_hex_bytes(s))
+        cmd = [lb, "fuzz", "--json", "--machine", machine, "--corpus", corpus, "--out", out,
+               "--iters", str(parse_int(a.get("iters", 10_000), "iters")),
+               "--max-insns", str(parse_int(a.get("max_insns", 100_000), "max_insns"))]
+        for p in self.args.get("plugins") or ():
+            cmd += ["--plugin", p]
+        if "seed" in a:
+            cmd += ["--seed", str(parse_int(a["seed"], "seed"))]
+        if a.get("start"):
+            cmd += ["--start", str(a["start"])]
+        for flag in ("cmplog", "sanitize", "stop_on_crash"):
+            if a.get(flag):
+                cmd.append("--" + flag.replace("_", "-"))
+        cmd.append(self.args["image"])
+        limit = float(a.get("timeout", 900))
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
+        except subprocess.TimeoutExpired:
+            raise ToolError(f"the campaign took more than {limit:g} s (give fewer iters, or a longer timeout)") from None
+        try:
+            obj = json.loads(r.stdout.decode("utf-8", "replace"))
+        except ValueError:
+            obj = None
+        if r.returncode not in (0, 1) or obj is None:
+            raise ToolError(f"fuzz failed (exit {r.returncode}): {r.stderr.decode('utf-8', 'replace').strip()[-500:]}")
+        return obj
+
+    def _static_image(self, a):
+        image = a.get("image") or self.args.get("image")
+        if not image:
+            raise ToolError("no image: give `image`, or `open` a machine first")
+        return image
+
+    def t_identify(self, a):
+        cmd = ["identify", self._static_image(a), "--json"]
+        for flag, v in (("--arch", a.get("arch")), ("--base", a.get("base"))):
+            if v:
+                cmd += [flag, str(v)]
+        for s in a.get("sigs") or ():
+            cmd += ["--sigs", s]
+        return run_cli(cmd)
+
+    def t_triage(self, a):
+        cmd = ["triage", self._static_image(a), "--json"]
+        for flag, v in (("--svd", a.get("svd") or self.args.get("svd")), ("--arch", a.get("arch")), ("--base", a.get("base"))):
+            if v:
+                cmd += [flag, str(v)]
+        obj = run_cli(cmd)
+        # An agent's context: the per-function list trimmed, the device
+        # table and the totals kept; peripherals (the importers' input) out.
+        lim = parse_int(a.get("functions_limit", 60), "functions_limit")
+        dm = obj.get("device_map") or {}
+        if isinstance(dm.get("functions"), list) and len(dm["functions"]) > lim:
+            dm["functions_omitted"] = len(dm["functions"]) - lim
+            dm["functions"] = dm["functions"][:lim]
+        ident = obj.get("identify") or {}
+        if isinstance(ident.get("functions"), list) and len(ident["functions"]) > 4 * lim:
+            ident["functions_omitted"] = len(ident["functions"]) - 4 * lim
+            ident["functions"] = ident["functions"][:4 * lim]
+        if "peripherals" in obj:
+            obj["peripherals"] = len(obj["peripherals"])
+        return obj
+
+    # -- data-flow queries (M28 AN-1) --
+
+    def t_dataflow(self, a):
+        m = self.live()
+        branches = [self._code_addr(b) for b in (a.get("branches") or [])]
+        try:
+            m.dataflow_begin(a.get("sources") or (), branches)
+        except self.lb.LadybugError as e:
+            raise ToolError(str(e)) from None
+        try:
+            run_args = {k: a[k] for k in ("max_insns", "until_pc", "until_output", "console_in") if k in a}
+            r = self.t_run(run_args)
+            flow = m.dataflow()
+        finally:
+            m.dataflow_end()
+        limit = parse_int(a.get("limit", 50), "limit")
+        for k in ("decisions", "pointers", "jumps", "device_writes", "memory", "labels"):
+            if len(flow.get(k, [])) > limit:
+                flow[k + "_dropped"] = len(flow[k]) - limit
+                flow[k] = flow[k][:limit]
+        return {"stop": r.get("stop"), "retired": m.retired, "console": r.get("console", ""), "dataflow": flow}
+
+    def _code_addr(self, v) -> int:
+        """An address of code: on the M profile a Thumb symbol's bit 0 dropped."""
+        addr = self.addr(v)
+        if not isinstance(v, int) and not str(v).strip().lower().startswith("0x") and not str(v).strip().isdigit():
+            try:
+                if self.m.stop_json().get("arch") == "arm-m":
+                    addr &= ~1
+            except Exception:  # noqa: BLE001
+                pass
+        return addr
+
+    # -- reverse execution (M28 AN-2) --
+
+    def _when(self, a, m) -> int:
+        now = m.retired
+        if a.get("at") is not None:
+            return parse_int(a["at"], "at")
+        if a.get("ago") is not None:
+            ago = parse_int(a["ago"], "ago")
+            if ago > now:
+                raise ToolError(f"ago: only {now} instructions have run")
+            return now - ago
+        raise ToolError("give `at` (an instruction count) or `ago` (instructions back)")
+
+    def _seek(self, m, n: int):
+        try:
+            m.seek(n)
+        except self.lb.LadybugError as e:
+            raise ToolError(str(e)) from None
+
+    def _regs(self, m, names) -> dict:
+        out = {}
+        for n in names or m.regs.names():
+            try:
+                out[n] = f"0x{m.regs[n]:08x}"
+            except KeyError as e:
+                if names:
+                    raise ToolError(str(e).strip('"')) from None
+        return out
+
+    def t_reverse(self, a):
+        m = self.live()
+        act = a.get("action")
+        if act == "start":
+            every = parse_int(a.get("keyframe_every", 1_000_000), "keyframe_every")
+            m.timeline_enable(every)
+            self.timeline_every = every
+            return m.timeline()
+        if act == "stop":
+            m.timeline_disable()
+            self.timeline_every = None
+            return {"stopped": True, "retired": m.retired}
+        if not self.timeline_every:
+            raise ToolError("no timeline: `reverse {action: \"start\"}` first, then run (it answers about what "
+                            "ran since)")
+        if act == "status":
+            return m.timeline()
+        if act == "last_write":
+            if a.get("address") is None:
+                raise ToolError("last_write needs `address` (and `size`, default 1)")
+            addr = self.addr(a["address"])
+            size = parse_int(a.get("size", 1), "size")
+            r = m.last_write(addr, size, parse_int(a.get("count", 1), "count"))
+            if a.get("goto") and r["writes"]:
+                self._seek(m, r["writes"][0]["at"])
+                r["moved_to"] = {"retired": m.retired, **self.where(m.pc)}
+            if not r["writes"]:
+                r["note"] = (f"not written since the timeline started (instruction {r['timeline_start']})"
+                             + ("" if r["complete"] else "; the store log is full, so older writes were dropped"))
+            return r
+        if act in ("registers", "memory"):
+            now = m.retired
+            n = self._when(a, m)
+            self._seek(m, n)
+            try:
+                r = {"at": m.retired, "now": now, **self.where(m.pc)}
+                if act == "registers":
+                    r["registers"] = self._regs(m, a.get("names"))
+                else:
+                    if a.get("address") is None:
+                        raise ToolError("memory needs `address` and `size`")
+                    addr = self.addr(a["address"])
+                    size = parse_int(a.get("size", 4), "size")
+                    try:
+                        data = m.read(addr, size)
+                    except self.lb.LadybugError as e:
+                        raise ToolError(str(e)) from None
+                    r.update(address=f"0x{addr:08x}", size=size, hex=data.hex())
+                    if size % 4 == 0 and size <= 1024:
+                        r["words"] = [f"0x{int.from_bytes(data[i:i + 4], 'little'):08x}" for i in range(0, size, 4)]
+            finally:
+                self._seek(m, now)
+            return r
+        if act == "last_change":
+            reg = a.get("register")
+            if not reg:
+                raise ToolError("last_change needs `register`")
+            try:
+                return m.last_change(reg, parse_int(a.get("max_back", 0), "max_back"))
+            except self.lb.LadybugError as e:
+                raise ToolError(str(e)) from None
+        if act == "goto":
+            self._seek(m, self._when(a, m))
+            return {"retired": m.retired, **self.where(m.pc), "timeline": m.timeline()}
+        raise ToolError("action: start, status, stop, last_write, registers, memory, last_change or goto")
+
+    def t_hwtrace(self, a):
+        from . import hwtrace
+        try:
+            if a["action"] == "import":
+                if not a.get("format") or not a.get("output"):
+                    raise ToolError("hwtrace import: give format and output")
+                kw = {}
+                if a["format"] == "itm":
+                    kw["dwt"] = {int(k): hwtrace.num(v) for k, v in (a.get("dwt") or {}).items()}
+                recs = hwtrace.import_file(a["format"], a["input"], **kw)
+                header = {"source": a["format"], "input": os.path.basename(a["input"])}
+                if a["format"] == "itm":
+                    header["scope"] = "addresses"
+                if a.get("device"):
+                    header["device"] = a["device"]
+                with open(a["output"], "w") as f:
+                    hwtrace.dump(header, recs, f)
+                return {"schema": "ladybug.hw-trace-import/1", "output": a["output"], "records": len(recs)}
+            header, recs = hwtrace.load(a["input"], exc=True)
+            return hwtrace.info(header, recs)
+        except (hwtrace.TraceError, OSError, KeyError, ValueError) as e:
+            raise ToolError(f"hwtrace: {e}") from None
+
+    def t_model_from_log(self, a):
+        """PLAN.md M31 RE-2: draft a model from a recording; optionally
+        load it into the open machine, or check it against the recording."""
+        from . import hwtrace, modelgen
+        machine = a.get("machine") or self.args.get("machine")
+        if machine is None and self.args.get("machine_json"):
+            machine = os.path.join(self.dir, "machine_json.json")
+            with open(machine, "w") as f:
+                f.write(self.args["machine_json"])
+        if (a.get("load") or a.get("check")) and not machine:
+            raise ToolError("model_from_log: load and check need a machine: `open` one or give `machine`")
+        self.draft_seq = getattr(self, "draft_seq", 0) + 1
+        out = a.get("output") or os.path.join(self.dir, f"draft-{self.draft_seq}.lua")
+        mout = os.path.join(self.dir, f"machine-draft-{self.draft_seq}.json") if (a.get("load") or a.get("check")) \
+            else None
+        image = self.args.get("image")
+        if a.get("check") and not image:
+            raise ToolError("model_from_log: check runs the open machine's image: `open` one first")
+        try:
+            obj = modelgen.draft(a["recording"], output=out, machine=machine, window=a.get("window") or (),
+                                 name=a.get("name"), machine_out=mout,
+                                 check_image=image if a.get("check") else None,
+                                 max_insns=int(a.get("max_insns") or 30_000_000))
+        except (modelgen.DraftError, hwtrace.TraceError, OSError, ValueError, KeyError) as e:
+            raise ToolError(f"model_from_log: {e}") from None
+        if a.get("load"):
+            self.live()
+            old = dict(self.args)
+            self.args["machine"], self.args["machine_json"] = mout, None
+            try:
+                obj["reload"] = self.t_reload({"keep_state": False})
+            except ToolError as e:
+                self.args = old
+                try:
+                    self.t_reload({"keep_state": False})
+                except ToolError:
+                    pass
+                raise ToolError(f"model_from_log: the drafted machine did not load: {e}") from None
+        return obj
+
+    def t_bdiff(self, a):
+        """PLAN.md M28 PK-3: `ladybug bdiff` between two versions; the
+        open machine supplies the first version and the machine file by
+        default."""
+        from . import bdiff as BD
+
+        old = a.get("old") or self.args.get("image")
+        if not old:
+            raise ToolError("no first version: give `old`, or `open` a machine first")
+        machine = a.get("machine") or self.args.get("machine")
+        if machine is None and self.args.get("machine_json"):
+            machine = os.path.join(self.dir, "machine_json.json")
+            with open(machine, "w") as f:
+                f.write(self.args["machine_json"])
+        if not machine:
+            raise ToolError("no machine file: give `machine`, or `open` a machine first")
+        if os.path.isdir(machine):
+            machine = os.path.join(machine, "machine.json")
+        self.bdiff_seq = getattr(self, "bdiff_seq", 0) + 1
+        stem = os.path.join(self.dir, f"bdiff-{self.bdiff_seq}")
+        console_in = a.get("console_in_file")
+        if console_in is None and a.get("console_in") is not None:
+            console_in = stem + ".console"
+            with open(console_in, "wb") as f:
+                f.write(str(a["console_in"]).encode("utf-8"))
+        input_file = a.get("input_file")
+        if input_file is None and a.get("input_hex") is not None:
+            input_file = stem + ".input"
+            with open(input_file, "wb") as f:
+                f.write(parse_hex_bytes(a["input_hex"]))
+        obj = BD.bdiff(old, a["new"], machine=machine, machine_b=a.get("machine_b"),
+                       plugins=self.args.get("plugins") or (), console_in=console_in, input_file=input_file,
+                       max_insns=parse_int(a.get("max_insns", 1_000_000), "max_insns"),
+                       align=a.get("align") or "auto", limit=parse_int(a.get("limit", 30), "limit"),
+                       timeout=float(a.get("timeout", 900)))
+        if obj.get("error"):
+            raise ToolError(f"bdiff: {obj['error']}")
+        return obj
+
+    def t_usb(self, a):
+        """PLAN.md M28 IO-3: the open machine's USB device over USB/IP."""
+        from . import usbip as U
+        from .diff import DiffError, ladybug_binary
+
+        image = self.args.get("image")
+        machine = self.args.get("machine")
+        if machine is None and self.args.get("machine_json"):
+            machine = os.path.join(self.dir, "machine_json.json")
+            with open(machine, "w") as f:
+                f.write(self.args["machine_json"])
+        if not image or not machine:
+            raise ToolError("`open` a machine (an image and a machine file) first")
+        if os.path.isdir(machine):
+            machine = os.path.join(machine, "machine.json")
+        try:
+            lb = ladybug_binary()
+        except DiffError as e:
+            raise ToolError(str(e)) from None
+        msgs = [m.encode("utf-8") for m in a.get("messages") or []] or None
+        obj = U.session(lb, image, machine, peripheral=a.get("peripheral"), cdc=bool(a.get("cdc")),
+                        messages=msgs, record=a.get("record"), timeout=float(a.get("timeout", 60)),
+                        workdir=self.dir, plugins=self.args.get("plugins") or ())
+        if obj.get("error") and not obj.get("devlist"):
+            raise ToolError(f"usb: {obj['error']}")
+        obj["schema"] = "ladybug.usb-session/1"
+        return obj
+
     def call(self, name: str, args: dict) -> dict:
         return getattr(self, "t_" + name)(args)
 
 
-def run_scaffold(image, out, *, svd=None, report=None, machine=None, force=False) -> dict:
+def absolutise_machine(m: dict, base: str):
+    """A machine file's relative paths (plugins named by a path, bios,
+    initrd, dtb, hle libraries and symbols) made absolute against `base`,
+    so a copy works from anywhere (as `ladybug scaffold --machine` does)."""
+    def fix(p):
+        return p if os.path.isabs(p) else os.path.normpath(os.path.join(base, p))
+    for k in ("bios", "initrd", "dtb"):
+        if isinstance(m.get(k), str):
+            m[k] = fix(m[k])
+    for p in m.get("peripherals", []):
+        pl = p.get("plugin")
+        # A bare "uart.lua" is searched for (beside the binary, then the
+        # machine file): absolute only when it is the machine file's.
+        if isinstance(pl, str) and ("/" in pl or (pl.endswith((".lua", ".so")) and os.path.exists(fix(pl)))):
+            p["plugin"] = fix(pl)
+        # Host files and a network port's files (PLAN.md M28 IO-1/IO-2).
+        for k, v in list((p.get("files") or {}).items()):
+            if isinstance(v, str):
+                p["files"][k] = fix(v)
+            elif isinstance(v, dict) and isinstance(v.get("path"), str):
+                v["path"] = fix(v["path"])
+        net = p.get("net")
+        if isinstance(net, dict):
+            for k in ("pcap_in", "pcap", "socket"):
+                if isinstance(net.get(k), str):
+                    net[k] = fix(net[k])
+        # A USB port's recording and Unix socket (not "@NAME", not TCP).
+        usb = p.get("usb")
+        if isinstance(usb, dict):
+            if isinstance(usb.get("record"), str):
+                usb["record"] = fix(usb["record"])
+            ad = usb.get("usbip")
+            if isinstance(ad, str) and ad[:1] not in ("@", "") and (ad.startswith((".", "/")) or ":" not in ad) \
+                    and not ad.isdigit():
+                usb["usbip"] = fix(ad)
+    for h in m.get("hle", []):
+        lib = h.get("library")
+        if isinstance(lib, str) and ("/" in lib or lib.endswith(".lua")):
+            h["library"] = fix(lib)
+        if isinstance(h.get("symbols"), str):
+            h["symbols"] = fix(h["symbols"])
+
+
+def run_cli(args, timeout=600) -> dict:
+    """`ladybug ARGS` whose stdout is one JSON object; its error as a tool error."""
+    from .diff import DiffError, ladybug_binary
+
+    try:
+        lb = ladybug_binary()
+    except DiffError as e:
+        raise ToolError(str(e)) from None
+    try:
+        r = subprocess.run([lb, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ToolError(f"{args[0]} took more than {timeout} s") from None
+    try:
+        obj = json.loads(r.stdout.decode("utf-8", "replace"))
+    except ValueError:
+        obj = None
+    if r.returncode != 0 or obj is None:
+        why = (obj or {}).get("error") or r.stderr.decode("utf-8", "replace").strip()[-500:]
+        raise ToolError(f"{args[0]} failed (exit {r.returncode}): {why}")
+    return obj
+
+
+def run_scaffold(image, out, *, svd=None, report=None, machine=None, force=False, library=True,
+                 family=None) -> dict:
     from .diff import DiffError, ladybug_binary
 
     try:
@@ -848,6 +1497,10 @@ def run_scaffold(image, out, *, svd=None, report=None, machine=None, force=False
             cmd += [flag, v]
     if force:
         cmd.append("--force")
+    if not library:
+        cmd.append("--no-library")
+    if family:
+        cmd += ["--family", family]
     try:
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
     except subprocess.TimeoutExpired:
@@ -860,6 +1513,480 @@ def run_scaffold(image, out, *, svd=None, report=None, machine=None, force=False
         why = (obj or {}).get("error") or r.stderr.decode("utf-8", "replace").strip()[-500:]
         raise ToolError(f"scaffold failed (exit {r.returncode}): {why}")
     return obj
+
+
+# -- several machines, and forks (M28 AG-8) ------------------------------------
+
+TARGET_ARG = {"type": "string", "description": "Which machine (`machines` lists them; default: the current one)."}
+HUB_TOOL_NAMES = ("machines", "fork", "compare", "keep")
+MAX_FORKS = 16
+
+HUB_TOOLS = [
+    _tool("machines", "Machines",
+          "The machines this server holds: the one `open` made (\"main\"), others opened here, and forks. "
+          "action: list (default; each machine's image, pc, retired, whether it is a fork, its process and "
+          "private memory), select (make `target` current: tools without `target` act on it), open (a new "
+          "machine named `name`, with `open`'s arguments in `open`), close (`target`).",
+          {"action": {"type": "string", "enum": ["list", "select", "open", "close"]},
+           "target": TARGET_ARG, "name": {"type": "string"}, "open": {"type": "object"}}),
+    _tool("fork", "Fork the machine",
+          "Fork a machine N ways from a snapshot (`from`: a snapshot name; default the state now). Each fork is a "
+          "copy-on-write copy of the whole machine in its own process -- memory, devices, every snapshot -- and "
+          "pays only for the pages it changes; forks run in parallel. `count` identical forks (default 2), or "
+          "`candidates`: one fork each, with its own models -- {name, plugins (replace the extra plugins), "
+          "machine (another machine file), hle ({library, functions, ...} as the hle tool)} applied in the fork "
+          "with the state kept. Every tool then takes `target` to act on a fork; `compare` runs them all to a "
+          "goal; `keep` keeps the best.",
+          {"target": TARGET_ARG, "from": {"type": "string"}, "count": {"type": "integer", "minimum": 1, "maximum": MAX_FORKS},
+           "names": {"type": "array", "items": {"type": "string"}},
+           "candidates": {"type": "array", "items": {"type": "object"}}}),
+    _tool("compare", "Compare machines",
+          "Run every machine in `targets` (default: all) the same way -- `run`'s arguments in `run` -- to a "
+          "`goal` ({output: console text, pc: an address or symbol}), in parallel, and rank them: the goal "
+          "reached first, then fewer stuck polls, then more device-access sites (the report's measure of how "
+          "far a boot got), then more console output. Returns ladybug.compare/1: each machine's stop, "
+          "instructions, console, report summary, and `best`.",
+          {"targets": {"type": "array", "items": {"type": "string"}}, "run": {"type": "object"},
+           "goal": {"type": "object"}}),
+    _tool("keep", "Keep one machine",
+          "Keep `target` (a fork or any other) as the current machine, its state, snapshots, breakpoints and "
+          "files carried over; with close_others (default true) every other machine is closed.",
+          {"target": TARGET_ARG, "close_others": {"type": "boolean"}}, required=["target"]),
+]
+
+
+def _with_machine_arg(tools):
+    for t in tools:
+        props = t["inputSchema"]["properties"]
+        if "target" not in props:
+            props["target"] = TARGET_ARG
+    return tools
+
+
+def _memory_of(pid: int) -> dict | None:
+    try:
+        with open(f"/proc/{pid}/smaps_rollup") as f:
+            text = f.read()
+    except OSError:
+        return None
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.partition(":")
+        if k in ("Rss", "Pss", "Private_Dirty", "Shared_Dirty", "Shared_Clean"):
+            out[k.lower() + "_kib"] = int(v.split()[0])
+    return out
+
+
+class Remote:
+    """A fork: a child process serving one Session over a pipe pair."""
+
+    def __init__(self, name, pid, rfd, wfd, parent):
+        self.name, self.pid, self.parent = name, pid, parent
+        self.rf = os.fdopen(rfd, "rb")
+        self.wf = os.fdopen(wfd, "wb", buffering=0)
+        self.alive = True
+
+    def send(self, tool, args):
+        if not self.alive:
+            raise ToolError(f"fork {self.name!r} is closed")
+        try:
+            self.wf.write((json.dumps({"tool": tool, "args": args}) + "\n").encode())
+        except OSError:
+            self.alive = False
+            raise ToolError(f"fork {self.name!r} (pid {self.pid}) is gone") from None
+
+    def recv(self):
+        line = self.rf.readline()
+        if not line:
+            self.alive = False
+            raise ToolError(f"fork {self.name!r} (pid {self.pid}) is gone")
+        r = json.loads(line)
+        if "error" in r:
+            raise ToolError(r["error"])
+        return r["ok"]
+
+    def call(self, tool, args):
+        if not self.alive:
+            raise ToolError(f"fork {self.name!r} is closed")
+        self.send(tool, args)
+        return self.recv()
+
+    def close(self):
+        if not self.alive:
+            return
+        try:
+            self.wf.write(b'{"exit": true}\n')
+        except OSError:
+            pass
+        try:
+            self.wf.close()
+            self.rf.close()
+        except OSError:
+            pass
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+        self.alive = False
+
+    def cleanup(self):
+        self.close()
+
+
+def _child_serve(sess, rfd, wfd):
+    """A fork's loop: tools in, results out, until told to exit."""
+    inp = os.fdopen(rfd, "rb")
+    out = os.fdopen(wfd, "wb", buffering=0)
+    for line in inp:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("exit"):
+            break
+        try:
+            if msg["tool"] == "__export":
+                obj = _export(sess)
+            elif msg["tool"] == "__setup":
+                obj = _setup(sess, msg["args"])
+            else:
+                obj = sess.call(msg["tool"], msg["args"])
+            resp = {"ok": obj}
+        except ToolError as e:
+            resp = {"error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            resp = {"error": f"{type(e).__name__}: {e}"}
+        out.write((json.dumps(resp) + "\n").encode())
+    try:
+        if sess.m is not None:
+            sess.m.close()
+    finally:
+        os._exit(0)
+
+
+def _setup(sess, cand: dict) -> dict:
+    """A candidate's models, applied in its fork with the state kept."""
+    applied = []
+    if cand.get("machine") or cand.get("plugins") is not None:
+        if cand.get("machine"):
+            mf = cand["machine"]
+            if os.path.isdir(mf):
+                mf = os.path.join(mf, "machine.json")
+            if not os.path.exists(mf):
+                raise ToolError(f"candidate: no machine file {mf!r}")
+            sess.args["machine"], sess.args["machine_json"] = os.path.abspath(mf), None
+            applied.append("machine")
+        r = sess.t_reload({"keep_state": True, **({"plugins": cand["plugins"]} if cand.get("plugins") is not None else {})})
+        if cand.get("plugins") is not None:
+            applied.append("plugins")
+        if r.get("state") != "kept":
+            raise ToolError(f"candidate: the state could not be carried over: {r.get('note')}")
+    if cand.get("hle"):
+        sess.t_hle(dict(cand["hle"]))
+        applied.append("hle")
+    info = sess.info()
+    info["applied"] = applied
+    return info
+
+
+def _export(sess) -> dict:
+    """Everything a parent needs to take the fork over in-process."""
+    m = sess.live()
+    sess._persist_memory()
+    sess.snap_seq += 1
+    state = os.path.join(sess.dir, f"export-{sess.snap_seq}.lbs")
+    m.save(state)
+    return {"args": sess.args, "snaps": sess.snaps, "snap_seq": sess.snap_seq,
+            "breaks": [int(pc) for pc in sess.breaks], "watches": list(sess.watches.values()),
+            "generation": sess.generation, "timeline_every": sess.timeline_every, "state": state,
+            "console": sess.console.decode("latin-1"), "console_base": sess.console_base,
+            "console_read": sess.console_read, "dir": sess.dir}
+
+
+class Hub:
+    """The machines one server holds, and which one tools act on."""
+
+    def __init__(self, first: Session):
+        self.lb = first.lb
+        self.machines: dict[str, object] = {"main": first}
+        self.current = "main"
+        self.root = first.dir
+        self.forks = 0
+
+    # The Server talks to this as it did to one Session.
+    def call(self, name, args):
+        args = dict(args)
+        if name in HUB_TOOL_NAMES:
+            return getattr(self, "h_" + name)(args)
+        target = args.pop("target", None)
+        return self.get(target).call(name, args)
+
+    def get(self, name):
+        name = name or self.current
+        m = self.machines.get(name)
+        if m is None:
+            raise ToolError(f"no machine {name!r}; have: {', '.join(self.machines)}")
+        return m
+
+    def cleanup(self):
+        for k, m in list(self.machines.items()):
+            if k != "main" and isinstance(m, Remote):
+                m.cleanup()
+        for k, m in list(self.machines.items()):
+            if isinstance(m, Session):
+                m.cleanup()
+
+    # -- tools --
+
+    def _describe(self, name, m) -> dict:
+        d = {"machine": name, "current": name == self.current, "fork": isinstance(m, Remote)}
+        try:
+            st = m.call("status", {})
+            d.update(image=st.get("image"), arch=st.get("arch"), pc=st.get("pc"), symbol=st.get("symbol"),
+                     retired=st.get("retired"))
+        except ToolError as e:
+            d["error"] = str(e)
+        if isinstance(m, Remote):
+            d["pid"] = m.pid
+            d["memory"] = _memory_of(m.pid)
+        return d
+
+    def h_machines(self, a):
+        act = a.get("action") or "list"
+        if act == "select":
+            self.get(a.get("target"))
+            self.current = a["target"]
+        elif act == "open":
+            name = a.get("name")
+            if not name or name in self.machines:
+                raise ToolError("open needs a new `name`" + (f" ({name!r} is taken)" if name else ""))
+            sess = Session(os.path.join(self.root, f"machine-{name}"))
+            os.makedirs(sess.dir, exist_ok=True)
+            r = sess.t_open(a.get("open") or {})
+            self.machines[name] = sess
+            self.current = name
+            return {"opened": name, **r}
+        elif act == "close":
+            name = a.get("target")
+            if not name:
+                raise ToolError("close needs `target`")
+            self._close(name)
+        elif act != "list":
+            raise ToolError("action: list, select, open or close")
+        return {"current": self.current,
+                "machines": [self._describe(k, m) for k, m in self.machines.items()]}
+
+    def _close(self, name):
+        m = self.get(name)
+        if isinstance(m, Remote):
+            m.close()
+        elif m.m is not None:
+            m.m.close()
+            m.m = None
+        del self.machines[name]
+        if self.current == name:
+            self.current = next(iter(self.machines), None)
+
+    def h_fork(self, a):
+        if not hasattr(os, "fork"):
+            raise ToolError("fork needs a POSIX system (os.fork)")
+        src_name = a.get("target") or self.current
+        src = self.get(src_name)
+        if not isinstance(src, Session):
+            raise ToolError(f"{src_name!r} is a fork: `keep` it first (forks fork from an in-process machine)")
+        m = src.live()
+        cands = a.get("candidates")
+        if cands is not None and not isinstance(cands, list):
+            raise ToolError("candidates: a list of {name, plugins, machine, hle}")
+        n = len(cands) if cands else parse_int(a.get("count", 2), "count")
+        if not 1 <= n <= MAX_FORKS:
+            raise ToolError(f"between 1 and {MAX_FORKS} forks")
+        names = list(a.get("names") or [])
+        cands = cands or [{} for _ in range(n)]
+        here = None
+        if a.get("from"):
+            if a["from"] not in src.snaps:
+                raise ToolError(f"no snapshot {a['from']!r}; have: {', '.join(src.snaps) or 'none'}")
+            src.snap_seq += 1
+            here = f"__fork_here_{src.snap_seq}"
+            src.t_snapshot({"action": "save", "name": here})
+            src.t_snapshot({"action": "restore", "name": a["from"]})
+        base = {"retired": m.retired, **src.where(m.pc)}
+        made = []
+        try:
+            for k, cand in enumerate(cands):
+                self.forks += 1
+                name = cand.get("name") or (names[k] if k < len(names) else f"{src_name}.{self.forks}")
+                if name in self.machines:
+                    raise ToolError(f"there is already a machine {name!r}")
+                made.append(self._spawn(src, name, cand))
+        finally:
+            if here:
+                src.t_snapshot({"action": "restore", "name": here})
+                src.t_snapshot({"action": "delete", "name": here})
+        return {"schema": "ladybug.fork/1", "from": a.get("from") or "now", "base": base, "forks": made}
+
+    def _spawn(self, src: Session, name: str, cand: dict) -> dict:
+        p2c_r, p2c_w = os.pipe()
+        c2p_r, c2p_w = os.pipe()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # The only other thread is the Lua watchdog's (src/emu/plugins/lua_plugin.zig),
+        # which marks a forked child with pthread_atfork and stays off there:
+        # nothing holds a lock across the fork.
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(p2c_w)
+                os.close(c2p_r)
+                # Nothing of the parent's protocol, or of its other forks.
+                devnull = os.open(os.devnull, os.O_RDONLY)
+                os.dup2(devnull, 0)
+                for other in self.machines.values():
+                    if isinstance(other, Remote):
+                        for f in (other.rf, other.wf):
+                            try:
+                                os.close(f.fileno())
+                            except OSError:
+                                pass
+                if _PROTO_FD[0] is not None:
+                    try:
+                        os.close(_PROTO_FD[0])
+                    except OSError:
+                        pass
+                src.own_dir = False
+                src.dir = os.path.join(self.root, f"fork-{name}")
+                os.makedirs(src.dir, exist_ok=True)
+                for s in src.snaps.values():
+                    s["owned"] = False
+            except Exception:  # noqa: BLE001
+                os._exit(1)
+            _child_serve(src, p2c_r, c2p_w)
+            os._exit(0)
+        os.close(p2c_r)
+        os.close(c2p_w)
+        r = Remote(name, pid, c2p_r, p2c_w, src)
+        self.machines[name] = r
+        out = {"machine": name, "pid": pid}
+        try:
+            info = r.call("__setup", cand)
+            out.update(applied=info.get("applied"), pc=info.get("pc"), symbol=info.get("symbol"),
+                       retired=info.get("retired"))
+        except ToolError as e:
+            out["error"] = str(e)
+        return out
+
+    def h_compare(self, a):
+        names = a.get("targets") or list(self.machines)
+        for n in names:
+            self.get(n)
+        run = dict(a.get("run") or {})
+        goal = a.get("goal") or {}
+        if goal.get("output"):
+            run["until_output"] = goal["output"]
+        if goal.get("pc"):
+            run["until_pc"] = goal["pc"]
+        results = {}
+        # Every fork's run first, so they go in parallel; the in-process
+        # machines meanwhile.
+        sent = []
+        for n in names:
+            m = self.machines[n]
+            if isinstance(m, Remote):
+                try:
+                    m.send("run", run)
+                    sent.append(n)
+                except ToolError as e:
+                    results[n] = {"__error": str(e)}
+        for n in names:
+            m = self.machines[n]
+            if isinstance(m, Session):
+                try:
+                    results[n] = m.call("run", run)
+                except ToolError as e:
+                    results[n] = {"__error": str(e)}
+        for n in sent:
+            try:
+                results[n] = self.machines[n].recv()
+            except ToolError as e:
+                results[n] = {"__error": str(e)}
+        rows = []
+        for n in names:
+            r = results[n]
+            row = {"machine": n}
+            if "__error" in r:
+                row.update(error=r["__error"], reached=False)
+                rows.append(row)
+                continue
+            stop = r.get("stop") or {}
+            kind = stop.get("kind")
+            reached = bool(goal) and ((goal.get("output") and kind in ("output", "end_output")) or
+                                      (goal.get("pc") and kind == "breakpoint"))
+            con = r.get("console") or ""
+            row.update(reached=bool(reached), stop=kind, pc=stop.get("pc"), symbol=stop.get("symbol"),
+                       retired=r.get("retired"), console_bytes=len(con), console_tail=con[-200:])
+            try:
+                rep = self.machines[n].call("mmio_report", {})
+                summ = rep.get("summary") or {}
+                row.update(sites=summ.get("sites"), stuck_polls=summ.get("stuck_polls"),
+                           first_stuck=summ.get("first_stuck"), unmodelled_windows=summ.get("unmodelled_windows"))
+            except ToolError:
+                pass
+            m = self.machines[n]
+            if isinstance(m, Remote):
+                row["memory"] = _memory_of(m.pid)
+            rows.append(row)
+
+        def key(row):
+            return (1 if row.get("reached") else 0, -(row.get("stuck_polls") or 0), row.get("sites") or 0,
+                    row.get("console_bytes") or 0, 0 if row.get("error") else 1)
+
+        rows.sort(key=key, reverse=True)
+        return {"schema": "ladybug.compare/1", "goal": goal, "run": run, "results": rows,
+                "best": rows[0]["machine"] if rows and not rows[0].get("error") else None}
+
+    def h_keep(self, a):
+        name = a["target"]
+        m = self.get(name)
+        if isinstance(m, Remote):
+            ex = m.call("__export", {})
+            sess = Session(ex["dir"])
+            sess.args = ex["args"]
+            sess.snaps = ex["snaps"]
+            sess.snap_seq = ex["snap_seq"]
+            sess.breaks = {int(pc): None for pc in ex["breaks"]}
+            sess.watches = {w["id"]: w for w in ex["watches"]}
+            sess.generation = ex["generation"]
+            sess.timeline_every = ex["timeline_every"]
+            sess.console = bytearray(ex["console"].encode("latin-1"))
+            sess.console_base = ex["console_base"]
+            sess.console_read = ex["console_read"]
+            sess._build()
+            try:
+                sess.m.load(ex["state"], force=True)
+            except self.lb.LadybugError as e:
+                raise ToolError(f"keep: the fork's state did not load here: {e}") from None
+            m.close()
+            self.machines[name] = sess
+        self.current = name
+        closed = []
+        if a.get("close_others", True):
+            for other in [k for k in self.machines if k != name]:
+                self._close(other)
+                closed.append(other)
+        return {"kept": name, "closed": closed, **self.machines[name].info()}
+
+
+_PROTO_FD = [None]
+
+
+# Every tool takes `machine`; the hub's own tools join the list.
+TOOLS = _with_machine_arg(TOOLS + HUB_TOOLS)
+TOOL_NAMES = {t["name"] for t in TOOLS}
 
 
 # -- the protocol --------------------------------------------------------------
@@ -992,20 +2119,22 @@ def main(argv=None) -> int:
     # The protocol's own stdout; fd 1 goes to stderr, so a stray write by
     # the emulator or a plugin cannot corrupt the stream.
     proto = os.fdopen(os.dup(1), "wb", buffering=0)
+    _PROTO_FD[0] = proto.fileno()
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     session = Session(a.workdir)
+    hub = Hub(session)
     try:
         if a.machine and a.image:
             try:
                 session.t_open({"machine": a.machine, "image": a.image, "plugins": a.plugin, "svd": a.svd})
             except ToolError as e:
                 print(f"ladybug mcp: {e}", file=sys.stderr)
-        Server(session, proto).serve(sys.stdin.buffer)
+        Server(hub, proto).serve(sys.stdin.buffer)
     except KeyboardInterrupt:
         pass
     finally:
-        session.cleanup()
+        hub.cleanup()
     return 0
 
 

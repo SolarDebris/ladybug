@@ -1,4 +1,4 @@
--- Hostile plugin code, for the containment tests (src/emu/lua_plugin.zig).
+-- Hostile plugin code, for the containment tests (src/emu/plugins/lua_plugin.zig).
 -- Each register offset runs one attack; every one must end in a clean
 -- plugin error (or bus error), never a hang, crash or abort.
 local m = {}

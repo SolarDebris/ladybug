@@ -165,8 +165,9 @@ def t_scaffold(lb, plc, nrf, c3, tmp):
     rep1 = os.path.join(r1, "report.json")
     rc1, _, _ = run(lb, ["emu", "-M", os.path.join(r1, "machine.json"), "--max-insns", "2000000",
                          "--mmio-report", rep1, PLC])
+    # Stubs (M27 AG-3); the library's models are library_check.py's.
     rc, j2, _ = jrun(lb, ["scaffold", PLC, "--machine", os.path.join(r1, "machine.json"), "--report", rep1,
-                          "--out", r2])
+                          "--out", r2, "--no-library"])
     plugins = sorted(p["base"] for p in j2.get("plugins", []))
     rep2 = os.path.join(r2, "report.json")
     rc2, _, err2 = run(lb, ["emu", "-M", os.path.join(r2, "machine.json"), "--max-insns", "2000000",

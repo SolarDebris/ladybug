@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Where ladybug's own time goes, from a LADYBUG_HOSTPROF sample file
-(src/hostprof.zig): a flat profile by function, with JIT-compiled guest
+(src/frontend/hostprof.zig): a flat profile by function, with JIT-compiled guest
 code (addresses in no mapped file) as one line.
 
     LADYBUG_HOSTPROF=/tmp/p.txt ladybug emu ...

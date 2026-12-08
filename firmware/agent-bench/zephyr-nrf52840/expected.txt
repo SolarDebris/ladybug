@@ -1,0 +1,6 @@
+*** Booting Zephyr OS build 3.7.1 ***
+zephyr demo on nrf52840dk
+tick 1 at 100 ms
+tick 2 at 200 ms
+main: 250 ms
+tick 3 at 300 ms

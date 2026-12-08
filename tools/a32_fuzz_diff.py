@@ -10,7 +10,19 @@ filtered through capstone, so nothing depends on a hand-written list.
 
 With --thumb the body is 16-bit Thumb (ARMv5T), entered with BX.
 
-Usage: tools/a32_fuzz_diff.py [--programs N] [--length L] [--seed S] [--thumb]
+With --max (PLAN.md M30 CV-3) the instructions are what QEMU's `-cpu max`
+adds to AArch32 -- FEAT_FP16's VFP and Advanced SIMD forms, RDM, DotProd,
+FHM, FCMA, BF16, I8MM, JSCVT, SB: tools/gen_a32max_disas_tests.py's
+templates, with every register field's top bit clear so they name D0-D7
+and D16-D23 (S0-S15) -- and the oracle is the installed QEMU 11 itself
+(`-M virt -cpu max`, tests/firmware/oracle_a32.py) against ladybug on
+machines/virt-max.json: unicorn's QEMU has none of these. The program
+starts from random D registers (special values among them) and a random
+FPSCR (rounding mode, FZ, FZ16, DN), and folds D0-D7, D16-D23 and FPSCR
+into r8/r9 after every instruction, so every trace line compares them.
+--thumb runs the T32 encodings.
+
+Usage: tools/a32_fuzz_diff.py [--programs N] [--length L] [--seed S] [--thumb] [--max]
 Exit status is nonzero on any difference.
 """
 import argparse, json, os, random, re, struct, subprocess, sys, tempfile
@@ -172,6 +184,139 @@ def run_unicorn(img, body_start, stop_at):
     return states
 
 
+# -- --max: QEMU max's AArch32 additions against QEMU 11 (PLAN.md M30 CV-3) --
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+ORACLE = os.path.join(ROOT, "tests", "firmware", "oracle_a32.py")
+MAX_MACHINE = os.path.join(ROOT, "machines", "virt-max.json")
+
+HALVES = [0x0000, 0x8000, 0x3c00, 0x3e00, 0xc100, 0x7bff, 0x0001, 0x03ff, 0x0400, 0x7c00,
+          0xfc00, 0x7e00, 0x7c01, 0x5640, 0x3555, 0xc8b0, 0x3800, 0x0200, 0x6400, 0xfbff]
+SINGLES = [0x00000000, 0x80000000, 0x3f800000, 0x3fc00000, 0xc0200000, 0x7f7fffff, 0x00000001,
+           0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0x4f000001, 0x3f8ccccd, 0x00800000,
+           0x477fe000, 0x387fc000]
+
+
+def max_insns_pool(rng, thumb):
+    import gen_a32max_disas_tests as G
+    gen = G.t32_cases if thumb else G.a32_cases
+    while True:
+        for name, w in gen(rng):
+            if name in ("vldr16",):
+                continue  # a random base register: memory the fold does not see
+            if name == "vmov_half":
+                w = (w & ~(0xf << 12)) | (rng.randrange(2, 8) << 12)  # Rt r2-r7
+            # Register fields' top bit clear: D0-D7 and D16-D23 (S0-S15).
+            w &= ~((1 << 15) | (1 << 19) | (1 << 3))
+            yield name, w
+
+
+FOLD = ["vmov r0, r1, d0", "eor r8, r0, r1, ror #7"] + [
+    x for k in range(1, 8) for x in (f"vmov r0, r1, d{k}", f"eor r8, r8, r0, ror #{(5 * k) % 31 + 1}",
+                                     f"eor r8, r8, r1, ror #{(11 * k) % 31 + 1}")] + [
+    x for k in range(16, 24) for x in (f"vmov r0, r1, d{k}", f"eor r8, r8, r0, ror #{(7 * k) % 31 + 1}",
+                                       f"eor r8, r8, r1, ror #{(13 * k) % 31 + 1}")] + ["vmrs r9, fpscr"]
+
+
+def max_program(rng, length, thumb, pool):
+    words = [rng.choice(HALVES) | (rng.choice(HALVES) << 16) if rng.random() < 0.5 else
+             (rng.choice(SINGLES) if rng.random() < 0.6 else rng.randrange(1 << 32)) for _ in range(64)]
+    fpscr = (rng.randrange(4) << 22) | (rng.randrange(2) << 24) | (rng.randrange(2) << 25) | (rng.randrange(2) << 19)
+    body, notes = [], []
+    for _ in range(length):
+        name, w = next(pool)
+        body.append(f"    .inst{'.w' if thumb else ''} 0x{w:08x}")
+        body += ["    " + x for x in FOLD]
+        notes.append((name, w))
+    src = ["    .syntax unified", "    .text", "    .arm", "    .global _start", "_start:",
+           "    mrc p15, 0, r0, c1, c0, 2", "    orr r0, r0, #0xf00000", "    mcr p15, 0, r0, c1, c0, 2",
+           "    isb", "    mov r0, #0x40000000", "    vmsr fpexc, r0",
+           # An UNDEFINED fuzz instruction is skipped (its 4 bytes, T32 too).
+           "    ldr r0, =vectors", "    mcr p15, 0, r0, c12, c0, 0", "    isb",
+           "    ldr r0, =data", "    vldm r0!, {d0-d15}", "    vldm r0, {d16-d31}",
+           f"    ldr r1, =0x{fpscr:08x}", "    vmsr fpscr, r1"]
+    if thumb:
+        src += ["    adr r0, 1f + 1", "    bx r0"]
+    else:
+        src += ["    b 1f"]
+    src += ["    .balign 32", "vectors:", "    b .", "    b undef_h"] + ["    b ."] * 6 + [
+        "undef_h:", "    mrs r0, spsr", "    tst r0, #0x20", "    addne lr, lr, #2", "    movs pc, lr", "    .ltorg"]
+    if thumb:
+        src += ["    .thumb", "    .balign 4"]
+    src += ["1:"]
+    src += ["body:"] + body + ["    .global fuzz_body_end", "fuzz_body_end:", "    ldr r0, =0x09000000", "    adr r1, msg", "2:  ldrb r2, [r1], #1",
+                               "    cmp r2, #0", "    beq 3f", "    strb r2, [r0]", "    b 2b",
+                               # QEMU halts in WFI (its log goes quiet: the oracle stops), ladybug stops.
+                               "    .global fuzz_end", "3:", "fuzz_end:", "    wfi", "    b 3b",
+                               "    .ltorg", "    .balign 4", 'msg: .asciz "DONE 00000000\\n"', "    .balign 8", "data:"]
+    src += [f"    .word 0x{v:08x}" for v in words]
+    return "\n".join(src) + "\n", notes
+
+
+def max_build(src, d):
+    with open(os.path.join(d, "p.S"), "w") as f:
+        f.write(src)
+    with open(os.path.join(d, "link.ld"), "w") as f:
+        f.write("ENTRY(_start)\nSECTIONS { . = 0x40010000; .text : { *(.text*) } }\n")
+    subprocess.run(["clang", "--target=armv8a-none-eabi", "-march=armv8.6-a+fp16+fp16fml+bf16+i8mm+dotprod",
+                    "-mfpu=crypto-neon-fp-armv8", "-c", "-o", os.path.join(d, "p.o"), os.path.join(d, "p.S")],
+                   check=True, capture_output=True)
+    subprocess.run(["ld.lld", "-T", os.path.join(d, "link.ld"), "-o", os.path.join(d, "p.elf"), os.path.join(d, "p.o")],
+                   check=True, capture_output=True)
+    return os.path.join(d, "p.elf")
+
+
+def main_max(a):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    rng = random.Random(a.seed)
+    pool = max_insns_pool(rng, a.thumb)
+    failures = checked = 0
+    with tempfile.TemporaryDirectory() as d:
+        for prog in range(a.programs):
+            src, notes = max_program(rng, a.length, a.thumb, pool)
+            elf = max_build(src, d)
+            qt, lt = os.path.join(d, "q.trace"), os.path.join(d, "l.trace")
+            nm = subprocess.run(["llvm-nm", elf], capture_output=True, text=True).stdout
+            end = next(int(l.split()[0], 16) for l in nm.splitlines() if l.endswith(" fuzz_body_end"))
+            subprocess.run([sys.executable, ORACLE, "--machine", "virt", "--mem", "256", "--cpu", "max",
+                            "--trace-file", qt, "--max-insns", str(400 + 60 * a.length), "--timeout", "60", elf],
+                           capture_output=True, timeout=300)
+            q = [l for l in open(qt).read().splitlines() if l.startswith("pc=")] if os.path.exists(qt) else []
+            # Through the body: up to the first line after it.
+            q = q[:next((k + 1 for k, l in enumerate(q) if int(l[3:11], 16) == end), len(q))]
+            with open(lt, "w") as f:
+                subprocess.run([a.ladybug, "emu", "--machine", MAX_MACHINE, "--trace", "--max-insns", str(len(q)), elf],
+                               stdout=subprocess.DEVNULL, stderr=f, timeout=300)
+            lb = [l for l in open(lt).read().splitlines() if l.startswith("pc=")]
+            lb = lb[:next((k + 1 for k, l in enumerate(lb) if int(l[3:11], 16) == end), len(lb))]
+            if not q:
+                failures += 1
+                print(f"program {prog}: QEMU traced nothing")
+                continue
+            bad = next((k for k in range(max(len(q), len(lb))) if k >= len(lb) or k >= len(q) or lb[k] != q[k]), None)
+            if not q or int(q[-1][3:11], 16) != end:
+                failures += 1
+                print(f"program {prog}: QEMU's trace did not reach the end ({len(q)} lines)")
+                continue
+            checked += len(q)
+            if bad is not None:
+                failures += 1
+                if failures <= 10:
+                    # The fuzz instruction whose fold showed it: the last one before the line.
+                    pc = int(q[bad][3:11], 16)
+                    print(f"program {prog}: line {bad} pc={pc:08x} differs")
+                    if bad < len(lb):
+                        fq = dict(x.split("=") for x in q[bad].split())
+                        fl = dict(x.split("=") for x in lb[bad].split())
+                        print("  " + ", ".join(f"{k} qemu={v} ladybug={fl.get(k)}" for k, v in fq.items() if fl.get(k) != v))
+                    else:
+                        print(f"  qemu    {q[bad][:160]}")
+                        print("  ladybug (none)")
+                    print("  instructions: " + ", ".join(f"{n} {w:08x}" for n, w in notes))
+    print(f"{a.programs} programs, {checked} trace lines compared, {failures} programs differing")
+    return 1 if failures else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ladybug", default="zig-out/bin/ladybug")
@@ -179,7 +324,10 @@ def main():
     ap.add_argument("--length", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--thumb", action="store_true")
+    ap.add_argument("--max", action="store_true", help="QEMU max's AArch32 additions, against QEMU 11")
     a = ap.parse_args()
+    if a.max:
+        return main_max(a)
     global THUMB
     THUMB = a.thumb
     rng = random.Random(a.seed)

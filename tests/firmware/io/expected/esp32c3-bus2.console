@@ -1,0 +1,65 @@
+ESP-ROM:esp32c3-api1-20210207
+Build:Feb  7 2021
+rst:0x1 (POWERON),boot:0x8 (SPI_FAST_FLASH_BOOT)
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fcd5820,len:0x144c
+load:0x403cbf10,len:0xc0c
+load:0x403ce710,len:0x2f98
+entry 0x403cbf1a
+I (0) boot: ESP-IDF v5.5.6 2nd stage bootloader
+I (0) boot: chip revision: v0.3
+I (0) boot.esp32c3: SPI Speed      : 80MHz
+I (0) boot.esp32c3: SPI Mode       : SLOW READ
+I (0) boot.esp32c3: SPI Flash Size : 2MB
+I (0) boot: Partition Table:
+I (0) boot: ## Label            Usage          Type ST Offset   Length
+I (0) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (1) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (1) boot:  2 factory          factory app      00 00 00010000 00100000
+I (1) esp_image: segment 0: paddr=00010020 vaddr=3c020020 size=08f2ch ( 36652) map
+I (4) esp_image: segment 1: paddr=00018f54 vaddr=3fc8fa00 size=01960h (  6496) load
+I (5) esp_image: segment 2: paddr=0001a8bc vaddr=40380000 size=0575ch ( 22364) load
+I (8) esp_image: segment 3: paddr=00020020 vaddr=42000020 size=13b94h ( 80788) map
+I (15) esp_image: segment 4: paddr=00033bbc vaddr=4038575c size=0a108h ( 41224) load
+I (20) esp_image: segment 5: paddr=0003dccc vaddr=50000000 size=00020h (    32) load
+I (24) boot: Loaded app from partition at offset 0x10000
+I (25) cpu_start: Unicore app
+I (33) cpu_start: GPIO 20 and 21 are used as console UART I/O pins
+I (33) cpu_start: Pro cpu start user code
+I (33) cpu_start: cpu freq: 160000000 Hz
+I (33) app_init: Application information:
+I (33) app_init: Project name:     bus2
+I (33) app_init: App version:      1
+I (33) app_init: ELF file SHA256:  e465b6106...
+I (33) app_init: ESP-IDF:          v5.5.6
+I (33) efuse_init: Min chip rev:     v0.3
+I (33) efuse_init: Max chip rev:     v1.99 
+I (33) efuse_init: Chip rev:         v0.3
+I (33) heap_init: Initializing. RAM available for dynamic allocation:
+I (33) heap_init: At 3FC92210 len 0002DDF0 (183 KiB): RAM
+I (33) heap_init: At 3FCC0000 len 0001C710 (113 KiB): Retention RAM
+I (33) heap_init: At 3FCDC710 len 00002950 (10 KiB): Retention RAM
+I (33) heap_init: At 50000020 len 00001FC8 (7 KiB): RTCRAM
+I (34) spi_flash: detected chip: gd
+I (34) spi_flash: flash io: dio
+W (34) spi_flash: Detected size(4096k) larger than the size in the binary image header(2048k). Using the size in the binary image header.
+I (34) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (34) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (34) main_task: Started on CPU0
+I (34) main_task: Calling app_main()
+bus2: start
+spi bus (dma): ok
+spi device: ok
+flash: ESP_OK, jedec ef 40 16
+flash: page program ESP_OK, sum 89daef80
+flash: read ESP_OK, sum 89daef80, then ff ff
+flash page read back by dma: ok
+i2c slave: ok
+i2c slave callbacks: ok
+i2c slave receive: ok
+slave: received "hello, i2c slave"
+i2c slave received: ok
+i2c slave transmit: ok
+slave: reply sent
+bus2: done, 0 failed

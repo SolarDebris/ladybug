@@ -54,6 +54,11 @@ pub const HelperId = enum(u32) {
     orc_b,
     /// (a, b, kind) -> CLMUL (kind 0), CLMULH (1), CLMULR (2). Pure.
     clmul,
+    /// (pc, word, addr) -> value: HLV.*/HLVX.* (PLAN.md M24 RVF-4), the
+    /// access through the guest's two stages; may raise.
+    hlv,
+    /// (pc, word, addr, value): HSV.*.
+    hsv,
 };
 
 /// The exception causes (mcause) the lifter raises.
@@ -70,6 +75,9 @@ pub const Sys = struct {
     pub const sret: u32 = 1;
     pub const wfi: u32 = 2;
     pub const sfence_vma: u32 = 3;
+    /// The H extension's (PLAN.md M24 RVF-4).
+    pub const hfence_vvma: u32 = 4;
+    pub const hfence_gvma: u32 = 5;
 };
 
 /// Where the lifter's globals live in the CPU state.
@@ -89,6 +97,9 @@ pub const Layout = struct {
 pub const MODE_PRIV: u64 = 3;
 pub const MODE_FS_SHIFT: u6 = 2;
 pub const MODE_FRM_SHIFT: u6 = 4;
+/// ... and on a hart with H, V (PLAN.md M24 RVF-4): a guest's blocks are
+/// not the hypervisor's, though the privilege is the same.
+pub const MODE_V_SHIFT: u6 = 7;
 
 /// The extensions beyond RV32IMAC/RV64IMAC a hart has (PLAN.md M24).
 pub const Options = struct {
@@ -99,6 +110,9 @@ pub const Options = struct {
     zbc: bool = false,
     zbs: bool = false,
     zicond: bool = false,
+    /// The hypervisor extension (PLAN.md M24 RVF-4): HLV/HLVX/HSV and
+    /// HFENCE decode; without it they are illegal, as before.
+    h: bool = false,
 };
 
 const G = struct {
@@ -1064,9 +1078,14 @@ pub fn Lifter(comptime xlen: u8) type {
                     }
                     // SFENCE.VMA rs1, rs2.
                     if (w >> 25 == 0x09 and bits(w, 11, 7) == 0) return self.sys(Sys.sfence_vma);
+                    // HFENCE.VVMA and HFENCE.GVMA.
+                    if (self.opts.h and bits(w, 11, 7) == 0) {
+                        if (w >> 25 == 0x11) return self.sys(Sys.hfence_vvma);
+                        if (w >> 25 == 0x31) return self.sys(Sys.hfence_gvma);
+                    }
                     return self.illegal();
                 }
-                if (f3 == 4) return self.illegal();
+                if (f3 == 4) return if (self.opts.h) self.hlvHsv() else self.illegal();
                 // CSRRW, CSRRS, CSRRC and their immediate forms.
                 const v = if (f3 >= 5) try self.k(self.rs1()) else try self.reg(self.rs1());
                 const d = try self.tmp();
@@ -1091,6 +1110,34 @@ pub fn Lifter(comptime xlen: u8) type {
                     return .jumped;
                 }
                 return .end;
+            }
+
+            /// HLV.B/BU/H/HU/W/WU/D, HLVX.HU/WU and HSV.B/H/W/D (insn32.decode's
+            /// encodings; the .WU and .D forms RV64's): the helper does the
+            /// access as the guest would and decides whether it may.
+            fn hlvHsv(self: *L) !Flow {
+                const w = self.w;
+                const f7 = w >> 25;
+                const r2 = self.rs2();
+                const is_load = switch (f7) {
+                    0x30 => r2 <= 1,
+                    0x32, 0x34 => r2 <= 1 or r2 == 3,
+                    0x36 => rv64 and r2 == 0,
+                    else => false,
+                };
+                if (f7 == 0x34 and r2 == 1 and !rv64) return self.illegal();
+                const is_store = (f7 == 0x31 or f7 == 0x33 or f7 == 0x35 or (rv64 and f7 == 0x37)) and self.rd() == 0;
+                if (!is_load and !is_store) return self.illegal();
+                try self.b.movi(T, self.g.pc, self.pc);
+                const a = try self.reg(self.rs1());
+                if (is_load) {
+                    const d = try self.tmp();
+                    try self.call(.hlv, d, &.{ try self.k(self.pc), try self.k(w), a });
+                    try self.setReg(self.rd(), d);
+                } else {
+                    try self.call(.hsv, null, &.{ try self.k(self.pc), try self.k(w), a, try self.reg(r2) });
+                }
+                return .next;
             }
 
             // -- the A extension ------------------------------------------------------

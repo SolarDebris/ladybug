@@ -1,6 +1,6 @@
 {
   "name": "virt-a15-linux",
-  "description": "virt-a15 set up to boot Linux as qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 256 -kernel <zImage> does: the image at 0x40010000, the device tree at 0x48000000 (virt-a15-linux.dtb, compiled from tests/firmware/linux/expected/armsr-armv7-virt.dts, the one QEMU generates for that command line, with its random seeds fixed), entry in SVC mode with r0=0, r1=0xffffffff, r2=the device tree, PSCI over HVC, and a PL031 RTC reading the time QEMU's reference transcript shows (1790535667).",
+  "description": "virt-a15 set up to boot Linux as qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 256 -kernel <zImage> does: the image at 0x40010000, the device tree at 0x48000000 (virt-a15-linux.dtb, compiled from tests/firmware/linux/expected/armsr-armv7-virt.dts, the one QEMU generates for that command line, with its random seeds fixed), entry in SVC mode with r0=0, r1=0xffffffff, r2=the device tree, PSCI over HVC, and a PL031 RTC reading the time QEMU's reference transcript shows (1790535667). From reset, as QEMU's: its -kernel boot stub at the bottom of RAM first (four instructions: r0 0, r1 -1, r2 the tree, a jump to the kernel; PLAN.md M30 EX-4).",
   "arch": "armv7a",
   "cpu": "cortex-a15",
   "memory": [

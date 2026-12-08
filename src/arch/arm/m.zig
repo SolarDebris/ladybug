@@ -16,6 +16,6 @@ pub const Frontend = @import("m/frontend.zig");
 test {
     _ = nvic;
     _ = cpu;
-    _ = @import("m/tests.zig");
+    _ = @import("m/gen/tests.zig");
     _ = @import("m/system_tests.zig");
 }

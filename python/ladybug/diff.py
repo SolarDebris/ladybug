@@ -23,6 +23,11 @@ around the divergence), the reference's from
   trace:FILE       a recorded trace: a text trace (`emu --trace`'s stderr,
                    an oracle's --trace-file) or a binary one (`emu
                    --trace-out`), for a target only hardware runs
+  hw:FILE          device accesses recorded on real hardware
+                   (`ladybug.hw-trace/1`, docs/hw-trace.md; `ladybug
+                   hwtrace import` makes one): not instructions but the
+                   register accesses and bus transactions, aligned per
+                   register (`ladybug.hw-diff/1`, python/ladybug/hwtrace.py)
 
 The oracles are found in `$LADYBUG_SRC/tests/firmware` (`ladybug diff`
 sets it to the tree it was built from).
@@ -64,9 +69,11 @@ class DiffError(Exception):
 
 
 def ladybug_binary(given: str | None = None) -> str:
-    """The `ladybug` to run: `given`, `$LADYBUG_BIN`, the checkout's
+    """The `ladybug` to run: `given`, `$LADYBUG_BIN`, the one a wheel
+    bundles (`ladybug/_prefix/bin`, PLAN.md M28 PK-1), the checkout's
     `zig-out/bin/ladybug`, or the PATH's."""
-    for c in (given, os.environ.get("LADYBUG_BIN"), os.path.join(_REPO, "zig-out", "bin", "ladybug")):
+    for c in (given, os.environ.get("LADYBUG_BIN"), os.path.join(_HERE, "_prefix", "bin", "ladybug"),
+              os.path.join(_REPO, "zig-out", "bin", "ladybug")):
         if c and os.path.exists(c):
             return c
     found = shutil.which("ladybug")
@@ -123,20 +130,33 @@ def device_accesses(path: str) -> list[dict]:
     """Every device access (MMIO, or unmapped space that completed) in a
     binary trace, with the index of the instruction that made it: the
     count of instructions retired before it (the text trace's line)."""
+    return read_trace(path)["mmio"]
+
+
+def read_trace(path: str, pcs: bool = False) -> dict:
+    """A binary trace in one pass: {"mmio": device_accesses(path)'s list,
+    "pcs": every instruction's pc in order (with pcs=True, else None)}.
+    `ladybug bdiff` (bdiff.py) reads both."""
     out: list[dict] = []
+    pcl: list[int] | None = [] if pcs else None
     with open(path, "rb") as f:
         data = f.read()
     if data[:8] != b"LBTRACE\0":
         raise DiffError(f"{path} is not a binary trace")
     pos, index = 12, 0
+    unpack = struct.unpack_from
     while pos + 5 <= len(data):
         tag = data[pos]
-        (n,) = struct.unpack_from("<I", data, pos + 1)
+        (n,) = unpack("<I", data, pos + 1)
+        if tag in (TAG_INSN, TAG_FAULT_INSN):
+            if pcl is not None and n >= 8:
+                pcl.append(unpack("<Q", data, pos + 5)[0])
+            index += 1
+            pos += 5 + n
+            continue
         body = data[pos + 5 : pos + 5 + n]
         pos += 5 + n
-        if tag in (TAG_INSN, TAG_FAULT_INSN):
-            index += 1
-        elif tag == TAG_MEM and len(body) >= 26:
+        if tag == TAG_MEM and len(body) >= 26:
             flags, size = body[0], body[1]
             pc, addr, value = struct.unpack_from("<QQQ", body, 2)
             if flags & (MEM_MMIO | MEM_UNMAPPED) and not flags & MEM_HOST:
@@ -151,7 +171,7 @@ def device_accesses(path: str) -> list[dict]:
                         "unmapped": bool(flags & MEM_UNMAPPED),
                     }
                 )
-    return out
+    return {"mmio": out, "pcs": pcl}
 
 
 # -- the two sides -------------------------------------------------------------
@@ -404,7 +424,7 @@ def summary(obj: dict) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="ladybug diff", description=__doc__.split("\n\n")[0],
-                                 epilog="REF: qemu:PRESET, qemu-m:BOARD, esp32c3, esp32, oracle:SCRIPT, trace:FILE "
+                                 epilog="REF: qemu:PRESET, qemu-m:BOARD, esp32c3, esp32, oracle:SCRIPT, trace:FILE, hw:FILE "
                                         "(docs/mcp.md, docs/json.md ladybug.diff/1)")
     ap.add_argument("image")
     ap.add_argument("--ref", required=True, help="the reference (above)")
@@ -420,10 +440,22 @@ def main(argv=None) -> int:
     ap.add_argument("--fold-fetch-faults", action="store_true", default=None,
                     help="fold a fetch fault's two ladybug lines into the oracle's one (default: for a32/v7a/a64)")
     ap.add_argument("--text", action="store_true", help="a summary for people instead of JSON")
+    ap.add_argument("--strict", action="store_true",
+                    help="hw: count a poll that saw a different number of values as a divergence")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
         return EXIT_USAGE if e.code else 0
+    if a.ref.startswith("hw:"):
+        from . import hwtrace
+        try:
+            obj = hwtrace.diff_reference(a.image, a.ref[3:], machine=a.machine, lb=ladybug_binary(a.ladybug),
+                                         max_insns=a.max_insns, emu_args=shlex.split(a.emu_args),
+                                         plugins=a.plugin, timeout=a.timeout, strict=a.strict)
+        except (hwtrace.TraceError, DiffError, OSError) as e:
+            obj = {"schema": hwtrace.DIFF_SCHEMA, "reference": a.ref[3:], "error": str(e), "exit_code": EXIT_SETUP}
+        print(hwtrace.summary(obj) if a.text else json.dumps(obj, indent=1))
+        return obj["exit_code"]
     machine = a.machine
     if machine is None:
         try:

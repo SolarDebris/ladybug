@@ -5,15 +5,15 @@
 const std = @import("std");
 
 const emu = @import("../../../emu.zig");
-const loader = @import("../../../loader.zig");
-const session = @import("../../../session.zig");
+const loader = @import("../../../core/loader.zig");
+const session = @import("../../../core/session.zig");
 const Setup = session.Setup;
 const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const disas = @import("../common/disas.zig");
 const decode_a32 = @import("../common/decode_a32.zig");
 const cpu_mod = @import("cpu.zig");
-const regs = @import("../../../gdbstub/regs.zig");
+const regs = @import("../../../frontend/gdbstub/regs.zig");
 
 pub const name = "arm-a";
 pub const arch_names = "armv4t, armv5te, armv7a";
@@ -40,7 +40,9 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .v7a => .v7a,
         .v8a => unreachable, // the AArch64 frontend's
     };
-    if (model.arch != want) {
+    // "armv7a" names the A profile's AArch32 instruction sets; an ARMv8-A
+    // core running only those (QEMU's 32-bit `max`) is one of its cores.
+    if (model.arch != want and !(want == .v7a and model.arch == .v8a)) {
         return b.fail("{s}: cpu '{s}' is not an {s} core", .{ opts.machine_path, cpu_name, desc.arch });
     }
     // A Linux boot puts the kernel and the device tree where QEMU's
@@ -55,6 +57,11 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         load_at = ram.base + 0x10000;
         dtb_at = @truncate(ram.base + @min(ram.size / 2, 128 << 20));
     }
+    // QEMU's boot stub runs first, from reset (`writeBootStub`): on one
+    // core, and on several with exact time (a timebase), where QEMU's
+    // -icount turn list has core 0's first turn start at the stub and run
+    // through it (PLAN.md M30 EX-4).
+    const stub = desc.boot == .linux and (desc.cpus == 1 or desc.timebase != null);
     if (desc.interrupt_controller) |ic| if (ic.kind == .gicv3) {
         return b.fail("{s}: a GICv3 needs an AArch64 core", .{opts.machine_path});
     };
@@ -70,8 +77,9 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .stop_on_fault = opts.stop_on_fault,
         .console = opts.console,
         .psci = desc.psci,
-        .linux_dtb = dtb_at,
+        .linux_dtb = if (stub) null else dtb_at,
         .cpus = desc.cpus,
+        .exact_time = desc.timebase != null,
     }) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };
@@ -87,7 +95,31 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     try b.loadImage(@This(), cpu, load_at);
     errdefer b.s.image.deinit();
     if (dtb_at) |at| try b.loadDtb(at);
+    if (stub) try writeBootStub(b, @truncate(desc.flashRegion().?.base), dtb_at.?, @truncate(b.s.image.entry));
     return cpu;
+}
+
+/// QEMU's `-kernel` boot stub for a board with no board setup (hw/arm/
+/// boot.c's bootloader from BOOTLOADER_NO_BOARD_SETUP_OFFSET, as virt has
+/// it) at the bottom of RAM, and the core's reset there: r0 0, r1 the
+/// board id (virt's -1: a tree), r2 the tree, then the kernel -- four
+/// instructions a trace from reset has as QEMU's does (PLAN.md M30 EX-4).
+/// One core, or several with a timebase: the stub's four instructions are
+/// core 0's, at the start of its first turn, as in QEMU's -icount turn list.
+fn writeBootStub(b: *Setup, at: u32, dtb: u32, entry: u32) session.Error!void {
+    const words = [_]u32{
+        0xe3a00000, // mov r0, #0
+        0xe59f1004, // ldr r1, [pc, #4]
+        0xe59f2004, // ldr r2, [pc, #4]
+        0xe59ff004, // ldr pc, [pc, #4]
+        0xffff_ffff, // the board id
+        dtb,
+        entry,
+    };
+    var bytes: [words.len * 4]u8 = undefined;
+    for (words, 0..) |w, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], w, .little);
+    b.s.sys.space.writeBytes(at, &bytes) catch |e| return b.fail("the boot stub does not fit at {x}: {t}", .{ at, e });
+    b.s.image.entry = at;
 }
 
 /// Core `index` of a machine with several (PLAN.md M25 MC-2): powered off
@@ -137,7 +169,7 @@ pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64)
     }
 }
 
-/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's ARM core
+/// The GDB stub's registers (src/frontend/gdbstub/regs.zig): GDB's ARM core
 /// feature (CPSR at 25, after the FPA registers GDB still numbers), the
 /// VFP's D registers over the state's words, and the NEON feature, which
 /// only says the Q registers can be made from them.

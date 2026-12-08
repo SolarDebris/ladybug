@@ -1,9 +1,10 @@
 {
   "name": "virt-a57-linux-smp2",
-  "description": "virt-a57-linux with two Cortex-A57s (PLAN.md M19), in step with qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256 -smp 2 -icount shift=4,sleep=off -rtc base=2026-10-01T00:00:00,clock=vm -dtb machines/virt-a57-linux-smp2.dtb -kernel <Image> (tests/firmware/linux/armsr_armv8.py --smp 2): the tree is QEMU's for -smp 2 (tests/firmware/linux/expected/armsr-armv8-virt-smp2.dts, its seeds virt-a57-linux's). Core 0 enters the Image at EL1 with x0 = the tree; core 1 starts powered off, for PSCI's CPU_ON over HVC. The cores take turns as QEMU's round-robin TCG does under -icount; the GICv2 has both CPUs' banked parts. Time is QEMU's under -icount shift=4: 16 ns an instruction (both cores' together), the generic timer's 62.5 MHz one tick each.",
+  "description": "virt-a57-linux with two Cortex-A57s (PLAN.md M19), in step with qemu-system-aarch64 -M virt -cpu cortex-a57 -m 256 -smp 2 -icount shift=4,sleep=off -rtc base=2026-10-01T00:00:00,clock=vm -seed 1 -dtb machines/virt-a57-linux-smp2.dtb -kernel <Image> (tests/firmware/linux/armsr_armv8.py --smp 2): the tree is QEMU's for -smp 2 (tests/firmware/linux/expected/armsr-armv8-virt-smp2.dts, its seeds virt-a57-linux's). Core 0 enters the Image at EL1 with x0 = the tree; core 1 starts powered off, for PSCI's CPU_ON over HVC. The cores take turns as QEMU's round-robin TCG does under -icount; the GICv2 has both CPUs' banked parts. Time is QEMU's under -icount shift=4: 16 ns an instruction (both cores' together), the generic timer's 62.5 MHz one tick each. The tree ladybug passes is virt-a57-linux-smp2.qemu.dtb: the bytes QEMU 11 hands the kernel given -dtb virt-a57-linux-smp2.dtb and -seed 1 (the tree in guest memory after its reset), whose /memory node arm_load_dtb NOPs out and adds again, in a tree opened to twice its size (PLAN.md M30 EX-4), and whose /chosen rng-seed qemu_fdt_randomize_seeds writes from the seeded random source (PLAN.md M31 EX-6). The PL061 GPIO, the 32 empty virtio-mmio transports and the PCIe host's ECAM (aarch64 virt's high one, 0x4010000000) with QEMU's host bridge are plugins/virt.lua's, as QEMU 11's answer a kernel's probes of them.",
   "arch": "armv8a",
   "cpu": "cortex-a57",
   "cpus": 2,
+  "schedule": "qemu-rr-icount",
   "memory": [
     {
       "name": "dram",
@@ -42,11 +43,33 @@
       "args": {
         "epoch": 1790812800
       }
+    },
+    {
+      "name": "gpio",
+      "plugin": "../plugins/virt.lua",
+      "model": "pl061",
+      "base": "0x09030000",
+      "size": "0x1000",
+      "irq": 7
+    },
+    {
+      "name": "virtio",
+      "plugin": "../plugins/virt.lua",
+      "model": "virtio_mmio",
+      "base": "0x0a000000",
+      "size": "0x4000"
+    },
+    {
+      "name": "pcie_ecam",
+      "plugin": "../plugins/virt.lua",
+      "model": "gpex",
+      "base": "0x4010000000",
+      "size": "0x10000000"
     }
   ],
   "unmapped": "log",
   "boot": "linux",
-  "dtb": "virt-a57-linux-smp2.dtb",
+  "dtb": "virt-a57-linux-smp2.qemu.dtb",
   "psci": true,
-  "timebase": { "tick_ns": 16, "count_hz": 62500000, "boot_ticks": 0 }
+  "timebase": { "tick_ns": 16, "count_hz": 62500000, "boot_ticks": 6 }
 }

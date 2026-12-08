@@ -101,11 +101,15 @@ SMP = 1
 def configure_smp():
     """Two CPUs (PLAN.md M19, --smp 2): QEMU's -smp 2 under -icount
     shift=4,sleep=off with machines/virt-a57-linux-smp2.dtb, ladybug's
-    machines/virt-a57-linux-smp2.json; /proc/cpuinfo must list both."""
+    machines/virt-a57-linux-smp2.json; /proc/cpuinfo must list both.
+    `-seed 1` (PLAN.md M31 EX-6, as armsr_armv7.py's since M30 EX-4): QEMU
+    writes the tree's /chosen rng-seed afresh at every reset from its guest
+    random source -- seeded, the bytes are the same every run, and
+    machines/virt-a57[-gicv3]-linux-smp2.qemu.dtb hold them."""
     global QEMU, LADYBUG_MACHINE, COMMANDS, MILESTONES, SMP
     SMP = 2
     QEMU = [("2" if a == "1" and QEMU[i - 1] == "-smp" else a) for i, a in enumerate(QEMU)] + [
-        "-icount", "shift=4,sleep=off", "-rtc", "base=2026-10-01T00:00:00,clock=vm",
+        "-icount", "shift=4,sleep=off", "-rtc", "base=2026-10-01T00:00:00,clock=vm", "-seed", "1",
         "-dtb", os.path.join(REPO, "machines/virt-a57-linux-smp2.dtb")]
     LADYBUG_MACHINE = os.path.join(REPO, "machines/virt-a57-linux-smp2.json")
     COMMANDS = ["uname -a", "grep -c ^processor /proc/cpuinfo", "echo SHELL-OK $((2*3))"]
@@ -225,6 +229,12 @@ def main(argv=None) -> int:
     ap.add_argument("--machine", help="with --ladybug: the machine file")
     ap.add_argument("--smp", type=int, choices=(1, 2), default=1, help="CPUs (2: the M19 machine)")
     ap.add_argument("--gic", type=int, choices=(2, 3), default=2, help="GIC version (3: the M25 machines)")
+    ap.add_argument("--compare", help="with --record: the kernel's console (to the first console input) "
+                                      "against this transcript's, line for line, timestamps included "
+                                      "(armsr_armv7.py's compare; PLAN.md M31 EX-6)")
+    ap.add_argument("--agree", type=int, default=0,
+                    help="with --compare: at least this many lines must be the transcript's before the first "
+                         "that differs (0: all of them)")
     a = ap.parse_args(argv)
     if a.smp == 2:
         configure_smp()
@@ -235,7 +245,11 @@ def main(argv=None) -> int:
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(f"wrote {a.dtb}")
     if a.record:
-        return record(a.record, a.timeout, a.ladybug, a.machine)
+        rc = record(a.record, a.timeout, a.ladybug, a.machine)
+        if a.compare:
+            from armsr_armv7 import compare
+            return compare(a.record, a.compare, a.agree) or rc
+        return rc
     if a.check:
         missing = check(open(a.check, encoding="latin-1").read())
         for m in missing:

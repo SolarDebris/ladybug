@@ -47,6 +47,12 @@ Modes:
                    picks another machine file
   --check FILE     check a console transcript (from QEMU or ladybug) against
                    the boot milestones below, in order; exit 0 if all are there
+  --record OUT --compare FILE [--agree N]
+                   ... and the boot console (to the first console input)
+                   against FILE's line for line, timestamps included: at least
+                   N lines (0: all) before the first that differs (the --smp 2
+                   boot against linux/expected/armsr-armv7-smp2.qemu.console,
+                   QEMU's under -icount; PLAN.md M30 EX-4)
   --dtb OUT        write QEMU's DTB for exactly this configuration
 """
 from __future__ import annotations
@@ -95,11 +101,16 @@ COMMANDS = ["uname -a", "echo SHELL-OK $((2*3))"]
 
 
 def configure_smp():
-    """Two CPUs (PLAN.md M25 MC-2, --smp 2): QEMU's -smp 2 with
-    machines/virt-a15-linux-smp2.dtb, ladybug's
-    machines/virt-a15-linux-smp2.json; /proc/cpuinfo must list both."""
+    """Two CPUs (PLAN.md M25 MC-2, --smp 2): QEMU's -smp 2 under -icount
+    shift=4,sleep=off with machines/virt-a15-linux-smp2.dtb, ladybug's
+    machines/virt-a15-linux-smp2.json; /proc/cpuinfo must list both.
+    `-seed 1` (PLAN.md M30 EX-4): QEMU writes the tree's /chosen rng-seed
+    afresh at every reset from its guest random source, which the kernel
+    feeds to its entropy pool -- seeded, the bytes are the same every run,
+    and machines/virt-a15-linux-smp2.qemu.dtb holds them."""
     global QEMU, LADYBUG_MACHINE, COMMANDS, MILESTONES
     QEMU = [("2" if a == "1" and QEMU[i - 1] == "-smp" else a) for i, a in enumerate(QEMU)] + [
+        "-icount", "shift=4,sleep=off", "-rtc", "base=2026-10-01T00:00:00,clock=vm", "-seed", "1",
         "-dtb", os.path.join(REPO, "machines/virt-a15-linux-smp2.dtb")]
     LADYBUG_MACHINE = os.path.join(REPO, "machines/virt-a15-linux-smp2.json")
     COMMANDS = ["uname -a", "grep -c ^processor /proc/cpuinfo", "echo SHELL-OK $((2*3))"]
@@ -191,6 +202,39 @@ def record(out: str, timeout: float, ladybug: str | None = None, machine: str | 
     return 0 if not missing else 1
 
 
+def boot_lines(text: str) -> list[str]:
+    """The console up to the first console input: the kernel's and init's
+    lines before "Please press Enter", the part a turn-for-turn schedule
+    decides (what follows waits on the host's keystrokes)."""
+    lines = text.replace("\r", "").split("\n")
+    for i, l in enumerate(lines):
+        if "Please press Enter to activate this console." in l:
+            return lines[:i + 1]
+    return lines
+
+
+def compare(got_path: str, want_path: str, agree: int) -> int:
+    """The boot console against QEMU's, line for line (PLAN.md M30 EX-4):
+    the first line that differs, how many timestamped lines are equal, and
+    a failure if fewer than `agree` lines (all, with 0) come first."""
+    got = boot_lines(open(got_path, encoding="latin-1").read())
+    want = boot_lines(open(want_path, encoding="latin-1").read())
+    at = next((i for i, (x, y) in enumerate(zip(got, want)) if x != y), min(len(got), len(want)))
+    stamped = [l for l in want if re.match(r"\[ *\d+\.\d+\]", l)]
+    same = len(set(stamped) & set(l for l in got if re.match(r"\[ *\d+\.\d+\]", l)))
+    print(f"{same} of {len(stamped)} timestamped lines are {want_path}'s; the first {at} of {len(want)} lines agree")
+    if at < len(want) or len(got) != len(want):
+        print(f"  first different, line {at + 1}:")
+        print("  want:", want[at] if at < len(want) else "(end)")
+        print("  got: ", got[at] if at < len(got) else "(end)")
+    need = agree or len(want)
+    if at < need:
+        print(f"FAIL: {at} lines agree, {need} wanted")
+        return 1
+    print("PASS")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--record")
@@ -200,6 +244,11 @@ def main(argv=None) -> int:
     ap.add_argument("--ladybug", help="with --record: boot under this ladybug instead of QEMU")
     ap.add_argument("--machine", help="with --ladybug: the machine file")
     ap.add_argument("--smp", type=int, choices=(1, 2), default=1, help="CPUs (2: the M25 machine)")
+    ap.add_argument("--compare", help="with --record: the kernel's console (to the first console input) "
+                                      "against this transcript's, line for line, timestamps included")
+    ap.add_argument("--agree", type=int, default=0,
+                    help="with --compare: at least this many lines must be the transcript's before the first "
+                         "that differs (0: all of them)")
     a = ap.parse_args(argv)
     if a.smp == 2:
         configure_smp()
@@ -208,7 +257,13 @@ def main(argv=None) -> int:
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(f"wrote {a.dtb}")
     if a.record:
-        return record(a.record, a.timeout, a.ladybug, a.machine)
+        if not os.path.exists(IMAGE):
+            print(f"armsr_armv7: no {IMAGE} (firmware/fetch.sh --linux)")
+            return 2
+        rc = record(a.record, a.timeout, a.ladybug, a.machine)
+        if a.compare:
+            return compare(a.record, a.compare, a.agree) or rc
+        return rc
     if a.check:
         missing = check(open(a.check, encoding="latin-1").read())
         for m in missing:

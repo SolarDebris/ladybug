@@ -1,0 +1,514 @@
+//! The peripheral model library (PLAN.md M28 RH-1): which ready-made model
+//! `ladybug scaffold` wires in for a device the report saw, instead of a
+//! stub with a register table.
+//!
+//! The library is files: Lua models in `plugins/lib/` and its manifest,
+//! `plugins/lib/manifest.json` (`ladybug.model-library/1`,
+//! docs/model-library.md). Each manifest model names its plugin and model,
+//! the SVD peripheral names it matches (globs: `USART*`), the families it is
+//! for, and its instances' base addresses (and interrupts) per family, which
+//! is how it is matched without an SVD. This file reads the manifest, works
+//! out the image's family, and matches a report window against the models.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Value = std.json.Value;
+const build_options = @import("build_options");
+
+pub const schema = "ladybug.model-library/1";
+
+pub const Family = struct {
+    id: []const u8,
+    /// Lower-case strings that name it: in an SVD's device name (a prefix)
+    /// or in the image's bytes (counted).
+    match: []const []const u8,
+    description: []const u8 = "",
+    /// A memory map, for an image whose segments do not say (`"memory"`,
+    /// as a machine file's).
+    memory: ?Value = null,
+    /// What scaffold says about the family's map (`"note"`): a mask ROM it
+    /// cannot supply, say.
+    note: ?[]const u8 = null,
+};
+
+pub const Instance = struct {
+    name: ?[]const u8,
+    base: u64,
+    irq: ?u32 = null,
+    /// A device with several interrupt lines (the RP2040's TIMER, one per
+    /// alarm): the machine file's `"irqs"`, as given (`irq` is then unused).
+    irqs: ?Value = null,
+    /// Empty: every family of its model.
+    families: []const []const u8 = &.{},
+    /// Merged over the model's args.
+    args: ?Value = null,
+};
+
+pub const Model = struct {
+    id: []const u8,
+    families: []const []const u8,
+    svd: []const []const u8,
+    /// The plugin, absolute (resolved against the library's directory), or
+    /// "builtin"; null for a model that is machine-file keys (`machine`).
+    plugin: ?[]const u8,
+    model: ?[]const u8,
+    args: ?Value = null,
+    /// Top-level machine-file keys to set (an interrupt controller, a
+    /// timebase) instead of a peripheral.
+    machine: ?Value = null,
+    size: u64,
+    instances: []const Instance,
+    covers: []const u8 = "",
+    leaves_out: []const u8 = "",
+    /// A flash controller: the machine's flash routes guest stores to it
+    /// (the memory region's `"writes"`).
+    rom_writes: bool = false,
+
+    pub fn forFamily(self: *const Model, family: []const u8) bool {
+        for (self.families) |f| if (std.mem.eql(u8, f, family)) return true;
+        return false;
+    }
+};
+
+/// A model placed at an address: what scaffold wires in.
+pub const Match = struct {
+    model: *const Model,
+    base: u64,
+    size: u64,
+    name: ?[]const u8,
+    irq: ?u32,
+    irqs: ?Value = null,
+    /// The model's args with the instance's merged over them, as JSON.
+    args: ?Value,
+    /// How it matched: "svd" (the SVD's peripheral name) or "address".
+    by: []const u8,
+};
+
+pub const Library = struct {
+    arena: std.heap.ArenaAllocator,
+    dir: []const u8,
+    families: []Family,
+    models: []Model,
+
+    pub fn deinit(self: *Library) void {
+        self.arena.deinit();
+    }
+
+    pub fn family(self: *const Library, id: []const u8) ?*const Family {
+        for (self.families) |*f| if (std.mem.eql(u8, f.id, id)) return f;
+        return null;
+    }
+
+    /// The family an SVD device name says (`STM32F429x` -> stm32f4).
+    pub fn familyOfDevice(self: *const Library, device: []const u8) ?[]const u8 {
+        var buf: [128]u8 = undefined;
+        const low = std.ascii.lowerString(buf[0..@min(buf.len, device.len)], device[0..@min(buf.len, device.len)]);
+        var best: ?[]const u8 = null;
+        var best_len: usize = 0;
+        for (self.families) |f| for (f.match) |m| {
+            if (std.mem.startsWith(u8, low, m) and m.len > best_len) {
+                best = f.id;
+                best_len = m.len;
+            }
+        };
+        return best;
+    }
+
+    /// The family the image's bytes name most often (`stm32f4xx_hal_rcc.c`
+    /// in a HAL build's asserts and debug info), with the count.
+    pub fn familyOfImage(self: *const Library, bytes: []const u8) ?struct { id: []const u8, count: usize, string: []const u8 } {
+        var best: ?[]const u8 = null;
+        var best_n: usize = 0;
+        var best_s: []const u8 = "";
+        for (self.families) |f| {
+            var n: usize = 0;
+            var which: []const u8 = "";
+            for (f.match) |m| {
+                const k = countIgnoreCase(bytes, m);
+                if (k > 0 and which.len == 0) which = m;
+                n += k;
+            }
+            if (n > best_n) {
+                best = f.id;
+                best_n = n;
+                best_s = which;
+            }
+        }
+        return if (best) |b| .{ .id = b, .count = best_n, .string = best_s } else null;
+    }
+
+    /// The models for a device window `[base, base+size)` of the part's
+    /// family: by the SVD's peripheral name when there is one (placed at the
+    /// window's base), else every instance the window overlaps. With no
+    /// family nothing matches -- an address alone is no evidence (0x4000c000
+    /// is an nRF's TEMP and a CMSDK UART) -- and `ambiguous` says whether
+    /// some family's model would have.
+    pub fn match(self: *const Library, a: Allocator, family_id: ?[]const u8, svd_name: ?[]const u8, base: u64, size: u64, ambiguous: *bool) ![]Match {
+        var out: std.ArrayList(Match) = .empty;
+        ambiguous.* = false;
+        if (svd_name) |name| {
+            // The SVD names it: the first model of the family whose globs do.
+            const fam = family_id orelse return out.items;
+            for (self.models) |*m| {
+                if (!m.forFamily(fam)) continue;
+                var hit = false;
+                for (m.svd) |g| hit = hit or globMatch(g, name);
+                if (!hit) continue;
+                // The instance of that name (its interrupt, its args), if
+                // the manifest has one; else the model at the window.
+                var inst: ?Instance = null;
+                for (m.instances) |in| {
+                    if (!instanceFor(in, fam)) continue;
+                    if (in.base == base or (in.name != null and std.ascii.eqlIgnoreCase(in.name.?, name))) {
+                        inst = in;
+                        break;
+                    }
+                }
+                try out.append(a, .{
+                    .model = m,
+                    .base = base,
+                    .size = if (m.size > 0) m.size else size,
+                    .name = name,
+                    .irq = if (inst) |in| in.irq else null,
+                    .irqs = if (inst) |in| in.irqs else null,
+                    .args = try mergeArgs(a, m.args, if (inst) |in| in.args else null),
+                    .by = "svd",
+                });
+                return out.items;
+            }
+            return out.items;
+        }
+        // By address: every instance in the window.
+        for (self.models) |*m| for (m.instances) |in| {
+            // The instance overlaps the window: a page holding it, or a
+            // window inside a large model (the FE310's mtime page in its CLINT).
+            if (!(in.base < base + size and base < in.base + m.size)) continue;
+            const fam = family_id orelse {
+                ambiguous.* = true;
+                continue;
+            };
+            if (!m.forFamily(fam) or !instanceFor(in, fam)) continue;
+            // One model per address: the first in the manifest wins.
+            var dup = false;
+            for (out.items) |o| dup = dup or o.base == in.base;
+            if (dup) continue;
+            try out.append(a, .{
+                .model = m,
+                .base = in.base,
+                .size = m.size,
+                .name = in.name,
+                .irq = in.irq,
+                .irqs = in.irqs,
+                .args = try mergeArgs(a, m.args, in.args),
+                .by = "address",
+            });
+        };
+        return out.items;
+    }
+};
+
+fn instanceFor(in: Instance, fam: []const u8) bool {
+    if (in.families.len == 0) return true;
+    for (in.families) |f| if (std.mem.eql(u8, f, fam)) return true;
+    return false;
+}
+
+fn mergeArgs(a: Allocator, base: ?Value, over: ?Value) !?Value {
+    const o = over orelse return base;
+    const b = base orelse return o;
+    if (b != .object or o != .object) return o;
+    var m: std.json.ObjectMap = .empty;
+    var it = b.object.iterator();
+    while (it.next()) |kv| try m.put(a, kv.key_ptr.*, kv.value_ptr.*);
+    it = o.object.iterator();
+    while (it.next()) |kv| try m.put(a, kv.key_ptr.*, kv.value_ptr.*);
+    return .{ .object = m };
+}
+
+/// `*` and `?` globbing, case-insensitive (SVD names are upper case, the
+/// manifest's too, but a vendor's are not always).
+pub fn globMatch(pat: []const u8, s: []const u8) bool {
+    if (pat.len == 0) return s.len == 0;
+    if (pat[0] == '*') {
+        var k: usize = 0;
+        while (k <= s.len) : (k += 1) if (globMatch(pat[1..], s[k..])) return true;
+        return false;
+    }
+    if (s.len == 0) return false;
+    if (pat[0] != '?' and std.ascii.toLower(pat[0]) != std.ascii.toLower(s[0])) return false;
+    return globMatch(pat[1..], s[1..]);
+}
+
+fn countIgnoreCase(hay: []const u8, needle: []const u8) usize {
+    if (needle.len == 0 or hay.len < needle.len) return 0;
+    var n: usize = 0;
+    var i: usize = 0;
+    const first = std.ascii.toLower(needle[0]);
+    while (i + needle.len <= hay.len) : (i += 1) {
+        if (std.ascii.toLower(hay[i]) != first) continue;
+        if (std.ascii.eqlIgnoreCase(hay[i..][0..needle.len], needle)) {
+            n += 1;
+            i += needle.len - 1;
+        }
+    }
+    return n;
+}
+
+// -- reading the manifest -----------------------------------------------------------
+
+pub const LoadError = error{ NoLibrary, BadManifest } || Allocator.Error;
+
+/// The library's directory: `explicit`, else the source tree's
+/// `plugins/lib`, else the install prefix's `share/ladybug/plugins/lib`.
+pub fn findDir(a: Allocator, io: Io, explicit: []const u8) ?[]const u8 {
+    if (explicit.len > 0) return explicit;
+    var candidates: [2]?[]const u8 = .{ std.fs.path.join(a, &.{ build_options.src_root, "plugins", "lib" }) catch null, null };
+    if (std.process.executablePathAlloc(io, a)) |exe| {
+        const prefix = std.fs.path.dirname(std.fs.path.dirname(exe) orelse ".") orelse ".";
+        candidates[1] = std.fs.path.join(a, &.{ prefix, "share", "ladybug", "plugins", "lib" }) catch null;
+    } else |_| {}
+    for (candidates) |cand| if (cand) |p| {
+        const m = std.fs.path.join(a, &.{ p, "manifest.json" }) catch continue;
+        Io.Dir.cwd().access(io, m, .{}) catch continue;
+        return p;
+    };
+    return null;
+}
+
+pub fn load(gpa: Allocator, io: Io, dir_in: []const u8, diag: *[]const u8) LoadError!Library {
+    var lib = Library{ .arena = .init(gpa), .dir = "", .families = &.{}, .models = &.{} };
+    errdefer lib.deinit();
+    const a = lib.arena.allocator();
+    lib.dir = Io.Dir.cwd().realPathFileAlloc(io, dir_in, a) catch try a.dupe(u8, dir_in);
+    const path = try std.fs.path.join(a, &.{ lib.dir, "manifest.json" });
+    const text = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20)) catch {
+        diag.* = try std.fmt.allocPrint(a, "cannot read {s}", .{path});
+        return error.NoLibrary;
+    };
+    const root = std.json.parseFromSliceLeaky(Value, a, text, .{}) catch {
+        diag.* = try std.fmt.allocPrint(a, "{s} is not JSON", .{path});
+        return error.BadManifest;
+    };
+    try parseInto(&lib, a, root, diag);
+    return lib;
+}
+
+/// Parse a manifest held in `text` (the unit tests' way in).
+pub fn parse(gpa: Allocator, dir: []const u8, text: []const u8, diag: *[]const u8) LoadError!Library {
+    var lib = Library{ .arena = .init(gpa), .dir = "", .families = &.{}, .models = &.{} };
+    errdefer lib.deinit();
+    const a = lib.arena.allocator();
+    lib.dir = try a.dupe(u8, dir);
+    const root = std.json.parseFromSliceLeaky(Value, a, try a.dupe(u8, text), .{}) catch return error.BadManifest;
+    try parseInto(&lib, a, root, diag);
+    return lib;
+}
+
+fn parseInto(lib: *Library, a: Allocator, root: Value, diag: *[]const u8) LoadError!void {
+    if (root != .object) return error.BadManifest;
+    const sch = str(root.object.get("schema")) orelse "";
+    if (!std.mem.startsWith(u8, sch, "ladybug.model-library/")) {
+        diag.* = try std.fmt.allocPrint(a, "not a model library manifest (schema '{s}')", .{sch});
+        return error.BadManifest;
+    }
+    var fams: std.ArrayList(Family) = .empty;
+    if (root.object.get("families")) |fv| if (fv == .object) {
+        var it = fv.object.iterator();
+        while (it.next()) |kv| {
+            const f = kv.value_ptr.*;
+            if (f != .object) continue;
+            try fams.append(a, .{
+                .id = kv.key_ptr.*,
+                .match = try strings(a, f.object.get("match")),
+                .description = str(f.object.get("description")) orelse "",
+                .memory = f.object.get("memory"),
+                .note = str(f.object.get("note")),
+            });
+        }
+    };
+    var models: std.ArrayList(Model) = .empty;
+    const ms = root.object.get("models") orelse return error.BadManifest;
+    if (ms != .array) return error.BadManifest;
+    for (ms.array.items, 0..) |mv, i| {
+        if (mv != .object) return error.BadManifest;
+        const o = mv.object;
+        const id = str(o.get("id")) orelse {
+            diag.* = try std.fmt.allocPrint(a, "models[{d}] has no id", .{i});
+            return error.BadManifest;
+        };
+        var insts: std.ArrayList(Instance) = .empty;
+        if (o.get("instances")) |iv| if (iv == .array) for (iv.array.items) |inv| {
+            if (inv != .object) continue;
+            const b = hex(inv.object.get("base")) orelse {
+                diag.* = try std.fmt.allocPrint(a, "{s}: an instance without a base", .{id});
+                return error.BadManifest;
+            };
+            try insts.append(a, .{
+                .name = str(inv.object.get("name")),
+                .base = b,
+                .irq = if (hex(inv.object.get("irq"))) |n| @intCast(n) else null,
+                .irqs = inv.object.get("irqs"),
+                .families = try strings(a, inv.object.get("families")),
+                .args = inv.object.get("args"),
+            });
+        };
+        const plugin_rel = str(o.get("plugin"));
+        const plugin: ?[]const u8 = if (plugin_rel) |p| (if (std.mem.eql(u8, p, "builtin")) p else try std.fs.path.resolve(a, &.{ lib.dir, p })) else null;
+        if (plugin == null and o.get("machine") == null) {
+            diag.* = try std.fmt.allocPrint(a, "{s}: neither a plugin nor machine keys", .{id});
+            return error.BadManifest;
+        }
+        try models.append(a, .{
+            .id = id,
+            .families = try strings(a, o.get("families")),
+            .svd = try strings(a, o.get("svd")),
+            .plugin = plugin,
+            .model = str(o.get("model")),
+            .args = o.get("args"),
+            .machine = o.get("machine"),
+            .size = hex(o.get("size")) orelse 0x1000,
+            .instances = insts.items,
+            .covers = str(o.get("covers")) orelse "",
+            .leaves_out = str(o.get("leaves_out")) orelse "",
+            .rom_writes = if (o.get("rom_writes")) |v| v == .bool and v.bool else false,
+        });
+    }
+    lib.families = fams.items;
+    lib.models = models.items;
+}
+
+fn str(v: ?Value) ?[]const u8 {
+    const x = v orelse return null;
+    return if (x == .string) x.string else null;
+}
+
+fn hex(v: ?Value) ?u64 {
+    const x = v orelse return null;
+    return switch (x) {
+        .integer => |i| if (i >= 0) @intCast(i) else null,
+        .string => |s| if (std.mem.startsWith(u8, s, "0x")) std.fmt.parseInt(u64, s[2..], 16) catch null else std.fmt.parseInt(u64, s, 10) catch null,
+        else => null,
+    };
+}
+
+fn strings(a: Allocator, v: ?Value) ![]const []const u8 {
+    const x = v orelse return &.{};
+    if (x != .array) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (x.array.items) |e| if (e == .string) try out.append(a, e.string);
+    return out.items;
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const test_manifest =
+    \\{ "schema": "ladybug.model-library/1",
+    \\  "families": { "stm32f4": { "match": ["stm32f4"] }, "stm32g4": { "match": ["stm32g4"] },
+    \\                "stm32f1": { "match": ["stm32f1"] } },
+    \\  "models": [
+    \\    { "id": "f4.rcc", "families": ["stm32f4"], "svd": ["RCC"], "plugin": "stm32.lua", "model": "rcc",
+    \\      "args": { "family": "f4" }, "size": "0x400", "instances": [{ "name": "RCC", "base": "0x40023800" }] },
+    \\    { "id": "f4.flash", "families": ["stm32f4"], "svd": ["FLASH"], "plugin": "stm32.lua", "model": "flash",
+    \\      "size": "0x400", "instances": [{ "name": "FLASH", "base": "0x40023c00" }] },
+    \\    { "id": "g4.rcc", "families": ["stm32g4"], "svd": ["RCC"], "plugin": "stm32.lua", "model": "rcc",
+    \\      "args": { "family": "g4" }, "size": "0x400", "instances": [{ "name": "RCC", "base": "0x40021000" }] },
+    \\    { "id": "f1.rcc", "families": ["stm32f1"], "svd": ["RCC"], "plugin": "stm32.lua", "model": "rcc",
+    \\      "size": "0x400", "instances": [{ "name": "RCC", "base": "0x40021000" }] },
+    \\    { "id": "usart", "families": ["stm32f4", "stm32g4"], "svd": ["USART*", "UART*"], "plugin": "stm32.lua", "model": "usart",
+    \\      "args": { "layout": "v1", "rx": "console" }, "size": "0x400",
+    \\      "instances": [{ "name": "USART2", "base": "0x40004400", "irq": 38, "args": { "rx": "none" } }] }
+    \\  ] }
+;
+
+test "the image's family, from its strings or the SVD's device name" {
+    var diag: []const u8 = "";
+    var lib = try parse(testing.allocator, "/lib", test_manifest, &diag);
+    defer lib.deinit();
+    try testing.expectEqualStrings("stm32f4", lib.familyOfDevice("STM32F429x").?);
+    try testing.expect(lib.familyOfDevice("nRF51") == null);
+    const f = lib.familyOfImage("..stm32f4xx_hal_rcc.c..STM32F4xx..stm32g4 once..").?;
+    try testing.expectEqualStrings("stm32f4", f.id);
+    try testing.expectEqual(2, f.count);
+    try testing.expectEqualStrings("/lib/stm32.lua", lib.models[0].plugin.?);
+}
+
+test "a window matches by SVD name, by address in the family, or not at all" {
+    var diag: []const u8 = "";
+    var lib = try parse(testing.allocator, "/lib", test_manifest, &diag);
+    defer lib.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var amb = false;
+    // An F4 page with RCC and FLASH in it: both, each at its own base.
+    const page = try lib.match(a, "stm32f4", null, 0x4002_3000, 0x1000, &amb);
+    try testing.expectEqual(2, page.len);
+    try testing.expectEqual(0x4002_3800, page[0].base);
+    try testing.expectEqualStrings("f4.flash", page[1].model.id);
+    // By SVD name, with the instance's args over the model's and its irq.
+    const u = try lib.match(a, "stm32g4", "USART2", 0x4000_4400, 0x400, &amb);
+    try testing.expectEqual(1, u.len);
+    try testing.expectEqual(38, u[0].irq.?);
+    try testing.expectEqualStrings("none", u[0].args.?.object.get("rx").?.string);
+    try testing.expectEqualStrings("v1", u[0].args.?.object.get("layout").?.string);
+    // 0x40021000 is the G4's RCC and the F1's: without a family, neither
+    // (and nothing else either: an address alone is no evidence).
+    const g = try lib.match(a, null, null, 0x4002_1000, 0x1000, &amb);
+    try testing.expectEqual(0, g.len);
+    try testing.expect(amb);
+    try testing.expectEqualStrings("g4.rcc", (try lib.match(a, "stm32g4", null, 0x4002_1000, 0x1000, &amb))[0].model.id);
+    try testing.expectEqualStrings("f1.rcc", (try lib.match(a, "stm32f1", null, 0x4002_1000, 0x1000, &amb))[0].model.id);
+    try testing.expectEqual(0, (try lib.match(a, null, null, 0x4002_3000, 0x1000, &amb)).len);
+    // Nothing of the family there.
+    try testing.expectEqual(0, (try lib.match(a, "stm32f4", null, 0x5000_0000, 0x1000, &amb)).len);
+    try testing.expect(!amb);
+    try testing.expect(globMatch("USART*", "usart6") and !globMatch("UART*", "USART1") and globMatch("TIM?", "TIM2"));
+}
+
+test "the shipped manifest parses, and every plugin it names exists" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = load(testing.allocator, testing.io, dir, &diag) catch |e| {
+        std.debug.print("manifest: {s}\n", .{diag});
+        return e;
+    };
+    defer lib.deinit();
+    try testing.expect(lib.models.len >= 30);
+    for (lib.models) |m| {
+        for (m.families) |f| if (lib.family(f) == null) {
+            std.debug.print("{s}: unknown family {s}\n", .{ m.id, f });
+            return error.TestUnexpectedResult;
+        };
+        if (m.plugin) |p| if (!std.mem.eql(u8, p, "builtin")) {
+            Io.Dir.cwd().access(testing.io, p, .{}) catch {
+                std.debug.print("{s}: no plugin {s}\n", .{ m.id, p });
+                return error.TestUnexpectedResult;
+            };
+        };
+    }
+}
+
+test "an instance's several interrupt lines and a family's note (M31 RE-3)" {
+    var diag: []const u8 = "";
+    var lib = try parse(testing.allocator, "/lib",
+        \\{ "schema": "ladybug.model-library/1",
+        \\  "families": { "rp2040": { "match": ["rp2040"], "note": "give the boot ROM a file",
+        \\                            "memory": [ { "name": "flash", "kind": "rom", "base": "0x10000000", "size": "2M" } ] } },
+        \\  "models": [
+        \\    { "id": "rp2040.timer", "families": ["rp2040"], "svd": ["TIMER"], "plugin": "rp2040.lua", "model": "timer",
+        \\      "size": "0x4000", "instances": [{ "name": "TIMER", "base": "0x40054000", "irqs": [0, 1, 2, 3] }] } ] }
+    , &diag);
+    defer lib.deinit();
+    try testing.expectEqualStrings("give the boot ROM a file", lib.family("rp2040").?.note.?);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var amb = false;
+    const m = try lib.match(arena.allocator(), "rp2040", "TIMER", 0x4005_4000, 0x1000, &amb);
+    try testing.expectEqual(1, m.len);
+    try testing.expectEqual(4, m[0].irqs.?.array.items.len);
+    try testing.expectEqual(0x4000, m[0].size);
+}

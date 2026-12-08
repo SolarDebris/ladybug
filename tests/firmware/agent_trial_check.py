@@ -15,8 +15,10 @@ and models fresh agents wrote for them from the rehost skill
             the RTC is the emulator's own)
   scaffold  from scratch, as an agent's first round: the G474's report
             names the bit its first poll waits for (RCC_CR bit 10, HSIRDY:
-            Thumb's lsls/bpl), the FE310's ELF gets flash and its RAM at
-            0x80000000, and its report names PRCI's bit 31 (a bgez)
+            Thumb's lsls/bpl), the FE310's ELF gets the family's map from
+            the model library, and without it (--no-library) flash and
+            its RAM at 0x80000000 from the ELF, whose report names PRCI's
+            bit 31 (a bgez)
 
 Exit 2 (skipped) without the images (firmware/build_agent_trial.sh).
 """
@@ -107,13 +109,39 @@ def scaffold(lb, tmp):
     check(rb is not None and "SCB.AIRCR" not in rb,
           f"scaffold: G474's read-backs leave out AIRCR's VECTKEY (0x05fa written, 0xfa05 read): {rb}")
 
-    d = os.path.join(tmp, "fe310")
-    rc, out, err = run(lb, ["scaffold", FE310, "--out", d, "--json"])
+    # With the model library (M28 RH-1) scaffold knows the FE310's family
+    # and uses its map; this check's subject is the map from the ELF alone
+    # (AG-7's fix), so that run is --no-library.
+    dl = os.path.join(tmp, "fe310-lib")
+    rc, out, err = run(lb, ["scaffold", FE310, "--out", dl, "--json"])
     try:
-        mem = {r["name"]: (r["kind"], r["base"]) for r in json.load(open(os.path.join(d, "machine.json")))["memory"]}
+        meml = {r["name"]: (r["kind"], r["base"]) for r in json.load(open(os.path.join(dl, "machine.json")))["memory"]}
     except (OSError, ValueError, KeyError):
-        mem = {}
-    check(mem.get("flash") == ("rom", "0x20400000") and mem.get("ram") == ("ram", "0x80000000"),
+        meml = {}
+    check(meml.get("flash") == ("rom", "0x20000000") and meml.get("dtim") == ("ram", "0x80000000"),
+          f"scaffold: FE310's ELF with the library -> the family's map: {meml or err[-200:]}")
+
+    d = os.path.join(tmp, "fe310")
+    rc, out, err = run(lb, ["scaffold", FE310, "--no-library", "--out", d, "--json"])
+    try:
+        regions = json.load(open(os.path.join(d, "machine.json")))["memory"]
+        mem = {r["name"]: (r["kind"], r["base"]) for r in regions}
+    except (OSError, ValueError, KeyError):
+        regions, mem = [], {}
+
+    def size(v):
+        t = str(v).strip().upper()
+        mul = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}.get(t[-1:], 1)
+        return int(t[:-1] if mul > 1 else t, 0) * mul
+
+    def covers(kind, addr):
+        return any(r["kind"] == kind and int(r["base"], 16) <= addr < int(r["base"], 16) + size(r["size"])
+                   for r in regions)
+
+    # The load image in a ROM and the RAM at 0x80000000: from the ELF's
+    # headers (AG-7's fix), or since RH-1 the model library's FE310 map
+    # (the whole QSPI flash at 0x20000000, the DTIM).
+    check(covers("rom", 0x20400000) and covers("ram", 0x80000000),
           f"scaffold: FE310's ELF -> {mem or err[-200:]}")
     p = report_first_poll(lb, os.path.join(d, "machine.json"), FE310, os.path.join(d, "r.json"), []) if mem else None
     s = p.get("summary", "") if p else ""

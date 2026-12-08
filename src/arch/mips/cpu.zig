@@ -391,6 +391,13 @@ pub const Cpu = struct {
         self.remap |= halves;
     }
 
+    /// The privilege changed (and nothing else translation reads): the
+    /// fast path has a set of entries per privilege (QEMU's mmu_idx), so
+    /// this switches sets rather than flushing one.
+    fn privChanged(self: *Cpu) void {
+        self.space.tlb.select(@intFromEnum(self.priv()));
+    }
+
     /// Which halves an entry's pages are in.
     fn entryHalves(en: tlb_mod.Entry) u2 {
         const sp = en.span();
@@ -594,6 +601,40 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// Would `beforeBlock` at `now` do anything but note the time (PLAN.md
+    /// M26, M29 SP-3)? Not with the timer due, an interrupt it would take,
+    /// an ERET's clock still to forget, the core asleep, translation to
+    /// check again (`remap`), or a device having asked to be looked at
+    /// (`exit_request`): then machine code may jump straight on into the
+    /// next block. The same tests as beforeBlock's.
+    pub fn quietBoundary(self: *Cpu, now: u64) bool {
+        if (self.exit_request or self.remap != 0 or self.sleeping != .awake) return false;
+        if (self.eret_clock != std.math.maxInt(u64)) return false;
+        if (now >= self.cp0.timer_due) return false;
+        if (self.pendingIp() & self.cp0.status & 0xff00 != 0 and self.interruptsEnabled()) return false;
+        self.last_retired = now;
+        return true;
+    }
+
+    /// The clock from which `quietBoundary` could first answer otherwise
+    /// with nothing changed but time: the timer's.
+    pub fn quietUntil(self: *const Cpu, now: u64) u64 {
+        _ = now;
+        return self.cp0.timer_due;
+    }
+
+    /// The time `quietBoundary` notes, for a patched jump between blocks
+    /// to note it as it does (PLAN.md M31 SP-5).
+    pub fn lastRetiredPtr(self: *Cpu) *u64 {
+        return &self.last_retired;
+    }
+
+    /// The mode at a direct exit is its block's: every instruction that
+    /// changes it is a helper call or ends its block otherwise, or changes
+    /// it the same way on every path (a delay slot's state), so a direct exit
+    /// may be patched to its target once (PLAN.md M31 SP-5).
+    pub const direct_exit_mode_fixed = {};
+
     /// Would fetching the instruction at the pc fault (a misaligned
     /// MIPS32 pc, a segment the mode may not use, a TLB miss)?
     fn fetchFaults(self: *const Cpu) bool {
@@ -702,7 +743,7 @@ pub const Cpu = struct {
         c.status |= ST.exl;
         const base: u32 = if (c.status & ST.bev != 0) 0xbfc0_0200 else c.ebase & 0xffff_f000;
         const offset: u32 = if (refill and !was_exl) 0 else if (code == Exc.int and c.cause & CA.iv != 0) 0x200 else 0x180;
-        if (!was_kernel) self.mappingChanged(0);
+        if (!was_kernel) self.privChanged();
         self.state.pc = base +% offset;
         self.state.ds = 0;
         self.sleeping = .awake;
@@ -851,7 +892,7 @@ pub const Cpu = struct {
                 const old_priv = self.priv();
                 const old_erl = c.status & ST.erl;
                 c.status = (c.status & ~ST.writable) | (v & ST.writable);
-                if (c.status & ST.erl != old_erl) self.mappingChanged(1) else if (self.priv() != old_priv) self.mappingChanged(0);
+                if (c.status & ST.erl != old_erl) self.mappingChanged(1) else if (self.priv() != old_priv) self.privChanged();
             },
             // IntCtl.VS; vectored interrupts are not implemented (Config3).
             12 << 3 | 1 => c.intctl = (c.intctl & ~@as(u32, 0x3e0)) | (v & 0x3e0),
@@ -997,7 +1038,7 @@ pub const Cpu = struct {
                     self.state.pc = c.epc;
                     c.status &= ~ST.exl;
                 }
-                if (self.priv() != old_priv) self.mappingChanged(0);
+                if (self.priv() != old_priv) self.privChanged();
                 self.state.ds = 0;
                 self.monitor.clear();
                 return 0;

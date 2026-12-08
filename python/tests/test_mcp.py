@@ -222,6 +222,54 @@ def test_unmodelled_report_scaffold(server, tmp_path):
     assert ok(server, "run")["stop"]["kind"] == "halt"
 
 
+def test_hle_replaces_a_function(server, tmp_path):
+    """M28 RH-2: the `hle` tool adds a replacement to the session's machine
+    and reloads it; the function's body (here the UART loop) never runs."""
+    lib = tmp_path / "puts.lua"
+    lib.write_text('handler("uart_puts", function(call) call:console("[" .. call:cstring(call:arg(1)) .. "]") end)\n')
+    ok(server, "open", machine=MACHINE, image=IMAGE)
+    h = ok(server, "hle", library=str(lib), functions=["uart_puts"])
+    assert h["hle"][-1]["functions"] == ["uart_puts"] and h["state"] == "kept"
+    assert os.path.exists(h["machine_file"])
+    r = ok(server, "run")
+    assert r["stop"]["kind"] == "halt"
+    assert r["hle"][0]["function"] == "uart_puts" and r["hle"][0]["calls"] == 1
+    assert ok(server, "console")["output"] == "[hello\n]"
+    # A function the image does not have: an error, and the machine as it was.
+    _, msg = call(server, "hle", library=str(lib), functions=["no_such_function=uart_puts"])
+    assert "no_such_function" in msg
+    assert ok(server, "status")["machine"] == h["machine_file"]
+
+
+def test_model_from_log_drafts_and_loads(server, tmp_path):
+    """M31 RE-2: `model_from_log` drafts the UART from a recording of the
+    example firmware (its data register a console) and, with load, puts
+    the draft in place of the PL011: the run prints what it printed."""
+    lb = ladybug_bin()
+    if not lb:
+        pytest.skip("no ladybug binary beside the library")
+    rec = tmp_path / "rec.jsonl"
+    r = subprocess.run(["timeout", "-s", "KILL", "120", lb, "emu", "-M", MACHINE, IMAGE, "--mmio-log", str(rec)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and rec.exists(), r.stderr[-300:]
+    ok(server, "open", machine=MACHINE, image=IMAGE)
+    d = ok(server, "model_from_log", recording=str(rec), load=True)
+    assert d["schema"] == "ladybug.model-draft/1"
+    (m,) = d["models"]
+    assert m["name"] == "uart0" and m["base"] == "0x4000c000"
+    assert any("console" in x["kind"] for x in m["registers"]) and os.path.exists(m["lua"])
+    assert m["agreement"]["agree"] == m["agreement"]["reads"]
+    assert ok(server, "status")["machine"].endswith(".json")
+    r = ok(server, "run")
+    assert r["stop"]["kind"] == "halt"
+    assert ok(server, "console")["output"] == "hello\n"
+    # A recording that is not one: an error, nothing loaded.
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("{}\n")
+    _, msg = call(server, "model_from_log", recording=str(bad))
+    assert "model_from_log" in msg
+
+
 def test_diff_against_a_recorded_trace(server, tmp_path):
     lb = ladybug_bin()
     if not lb:
@@ -255,3 +303,109 @@ def test_diff_against_a_recorded_trace(server, tmp_path):
     # The recorded trace's own accesses are there too (a binary trace).
     assert dv["reference_mmio"][-1]["address"] == "0x4000c018"
     assert len(dv["previous"]) == 16
+
+
+# -- M28: reverse execution, data flow, forks ------------------------------------
+
+
+@pytest.fixture
+def hub(lb, tmp_path):
+    if lb.api_version() < 3:
+        pytest.skip("the library is older than C API version 3")
+    from ladybug import mcp
+
+    s = mcp.Session(str(tmp_path / "session"))
+    os.makedirs(s.dir, exist_ok=True)
+    h = mcp.Hub(s)
+    srv = mcp.Server(h, io.BytesIO())
+    yield srv
+    h.cleanup()
+
+
+def test_reverse_last_write_registers_goto(hub):
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    _, err = call(hub, "reverse", action="last_write", address="0x4000c000")
+    assert "no timeline" in err
+    assert ok(hub, "reverse", action="start", keyframe_every=16)["schema"] == "ladybug.timeline/1"
+    r = ok(hub, "run", max_insns=100000)
+    assert r["console"] == "hello\n"
+    end = ok(hub, "status")["retired"]
+    lw = ok(hub, "reverse", action="last_write", address="0x4000c000", size=4, count=6)
+    assert [w["value"] for w in lw["writes"]][::-1] == [f"0x{c:08x}" for c in b"hello\n"]
+    assert all(w["symbol"].startswith("uart_putc") for w in lw["writes"])
+    back = ok(hub, "reverse", action="registers", ago=10, names=["r0", "pc"])
+    assert back["at"] == end - 10 and ok(hub, "status")["retired"] == end
+    first = lw["writes"][-1]["at"]
+    mem = ok(hub, "reverse", action="memory", at=first, address="0x20000000", size=4)
+    assert mem["at"] == first and len(mem["hex"]) == 8
+    ch = ok(hub, "reverse", action="last_change", register="r0")
+    assert ch["found"] and ch["at"] <= end
+    _, err = call(hub, "reverse", action="last_change", register="pc")
+    assert "pc" in err
+    g = ok(hub, "reverse", action="goto", at=first)
+    assert g["retired"] == first
+    # The replays printed nothing twice.
+    assert ok(hub, "console")["output"] == "hello\n"
+    _, err = call(hub, "reverse", action="goto", at=end + 100)
+    assert "beyond" in err
+
+
+def test_dataflow_where_the_string_goes(hub):
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    r = ok(hub, "dataflow", sources=["mem:0x0+0x2000"], branches=["uart_putc"], max_insns=100000)
+    df = r["dataflow"]
+    assert df["schema"] == "ladybug.dataflow/1" and r["console"] == "hello\n"
+    assert [w["address"] for w in df["device_writes"]] == ["0x4000c000"]
+    assert df["device_writes"][0]["count"] == 6
+    assert df["decisions"], "the string's bytes decide uart_puts' loop"
+    assert len(df["branches"]) == 1
+    _, err = call(hub, "dataflow", sources=["disk"])
+    assert "source" in err
+
+
+def test_fork_compare_keep(hub):
+    if not hasattr(os, "fork"):
+        pytest.skip("no os.fork")
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    ok(hub, "run", max_insns=20)
+    ok(hub, "snapshot", action="save", name="early")
+    f = ok(hub, "fork", **{"from": "early", "names": ["a", "b"]})
+    assert [x["machine"] for x in f["forks"]] == ["a", "b"] and all(x["retired"] == 20 for x in f["forks"])
+    ms = ok(hub, "machines")
+    assert [m["machine"] for m in ms["machines"]] == ["main", "a", "b"]
+    assert all(m["pid"] for m in ms["machines"][1:])
+    # A fork runs on its own: main does not move.
+    assert ok(hub, "run", target="a", max_insns=5)["retired"] == 25
+    assert ok(hub, "status")["retired"] == 20
+    c = ok(hub, "compare", goal={"output": "hello"}, run={"max_insns": 100000})
+    assert c["schema"] == "ladybug.compare/1" and all(r["reached"] for r in c["results"]), c
+    k = ok(hub, "keep", target="b")
+    assert k["kept"] == "b" and set(k["closed"]) == {"main", "a"}
+    assert ok(hub, "snapshot", action="restore", name="early")["retired"] == 20
+    assert ok(hub, "run", max_insns=100000)["console"] == "hello\n"
+    assert [m["machine"] for m in ok(hub, "machines")["machines"]] == ["b"]
+
+def test_bdiff_two_versions(server, tmp_path):
+    """M28 PK-3: the `bdiff` tool. hello against itself is the same; a copy
+    whose greeting is patched prints differently and writes other bytes to
+    the UART, but runs the same code: control flow the same."""
+    lb = ladybug_bin()
+    if not lb:
+        pytest.skip("no ladybug binary beside the library")
+    os.environ.setdefault("LADYBUG_BIN", lb)
+    ok(server, "open", machine=MACHINE, image=IMAGE)
+    same = ok(server, "bdiff", new=IMAGE, max_insns=5000)
+    assert same["schema"] == "ladybug.bdiff/1" and same["exit_code"] == 0 and not same["diverged"]
+    assert same["a"]["names"] == "symbols" and same["a"]["insns"] == same["b"]["insns"] > 50
+    data = open(IMAGE, "rb").read()
+    assert data.count(b"hello\n") == 1
+    other = tmp_path / "jello.elf"
+    other.write_bytes(data.replace(b"hello\n", b"jello\n"))
+    d = ok(server, "bdiff", new=str(other), max_insns=5000)
+    assert d["diverged"] and d["exit_code"] == 1
+    assert d["control_flow"]["same"] and d["control_flow"]["divergences"] == []
+    assert not d["output"]["same"] and d["output"]["first"] == 0 and d["output"]["b"].startswith("jello")
+    assert d["device"]["first"]["a"]["value"].endswith("68") and d["device"]["first"]["b"]["value"].endswith("6a")
+    assert d["device"]["first"]["a"]["symbol"].startswith("uart_putc")
+    _, msg = call(server, "bdiff", new=str(tmp_path / "missing.elf"))
+    assert "no image" in msg

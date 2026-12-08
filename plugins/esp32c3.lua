@@ -127,6 +127,16 @@ function uart.create(dev, args)
   local self = {
     esp32 = args.esp32 == true,
     console = args.console == true,
+    -- `"kick": true` (the ESP32-S3's machine, PLAN.md M23 ESP-3): where the
+    -- fork calls qemu_chr_fe_accept_input (an RX FIFO reset, a byte read
+    -- from the FIFO, the throttle's end) its qemu_notify_event kicks every
+    -- vCPU (icount_notify_exit's qemu_cpu_kick is rr's kick of them all):
+    -- the running core's turn ends, and so does the round.
+    kick = args.kick == true,
+    -- `"scope": ADDR` (the ESP32-S3's): a UART on the SoC's own bus, which
+    -- a machine reset leaves alone unless the word at ADDR is 1
+    -- (src/arch/xtensa/esp32s3.zig's RESET_SCOPE).
+    scope = math.tointeger(args.scope),
     -- Console input (`"rx": "console"`): taken in, as much as the FIFO
     -- has room for, every `poll` instructions while the receive timeout
     -- interrupt is enabled (QEMU's chardev hands what has come in whenever its
@@ -148,7 +158,13 @@ function uart.create(dev, args)
   return self
 end
 
-function uart.reset(self, dev, kind) uart_reset(self, dev) end
+function uart.reset(self, dev, kind)
+  if self.scope and kind == "warm" then
+    local w = dev:mem_read(self.scope, 4)
+    if w and string.unpack("<I4", w) == 0 then return end
+  end
+  uart_reset(self, dev)
+end
 
 -- esp32_uart_update_irq: the TX FIFO is always empty (it drains at once),
 -- so TXFIFO_EMPTY (0 <= threshold) and TX_DONE are raised.
@@ -237,6 +253,7 @@ function uart.tick(self, dev, key, now)
   elseif key == U_THROTTLE then
     self.throttle_rx = false
     self.throttle_expire = -1
+    if self.kick then dev:notify_event("all") end
   end
 end
 
@@ -254,6 +271,7 @@ function uart.read(self, dev, offset, size)
     self.rx_rd = (self.rx_rd + 1) % UART_FIFO_LEN
     if self.rx_cnt > 0 then self.rx_cnt = self.rx_cnt - 1 end
     uart_irq(self, dev)
+    if self.kick then dev:notify_event("all") end
     return r
   end
   if offset == STATUS then return self.rx_cnt end
@@ -275,6 +293,7 @@ function uart.write(self, dev, offset, size, value)
         rx_fifo_reset(self)
         dev:cancel(U_TOUT)
         self.tout_expire = -1
+        if self.kick then dev:notify_event("all") end
       end
     else
       self.tx_empty_threshold = (value >> 8) & 0x7f
@@ -295,6 +314,7 @@ function uart.write(self, dev, offset, size, value)
       rx_fifo_reset(self)
       dev:cancel(U_TOUT)
       self.tout_expire = -1
+      if self.kick then dev:notify_event("all") end
     end
   elseif offset == C3_MEM_CONF and not self.esp32 then
     self.rx_tout_thres = (value >> 16) & 0x3ff
@@ -642,8 +662,13 @@ local function bytes_of(v, n)
   return t
 end
 
--- One transaction; `data` is "regs" (W0-W15) or "rd_st" (RD_STATUS).
+-- One transaction; `data` is "regs" (W0-W15) or "rd_st" (RD_STATUS). A
+-- controller with more than the flash on its bus (plugins/esp32s3.lua's
+-- SPI1 with PSRAM on CS1, `self.bus`) does it its own way: HOOKS.bus_perform,
+-- which that script sets (a function cannot be in a snapshot's `self`).
+local HOOKS = {}
 local function perform(self, dev, t)
+  if self.bus and HOOKS.bus_perform then return HOOKS.bus_perform(self, dev, t) end
   local f = self.flash
   -- chip select low: no effect on the chip
   txrx(self, dev, f, bytes_of(t.cmd, 4), t.cmd_bytes, 0)
@@ -906,6 +931,15 @@ M.extmem = extmem
 -- when a memory-to-memory channel is started. A channel's IN and OUT
 -- interrupts drive one matrix source each, the last to change winning (two
 -- qemu_irqs on one input).
+--
+-- `"s3": true` is esp32s3_gdma.c's map of the same core (PLAN.md M29,
+-- CV-2): five channels, each direction 0x60 bytes of registers at
+-- channel * 0xc0 (IN) and + 0x60 (OUT) with its own interrupt registers
+-- (INT_RAW/ST/ENA/CLR at +0x08..0x14, the generic bits) and its own line
+-- (IN channel n on line n, OUT on line 5 + n), MISC_CONF at 0x3c8; the data
+-- in DRAM or in the data cache's window (the fork's DMA view: `ram`, a list
+-- of [base, size], default the S3's DRAM and DCACHE). The interrupt bits
+-- are kept as the C3's inside and translated at the registers.
 
 local PEERS = {}
 local GD = {}
@@ -913,6 +947,7 @@ local GD_IN, GD_OUT = 0, 1
 do
 local gdma = {}
 local GD_CHANNELS = 3
+local GD_S3_CHANNELS = 5
 -- The C3's interrupt bits, by direction.
 local GI_IN_DONE, GI_IN_SUC_EOF, GI_IN_DSCR_ERR, GI_IN_DSCR_EMPTY = 0x1, 0x2, 0x20, 0x80
 local GI_OUT_DONE, GI_OUT_EOF, GI_OUT_DSCR_ERR, GI_OUT_TOTAL_EOF = 0x8, 0x10, 0x40, 0x100
@@ -936,9 +971,12 @@ local function gdma_reset(self)
   self.ch = {}
   for dir = 0, 1 do
     self.ch[dir] = {}
-    for i = 0, GD_CHANNELS - 1 do
+    for i = 0, self.nch - 1 do
       local c = {}
       gd_conf_reset(c)
+      -- The interrupt line: the channel's on the C3, its direction's on the S3.
+      c.line = (self.s3 and dir == GD_OUT) and (self.nch + i) or i
+      c.ena_reg = 0
       self.ch[dir][i] = c
     end
   end
@@ -949,7 +987,15 @@ function gdma.create(dev, args)
   local self = {
     dram = math.tointeger(args.dram) or 0x3fc80000,
     dram_size = math.tointeger(args.dram_size) or 0x60000,
+    s3 = args.s3 == true,
   }
+  self.nch = self.s3 and GD_S3_CHANNELS or GD_CHANNELS
+  if self.s3 then
+    self.ram = {}
+    for _, r in ipairs(args.ram or { { 0x3fc80000, 0x170000 }, { 0x3c000000, 0x2000000 } }) do
+      self.ram[#self.ram + 1] = { math.tointeger(r[1]), math.tointeger(r[2]) }
+    end
+  end
   gdma_reset(self)
   PEERS.gdma = { self = self, dev = dev }
   return self
@@ -957,19 +1003,25 @@ end
 
 function gdma.reset(self, dev, kind)
   gdma_reset(self)
-  for i = 0, GD_CHANNELS - 1 do dev:irq(i, false) end
+  for i = 0, (self.s3 and 2 * self.nch or self.nch) - 1 do dev:irq(i, false) end
 end
 
 -- esp_gdma_check_interrupt_status
 local function gd_check(dev, c, chan)
   local former = c.st
   c.st = c.raw & c.ena
-  if former ~= c.st then dev:irq(chan, c.st ~= 0) end
+  if former ~= c.st then dev:irq(c.line, c.st ~= 0) end
 end
 local function gd_set(dev, c, chan, mask) c.raw = c.raw | mask; gd_check(dev, c, chan) end
 local function gd_clear(dev, c, chan, mask) c.raw = c.raw & ~mask; gd_check(dev, c, chan) end
 
 local function gd_in_ram(self, addr, len)
+  if self.ram then
+    for _, r in ipairs(self.ram) do
+      if addr >= r[1] and addr + len <= r[1] + r[2] then return true end
+    end
+    return false
+  end
   return addr >= self.dram and addr + len <= self.dram + self.dram_size
 end
 
@@ -1025,7 +1077,7 @@ end
 -- esp_gdma_get_channel_periph: the channel whose PERI_SEL is the
 -- peripheral's, or whose LINK has bit 21 (OUT_LINK's START) set.
 local function gdma_channel(self, periph, dir)
-  for i = 0, GD_CHANNELS - 1 do
+  for i = 0, self.nch - 1 do
     local c = self.ch[dir][i]
     if (c.peripheral & 0x3f) == periph or (c.link >> 21) & 1 ~= 0 then return i end
   end
@@ -1254,7 +1306,87 @@ local function gd_chan_of(addr)
   return cwd >> 1, (cwd & 1 ~= 0) and GD_OUT or GD_IN, (addr - 0x70) % 0x60
 end
 
+-- The S3's registers (esp32s3_generic_reg): each direction's, by word.
+local GD_S3_FIELDS = { [0] = "conf0", "conf1", "int_raw", "int_st", "int_ena", "int_clr",
+  "status", "push_pop", "link", "state", "suc_eof_desc_addr", "err_eof_desc_addr",
+  "desc_addr", "bfr_desc_addr", "bfr_bfr_desc_addr", false, false, "priority", "peripheral" }
+-- The generic interrupt bits (the S3's registers) and the C3's they are kept as.
+local GD_S3_BITS = {
+  [GD_IN] = { { 0x1, 0x1 }, { 0x2, 0x2 }, { 0x4, 0x4 }, { 0x8, 0x20 }, { 0x10, 0x80 } },
+  [GD_OUT] = { { 0x1, 0x8 }, { 0x2, 0x10 }, { 0x4, 0x40 }, { 0x8, 0x100 } },
+}
+local function gd_to_c3(dir, v)
+  local r = 0
+  for _, m in ipairs(GD_S3_BITS[dir]) do if v & m[1] ~= 0 then r = r | m[2] end end
+  return r
+end
+local function gd_from_c3(dir, v)
+  local r = 0
+  for _, m in ipairs(GD_S3_BITS[dir]) do if v & m[2] ~= 0 then r = r | m[1] end end
+  return r
+end
+
+-- esp_gdma_write_chan_conf
+local function gd_write_conf(self, dev, c, chan, dir, f, value)
+  if f == "conf0" then
+    if value & 1 == 0 and c.conf0 & 1 ~= 0 then
+      c.status = GD_FIFO_EMPTY
+      c.link = c.link & GD_LINK_ADDR
+    end
+    c.conf0 = value
+    if dir == GD_IN and (value >> 4) & 1 ~= 0 then gd_mem_transfer(self, dev, chan) end
+  elseif f == "link" then
+    c.link = value
+    local start = (dir == GD_IN) and (1 << 22) or (1 << 21)
+    local restart = (dir == GD_IN) and (1 << 23) or (1 << 22)
+    if value & (start | restart) ~= 0 then gd_mem_transfer(self, dev, chan) end
+  elseif f == "conf1" or f == "push_pop" or f == "priority" or f == "peripheral" then
+    c[f] = value
+  end
+end
+
+local function gd_s3_read(self, offset)
+  local cwd = offset // 0x60
+  local chan, dir, reg = cwd >> 1, (cwd & 1 ~= 0) and GD_OUT or GD_IN, offset % 0x60
+  if chan < self.nch then
+    local f = GD_S3_FIELDS[reg // 4]
+    if not f then return 0 end
+    local c = self.ch[dir][chan]
+    if f == "int_raw" then return gd_from_c3(dir, c.raw) end
+    if f == "int_st" then return gd_from_c3(dir, c.st) end
+    if f == "int_ena" then return c.ena_reg end
+    if f == "int_clr" then return 0 end
+    return c[f]
+  elseif offset == 0x3c8 then
+    return self.misc
+  end
+  return 0
+end
+
+local function gd_s3_write(self, dev, offset, value)
+  local cwd = offset // 0x60
+  local chan, dir, reg = cwd >> 1, (cwd & 1 ~= 0) and GD_OUT or GD_IN, offset % 0x60
+  if chan < self.nch then
+    local f = GD_S3_FIELDS[reg // 4]
+    if not f then return end
+    local c = self.ch[dir][chan]
+    if f == "int_ena" then
+      c.ena_reg = value
+      c.ena = gd_to_c3(dir, value)
+      gd_check(dev, c, chan)
+    elseif f == "int_raw" or f == "int_clr" then
+      c.raw = c.raw & ~gd_to_c3(dir, value)
+      gd_check(dev, c, chan)
+    else
+      gd_write_conf(self, dev, c, chan, dir, f, value)
+    end
+  elseif offset == 0x3c8 then
+    self.misc = value
+  end
+end
+
 function gdma.read(self, dev, offset, size)
+  if self.s3 then return gd_s3_read(self, offset) end
   if offset < 0x10 then
     -- The fork's interrupt registers take their channel as offset / 0x60:
     -- only channel 0's are reachable (the others hit an assertion).
@@ -1285,6 +1417,7 @@ end
 
 function gdma.write(self, dev, offset, size, value)
   value = u32(value)
+  if self.s3 then return gd_s3_write(self, dev, offset, value) end
   if offset < 0x10 then
     local w = offset // 4
     gd_write_int(self, dev, self.ch[GD_IN][0], 0, w, value & GI_IN_MASK)
@@ -1338,7 +1471,10 @@ end
 -- sha: hw/misc/esp_sha.c as esp32c3_sha.c configures it -- SHA-1, SHA-224
 -- and SHA-256 by the CPU (START/CONTINUE on the 64-byte message in M_MEM,
 -- the state read and written in H_MEM, byte-swapped as the fork keeps it);
--- no DMA, no SHA-512 family (nothing on this machine asks for them).
+-- DMA_START/DMA_CONTINUE read BLOCK_NUM blocks through GDMA. The SHA-512
+-- family (modes 3-7: 384, 512, 512/224, 512/256, 512/t; 128-byte blocks,
+-- each 64-bit state word as two H_MEM words, high first) is the fork's
+-- for every chip; only the S3's software uses it (PLAN.md M29, CV-2).
 
 local sha = {}
 
@@ -1402,9 +1538,76 @@ local function sha1_compress(st, w)
   st[5] = (st[5] + e) & 0xffffffff
 end
 
+-- SHA-512's round constants and the family's initial states (the fork's
+-- crypto/sha*-internal.c), as 64-bit integers.
+local K512 = {
+  0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+  0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+  0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+  0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+  0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+  0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+  0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+  0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+  0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+  0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+  0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+  0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+  0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+  0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+  0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+  0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+  0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+  0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+  0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+  0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+}
+local IV512 = {
+  [3] = { 0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+          0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4 },
+  [4] = { 0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+          0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179 },
+  [5] = { 0x8c3d37c819544da2, 0x73e1996689dcd4d6, 0x1dfab7ae32ff9c82, 0x679dd514582f9fcf,
+          0x0f6d2b697bd44da8, 0x77e36f7304c48942, 0x3f9d85a86a1d36c8, 0x1112e6ad91d692a1 },
+  [6] = { 0x22312194fc2bf72c, 0x9f555fa3c84c64c2, 0x2393b86b6f53b151, 0x963877195940eabd,
+          0x96283ee2a88effe3, 0xbe5e1e2553863992, 0x2b0199fc2c85b8aa, 0x0eb72ddc81c52ca2 },
+}
+
+local function rotr64(x, n) return (x >> n) | (x << (64 - n)) end
+
+-- One block: `st` the 8 state words (1-based), `w` the 16 message words big-endian.
+local function sha512_compress(st, w)
+  for i = 17, 80 do
+    local a, b = w[i - 15], w[i - 2]
+    local s0 = rotr64(a, 1) ~ rotr64(a, 8) ~ (a >> 7)
+    local s1 = rotr64(b, 19) ~ rotr64(b, 61) ~ (b >> 6)
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1
+  end
+  local a, b, c, d, e, f, g, h = st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8]
+  for i = 1, 80 do
+    local S1 = rotr64(e, 14) ~ rotr64(e, 18) ~ rotr64(e, 41)
+    local ch = (e & f) ~ ((~e) & g)
+    local t1 = h + S1 + ch + K512[i] + w[i]
+    local S0 = rotr64(a, 28) ~ rotr64(a, 34) ~ rotr64(a, 39)
+    local maj = (a & b) ~ (a & c) ~ (b & c)
+    h, g, f, e, d, c, b, a = g, f, e, d + t1, c, b, a, t1 + S0 + maj
+  end
+  st[1] = st[1] + a; st[2] = st[2] + b; st[3] = st[3] + c; st[4] = st[4] + d
+  st[5] = st[5] + e; st[6] = st[6] + f; st[7] = st[7] + g; st[8] = st[8] + h
+end
+
+local function sha512_words(s, off)
+  local w = { string.unpack(">i8i8i8i8i8i8i8i8i8i8i8i8i8i8i8i8", s, off) }
+  w[17] = nil
+  return w
+end
+
 local function sha_reset(self)
-  self.hash = {}
-  for i = 0, 15 do self.hash[i] = 0 end
+  self.hash = self.hash or {}
+  -- esp_sha_reset_hold clears the first 8 words; the other 8 (only the
+  -- SHA-512 family's) keep what they had.
+  for i = 0, 7 do self.hash[i] = 0 end
+  for i = 8, 15 do self.hash[i] = self.hash[i] or 0 end
   self.message = {}
   for i = 0, 31 do self.message[i] = 0 end
   self.block = 0
@@ -1427,9 +1630,10 @@ end
 -- CPU (M_MEM's 64 bytes) or, DMA_START/DMA_CONTINUE, BLOCK_NUM blocks read
 -- through GDMA. The state then replaces H_MEM's first 5 (SHA-1, and its
 -- zero count after a START, words 5-6) or 8 words.
+local sha512_start
 local function sha_start(self, dev, cont, dma)
   local mode = self.mode
-  if mode > 2 then return end -- the SHA-512 family: the C3 has none
+  if mode > 2 then return sha512_start(self, dev, cont, dma) end
   local n = (mode == 0) and 5 or 8
   local st = {}
   for i = 1, n do st[i] = cont and self.hash[i - 1] or IV[mode][i] end
@@ -1453,6 +1657,44 @@ local function sha_start(self, dev, cont, dma)
     compress(st, w)
   end
   for i = 1, n do self.hash[i - 1] = st[i] end
+  if dma and self.int_ena ~= 0 then dev:irq(0, true) end
+end
+
+-- The SHA-512 family: the state is 8 64-bit words, H_MEM's 16 the high and
+-- low halves of each. 512/t's START hashes its IV block first: the state
+-- SHA-512's xor 0xa5.., the message replaced by "SHA-512/" T and T_LENGTH
+-- (sha512_t_init_message), all of it before a DMA run as well.
+sha512_start = function(self, dev, cont, dma)
+  local mode = self.mode
+  local st = {}
+  if cont then
+    for i = 1, 8 do st[i] = (self.hash[2 * i - 2] << 32) | self.hash[2 * i - 1] end
+  elseif mode == 7 then
+    for i = 1, 8 do st[i] = IV512[4][i] ~ 0xa5a5a5a5a5a5a5a5 end
+    local m = self.message
+    m[0], m[1], m[2] = 0x2d414853, 0x2f323135, self.t
+    for i = 3, 31 do m[i] = 0 end
+    m[31] = self.t_len
+  else
+    for i = 1, 8 do st[i] = IV512[mode][i] end
+  end
+  if dma then
+    local g = PEERS.gdma
+    if not g then return end
+    local chan = GD.channel(g.self, GDMA_SHA, GD_OUT)
+    if not chan then return end
+    local buf = GD.read(g.self, g.dev, chan, self.block * 128)
+    if not buf then return end
+    for b = 0, self.block - 1 do sha512_compress(st, sha512_words(buf, 128 * b + 1)) end
+  else
+    local t = {}
+    for i = 0, 31 do t[#t + 1] = string.pack("<I4", self.message[i]) end
+    sha512_compress(st, sha512_words(table.concat(t), 1))
+  end
+  for i = 1, 8 do
+    self.hash[2 * i - 2] = (st[i] >> 32) & 0xffffffff
+    self.hash[2 * i - 1] = st[i] & 0xffffffff
+  end
   if dma and self.int_ena ~= 0 then dev:irq(0, true) end
 end
 
@@ -1835,6 +2077,7 @@ end
 ---------------------------------------------------------------------------
 -- rsa: hw/misc/esp_rsa.c as esp32c3_rsa.c sizes it (384-byte operands):
 -- the operations on libgcrypt's numbers, here the sandbox's `bignum`.
+-- `blk` and `date` are esp32s3_rsa.c's (512, 0x20190425) on the S3.
 
 do
 local rsa = {}
@@ -1846,7 +2089,8 @@ local function rsa_clean(self)
 end
 
 function rsa.create(dev, args)
-  local self = { mprime = 0, mode = 0, const_time = 0, search_ena = 0, search_pos = 0, int_ena = 0 }
+  local self = { mprime = 0, mode = 0, const_time = 0, search_ena = 0, search_pos = 0, int_ena = 0,
+    blk = math.tointeger(args.blk) or RSA_BLK, date = math.tointeger(args.date) or 0x20200618 }
   rsa_clean(self)
   PEERS.rsa = { self = self, dev = dev }
   return self
@@ -1862,15 +2106,16 @@ function rsa.reset(self, dev, kind) rsa_reset(self, dev) end
 
 -- mpi_gcrypt_to_block: the result zero-filled to the block size; one that
 -- does not fit is not written (gcry_mpi_print fails).
-local function rsa_put(z, r)
-  if #r > RSA_BLK then return end
-  bytes_words(r, z, RSA_BLK // 4)
+local function rsa_put(z, r, blk)
+  blk = blk or RSA_BLK
+  if #r > blk then return end
+  bytes_words(r, z, blk // 4)
 end
 
 -- esp_rsa_exp_mod: Z = X ^ Y mod M over (mode + 1) words.
-local function rsa_exp_mod(dev, mode, x, y, m, z, int_ena)
+local function rsa_exp_mod(dev, mode, x, y, m, z, int_ena, blk)
   local n = (mode + 1) * 4
-  rsa_put(z, bignum.powm(words_bytes(x, n), words_bytes(y, n), words_bytes(m, n)))
+  rsa_put(z, bignum.powm(words_bytes(x, n), words_bytes(y, n), words_bytes(m, n)), blk)
   if int_ena ~= 0 then dev:irq(0, true) end
 end
 
@@ -1886,7 +2131,7 @@ function rsa.read(self, dev, offset, size)
   if offset == 0x808 then rsa_clean(self); return 1 end
   if offset == 0x818 then return 1 end
   if offset == 0x82c then return self.int_ena end
-  if offset == 0x830 then return 0x20200618 end
+  if offset == 0x830 then return self.date end
   return 0
 end
 
@@ -1900,11 +2145,11 @@ function rsa.write(self, dev, offset, size, value)
   elseif offset == 0x824 then self.search_ena = value & 1
   elseif offset == 0x828 then self.search_pos = value & 0xfff
   elseif offset == 0x80c then
-    if value & 1 ~= 0 then rsa_exp_mod(dev, self.mode, self.x, self.y, self.m, self.z, self.int_ena) end
+    if value & 1 ~= 0 then rsa_exp_mod(dev, self.mode, self.x, self.y, self.m, self.z, self.int_ena, self.blk) end
   elseif offset == 0x810 then
     if value & 1 ~= 0 then
       local n = (self.mode + 1) * 4
-      rsa_put(self.z, bignum.mulm(words_bytes(self.x, n), words_bytes(self.y, n), words_bytes(self.m, n)))
+      rsa_put(self.z, bignum.mulm(words_bytes(self.x, n), words_bytes(self.y, n), words_bytes(self.m, n)), self.blk)
       if self.int_ena ~= 0 then dev:irq(0, true) end
     end
   elseif offset == 0x814 then
@@ -1912,10 +2157,10 @@ function rsa.write(self, dev, offset, size, value)
       -- Z's upper half (the operand) moves down, then X * Z.
       local n = (self.mode + 1) * 4
       local half = n // 2
-      local zb = words_bytes(self.z, RSA_BLK)
+      local zb = words_bytes(self.z, self.blk)
       local moved = zb:sub(half + 1, 2 * half) .. string.rep("\0", half) .. zb:sub(2 * half + 1)
-      bytes_words(moved, self.z, RSA_BLK // 4)
-      rsa_put(self.z, bignum.mul(words_bytes(self.x, n), words_bytes(self.z, n)))
+      bytes_words(moved, self.z, self.blk // 4)
+      rsa_put(self.z, bignum.mul(words_bytes(self.x, n), words_bytes(self.z, n)), self.blk)
       if self.int_ena ~= 0 then dev:irq(0, true) end
     end
   elseif offset == 0x81c then
@@ -2150,7 +2395,7 @@ local function hmac_reset(self)
 end
 
 function hmac.create(dev, args)
-  local self = { inner = {}, outer = {} }
+  local self = { inner = {}, outer = {}, date = math.tointeger(args.date) or 0x20200618 }
   for i = 1, 8 do self.inner[i] = 0; self.outer[i] = 0 end
   hmac_reset(self)
   PEERS.hmac = { self = self, dev = dev }
@@ -2187,7 +2432,7 @@ local function hmac_finish(self)
 end
 
 function hmac.read(self, dev, offset, size)
-  if offset == 0x1fc then return 0x20200618 end
+  if offset == 0x1fc then return self.date end
   if offset == 0x068 then return (efuse_purpose(self.block) == self.purpose) and 0 or 1 end
   if offset == 0x06c then return 0 end
   if offset >= 0x0c0 and offset < 0x0e0 then return bswap32(self.result[(offset - 0xc0) // 4]) end
@@ -2218,7 +2463,8 @@ M.hmac = hmac
 -- ds: hw/misc/esp_ds.c as esp32c3_ds.c sizes it (3072 bits): the key from
 -- HMAC (downstream), the parameters decrypted with AES-256-CBC, checked
 -- (padding, SHA-256 digest), the signature by RSA's exponentiation; each
--- block it borrows is reset after, as the fork does.
+-- block it borrows is reset after, as the fork does. `blk` and `date` are
+-- esp32s3_ds.c's (512: 4096 bits, 0x20191217) on the S3.
 
 local ds = {}
 local DS_BLK = 384
@@ -2234,7 +2480,7 @@ local function ds_clear(self)
 end
 
 function ds.create(dev, args)
-  local self = { check = 3 }
+  local self = { check = 3, blk = math.tointeger(args.blk) or DS_BLK, date = math.tointeger(args.date) or 0x20200618 }
   ds_clear(self)
   return self
 end
@@ -2262,6 +2508,7 @@ local function ds_key(self)
 end
 
 local function ds_calculate(self)
+  local DS_BLK = self.blk
   -- Decrypt Y, M, Rb and the box (AES-256-CBC with the DS key and IV).
   local ct = words_bytes(self.y, DS_BLK) .. words_bytes(self.m, DS_BLK) .. words_bytes(self.rb, DS_BLK)
     .. words_bytes(self.box, DS_BOX)
@@ -2283,14 +2530,14 @@ local function ds_calculate(self)
   self.check = self.check ~ 1
   -- esp_ds_generate_signature: Z = X ^ Y mod M on the RSA block.
   local r = PEERS.rsa
-  CRYPTO.rsa_exp_mod(r and r.dev, DS_BLK // 4 - 1, self.x, self.y, self.m, self.z, 0)
+  CRYPTO.rsa_exp_mod(r and r.dev, DS_BLK // 4 - 1, self.x, self.y, self.m, self.z, 0, DS_BLK)
   peer_reset("rsa")
 end
 
 function ds.read(self, dev, offset, size)
   if offset == 0xe0c then return 0 end
   if offset == 0xe14 then return self.check end
-  if offset == 0xe20 then return 0x20200618 end
+  if offset == 0xe20 then return self.date end
   if offset >= 0xa00 and offset < 0xc00 then return self.z[(offset - 0xa00) // 4] or 0 end
   return 0
 end
@@ -2317,7 +2564,10 @@ end
 -- counters at 16 MHz, brought up to date (and their fraction of a tick
 -- dropped) whenever the fork does it; three comparators, each a QEMU timer
 -- (keys 0-2 here) raising its interrupt line (sources 37-39). The counters
--- outlive a reset; the comparators do not.
+-- outlive a reset; the comparators do not. `"s3": true` is esp32s3_systimer.c
+-- instead (PLAN.md M23, ESP-3): CONF read as written, the REAL_TARGET
+-- registers there, and an INT_ENA write reprogramming every enabled
+-- comparator.
 
 local systimer = {}
 local MASK52 = (1 << 52) - 1
@@ -2379,7 +2629,7 @@ local function st_new_cmp()
 end
 
 function systimer.create(dev, args)
-  local self = { tick = math.tointeger(args.tick_ns) or 8, counter = {}, cmp = {} }
+  local self = { tick = math.tointeger(args.tick_ns) or 8, counter = {}, cmp = {}, s3 = args.s3 == true }
   for i = 0, 1 do
     self.counter[i] = { value = 0, base = 0, flushed = 0, toload = 0, enabled = false,
                         core0_stall = false, core1_stall = false }
@@ -2435,7 +2685,9 @@ local function hi20(v) return (v >> 32) & 0xfffff end
 
 function systimer.read(self, dev, offset, size)
   local c0, c1, k = self.counter[0], self.counter[1], self.cmp
-  if offset == 0x00 then return (self.conf & ~(1 << 27)) | (1 << 25)
+  if offset == 0x00 then
+    if self.s3 then return self.conf end
+    return (self.conf & ~(1 << 27)) | (1 << 25)
   elseif offset == 0x04 or offset == 0x08 then return 1 << 29
   elseif offset == 0x40 then return hi20(c0.flushed)
   elseif offset == 0x44 then return lo32(c0.flushed)
@@ -2459,6 +2711,10 @@ function systimer.read(self, dev, offset, size)
   elseif offset == 0x70 then
     return (k[0].raw_st & k[0].int_enabled) | ((k[1].raw_st & k[1].int_enabled) << 1) |
            ((k[2].raw_st & k[2].int_enabled) << 2)
+  elseif self.s3 and offset >= 0x74 and offset <= 0x88 then
+    local m = k[(offset - 0x74) // 8]
+    if (offset - 0x74) % 8 == 0 then return lo32(m.value) end
+    return hi20(m.value)
   end
   return 0 -- the REAL_TARGET registers too: the C3 has none
 end
@@ -2533,6 +2789,11 @@ function systimer.write(self, dev, offset, size, value)
   elseif offset == 0x64 then
     for i = 0, 2 do k[i].int_enabled = (value >> i) & 1 end
     st_set_irqs(self, dev)
+    if self.s3 then
+      for i = 0, 2 do
+        if k[i].enabled then st_reprogram(self, dev, i, now) end
+      end
+    end
   elseif offset == 0x6c then
     for i = 0, 2 do
       if (value >> i) & 1 ~= 0 then k[i].raw_st = 0 end
@@ -2545,7 +2806,9 @@ M.systimer = systimer
 
 ---------------------------------------------------------------------------
 -- timg: hw/timer/esp_timg.c as the ESP32-C3's (one general timer, T0, and
--- the watchdog; lines 0 and 1: T0 and WDT, sources 32/33 and 34/35). The
+-- the watchdog; lines 0 and 1: T0 and WDT, sources 32/33 and 34/35), or
+-- with `t1` as the ESP32-S3's (m_has_t1: T1's registers at 0x24-0x44, key 2
+-- and line 2, and the interrupt registers' bits WDT | T1 | T0). The
 -- RTC calibration answers at once, from the oscillator's nominal
 -- frequency. T0 is the fork's virtual counter (key 0). The watchdog's
 -- (key 1) counts as the fork's does, with its wdt_disable (idf.py qemu sets
@@ -2596,13 +2859,13 @@ local function t0_update_counter(self, t, now)
 end
 
 local function t0_fire(self, dev, t, now)
-  dev:cancel(0)
+  dev:cancel(t.key)
   t.counter.base = now
   t.value_rel = t.alarm
   if (t.config >> 29) & 1 ~= 0 then t.value_rel = t.value_toload end
   t.config = t.config & ~(1 << 10)
   t.raw_st = 1
-  if t.int_enabled then dev:irq(0, true) end
+  if t.int_enabled then dev:irq(t.line, true) end
 end
 
 local function t0_alarm_update(self, dev, t, now)
@@ -2621,10 +2884,10 @@ local function t0_alarm_update(self, dev, t, now)
   if (increase and (s1 or s3)) or (not increase and (s5 or s7)) then
     t0_fire(self, dev, t, now)
   elseif (increase and s2) or (not increase and s6) then
-    vc_alarm_in(self, dev, t.counter, diff, now)
+    vc_alarm_in(self, dev, t.counter, diff, now, t.key)
   else
     local high, low = math.max(alarm, value), math.min(alarm, value)
-    vc_alarm_in(self, dev, t.counter, (T0_MAX + 1 - high) + low, now)
+    vc_alarm_in(self, dev, t.counter, (T0_MAX + 1 - high) + low, now, t.key)
   end
 end
 
@@ -2678,11 +2941,12 @@ local function timg_reset(self)
   w.prescaler = 1
   w.counter = { base = 0, value = 0, freq = APB }
   w.counter.freq = wdt_ext_freq(w)
-  local t = self.t0
-  t.counter = { base = 0, value = 0, freq = APB }
-  t.raw_st, t.int_enabled, t.value_rel = 0, false, 0
-  t.config = (1 << 30) | (1 << 29) | (1 << 13)
-  t.counter.freq = t0_freq(t.config)
+  for _, t in ipairs({ self.t0, self.t1 }) do
+    t.counter = { base = 0, value = 0, freq = APB }
+    t.raw_st, t.int_enabled, t.value_rel = 0, false, 0
+    t.config = (1 << 30) | (1 << 29) | (1 << 13)
+    t.counter.freq = t0_freq(t.config)
+  end
 end
 
 function timg.create(dev, args)
@@ -2690,8 +2954,15 @@ function timg.create(dev, args)
     tick = math.tointeger(args.tick_ns) or 8,
     cali_cfg = (1 << 16) | (1 << 13) | (1 << 12), cali_result = 0, cali_timeout = 0,
     wdt = { prescaler_mirror = 0, stage_mirror = { [0] = 0, 0, 0, 0 } },
-    t0 = { alarm = 0, value_toload = 0, value_flushed = 0 },
+    t0 = { alarm = 0, value_toload = 0, value_flushed = 0, key = 0, line = 0 },
   }
+  -- The interrupt registers' bit for each of T0, T1 and the watchdog.
+  if args.t1 then
+    self.t1 = { alarm = 0, value_toload = 0, value_flushed = 0, key = 2, line = 2 }
+    self.bit = { t0 = 0, t1 = 1, wdt = 2 }
+  else
+    self.bit = { t0 = 0, wdt = 1 }
+  end
   timg_reset(self)
   return self
 end
@@ -2699,19 +2970,31 @@ end
 function timg.reset(self, dev, kind)
   dev:cancel(0)
   dev:cancel(1)
+  if self.t1 then dev:cancel(2) end
   timg_reset(self)
 end
 
 function timg.tick(self, dev, key, clock)
   -- The watchdog's alarm: wdt_disable, nothing happens and nothing is re-armed.
   if key == 1 then return end
-  t0_fire(self, dev, self.t0, clock * self.tick)
+  t0_fire(self, dev, key == 2 and self.t1 or self.t0, clock * self.tick)
 end
 
 local CALI_FREQ = { [0] = 136000, [1] = 17500000 // 256, [2] = 32768 }
 
+-- The interrupt registers' value from each source's flag.
+local function int_bits(self, f)
+  local b = self.bit
+  local v = (f(self.t0) and 1 or 0) << b.t0 | (f(self.wdt) and 1 or 0) << b.wdt
+  if self.t1 then v = v | (f(self.t1) and 1 or 0) << b.t1 end
+  return v
+end
+
 function timg.read(self, dev, offset, size)
   local t, w = self.t0, self.wdt
+  if self.t1 and offset >= 0x24 and offset <= 0x44 then
+    offset, t = offset - 0x24, self.t1
+  end
   if offset == 0x68 then return self.cali_cfg
   elseif offset == 0x6c then return self.cali_result
   elseif offset == 0x80 then return self.cali_timeout
@@ -2726,11 +3009,9 @@ function timg.read(self, dev, offset, size)
   elseif offset == 0x4c then return w.prescaler_mirror & ~1
   elseif offset >= 0x50 and offset <= 0x5c and offset % 4 == 0 then return w.stage_mirror[(offset - 0x50) // 4]
   elseif offset == 0x64 then return w.wkey
-  elseif offset == 0x70 then
-    return ((w.int_enabled and 1 or 0) << 1) | (t.int_enabled and 1 or 0)
-  elseif offset == 0x74 then return (w.raw_st << 1) | t.raw_st
-  elseif offset == 0x78 then
-    return (((w.int_enabled and w.raw_st == 1) and 1 or 0) << 1) | ((t.int_enabled and t.raw_st == 1) and 1 or 0)
+  elseif offset == 0x70 then return int_bits(self, function(x) return x.int_enabled end)
+  elseif offset == 0x74 then return int_bits(self, function(x) return x.raw_st == 1 end)
+  elseif offset == 0x78 then return int_bits(self, function(x) return x.int_enabled and x.raw_st == 1 end)
   end
   return 0
 end
@@ -2742,6 +3023,9 @@ function timg.write(self, dev, offset, size, value)
   value = u32(value)
   local now = ns_now(self, dev)
   local t, w = self.t0, self.wdt
+  if self.t1 and offset >= 0x24 and offset <= 0x44 then
+    offset, t = offset - 0x24, self.t1
+  end
   if offset == 0x68 then
     value = value & ~(1 << 15)
     if value & ((1 << 31) | (1 << 12)) ~= 0 then
@@ -2770,7 +3054,7 @@ function timg.write(self, dev, offset, size, value)
     end
     local changed = former ~ value
     if changed & (1 << 10) ~= 0 then
-      if value & (1 << 10) ~= 0 then t0_alarm_update(self, dev, t, now) else dev:cancel(0) end
+      if value & (1 << 10) ~= 0 then t0_alarm_update(self, dev, t, now) else dev:cancel(t.key) end
     end
     if changed & (1 << 30) ~= 0 then t0_alarm_update(self, dev, t, now) end
     if changed & (1 << 31) ~= 0 then
@@ -2778,7 +3062,7 @@ function timg.write(self, dev, offset, size, value)
         t.counter.base = now
         t0_alarm_update(self, dev, t, now)
       else
-        dev:cancel(0)
+        dev:cancel(t.key)
       end
     end
   elseif offset == 0x0c then
@@ -2804,18 +3088,63 @@ function timg.write(self, dev, offset, size, value)
   elseif offset >= 0x50 and offset <= 0x5c and offset % 4 == 0 then w.stage_mirror[(offset - 0x50) // 4] = value
   elseif offset == 0x64 then w.wkey = value
   elseif offset == 0x70 then
-    local former = t.int_enabled
-    t.int_enabled = value & 1 ~= 0
-    if t.int_enabled ~= former then dev:irq(0, t.raw_st == 1 and t.int_enabled) end
-    former = w.int_enabled
-    w.int_enabled = value & 2 ~= 0
-    if w.int_enabled ~= former then dev:irq(1, w.raw_st == 1 and w.int_enabled) end
+    -- T0, T1, the watchdog, in that order (esp_timg_write).
+    for _, x in ipairs({ { self.t0, self.bit.t0, 0 }, { self.t1, self.bit.t1, 2 }, { w, self.bit.wdt, 1 } }) do
+      local src, bit, line = x[1], x[2], x[3]
+      if src then
+        local former = src.int_enabled
+        src.int_enabled = (value >> bit) & 1 ~= 0
+        if src.int_enabled ~= former then dev:irq(line, src.raw_st == 1 and src.int_enabled) end
+      end
+    end
   elseif offset == 0x7c then
-    if value & 1 ~= 0 then t.raw_st = 0; dev:irq(0, false) end
-    if value & 2 ~= 0 then w.raw_st = 0; dev:irq(1, false) end
+    for _, x in ipairs({ { self.t0, self.bit.t0, 0 }, { self.t1, self.bit.t1, 2 }, { w, self.bit.wdt, 1 } }) do
+      local src, bit, line = x[1], x[2], x[3]
+      if src and (value >> bit) & 1 ~= 0 then src.raw_st = 0; dev:irq(line, false) end
+    end
   end
 end
 
 M.timg = timg
 
-return { name = "esp32c3", models = M, m25p80 = M25P80 }
+---------------------------------------------------------------------------
+-- spi2: GP-SPI2 as plugins/lib/esp_bus.lua models it, with its DMA on this
+-- script's GDMA (PLAN.md M30 CV-3). Scripts do not share a Lua state, so the
+-- library model is required into this one (require's lib/ fallback) and
+-- given HOOKS.dma: GDMA's channel for the SPI2 peripheral (esp_gdma_get_
+-- channel_periph, as the AES and SHA blocks find theirs), read for MOSI and
+-- written with MISO -- the fork's esp_gdma_read_channel/write_channel. Loaded
+-- at the first call, so a machine without spi2 never loads the library.
+-- args: esp_bus.lua's spi's (devices, log, date, dma_periph).
+
+local BUS
+local function bus_spi()
+  if not BUS then
+    BUS = require("esp_bus")
+    BUS.hooks.dma = {
+      read = function(periph, n)
+        local g = PEERS.gdma
+        if not g then return nil end
+        local chan = GD.channel(g.self, periph, GD_OUT)
+        if not chan then return nil end
+        return GD.read(g.self, g.dev, chan, n)
+      end,
+      write = function(periph, data)
+        local g = PEERS.gdma
+        if not g then return end
+        local chan = GD.channel(g.self, periph, GD_IN)
+        if chan then GD.write(g.self, g.dev, chan, data) end
+      end,
+    }
+  end
+  return BUS.models.spi
+end
+
+M.spi2 = {
+  create = function(dev, args) return bus_spi().create(dev, args) end,
+  reset = function(self, dev, kind) return bus_spi().reset(self, dev, kind) end,
+  read = function(self, dev, offset, size) return bus_spi().read(self, dev, offset, size) end,
+  write = function(self, dev, offset, size, value) return bus_spi().write(self, dev, offset, size, value) end,
+}
+
+return { name = "esp32c3", models = M, m25p80 = M25P80, hooks = HOOKS }

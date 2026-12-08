@@ -14,7 +14,7 @@ concerned:
   [`include/ladybug_plugin.h`](../include/ladybug_plugin.h): for a model that
   must be fast or wraps existing C code. See [Native plugins](#native-plugins-c-abi).
 
-Both go through the same host layer (`src/emu/device.zig`): interrupt wiring,
+Both go through the same host layer (`src/emu/plugins/device.zig`): interrupt wiring,
 timers, reset kinds, aligned delivery, bus errors, flash-controller routing
 and snapshots behave identically whichever you write.
 
@@ -172,13 +172,14 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:irq(line, level)` | drive one of the device's interrupt lines. `line` is the device's own numbering (0, 1, ...); the machine file maps it (`"irq": 5`, `"irqs": [5, 6]`). `level` is `true`/`false` (or a number, nonzero = high). Level-sensitive: keep it high while the condition holds. Two devices on one machine interrupt are wired-OR. |
 | `dev:console_write(str)` | guest output for a human: ladybug's stdout |
 | `dev:console_read()` | one byte of console input (`--console-in`), or `nil` when there is none -- which does not end the run |
-| `dev:console_pending()` | is console input waiting? Consumes nothing: for a UART that raises its receive interrupt itself. With `--console-in -` input comes live from the terminal: a device then sees only what had arrived by the clock it asks at, and `--record-input FILE` logs those instants so `--replay-input FILE` gives the same answers to the same questions (src/emu/input_log.zig) |
+| `dev:console_pending()` | is console input waiting? Consumes nothing: for a UART that raises its receive interrupt itself. With `--console-in -` input comes live from the terminal: a device then sees only what had arrived by the clock it asks at, and `--record-input FILE` logs those instants so `--replay-input FILE` gives the same answers to the same questions (src/emu/io/input_log.zig) |
 | `dev:log(str)` | a diagnostic line on stderr, prefixed with the instance name |
 | `dev:icount()` | the machine clock: instructions retired plus time skipped while asleep |
 | `dev:schedule(key, deadline)` | call `tick(self, dev, key, now)` when the clock reaches `deadline`. `key` 0 to 15: one pending deadline per key, a new call replaces it. The deadline also wakes a CPU sleeping in WFI (ladybug jumps the clock to it). |
 | `dev:cancel(key)` | drop a pending deadline |
 | `dev:host_poll(key)` | timer `key` polls the host (console input): with several cores it bounds no core's turn, as QEMU has no such timer |
 | `dev:notify_event()` | QEMU's qemu_notify_event (a UART's receive register read): with several cores the running core's turn ends after this instruction, as an -icount QEMU kicks the vCPU when a bottom half is scheduled |
+| `dev:notify_event("all")` | The same as round-robin TCG's kick of every vCPU leaves it (rr_kick_vcpu_thread): every other core's exit request set too, so the round ends with the running core's turn and the next core starts a new one, its budget worked out afresh (the ESP32-S3's UARTs) |
 | `dev:mem_read(addr, len)` | DMA: `len` (up to 1 MiB) bytes of guest RAM/ROM as a byte string, or `nil` if any of the range is not memory. `string.unpack("<I4", s)` decodes it. |
 | `dev:mem_write(addr, bytes)` | DMA write of a **byte string** (build one with `string.pack` or `string.char`; a number is an error, not converted) to RAM or ROM; returns `true`, or `false` if the range is not memory |
 | `dev:mem_fill(addr, byte, len)` | fill guest memory with one byte value 0-255 (a flash erase); `true`, or `false` if the range is not memory |
@@ -190,6 +191,9 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:counter_read(offset, k)` | have the host answer reads of `offset` with counter `k` (nil for `k` removes it). |
 | `dev:capture(task, cc, k)` | a guest write to `task` with bit 0 set copies counter `k` into the shadowed register `cc`, on the host; no write to `task` calls `write`. For a capture task with no other effect (no interrupt, no reschedule). |
 | `dev:fuzz_input(n)` | the next `n` (1-8) bytes of the fuzz input as a little-endian integer, or `nil` once it is exhausted -- which ends the run |
+| `dev:file_read(name [, off [, len]])`, `dev:file_size(name)`, `dev:file_write(name, off, bytes)`, `dev:file_set(name, bytes)`, `dev:file_flush([name])` | the host files the machine file's `"files"` gives this peripheral, by name -- a script still names no path (docs/devices.md) |
+| `dev:net_send(frame)`, `dev:net_recv()`, `dev:net_pending()` | the Ethernet port the machine file's `"net"` gives it: a frame out, the next frame in (or nil), is one waiting (false with no port) (docs/devices.md) |
+| `dev:usb_next()`, `dev:usb_done(id, status, data \| actual)`, `dev:usb_pending()` | the USB port the machine file's `"usb"` gives a device controller: the host's next event (`"reset"`; `"urb", id, ep, is_in, setup, data, length, flags`; `"unlink", id`; or nil), an URB's result (status 0 or a negative errno, IN data or the OUT count), is an event waiting (false with no port) (docs/devices.md) |
 | `dev:fuzz_active()` | has this run been given a fuzz input (a fuzzer's exec, `emu --input`)? False during the boot to a fuzzing start point, where the input is still empty: a device that feeds the guest from the input (the ESP32-C3 UART's `"rx": "fuzz"`) stays quiet until then. Consumes nothing |
 
 ## Timers
@@ -280,9 +284,14 @@ Available: the base library (without `load`, `dofile`, `loadfile`; and
 `collectgarbage` only as `collectgarbage("count")`), `string`, `table`,
 `math`, `utf8`, and `require`. Not available: `io`, `os`, `debug`, `package`,
 `coroutine`, or loading precompiled bytecode. `require("name")` loads
-`name.lua` from the script's own directory (a plain name: letters, digits,
-underscore), once, and caches it. `print` writes to stderr, prefixed with the
-instance (or script) name.
+`name.lua` from the script's own directory, or failing that from its `lib/`
+subdirectory (a plain name: letters, digits, underscore), once, and caches
+it. The second place is how a shipped model takes one of the model library's
+(plugins/lib) into its own Lua state, where it can reach the script's other
+instances: `esp32c3.lua`'s `spi2` is `lib/esp_bus.lua`'s GP-SPI2 with the
+script's GDMA behind it. A module in `lib/` that requires another finds it
+the same way, from the script's directory. `print` writes to stderr,
+prefixed with the instance (or script) name.
 
 Determinism, which fuzzing and replay depend on:
 

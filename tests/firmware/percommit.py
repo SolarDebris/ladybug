@@ -36,167 +36,21 @@ not depend on -j. Before the pool starts, the arch suites' test programs
 are built, so no two jobs run one `make` together, and then the
 reference traces are recorded (once per reference build and rebuild of
 the test programs). --out DIR also gets jobs.txt: each job's seconds and
-peak memory, which is where the estimates in CHECKS come from.
+peak memory, which is where the checks' estimates (est=) come from.
 
-The checks, in report order (every one is in-tree; the reference
-binary for the trace comparison is --ref-ladybug, by default the oldest
-build in bench.py's cache; its traces are recorded once, next to it, as
-tracecheck.json):
+The checks live in tests/firmware/gate/, a module per area (engine,
+fuzz, tooling, io, arch, linux, esp: PLAN.md M31 ST-6), each with its
+checks' --quick tier and narrowing and its entries in the list below.
+They report by area, in that order. The reference binary for the trace
+comparison is --ref-ladybug, by default the oldest build in bench.py's
+cache; its traces are recorded once, next to it, as tracecheck.json.
 
-  unit           `zig build test` in the build's source tree (the
-                 repository for --ladybug, bench.py's checkout for --commit)
-  trace          tracecheck.py: all 71 runs' traces against a reference
-  trace-opt1     ... with --opt-after 1 (optimise every block at once)
-  trace-defer    ... with --defer (deferred global writes)
-  determinism    tracecheck.py --determinism: the same run twice, bit for bit
-  optcheck       tools/optcheck.py: optimised == interpreted, 4 budgets
-  fastmem        fastmem_check.py: the fast memory path changes no MMIO or hook
-  snapshot       snapshot_check.py: snapshot and restore == the whole run
-  snapfile       snapfile_reader_check.py: the file, read from its doc alone
-  reader         trace_reader_check.py: the binary trace, from its doc alone
-  render         trace_render_check.py: trace render == emu --trace
-  snaptree       tools/snaptree_check.py: the in-memory snapshot tree
-  revcheck       tools/revcheck.py: reverse execution against a forward run
-  replay         replay_check.py (echo): console input typed through a pty,
-                 recorded, and replayed twice -- console, trace and state
-                 identical, a mid-session snapshot restored under the replay
-                 finishes the same, bad logs refused (~5 s)
-  instr          instr_check.py: the Lua hooks, --coverage (through
-                 drcov_check.py) and --profile on GRBL, as four jobs
-                 (instr itself is drcov; instr-hooks, instr-observe and
-                 instr-bench the rest)
-  fuzz           fuzz_check.py: `ladybug fuzz` on each family (PLAN.md M23
-                 FZ-1) -- A64, RV32, MIPS, Xtensa and the ESP32-C3 find
-                 fuzz/arch/target.c's planted bug at the recorded exec with
-                 the recorded input, twice, and it replays under emu
-                 --input; with MMIO models the status poll is inferred; and
-                 the Cortex-M parser campaign's stats and queue are FZ-1's
-                 parent's; the P2IM PLC and CNC with inferred models give
-                 their recorded stats and models (M27 AG-3) (Xtensa and
-                 the C3 skipped without their toolchain and ROM)
-  fuzz-boot      fuzz_boot_check.py: snapshot fuzzing of a booted system
-                 (PLAN.md M23 FZ-2) -- RV32 Linux booted to a user program's
-                 prompt, and an ESP-IDF app on the ESP32-C3 to its own,
-                 snapshotted there and fuzzed through the console: each
-                 finds target.c's planted bug at the recorded exec, twice,
-                 and the find replays from the snapfile in a fresh process
-                 to the same stop and instruction count (skipped without
-                 firmware/build_riscv32.sh's and build_esp32c3.sh fuzz's
-                 images)
-  agent          agent_check.py: the agent-facing tools (PLAN.md M27) on the
-                 P2IM PLC, MicroPython (micro:bit, models removed) and the
-                 ESP32-C3 hello_world (timers removed) -- emu --json and its
-                 setup/usage failures, --stop-on unmodelled (exit 4), the
-                 MMIO report's polls (inferred bits, SVD names), scaffold's
-                 machines and models moving each boot on, inspect/disas
-                 --json (skipped without the images; ~5 s)
-  mcp            mcp_check.py: `ladybug mcp` driven by a scripted MCP client
-                 (PLAN.md M27 AG-4/5) -- both protocol eras, tool errors;
-                 the PLC's rehosting loop (run until unmodelled, the report,
-                 scaffold from it, edit a model, reload, restore, rerun past
-                 the stall); `diff` finding a planted 16550 LSR bug against
-                 QEMU, a recorded trace and on the command line (skipped
-                 without the images or qemu-system-riscv32; ~15 s)
-  agent_trial    agent_trial_check.py: M27 AG-7's acceptance trial as a
-                 regression -- the machine files and models fresh agents wrote
-                 for the STM32G474 HAL application and the FE310 hello
-                 (tests/firmware/agent-trial/) reach their consoles
-                 (expected.txt, QEMU sifive_e's), and scaffold's first round
-                 names each one's first poll bit (skipped without
-                 firmware/build_agent_trial.sh's images; ~60 s)
-  memwatch      memwatch_check.py: a write through a bit-band window is
-                 reported where the byte changed, by the trace, an
-                 on_write hook and the debugger's lw
-  gdbstub        gdbstub_check.py: gdb -nx -batch against emu --gdb on each
-                 arch's t_hello (break, registers, x, stepi, a watchpoint,
-                 finish, reverse-stepi/-continue, monitor), every register
-                 against the trace at the same instruction count (~10 s)
-  formats        formats_check.py: every test ELF as Intel HEX, S-records,
-                 raw (at --base and --base auto), uImage, FIT and Android
-                 boot image runs to the ELF's trace; the base finder on
-                 the Linux kernels and on random data; corrupt images
-                 refused (~1 min)
-  tracejoin      tools/tracejoin_check.py: every run with superblock traces
-                 on and off -- state hash, stop and console identical
-  jit            tools/jitcheck.py: every run with the JIT on and --no-jit,
-                 as shipped and with every block compiled at once
-  a-fastmem      a_fastmem_check.py: every arch/v7a test and a demand pager,
-                 the fast memory path on vs --no-fast-mem (ARMv7-A; fastmem
-                 covers the M profile)
-  irqfz          tools/irqfz_check.py: 200 random hot loops under SysTick
-                 (tools/xfz/gen3.py), traces and the optimiser on vs off
-  hazard         tools/trace_hazard_check.py: the fixed cases traces can
-                 get wrong (an interrupt at a hot block boundary, code a
-                 chain overwrites, a hook's stop inside a chain)
-  x86-fuzz       tools/x86_fuzz_diff.py: 100 random register programs
-  x86-fuzz-mem   ... and 100 with memory operands, against unicorn
-  x86-fuzz-32/16 ... 50 each in 32-bit protected and in real mode (memory
-                 operands), against unicorn's UC_MODE_32 and UC_MODE_16
-  x86-fuzz-sse   ... 50 + 50 (-mem) of SSE to SSE3 on edge-value XMM registers, half
-                 with memory operands (XMM, MXCSR's controls, GPRs, flags)
-  x86-kvm        kvm_check.py: each x86 test under KVM, the interpreter
-                 started from a KVM snapshot at the start and every tenth
-                 and compared register for register after every step
-                 (skipped without /dev/kvm)
-  *-disas        tools/{a64,mips,riscv,x86,xtensa}_disas_diff.py: each
-                 disassembler against its reference on 60000 random words
-                 (RISC-V's at both XLENs, and riscv(64)-gc-disas the gc
-                 harts' F/D/B/Zicond, llvm-objdump where capstone 5 has
-                 nothing; Xtensa's, objdump, for dc233c and lx106, skipped
-                 without firmware/build_xtensa.sh's toolchain, and the
-                 ESP32's against ESP-IDF's objdump, skipped without
-                 firmware/build_esp32.sh's)
-  riscv-gc-fuzz, riscv64-gc-fuzz
-                 tools/riscv_fuzz_diff.py --oracle qemu: 30 random F/D/B
-                 programs per XLEN against QEMU 11's gc hart, every
-                 instruction's x, f and fcsr (PLAN.md M24)
-  python         tools/pycheck.py: the Python bindings' pytest suite
-                 (python/tests, docs/python.md) against that build
-  python-harness python_harness_check.py: this harness's bench and GRBL
-                 analysis paths ported to the bindings, against the CLI's
-                 own answers for the same runs
-  run-c, run-lua run.py: the firmware tests, C and Lua plugins
-  *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders),
-                 the RISC-V32, RISC-V64 and RV64GC (M24) ones, the x86-64 one (from
-                 reset, through qboot), the Xtensa lx60 one and the AArch64
-                 secure chain (TF-A, OP-TEE, Linux) against QEMU's trace, by
-                 fingerprint; skipped without the images (firmware/fetch.sh,
-                 firmware/build_riscv32.sh, build_riscv64.sh, build_riscv64gc.sh,
-                 build_x86_64.sh,
-                 build_xtensa.sh, build_tfa.sh); rv32-smp-, rv64-smp-, a64-smp-,
-                 a64-smp-gicv3- and a32-smp-kernel the two-core boots
-                 (PLAN.md M19, M25), both
-                 cores' trace by ladybug's own fingerprint
-  snapboot       linux/snapshot_boot_check.py: Linux boots (armsr armv8 on
-                 GICv2, GICv3, two CPUs on each, the secure chain, armv7, RV32
-                 with two harts) snapshotted mid-way, restored and run on:
-                 snapfile and console the straight run's byte for byte, and
-                 two straight runs' the same (PLAN.md M22); skipped without
-                 the images
-  esp32c3-hello  linux/esp32c3_hello.py: ESP-IDF's hello_world on the ESP32-C3,
-                 two boots' console against Espressif's QEMU fork's
-                 (skipped without firmware/build_esp32c3.sh's images); and
-                 esp32c3-kernel, its trace from reset by fingerprint;
-                 esp32c3-crypto (the reference build) and esp32c3-echo, M23's
-                 crypto app and uart_echo (linux/esp32c3_crypto.py, _echo.py)
-  esp32-hello    linux/esp32_hello.py: ESP-IDF's hello_world on the ESP32 (two
-                 LX6 cores), two boots' console -- through the software reset
-                 -- against Espressif's QEMU fork's, ESP-IDF's log timestamps
-                 masked for now (skipped without firmware/build_esp32.sh's
-                 images); esp32-kernel, both cores' trace from reset by
-                 fingerprint, its first 55M instructions (the reference
-                 build); and
-                 esp32-isa, xtensa/esp32_isa.py: the ESP32 core's FPU,
-                 booleans, options, run-time clock and two cores against the
-                 fork's -M esp32 -kernel, trace for trace
-  x86-seabios    x86/seabios_check.py: SeaBIOS (QEMU's bios-256k.bin) on the
-                 pc from reset past its boot prompt, its console QEMU's byte
-                 for byte and 10M instructions by fingerprint; skipped
-                 without that file or with another build of it
-  arch         arch/run_arch.py --trace: every ARM profile, MIPS32
-                 (both byte orders), RV32IMAC, RV64IMAC, Xtensa (dc233c and lx106)
-                 and x86-64 against QEMU, one job per
-                 architecture
+Each check that ran ends its line with its seconds ([Ns]; a group's,
+its jobs' total), the run ends by naming the slowest jobs, and --out's
+jobs.txt has every job's.
+
+The checks, by area, in report order (--list puts here each area's
+entries, from its module's docstring):
 
 A check whose feature the build does not have (exit 2, or a tool that is
 not in the tree yet) is reported as "skipped", not as a failure. The exit
@@ -225,285 +79,23 @@ TOOLS = os.path.join(REPO, "tools")
 CACHE = os.path.join(os.environ.get("TMPDIR", "/tmp"), "ladybug-bench")
 
 
-@dataclasses.dataclass
-class Check:
-    """One job. `cmd` is a script run with this interpreter ({lb} is the
-    build, {ref} the reference build, {json} its recorded traces, {src} the
-    build's source tree), or a program when `script` is False. `cpu` is how
-    many threads it keeps busy, `mem` roughly its peak in GB, `est` its
-    seconds on a Debug build (only the order jobs start in depends on it).
-    A check whose `group` is set reports on its group's line."""
-    name: str
-    cmd: list
-    cpu: int = 1
-    mem: float = 0.25
-    est: float = 60
-    script: bool = True
-    group: str | None = None
+sys.path.insert(0, HERE)
+import gate  # noqa: E402
+from gate import Check, C, TRACE, KERNEL  # noqa: E402,F401  (still percommit's names)
 
+AREAS = gate.areas()
+CHECKS = [c for _, m in AREAS for c in m.CHECKS]
+QUICK_TIER = tuple(n for _, m in AREAS for n in m.QUICK_TIER)
+QUICK = {k: v for _, m in AREAS for k, v in m.QUICK.items()}
+SUMMARY = {k: v for _, m in AREAS for k, v in m.SUMMARY.items()}
+ARCHES = gate.arch.ARCHES
 
-def C(name, cmd, **kw):
-    return Check(name, cmd, **kw)
-
-
-TRACE = [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--compare", "{json}", "--ref-ladybug", "{ref}"]
-KERNEL = [f"{HERE}/mips/kernel_check.py", "--ladybug", "{lb}", "--max-insns", "20000000", "--fingerprint"]
-# run_arch.py's names, in report order (the arch line).
-ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "a64", "mips", "mipsel", "riscv", "riscv64",
-          "xtensa", "xtensa-lx106", "x86")
-# ... and their seconds on a Debug build where it is more than a few.
-ARCH_EST = {"a64": 650, "v7a": 360, "riscv": 140, "riscv64": 200, "a32": 50, "dspvfp": 25, "mips": 20,
-            "mipsel": 20, "xtensa": 60, "xtensa-lx106": 40}
-# ... and their peak memory, in GB, where it is more than a little.
-ARCH_MEM = {"v7a": 4.0, "riscv": 5.5, "riscv64": 5.5}
-
-CHECKS = [
-    C("unit", ["zig", "build", "test"], script=False, cpu=4, mem=2, est=30),
-    C("trace", TRACE, est=130),
-    C("trace-opt1", TRACE + ["--flags=--opt-after 1"], est=155),
-    C("trace-defer", TRACE + ["--flags=--defer"], est=130),
-    C("determinism", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--determinism", "--repeat", "5"],
-      est=10),
-    C("optcheck", [f"{TOOLS}/optcheck.py", "{lb}"], cpu=8, est=90),
-    C("fastmem", [f"{HERE}/fastmem_check.py", "--ladybug", "{lb}"], est=435),
-    C("snapshot", [f"{HERE}/snapshot_check.py", "--ladybug", "{lb}"], est=350),
-    C("snapfile", [f"{HERE}/snapfile_reader_check.py", "--ladybug", "{lb}"], est=400),
-    C("reader", [f"{HERE}/trace_reader_check.py", "--ladybug", "{lb}", "--jobs", "3"], cpu=3, est=310),
-    C("render", [f"{HERE}/trace_render_check.py", "--ladybug", "{lb}"], est=460),
-    C("snaptree", [f"{TOOLS}/snaptree_check.py", "{lb}"], cpu=6, est=30),
-    C("revcheck", [f"{TOOLS}/revcheck.py", "{lb}"], cpu=6, mem=5.5, est=150),
-    # instr's steps are four jobs, the longest pole otherwise. A check split
-    # into jobs reports on one line, the first job's (here drcov, which the
-    # whole check ends with), or a failing job's.
-    C("instr", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "drcov"],
-      group="instr", est=150),
-    C("instr-hooks", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "count,dump,line"],
-      group="instr", est=250),
-    C("instr-observe", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "early,observe"],
-      group="instr", est=350),
-    C("instr-bench", [f"{HERE}/instr_check.py", "--ladybug", "{lb}", "--only", "bench"],
-      group="instr", est=420),
-    C("replay", [f"{HERE}/replay_check.py", "--ladybug", "{lb}"], est=10),
-    C("fuzz", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}"], cpu=6, est=60),
-    C("fuzz-boot", [f"{HERE}/fuzz_boot_check.py", "--ladybug", "{lb}"], mem=1, est=100),
-    C("agent", [f"{HERE}/agent_check.py", "--ladybug", "{lb}"], est=10),
-    C("mcp", [f"{HERE}/mcp_check.py", "--ladybug", "{lb}"], est=30),
-    C("agent_trial", [f"{HERE}/agent_trial_check.py", "--ladybug", "{lb}"], est=60),
-    C("memwatch", [f"{HERE}/memwatch_check.py", "--ladybug", "{lb}", "--strict"], est=5),
-    C("gdbstub", [f"{HERE}/gdbstub_check.py", "--ladybug", "{lb}"], est=20),
-    C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),
-    C("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"], est=50),
-    C("jit", [f"{TOOLS}/jitcheck.py", "{lb}"], est=160),
-    C("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"], est=40),
-    C("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200", "--jobs", "4"], cpu=4, est=440),
-    C("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"], est=310),
-    C("a64-disas", [f"{TOOLS}/a64_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
-    C("mips-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
-    C("mipsel-disas", [f"{TOOLS}/mips_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
-                       "--endian", "el"], est=2),
-    C("riscv-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=2),
-    C("riscv64-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000",
-                        "--xlen", "64"], est=2),
-    # The gc harts' F, D, B and Zicond (PLAN.md M24): capstone, and LLVM's
-    # llvm-objdump where capstone 5 has nothing.
-    C("riscv-gc-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000", "--gc"],
-      est=4),
-    C("riscv64-gc-disas", [f"{TOOLS}/riscv_disas_diff.py", "--ladybug", "{lb}", "--count", "60000", "--gc",
-                           "--xlen", "64"], est=4),
-    # ... and random F/D/B programs against QEMU 11 itself, every
-    # instruction's x, f and fcsr compared.
-    C("riscv-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
-                        "--bitmanip", "--programs", "30", "--length", "60"], est=60),
-    C("riscv64-gc-fuzz", [f"{TOOLS}/riscv_fuzz_diff.py", "--ladybug", "{lb}", "--oracle", "qemu", "--fp",
-                          "--bitmanip", "--programs", "30", "--length", "60", "--xlen", "64"], est=60),
-    C("x86-disas", [f"{TOOLS}/x86_disas_diff.py", "--ladybug", "{lb}", "--count", "60000"], est=5),
-    # Xtensa's reference is binutils' objdump (capstone 5 has none), from
-    # firmware/build_xtensa.sh's toolchain: skipped without it.
-    C("xtensa-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000"], est=5),
-    C("xtensa-lx106-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000",
-                             "--core", "lx106"], est=5),
-    # The ESP32's core against ESP-IDF's xtensa-esp32-elf objdump
-    # (firmware/build_esp32.sh): skipped without it.
-    C("xtensa-esp32-disas", [f"{TOOLS}/xtensa_disas_diff.py", "--ladybug", "{lb}", "--n", "60000",
-                             "--core", "esp32"], est=5),
-    C("x86-fuzz", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100"], est=30),
-    C("x86-fuzz-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "100", "--mem"],
-      est=30),
-    C("x86-fuzz-32", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--mem",
-                      "--mode", "32"], est=15),
-    C("x86-fuzz-16", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--mem",
-                      "--mode", "16"], est=15),
-    C("x86-fuzz-sse", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--sse"], est=15),
-    C("x86-fuzz-sse-mem", [f"{TOOLS}/x86_fuzz_diff.py", "--ladybug", "{lb}", "--programs", "50", "--sse",
-                           "--mem"], est=15),
-    C("x86-kvm", [f"{HERE}/kvm_check.py", "--ladybug", "{lb}"], cpu=2, mem=1.5, est=40),
-    C("python", [f"{TOOLS}/pycheck.py", "{lb}"], est=5),
-    C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=60),
-    C("run-c", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--work", "{scratch}/work"], est=85),
-    C("run-lua", [f"{HERE}/run.py", "--no-build", "--ladybug", "{lb}", "--lua", "--work", "{scratch}/work"],
-      est=90),
-    # The OpenWrt Malta kernel against QEMU -icount's trace, by fingerprint
-    # (PLAN.md M13, MIPS-4); skipped without the image (firmware/fetch.sh).
-    C("malta-kernel", KERNEL + [f"{HERE}/mips/expected/malta-be.kernel.sha1",
-                                f"{REPO}/firmware/images/linux/openwrt-23.05.5-malta-be-vmlinux-initramfs.elf"],
-      mem=1, est=280),
-    # ... and the little-endian one (MIPS-6).
-    C("malta-le-kernel", KERNEL + [f"{HERE}/mips/expected/malta-le.kernel.sha1",
-                                   "--machine", f"{REPO}/machines/malta-el.json",
-                                   f"{REPO}/firmware/images/linux/openwrt-24.10.4-malta-le-vmlinux-initramfs.elf"],
-      mem=1, est=280),
-    # The RISC-V32 kernel under OpenSBI (PLAN.md M13, RV-4); skipped without
-    # the image (firmware/build_riscv32.sh).
-    C("riscv-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv-virt.kernel.sha1",
-                                "--machine", f"{REPO}/machines/riscv-virt-linux.json",
-                                f"{REPO}/firmware/images/linux/riscv32/Image"],
-      mem=1, est=230),
-    # ... and the RISC-V64 one (M20, RV64-5); skipped without the image
-    # (firmware/build_riscv64.sh).
-    C("riscv64-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64-virt.kernel.sha1",
-                                  "--machine", f"{REPO}/machines/riscv64-virt-linux.json",
-                                  f"{REPO}/firmware/images/linux/riscv64/Image"],
-      mem=1, est=230),
-    # The RV64GC one (M24, RVF-3: F, D and the B parts, a hard-float
-    # userland); skipped without the image (firmware/build_riscv64gc.sh).
-    C("riscv64gc-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64gc-virt.kernel.sha1",
-                                    "--machine", f"{REPO}/machines/riscv64gc-virt-linux.json",
-                                    f"{REPO}/firmware/images/linux/riscv64gc/Image"],
-      mem=1, est=230),
-    # The x86-64 kernel on microvm under qboot, from reset (PLAN.md M14,
-    # X86-6); skipped without the image (firmware/build_x86_64.sh).
-    C("x86-kernel", KERNEL + [f"{HERE}/x86/expected/x86-microvm.kernel.sha1",
-                              "--machine", f"{REPO}/machines/x86-microvm-linux.json",
-                              f"{REPO}/firmware/images/linux/x86_64/bzImage"],
-      mem=1, est=230),
-    # The Xtensa lx60 kernel (dc233c; PLAN.md M20, XT-7); skipped without
-    # the image (firmware/build_xtensa.sh).
-    C("xtensa-kernel", KERNEL + [f"{HERE}/xtensa/expected/xtensa-lx60.kernel.sha1",
-                                 "--machine", f"{REPO}/machines/xtensa-lx60-linux.json",
-                                 f"{REPO}/firmware/images/linux/xtensa/Image.elf"],
-      mem=1, est=230),
-    # ESP-IDF's hello_world on the ESP32-C3 against Espressif's QEMU fork
-    # (PLAN.md M20, ESP32-C3): two boots' console, and the trace from reset by
-    # fingerprint; skipped without the images (firmware/build_esp32c3.sh).
-    C("esp32c3-hello", [f"{HERE}/linux/esp32c3_hello.py", "--ladybug", "{lb}"], mem=1, est=40),
-    C("esp32c3-kernel", KERNEL + [f"{HERE}/riscv/expected/esp32c3-hello.kernel.sha1",
-                                  "--machine", f"{REPO}/machines/esp32c3.json",
-                                  f"{REPO}/firmware/images/esp32c3/hello_world/flash.bin"],
-      mem=1, est=200),
-    # M23's ESP32-C3 apps (PLAN.md E1): the crypto blocks' console (400M
-    # instructions: on the reference build, a Release one), and uart_echo
-    # answering input recorded with --record-input, then replayed; skipped
-    # without the images (firmware/build_esp32c3.sh apps).
-    C("esp32c3-crypto", [f"{HERE}/linux/esp32c3_crypto.py", "--ladybug", "{ref}"], mem=1, est=30),
-    C("esp32c3-echo", [f"{HERE}/linux/esp32c3_echo.py", "--ladybug", "{lb}"], mem=1, est=60),
-    # The crypto app's trace: 400M instructions agree with the fork's
-    # (recorded); the first 100M, through the SHA and AES self-tests, on the
-    # reference build.
-    C("esp32c3-crypto-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "100000000",
-                                "--fingerprint", f"{HERE}/riscv/expected/esp32c3-crypto.kernel.sha1",
-                                "--machine", f"{REPO}/machines/esp32c3.json",
-                                f"{REPO}/firmware/images/esp32c3/crypto/flash.bin"], mem=1, est=200),
-    # ESP-IDF's hello_world on the ESP32 against Espressif's QEMU fork (PLAN.md
-    # M23, ESP-2): two boots' console (200M instructions, the reference
-    # build; ESP-IDF's log timestamps masked until the two-core schedule after
-    # the APP_CPU starts is the fork's -- PLAN.md's ESP-2 entry), both cores'
-    # trace from reset by fingerprint as far as it agrees (55M), and the ESP32
-    # core's own tests against the fork's -M esp32 -kernel; skipped without
-    # the images (firmware/build_esp32.sh).
-    C("esp32-hello", [f"{HERE}/linux/esp32_hello.py", "--ladybug", "{ref}", "--mask-times"], mem=1, est=30),
-    C("esp32-kernel", [f"{HERE}/mips/kernel_check.py", "--ladybug", "{ref}", "--max-insns", "55000000",
-                       "--fingerprint", f"{HERE}/xtensa/expected/esp32-hello.kernel.sha1",
-                       "--machine", f"{REPO}/machines/esp32.json",
-                       f"{REPO}/firmware/images/esp32/hello_world/flash.bin"], mem=1, est=200),
-    C("esp32-isa", [f"{HERE}/xtensa/esp32_isa.py", "--ladybug", "{lb}"], mem=1, est=240),
-    # SeaBIOS on QEMU's pc from reset, past its boot prompt (PLAN.md M14,
-    # X86-7): the console and a 10M-instruction fingerprint; skipped
-    # without QEMU's bios-256k.bin of the pinned build.
-    C("x86-seabios", [f"{HERE}/x86/seabios_check.py", "--ladybug", "{lb}"], mem=1, est=60),
-    # The AArch64 secure boot chain -- TF-A, OP-TEE, Linux at EL2 (M20,
-    # EL3-5); skipped without the images (firmware/build_tfa.sh).
-    C("a64-secure-kernel", KERNEL + [f"{HERE}/linux/expected/tfa-virt.kernel.sha1",
-                                     "--machine", f"{REPO}/machines/virt-a57-secure-linux.json",
-                                     f"{REPO}/firmware/images/linux/tfa/Image"],
-      mem=1, est=230),
-    # Two cores (PLAN.md M19): the RISC-V32 and RISC-V64 Buildroot kernels
-    # and the armsr armv8 one, both cores' interleaved trace (cpu=) by
-    # fingerprint -- ladybug's own, its core 0's pc stream checked against
-    # QEMU's -smp 2 when recorded (QEMU's own interleaving is not
-    # repeatable under tracing); skipped without the images.
-    C("rv32-smp-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv-virt-smp2.kernel.sha1",
-                                   "--machine", f"{REPO}/machines/riscv-virt-linux-smp2.json",
-                                   f"{REPO}/firmware/images/linux/riscv32/Image"],
-      mem=1, est=230),
-    C("rv64-smp-kernel", KERNEL + [f"{HERE}/riscv/expected/riscv64-virt-smp2.kernel.sha1",
-                                   "--machine", f"{REPO}/machines/riscv64-virt-linux-smp2.json",
-                                   f"{REPO}/firmware/images/linux/riscv64/Image"],
-      mem=1, est=230),
-    C("a64-smp-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv8-smp2.kernel.sha1",
-                                  "--machine", f"{REPO}/machines/virt-a57-linux-smp2.json",
-                                  f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
-      mem=1, est=230),
-    # ... the armsr armv7 one on two Cortex-A15s (PLAN.md M25 MC-2) ...
-    C("a32-smp-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv7-smp2.kernel.sha1",
-                                  "--machine", f"{REPO}/machines/virt-a15-linux-smp2.json",
-                                  f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv7-generic-initramfs-kernel.bin"],
-      mem=1, est=230),
-    # ... and on the GICv3, a redistributor per core (PLAN.md M25 MC-1).
-    C("a64-smp-gicv3-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv8-gicv3-smp2.kernel.sha1",
-                                        "--machine", f"{REPO}/machines/virt-a57-gicv3-linux-smp2.json",
-                                        f"{REPO}/firmware/images/linux/openwrt-23.05.5-armsr-armv8-generic-initramfs-kernel.bin"],
-      mem=1, est=230),
-    # A Linux boot snapshotted mid-way and restored ends in the straight
-    # run's snapfile and console, byte for byte, and two straight runs agree
-    # (PLAN.md M22, D1): armsr armv8 (GICv2, GICv3, two CPUs), the secure
-    # chain, armsr armv7, RV32 with two harts; skipped without the images.
-    C("snapboot", [f"{HERE}/linux/snapshot_boot_check.py", "--ladybug", "{lb}", "--jobs", "3"], cpu=3, mem=1.5,
-      est=150),
-] + [C(f"arch-{a}", [f"{HERE}/arch/run_arch.py", "--arch", a, "--trace", "--ladybug", "{lb}",
-                     "--max-insns", "300000"], group="arch", est=ARCH_EST.get(a, 20),
-                     mem=ARCH_MEM.get(a, 0.25)) for a in ARCHES]
-
-# The per-commit tier (--quick).
 # Seconds into the run after which a wide job that does not fit stops the
 # ones behind it from starting: it would otherwise wait on narrow ones.
 STARVE = 60
 
-QUICK_TIER = ("unit", "trace", "determinism", "snapshot", "a64-disas", "mips-disas", "mipsel-disas",
-              "riscv-disas", "riscv64-disas", "riscv-gc-disas", "riscv64-gc-disas", "x86-disas", "xtensa-disas",
-              "xtensa-lx106-disas", "xtensa-esp32-disas", "arch")
-
-# --quick: extra arguments that narrow the slow checks. The runs named here
-# cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in
-# the line), v8m TrustZone, v81m, a32, a board test, MicroPython with C and
-# with Lua plugins, CNC, and both fuzz replays -- which is what the readers
-# can actually regress on; the full set re-reads 71 runs of the same shapes.
-# upy-lua and cnc are left out: they are 2-3M-instruction runs that cost most
-# of the time and add no record shape the others lack (upy-c covers plugins,
-# t_lob covers alias records, the fuzz replays cover injection).
-QUICK_ONLY = ("arch/v6m/t_ldst,arch/dspvfp/t_vfp,arch/v8m/m33/t_sau_tt,arch/v81m/t_lob,"
-              "arch/a32/v5te/t_modes,tests/mps2-an385/t_except,upy-c,fuzz/")
-QUICK = {"reader": ["--only", QUICK_ONLY],
-         "tracejoin": ["--only", QUICK_ONLY],
-         "jit": ["--only", QUICK_ONLY],
-         "snapfile": ["--only", QUICK_ONLY],
-         "fastmem": ["--only", QUICK_ONLY],
-         # instr's bench step is 10 bench runs; the hook checks are the point.
-         "instr": ["--only", "drcov"],
-         "instr-hooks": ["--only", "count,dump"],
-         "instr-observe": ["--only", "early,observe"],
-         "instr-bench": None,
-         # cnc-long and the GRBL analysis dominate; api covers the surface a
-         # harness leans on and runs in a couple of seconds.
-         "python-harness": ["--only", "api"],
-         "irqfz": ["--seeds", "0:40"]}
-
-# run.py verdicts that are not "pass" and never will be: no oracle models
-# them. Anything else in its summary is a regression.
-RUN_OK_STATUSES = {"pass", "exception-unverified", "systick-unverified", "oracle-limited"}
-
-# run.py's pass count at the time this gate was written: fewer means a
-# regression, more means the floor should be raised.
-RUN_PASS_FLOOR = 60
+# How many of the slowest jobs the run ends by naming.
+SLOWEST = 10
 
 
 def build(commit) -> str:
@@ -555,7 +147,10 @@ def prebuild():
     """Each arch suite's `make`, once, before any job starts: arch-mips and
     arch-mipsel share a directory (as do the v8m pair, and arch-v7a with
     a-fastmem), and two makes of one tree at once can each see the other's
-    half-written object. The jobs still run theirs, which are then no-ops."""
+    half-written object. The jobs still run theirs, which are then no-ops.
+    The firmware test programs too: run-c and run-lua each `make` them when
+    tests/firmware/build is missing, and in a fresh tree they did it at once."""
+    subprocess.run(["make", "-s", "-C", HERE], capture_output=True)
     sys.path.insert(0, os.path.join(HERE, "arch"))
     try:
         import run_arch
@@ -572,30 +167,11 @@ def prebuild():
 
 
 def summarise(name, out, rc):
-    """The last line that looks like a verdict, and whether it reads as a pass."""
+    """The last line that looks like a verdict, and whether it reads as a
+    pass -- or, for a check whose area says how to read it, that."""
+    if name in SUMMARY:
+        return SUMMARY[name](out, rc)
     lines = [l for l in out.splitlines() if l.strip()]
-    if name.startswith("run-"):
-        # run.py exits 1 unless every case is a "pass", and a few can never be
-        # (no oracle models them). So the rule is a whitelist, not a blacklist
-        # of words: every status in the summary must be "pass" or one of the
-        # known-permanent ones, and the pass count must not have fallen.
-        # (A blacklist missed crash=, timeout=, unsupported-insn= and
-        # unmapped-access=, which the pass floor only catches when an existing
-        # case regresses, not when a new case is added broken.)
-        s = next((l for l in reversed(lines) if l.startswith("summary:")), lines[-1] if lines else "")
-        counts = dict((k, int(v)) for k, v in re.findall(r"(\S+)=(\d+)", s))
-        n = counts.get("pass", 0)
-        unexpected = sorted(k for k, v in counts.items() if k not in RUN_OK_STATUSES and v)
-        ok = n >= RUN_PASS_FLOOR and not unexpected
-        return s + (f"   [unexpected: {', '.join(unexpected)}]" if unexpected else ""), ok
-    if name == "determinism":
-        n, bad = sum("deterministic" in l for l in lines), sum("NONDET" in l for l in lines)
-        return f"{n} deterministic, {bad} not", rc == 0 and not bad
-    if name == "snapshot":
-        keep = [l for l in lines if re.match(r"^(runs|refuse|diff):", l)]
-        return " ".join(keep), rc == 0
-    if name == "unit" and rc == 0:
-        return "zig build test: every test passed", True
     return (lines[-1] if lines else "(no output)"), rc == 0
 
 
@@ -653,6 +229,13 @@ def mem_available_gb() -> float | None:
     return None
 
 
+def listing() -> str:
+    """--list: this docstring with each area's entries in place."""
+    head, tail = __doc__.split("A check whose feature", 1)
+    body = "\n\n".join(f"  -- {name} (gate/{name}.py)\n\n" + gate.entries(m) for name, m in AREAS)
+    return head + body + "\n\nA check whose feature" + tail
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -675,7 +258,7 @@ def main(argv=None) -> int:
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args(argv)
     if a.list:
-        print(__doc__)
+        print(listing())
         return 0
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug) if a.ladybug else build(a.commit or "HEAD")
@@ -725,7 +308,8 @@ def main(argv=None) -> int:
     # The arch suites are built before the reference traces are recorded:
     # tracecheck.py runs their programs too, and a reference recorded on a
     # program `make` then rebuilds would disagree with every later run.
-    if any(c.group == "arch" or c.name == "a-fastmem" or "{ref}" in c.cmd for c in jobs):
+    if any(c.group == "arch" or c.name in ("a-fastmem", "run-c", "run-lua") or "{ref}" in c.cmd
+           for c in jobs):
         prebuild()
     ref_json = reference_record(ref) if ref and any("{ref}" in c.cmd for c in jobs) else None
     for c in jobs[:]:
@@ -782,7 +366,7 @@ def main(argv=None) -> int:
                 m = re.search(r"(\d+)/(\d+) arch tests match", r.text)
                 out.append(f"{c.name[5:]} {m.group(0).split(' ')[0] if m else 'FAIL'}")
                 bad += r.rc != 0 or not m or m.group(1) != m.group(2)
-            return [f"{'arch':<12} " + ", ".join(out)]
+            return [f"{'arch':<12} " + ", ".join(out) + f"  [{sum(results[x.name].secs for x in cs):.0f}s]"]
         c = cs[0]
         r = results[c.name]
         if len(cs) > 1:
@@ -794,7 +378,8 @@ def main(argv=None) -> int:
                        sum(results[x.name].secs for x in cs), max(results[x.name].maxrss_gb for x in cs))
         if r.rc == 2:
             skipped += 1
-            return [f"{c.name:<12} skipped ({(r.text.strip().splitlines() or ['exit 2'])[-1][:90]})"]
+            return [f"{c.name:<12} skipped ({(r.text.strip().splitlines() or ['exit 2'])[-1][:90]})"
+                    f"  [{r.secs:.0f}s]"]
         line, ok = summarise(c.name, r.text, r.rc)
         bad += not ok
         return [f"{c.name:<12} {'' if ok else 'FAIL '}{line[:140]}  [{r.secs:.0f}s]"]
@@ -856,7 +441,7 @@ def main(argv=None) -> int:
                             f"  maxrss {r.maxrss_gb:5.2f} GB  rc {r.rc}\n")
         if not a.scratch:
             shutil.rmtree(root, ignore_errors=True)
-        for d in (HERE, os.path.join(HERE, "arch"), TOOLS):
+        for d in (HERE, os.path.join(HERE, "arch"), os.path.join(HERE, "gate"), TOOLS):
             subprocess.run(["rm", "-rf", os.path.join(d, "__pycache__")])
     # run.py used to leave each case's `ladybug.trace` in .cache/work (about
     # 1.1 GB for the whole set); the gate now gives it a scratch directory,
@@ -866,6 +451,11 @@ def main(argv=None) -> int:
     work = os.path.join(HERE, ".cache", "work")
     if os.path.isdir(work):
         subprocess.run(["rm", "-rf", work])
+    if results:
+        # What slows the gate: the longest jobs (a split check's apart).
+        slow = sorted(results.items(), key=lambda kv: -kv[1].secs)[:SLOWEST]
+        print(f"percommit: slowest of {len(results)} jobs (wall {time.time() - t0:.0f}s): "
+              + ", ".join(f"{name} {r.secs:.0f}s" for name, r in slow))
     print(f"percommit: {bad} failed, {skipped} skipped")
     return 1 if bad else 0
 

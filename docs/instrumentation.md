@@ -8,7 +8,7 @@ A run can be watched and steered from outside the guest:
 
 `--script` may be repeated; each script gets its own sandbox and they run
 in the order given. All three are built on one set of hooks
-(`src/instrument.zig`), the same ones the C API exposes, so what a script
+(`src/analysis/instrument.zig`), the same ones the C API exposes, so what a script
 sees is what any other observer would.
 
 ## A script
@@ -66,7 +66,16 @@ reach.
 `cpu` reads and writes the guest's registers by name, as the architecture
 calls them -- `r0`..`r15`, and `sp`, `lr`, `pc` for `r13`..`r15`, plus
 everything else in the CPU state (`nf`, `zf`, `cf`, `vf`, `control`,
-`s0`..`s31` on an FPU core).
+`s0`..`s31` on an FPU core). The conventional names are each
+architecture's own: `sp`/`lr` are `x2`/`x1` on RISC-V (also `ra`),
+`r29`/`r31` on MIPS, `a1`/`a0` on Xtensa, `x30` (`lr`) on AArch64, and on
+x86 `sp` is `r4` and `pc` is `rip`; `pc` is the state's own on RISC-V, MIPS,
+Xtensa and AArch64. (Before PLAN.md M28 they were ARM's everywhere, so
+`cpu.pc = x` on RISC-V set nothing.)
+
+To replace a function wholesale -- its arguments read and its result set by
+the calling convention, on every frontend -- use a high-level handler
+(docs/hle.md) rather than an `on_pc` that sets the pc by hand.
 
 Two names are composed rather than stored, and so are readable but not
 writable: `cpu.xpsr` on Cortex-M (and `cpu.cpsr` on the A profile), which
@@ -186,7 +195,7 @@ address.
 
 ## The same hooks from Zig and C
 
-`src/instrument.zig` is the core: a `Hook` is a set of callbacks plus a
+`src/analysis/instrument.zig` is the core: a `Hook` is a set of callbacks plus a
 filter (which pcs, which address ranges), and a `Ctx` is what a callback
 is handed -- registers by name, memory, the pc, `stopRun`, the log. The
 engine settles any deferred writes before calling a hook, so the state a

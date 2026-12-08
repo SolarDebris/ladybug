@@ -68,7 +68,7 @@ pub const Reg = struct { name: []const u8, offset: u32, size: u8 };
 /// layout change is detected rather than misread.
 pub fn schemaOf(comptime T: type) []const Reg {
     comptime {
-        @setEvalBranchQuota(400_000);
+        @setEvalBranchQuota(1_000_000);
         var regs: []const Reg = &.{};
         for (@typeInfo(T).@"struct".fields) |f| {
             const off = @offsetOf(T, f.name);
@@ -111,7 +111,15 @@ pub const MemFlags = packed struct(u8) {
     big: bool = false,
 };
 
-pub const EventKind = enum(u8) { exception_entry = 1, exception_return = 2, reset = 3, _ };
+pub const EventKind = enum(u8) {
+    exception_entry = 1,
+    exception_return = 2,
+    reset = 3,
+    /// A call replaced by a high-level handler (src/rehost/hle.zig): `number` the
+    /// replacement's index, `from` the function, `to` the return address.
+    hle = 4,
+    _,
+};
 
 /// Exception entry and return, and reset, as a core reports them.
 pub const Event = struct {
@@ -929,6 +937,7 @@ pub fn summarize(gpa: Allocator, trace: []const u8, out: *Io.Writer) (ReadError 
     var entries: u64 = 0;
     var returns: u64 = 0;
     var resets: u64 = 0;
+    var hles: u64 = 0;
     var stop_text: ?[]const u8 = null;
     var retired: u64 = 0;
     while (try r.next()) |rec| {
@@ -945,6 +954,7 @@ pub fn summarize(gpa: Allocator, trace: []const u8, out: *Io.Writer) (ReadError 
                 .exception_entry => entries += 1,
                 .exception_return => returns += 1,
                 .reset => resets += 1,
+                .hle => hles += 1,
                 _ => {},
             },
             .stop => |s| {
@@ -958,6 +968,7 @@ pub fn summarize(gpa: Allocator, trace: []const u8, out: *Io.Writer) (ReadError 
     try out.print("instructions {d} (+{d} retired by a fault)\n", .{ counts[@intFromEnum(T.insn)], counts[@intFromEnum(T.fault_insn)] });
     try out.print("memory accesses {d} ({d} to devices, {d} made by ladybug for the guest)\n", .{ counts[@intFromEnum(T.mem)], mmio, host });
     try out.print("exceptions {d} taken, {d} returned; resets {d}\n", .{ entries, returns, resets });
+    if (hles > 0) try out.print("calls replaced by hle handlers {d}\n", .{hles});
     if (stop_text) |t| try out.print("stop: {s} (retired {d})\n", .{ t, retired });
 }
 

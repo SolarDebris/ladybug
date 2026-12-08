@@ -26,6 +26,9 @@ const Ctx = struct {
     ctl: TempRef,
     /// The flags raised so far, ORed together.
     acc: ?TempRef = null,
+    /// Half precision: operands are S registers' bottom halves (QEMU's
+    /// vfp_load_reg16), results written zero-extended.
+    hp: bool = false,
 
     fn s(self: *Ctx, n: u8) !TempRef {
         const v = try self.e.tmp();
@@ -40,6 +43,7 @@ const Ctx = struct {
     }
 
     fn get(self: *Ctx, dp: bool, n: u8) !TempRef {
+        if (self.hp) return self.e.bin(.bit_and, try self.s(n), try self.e.c(0xffff));
         return if (dp) self.d(n) else self.s(n);
     }
 
@@ -64,6 +68,7 @@ const Ctx = struct {
     }
 
     fn signBit(self: *Ctx, dp: bool) !TempRef {
+        if (self.hp) return self.e.c(1 << 15);
         return if (dp) self.e.c64(1 << 63) else self.e.c(1 << 31);
     }
 
@@ -88,9 +93,9 @@ fn round(rmode: ?sf.RMode, ties_away: bool) FpRound {
 pub fn lower(e: *Emit, i: vfp.Insn, w: Where) !void {
     const ctl = try e.tmp();
     try e.b.loadState(.i32, ctl, w.fpscr, .{ .size = .l });
-    var x = Ctx{ .e = e, .w = w, .ctl = ctl };
+    var x = Ctx{ .e = e, .w = w, .ctl = ctl, .hp = i.hp };
     const dp = i.dp;
-    const fmt: FpKind = if (dp) .f64 else .f32;
+    const fmt: FpKind = if (i.hp) .f16 else if (dp) .f64 else .f32;
     const ty = fmt.ty();
     const at = FpAttr{ .fmt = fmt };
     // Set by a compare: the new NZCV, in bits 3:0.
@@ -210,9 +215,48 @@ pub fn lower(e: *Emit, i: vfp.Insn, w: Where) !void {
             try x.put(dp, i.d, if (dp) try e.widen(r, i.signed) else r);
         },
         .vcvt_from_fixed => {
-            const v = try x.get(dp, i.d);
+            // The whole register is the fixed-point value, for a half too;
+            // rounded to nearest whatever FPSCR says (QEMU's
+            // vfp_*to*_round_to_nearest).
+            const v = if (i.hp) try x.s(i.d) else try x.get(dp, i.d);
             const raw = if (dp) try e.low(v) else v;
-            try x.put(dp, i.d, try x.op(.fcvt, ty, .{ .fmt = fixedKind(i), .to = fmt, .frac = @intCast(i.imm) }, &.{raw}));
+            try x.put(dp, i.d, try x.op(.fcvt, ty, .{ .fmt = fixedKind(i), .to = fmt, .frac = @intCast(i.imm), .round = .nearest }, &.{raw}));
+        },
+        .vmovx => {
+            // Sd = Sm >> 16 (VMOVX); Sd<31:16> = Sm<15:0> (VINS).
+            try x.put(false, i.d, try e.bin(.shr, try x.s(i.m), try e.c(16)));
+        },
+        .vins => {
+            const r = try e.tmp();
+            const low = try e.bin(.bit_and, try x.s(i.d), try e.c(0xffff));
+            try e.b.deposit(.i32, r, low, try x.s(i.m), 16, 16);
+            try x.put(false, i.d, r);
+        },
+        .vjcvt => {
+            // FPSCR.NZCV = 0Z00, Z when the conversion was exact and the
+            // double not -0.0 (QEMU's HELPER(vjcvt)).
+            const m = try x.d(i.m);
+            const r = try e.b.newTemp(.i32);
+            const fl = try e.tmp();
+            try e.b.emit(.{ .op = .fcvt, .ty = .i32, .dst = r, .dst2 = fl, .args = .{ m, ctl, .none, .none }, .fp = .{ .fmt = .f64, .to = .s32, .round = .zero, .js = true } });
+            x.acc = fl;
+            try x.put(false, i.d, r);
+            const bad = try e.bin(.bit_and, fl, try e.c(sf.IOC | sf.IXC | sf.IDC));
+            const exact = try e.tmp();
+            try e.b.setcond(.i32, .eq, exact, bad, try e.c(0));
+            const minus_zero = try e.tmp64();
+            try e.b.setcond(.i64, .eq, minus_zero, m, try e.c64(1 << 63));
+            const z = try e.bin(.bit_andc, exact, try e.low(minus_zero));
+            // NZCV in bits 3:0: Z is bit 2.
+            nzcv = try e.bin(.shl, z, try e.c(2));
+        },
+        .vcvt_to_bf16 => {
+            // BFCVT: FPSCR's rounding, FZ and DN (QEMU's FPST_A32), into
+            // the bottom or top half of Sd.
+            const h = try x.op(.fcvt, .i32, .{ .fmt = .f32, .to = .bf16 }, &.{try x.s(i.m)});
+            const r = try e.tmp();
+            try e.b.deposit(.i32, r, try x.s(i.d), h, if (i.top) 16 else 0, 16);
+            try x.put(false, i.d, r);
         },
     }
 

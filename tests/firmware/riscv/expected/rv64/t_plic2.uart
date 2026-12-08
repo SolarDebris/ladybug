@@ -1,0 +1,11 @@
+t_plic2: pending raised 00000400
+t_plic2: mip raised 00000800
+t_plic2: claim 0000000a
+t_plic2: pending claimed 00000000
+t_plic2: mip claimed 00000000
+t_plic2: pending completed 00000000
+t_plic2: mip completed 00000000
+t_plic2: claim after 00000000
+t_plic2: pending raised again 00000400
+t_plic2: claim again 0000000a
+DONE 0f2ba051

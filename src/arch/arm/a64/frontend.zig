@@ -6,14 +6,14 @@ const std = @import("std");
 const Io = std.Io;
 
 const emu = @import("../../../emu.zig");
-const loader = @import("../../../loader.zig");
-const session = @import("../../../session.zig");
+const loader = @import("../../../core/loader.zig");
+const session = @import("../../../core/session.zig");
 const Setup = session.Setup;
 const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const disas = @import("disas.zig");
 const cpu_mod = @import("cpu.zig");
-const regs = @import("../../../gdbstub/regs.zig");
+const regs = @import("../../../frontend/gdbstub/regs.zig");
 
 pub const name = "arm-a64";
 pub const arch_names = "armv8a";
@@ -61,6 +61,8 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         load_at = ram.base + (if (text_offset < 2 << 20) text_offset + (2 << 20) else text_offset);
         dtb_at = ram.base + @min(ram.size / 2, 128 << 20);
     }
+    // One core: QEMU's boot stub runs first, from reset (`writeBootStub`).
+    const stub = desc.boot == .linux and desc.bios == null and desc.cpus == 1;
     const cpu = Cpu.create(b.gpa, &b.s.sys.space, .{
         .model = model,
         .fault_log = opts.fault_log,
@@ -73,7 +75,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
             .pl190, .clint, .plic, .microvm, .pc => null,
         } else null,
         .trace_fp = desc.fpu != null,
-        .linux_dtb = dtb_at,
+        .linux_dtb = if (stub) null else dtb_at,
         .el_max = desc.el_max,
         .exact_time = desc.timebase != null,
         .cpus = desc.cpus,
@@ -89,9 +91,24 @@ pub fn create(b: *Setup) session.Error!*Cpu {
             return b.fail("cannot map the GICv2m frame: {t}", .{e});
         };
     };
+    // A GICv3's ITS, and LPIs (PLAN.md M29 CV-1).
+    if (desc.interrupt_controller) |ic| if (ic.its_base) |its| {
+        const g = if (ic.kind == .gicv3) cpu.gic else null;
+        (g orelse return b.fail("{s}: \"its_base\" needs a GICv3", .{opts.machine_path})).addIts(&b.s.sys.space, @truncate(its)) catch |e| {
+            return b.fail("cannot map the ITS: {t}", .{e});
+        };
+    };
+    // The GICv2's virtualization extension (PLAN.md M25 EL-1).
+    if (desc.interrupt_controller) |ic| if (ic.hyp_base) |h| {
+        const g = if (ic.kind == .gicv2 and desc.el_max >= 2) cpu.gic else null;
+        (g orelse return b.fail("{s}: \"hyp_base\" needs a GICv2 and EL2", .{opts.machine_path})).addVirt(&b.s.sys.space, @truncate(h), @truncate(ic.vcpu_base orelse h + 0x10000)) catch |e| {
+            return b.fail("cannot map the GIC's virtual interface: {t}", .{e});
+        };
+    };
     try b.loadImage(@This(), cpu, load_at);
     errdefer b.s.image.deinit();
     if (dtb_at) |at| try b.loadDtb(@intCast(at));
+    if (stub) try writeBootStub(b, desc.flashRegion().?.base, dtb_at.?, b.s.image.entry);
     if (firmware) |f| {
         b.s.sys.space.writeBytes(0, f) catch |e| {
             return b.fail("the firmware does not fit at 0: {t}", .{e});
@@ -101,6 +118,36 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     }
     return cpu;
 }
+
+/// QEMU's `-kernel` boot stub (hw/arm/boot.c's bootloader_aarch64,
+/// write_bootloader) at the bottom of RAM, and the core's reset there: x0
+/// the tree, x1-x3 zero, a branch to the Image -- six instructions a trace
+/// from reset has as QEMU's does (PLAN.md M30 EX-4). One core only: with
+/// several the stub is time (`smp_boot_ticks`), not instructions.
+fn writeBootStub(b: *Setup, at: u64, dtb: u64, entry: u64) session.Error!void {
+    const words = [_]u32{
+        0x580000c0, // ldr x0, arg
+        0xaa1f03e1, // mov x1, xzr
+        0xaa1f03e2, // mov x2, xzr
+        0xaa1f03e3, // mov x3, xzr
+        0x58000084, // ldr x4, entry
+        0xd61f0080, // br x4
+        @truncate(dtb),
+        @truncate(dtb >> 32),
+        @truncate(entry),
+        @truncate(entry >> 32),
+    };
+    var bytes: [words.len * 4]u8 = undefined;
+    for (words, 0..) |w, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], w, .little);
+    b.s.sys.space.writeBytes(at, &bytes) catch |e| return b.fail("the boot stub does not fit at {x}: {t}", .{ at, e });
+    b.s.image.entry = at;
+}
+
+/// With several cores the machine clock starts at the timebase's
+/// `boot_ticks`: QEMU's `-kernel` boot stub (write_bootloader's six
+/// instructions at the bottom of RAM: x0-x3, the entry, the branch) runs
+/// before the Image, on icount (PLAN.md M29 EX-1).
+pub const smp_boot_ticks = {};
 
 /// Core `index` of a machine with several (PLAN.md M19): powered off until
 /// core 0 asks PSCI's CPU_ON for it, with its own banked GICv2 -- or, on
@@ -155,7 +202,7 @@ pub fn listing(_: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64) !
     try disas.listing(w, bytes, addr);
 }
 
-/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's AArch64 core
+/// The GDB stub's registers (src/frontend/gdbstub/regs.zig): GDB's AArch64 core
 /// (CPSR as SPSR holds PSTATE) and FPU features, V<n> over the state's
 /// two words of Q<n>.
 pub const gdb = struct {

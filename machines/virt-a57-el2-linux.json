@@ -1,0 +1,53 @@
+{
+  "name": "virt-a57-el2-linux",
+  "description": "virt with a Cortex-A57 and EL2 set up to boot an arm64 Linux Image as qemu-system-aarch64 -M virt,virtualization=on -cpu cortex-a57 -m 512 -kernel <Image> -dtb virt-a57-el2-linux.dtb does (PLAN.md M25 EL-1): 512 MiB of DRAM at 0x40000000, the Image at RAM + 2 MiB, the device tree at 0x48000000 (virt-a57-el2-linux.dtb, QEMU's for that command line, its source tests/firmware/linux/expected/arm64-virt-el2.dts), entry at EL2 with x0 = the tree; the GICv2 with its virtualization extension (GICH 0x08030000, GICV 0x08040000, maintenance PPI 25), PL011 (console receive), PL031 RTC and PSCI over SMC (QEMU's conduit with EL2). From reset, as QEMU's: its -kernel boot stub at the bottom of RAM first (six instructions: x0 the tree, x1-x3 zero, a branch to the Image; PLAN.md M30 EX-4).",
+  "arch": "armv8a",
+  "cpu": "cortex-a57",
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x40000000",
+      "size": "512M"
+    }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000",
+    "msi_base": "0x08020000",
+    "hyp_base": "0x08030000",
+    "vcpu_base": "0x08040000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": {
+        "id": "arm",
+        "rx": "console"
+      }
+    },
+    {
+      "name": "rtc",
+      "plugin": "../plugins/pl031.lua",
+      "model": "pl031",
+      "base": "0x09010000",
+      "size": "0x1000",
+      "irq": 2,
+      "args": {
+        "epoch": 1790812800
+      }
+    }
+  ],
+  "unmapped": "log",
+  "boot": "linux",
+  "dtb": "virt-a57-el2-linux.dtb",
+  "psci": true,
+  "exception_levels": 2
+}

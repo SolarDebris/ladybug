@@ -3,6 +3,9 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // Release builds (tools/release.py, PLAN.md M28 PK-1): no debug info in
+    // the binary and libladybug. Default: as the optimize mode has it.
+    const strip = b.option(bool, "strip", "Strip debug info from ladybug and libladybug (release builds)");
 
     // Peripheral plugins: shared objects built from C against the public
     // header, installed to zig-out/lib.
@@ -26,7 +29,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOptionPath("lua_uart", b.path("plugins/uart.lua"));
     build_options.addOptionPath("lua_timer", b.path("plugins/timer.lua"));
     build_options.addOptionPath("lua_testdir", b.path("tests/plugins/lua"));
-    // `ladybug mcp` and `ladybug diff` (src/pylaunch.zig) run the Python
+    // `ladybug mcp` and `ladybug diff` (src/frontend/pylaunch.zig) run the Python
     // package and the QEMU oracles from the tree they were built from.
     build_options.addOption([]const u8, "src_root", b.pathFromRoot("."));
 
@@ -68,9 +71,10 @@ pub fn build(b: *std.Build) void {
     // drives, shared and static, for a program that wants to embed the
     // emulator. Installed with the header.
     const capi_mod = b.createModule(.{
-        .root_source_file = b.path("src/capi_lib.zig"),
+        .root_source_file = b.path("src/frontend/capi_lib.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .link_libc = true,
         .imports = &.{.{ .name = "ladybug", .module = mod }},
     });
@@ -89,12 +93,24 @@ pub fn build(b: *std.Build) void {
         .exclude_extensions = &.{".pyc"},
     }).step);
 
+    // The model library (plugins/lib, PLAN.md M28 RH-1) and the high-level
+    // handler libraries (plugins/hle, RH-2), with the shipped Lua models the
+    // library's manifest names: found there by a ladybug installed away from
+    // its source tree (src/rehost/modellib.zig, src/rehost/hle.zig).
+    b.getInstallStep().dependOn(&b.addInstallDirectory(.{
+        .source_dir = b.path("plugins"),
+        .install_dir = .{ .custom = "share/ladybug" },
+        .install_subdir = "plugins",
+        .include_extensions = &.{ ".lua", ".json" },
+    }).step);
+
     const exe = b.addExecutable(.{
         .name = "ladybug",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .link_libc = true,
             .imports = &.{.{ .name = "ladybug", .module = mod }},
         }),
@@ -173,6 +189,18 @@ pub fn build(b: *std.Build) void {
     plugin_verify_mod.addImport("build_options", build_options_mod);
     const plugin_verify = b.addTest(.{ .root_module = plugin_verify_mod });
     test_step.dependOn(&b.addRunArtifact(plugin_verify).step);
+
+    // The frontend contract (src/emu/contract.zig), from the side a test
+    // cannot see: a frontend missing `pc` and with a wrong `mode` must not
+    // compile, and the error must name both.
+    const contract_fail = b.addSystemCommand(&.{ b.graph.zig_exe, "build-obj", "-fno-emit-bin" });
+    contract_fail.addFileArg(b.path("src/contract_fail.zig"));
+    contract_fail.addFileInput(b.path("src/emu/contract.zig"));
+    contract_fail.addFileInput(b.path("src/emu/engine.zig"));
+    contract_fail.expectExitCode(1);
+    contract_fail.expectStdErrMatch("missing pub fn pc -- the guest pc");
+    contract_fail.expectStdErrMatch("fn mode: is fn (*contract_fail.Half) u32, expected fn (*Half) u64");
+    test_step.dependOn(&contract_fail.step);
 
     // Cross-check the hand-written KVM ABI against the kernel's own headers.
     //

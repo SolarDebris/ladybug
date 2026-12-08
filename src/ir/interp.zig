@@ -16,6 +16,7 @@ const std = @import("std");
 const op = @import("op.zig");
 const block_mod = @import("block.zig");
 const taint_mod = @import("taint.zig");
+const cmplog_mod = @import("cmplog.zig");
 const sf = @import("softfloat.zig");
 const vec = @import("vec.zig");
 
@@ -167,10 +168,34 @@ pub const Env = struct {
     /// the engine's.
     chain: ?*const fn (run: *anyopaque, n: u32) callconv(.c) usize = null,
     chain_ctx: ?*anyopaque = null,
+    /// What a patched direct jump (`ir.jit`'s site, PLAN.md M31 SP-5)
+    /// reads and writes in place of calling `chain`. `chain_until`: the
+    /// one deadline -- it may jump while the retired count with the
+    /// target's instructions is at most this; 0 (nothing may) at the start
+    /// of a run and after every call out of the machine code, set by
+    /// `chain` when it lets a jump through. `chain_epochs`: the engine's
+    /// translation epochs (half 0 low, half 1 high), which a jump to a
+    /// block on other pages than its source's compares. The clock noted
+    /// at the boundary, the retired count plus `chain_off`, goes to
+    /// `chain_clock` and `chain_note` (the engine's clock, the core's);
+    /// `chained` counts the jumps. `chain_tb`: the block the machine code
+    /// is in (its entry stores it), the engine's own.
+    chain_until: u64 = 0,
+    chain_epochs: u64 = 0,
+    chain_off: u64 = 0,
+    chain_clock: ?*u64 = null,
+    chain_note: ?*u64 = null,
+    chained: u64 = 0,
+    chain_tb: ?*anyopaque = null,
     /// Optional taint tracker for crash triage. Null on the fuzzing hot path
     /// (zero cost); attached only for an instrumented triage replay. When set,
     /// `run` propagates taint alongside every value.
     taint: ?*taint_mod.Tracker = null,
+    /// Comparison logging (`ir/cmplog.zig`, PLAN.md M28 FZ-3): when set,
+    /// every compare's operands are logged. Null on every ordinary run; the
+    /// engine runs blocks in the exact form (this interpreter) while it is
+    /// set.
+    cmplog: ?*cmplog_mod.Log = null,
 };
 
 /// The fast memory path (M12.IR2 1c): guest pages that are plain host
@@ -199,14 +224,97 @@ pub const Tlb = struct {
         first_write: bool = true,
     };
 
+    /// The privilege sets `select` keeps (QEMU's MMU indexes): an
+    /// architecture whose permissions depend on the privilege it runs at
+    /// keeps one set of entries per privilege, so a trap and its return
+    /// switch sets rather than empty the one.
+    pub const sets = 4;
+    const Saved = struct {
+        valid: bool = false,
+        /// Slots that may hold a tag (a bit per 64): only those are copied.
+        used: u64 = 0,
+        entries: [size]Entry = @splat(.{}),
+    };
+
     entries: [size]Entry = @splat(.{}),
     /// Fills an entry for the page holding `addr`, or returns null: the
     /// slow path only, this time and next.
     fill: *const fn (ctx: *anyopaque, addr: u64) ?Entry,
     ctx: *anyopaque,
+    /// The set `entries` is (`select`; `unknown` after a flush, until the
+    /// next select says which), and which groups of it (a bit per
+    /// `size / 64` slots) a miss has written since it was last empty.
+    cur: u8 = unknown,
+    used: u64 = 0,
+    saved: [sets]Saved = @splat(.{}),
 
+    /// Forget every entry of every set: whatever a translation, a
+    /// permission or a page's standing gave them may have changed.
     pub fn flush(self: *Tlb) void {
-        self.entries = @splat(.{});
+        self.clearGroups(&self.entries, self.used);
+        self.used = 0;
+        self.cur = unknown;
+        for (&self.saved) |*s| s.valid = false;
+    }
+
+    const unknown: u8 = 0xff;
+
+    fn clearGroups(_: *Tlb, e: *[size]Entry, used: u64) void {
+        if (used == 0) return;
+        if (used == ~@as(u64, 0)) {
+            e.* = @splat(.{});
+            return;
+        }
+        var u = used;
+        while (u != 0) : (u &= u - 1) {
+            const g: usize = @ctz(u);
+            @memset(e[g * group ..][0..group], .{});
+        }
+    }
+
+    const group = size / 64;
+    comptime {
+        std.debug.assert(size % 64 == 0);
+    }
+
+    /// Run at privilege set `key` (< `sets`) from now on: the entries the
+    /// current one holds are kept for its return, and `key`'s come back
+    /// as they were if nothing flushed them meanwhile. Exact as a flush
+    /// is: what an entry says depends only on the translation and the
+    /// privilege it was filled under, every change of the translation (or
+    /// of anything else an entry caches) flushes every set, so an entry
+    /// that comes back is what a fill would give now.
+    pub fn select(self: *Tlb, key: u8) void {
+        std.debug.assert(key < sets);
+        if (key == self.cur) return;
+        var u: u64 = undefined;
+        // The set leaving: copy what it holds (only its used groups). Since
+        // a flush nobody said which privilege filled the entries (several
+        // cores share one space; each switch flushes): they are dropped.
+        if (self.cur != unknown) {
+            const out = &self.saved[self.cur];
+            self.clearGroups(&out.entries, out.used);
+            u = self.used;
+            while (u != 0) : (u &= u - 1) {
+                const g: usize = @ctz(u);
+                @memcpy(out.entries[g * group ..][0..group], self.entries[g * group ..][0..group]);
+            }
+            out.used = self.used;
+            out.valid = true;
+        }
+        // The set arriving: its entries, or none.
+        self.clearGroups(&self.entries, self.used);
+        self.used = 0;
+        const in = &self.saved[key];
+        if (in.valid) {
+            u = in.used;
+            while (u != 0) : (u &= u - 1) {
+                const g: usize = @ctz(u);
+                @memcpy(self.entries[g * group ..][0..group], in.entries[g * group ..][0..group]);
+            }
+            self.used = in.used;
+        }
+        self.cur = key;
     }
 
     /// The page's slot. The low bits of the page number alone would put
@@ -226,12 +334,15 @@ pub const Tlb = struct {
     pub fn miss(self: *Tlb, addr: u64) void {
         const s = self.slot(addr);
         if (s.tag == addr >> page_shift) return;
+        const i = (@intFromPtr(s) - @intFromPtr(&self.entries)) / @sizeOf(Entry);
         if (self.fill(self.ctx, addr)) |e| {
             s.* = e;
+            self.used |= @as(u64, 1) << @intCast(i / group);
         } else if (!s.read) {
             // Never evict a mapped page for the memory of a miss: a device
             // page sharing a slot with a busy RAM page would thrash it.
             s.* = .{ .tag = addr >> page_shift };
+            self.used |= @as(u64, 1) << @intCast(i / group);
         }
     }
 };
@@ -318,6 +429,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
     // fuzzer comparing runs depends on. A verified block needs none of it.
     if (!block.verified) @memset(scratch[0..temps.len], 0);
     if (env.taint) |tk| tk.resetTemps(temps.len);
+    if (env.cmplog) |l| l.newBlock();
 
     var cur: Loc = .{ .pc = block.pc };
     // Whether an instruction has started and not yet been reported retired.
@@ -336,6 +448,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 const merged = inst.field.len;
                 env.retired += merged;
                 cur = .{ .pc = inst.imm, .extra = inst.extra, .op = @intCast(ip - 1) };
+                if (env.taint) |tk| tk.pc = cur.pc;
                 if (env.exit_request) |f| if (f.*) {
                     f.* = false;
                     if (in_insn) return .{ .interrupted = cur };
@@ -361,7 +474,10 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
             .brcond => {
                 const a = try get(block, env, scratch, inst.args[0]);
                 const b = try get(block, env, scratch, inst.args[1]);
-                if (inst.cond.eval(a, b, inst.ty)) ip = try target(block, inst);
+                if (env.cmplog) |l| logCompare(l, inst, a, b, cur.pc);
+                const taken = inst.cond.eval(a, b, inst.ty);
+                if (env.taint) |tk| tk.condition(block, inst, a, b, taken);
+                if (taken) ip = try target(block, inst);
             },
             .exit_tb => {
                 if (in_insn) retire(env, cur);
@@ -599,6 +715,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             try setV(block, env, scratch, inst.dst, try getV(block, env, scratch, inst.args[0]));
             if (env.taint) |tk| tk.compute(block, inst);
         } else {
+            if (env.cmplog) |l| try noteCmpLog(l, block, env, scratch, inst, cur.pc);
             const v = try compute(block, env, scratch, inst);
             try set(block, env, scratch, inst.dst, v, inst.ty);
             if (env.taint) |tk| tk.compute(block, inst);
@@ -606,6 +723,51 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
         .insn_start, .set_label, .br, .brcond, .exit_tb, .goto_tb, .lookup_and_goto_ptr => unreachable,
     }
     return null;
+}
+
+/// CmpLog (PLAN.md M28 FZ-3): a compare's operands, and what the temps
+/// it may test were computed from. Before the op runs, so its operands
+/// are as it reads them.
+fn noteCmpLog(l: *cmplog_mod.Log, block: *const Block, env: *Env, scratch: []u64, inst: *const Inst, pc: u64) Error!void {
+    if (inst.ty == .v128) return;
+    switch (inst.op) {
+        .setcond, .movcond => {
+            const a = try get(block, env, scratch, inst.args[0]);
+            const b = try get(block, env, scratch, inst.args[1]);
+            logCompare(l, inst, a, b, pc);
+        },
+        .bit_not => l.setNot(inst.dst.index(), try get(block, env, scratch, inst.args[0])),
+        .sub => l.setPair(inst.dst.index(), try get(block, env, scratch, inst.args[0]), try get(block, env, scratch, inst.args[1])),
+        .add => {
+            const p = inst.args[0].index();
+            const q = inst.args[1].index();
+            const pv = try get(block, env, scratch, inst.args[0]);
+            const qv = try get(block, env, scratch, inst.args[1]);
+            const d = inst.dst.index();
+            // `a + ~x` is `a - x - 1`: A64's SUBS, before its `+ 1`.
+            if (l.originOf(q)) |o| if (o.kind == .not) return l.setPair(d, pv, o.a);
+            if (l.originOf(p)) |o| if (o.kind == .not) return l.setPair(d, qv, o.a);
+            // ... and the `+ 1` after it keeps what it was computed from.
+            if (qv == 1) if (l.originOf(p)) |o| if (o.kind == .pair) return l.setPair(d, o.a, o.b);
+            l.clearOrigin(d);
+        },
+        else => if (!inst.dst.isNone()) l.clearOrigin(inst.dst.index()),
+    }
+}
+
+fn logCompare(l: *cmplog_mod.Log, inst: *const Inst, a: u64, b: u64, pc: u64) void {
+    if (inst.ty == .v128) return;
+    const size: u8 = if (inst.ty == .i64) 8 else 4;
+    const m = inst.ty.mask();
+    // A result tested (against zero, or against an operand: a carry):
+    // the operands it was computed from are the compare, the result is
+    // not.
+    var origin = false;
+    for (inst.args[0..2]) |r| if (!r.isNone()) if (l.originOf(r.index())) |o| if (o.kind == .pair) {
+        l.add(o.a & m, o.b & m, size, pc);
+        origin = true;
+    };
+    if (!origin) l.add(a & m, b & m, size, pc);
 }
 
 /// The double-width ops: `.{ low, high }`.
@@ -819,12 +981,27 @@ fn fpCompute(inst: *const Inst, v: []const u64, ctl: u32) FpResult {
         }
     }
     const a = inst.fp;
-    return switch (a.fmt) {
+    // Half-precision arithmetic, and conversions between halves and
+    // integers, flush by FPSCR.FZ16 (bit 19), and that flush raises no IDC
+    // (QEMU's FPST_*_F16); a conversion between float formats is FPConvert's.
+    const half = (a.fmt == .f16 and !(inst.op == .fcvt and a.to.isFloat())) or (!a.fmt.isFloat() and a.to == .f16);
+    if (half) {
+        m.fz = ctl & (1 << 19) != 0;
+        var r = fpComputeIn(inst, v, m, ctl);
+        r.flags &= ~sf.IDC;
+        return r;
+    }
+    return fpComputeIn(inst, v, m, ctl);
+}
+
+fn fpComputeIn(inst: *const Inst, v: []const u64, m: sf.Mode, ctl: u32) FpResult {
+    return switch (inst.fp.fmt) {
         .f16 => fpIn(sf.F16, inst, v, m, ctl),
         .f32 => fpIn(sf.F32, inst, v, m, ctl),
         .f64 => fpIn(sf.F64, inst, v, m, ctl),
+        .bf16 => unreachable, // only a result
         // fcvt from an integer.
-        else => fromInteger(inst, v[0], m),
+        else => fromInteger(inst, v[0], m, ctl),
     };
 }
 
@@ -855,7 +1032,15 @@ fn fpIn(comptime F: type, inst: *const Inst, v: []const u64, m: sf.Mode, ctl: u3
 
 fn convertFrom(comptime F: type, inst: *const Inst, x: F.Bits, m: sf.Mode, ctl: u32) FpResult {
     const to = inst.fp.to;
+    if (inst.fp.js) {
+        const r = sf.jsConvert(x, m);
+        return .{ .value = r.value, .flags = r.flags };
+    }
     switch (to) {
+        .bf16 => {
+            const r = sf.convert(sf.BF16, F, x, m);
+            return .{ .value = r.value, .flags = r.flags };
+        },
         .f16 => {
             const r = sf.convert(sf.F16, F, x, m);
             return .{ .value = r.value, .flags = r.flags };
@@ -883,8 +1068,12 @@ fn convertFrom(comptime F: type, inst: *const Inst, x: F.Bits, m: sf.Mode, ctl: 
     }
 }
 
-fn fromInteger(inst: *const Inst, x: u64, m: sf.Mode) FpResult {
+fn fromInteger(inst: *const Inst, x: u64, m0: sf.Mode, ctl: u32) FpResult {
     const k = inst.fp.fmt;
+    // A fixed rounding (A32's VCVT from fixed point rounds to nearest,
+    // whatever FPSCR says).
+    var m = m0;
+    if (inst.fp.round != .control) m.rmode = sfRound(inst.fp.round, ctl);
     const bits: u8 = switch (k) {
         .s16, .u16 => 16,
         .s32, .u32 => 32,
@@ -1167,6 +1356,54 @@ fn globals(b: *Block) ![4]TempRef {
         try b.addGlobal("r2", .i32, @offsetOf(TestState, "r2")),
         try b.addGlobal("r3", .i32, @offsetOf(TestState, "r3")),
     };
+}
+
+test "the soft TLB keeps a set of entries per privilege, and a flush drops them all" {
+    const T = struct {
+        var fills: usize = 0;
+        var byte: [Tlb.page_size]u8 = undefined;
+        fn fill(_: *anyopaque, addr: u64) ?Tlb.Entry {
+            fills += 1;
+            return .{ .tag = addr >> Tlb.page_shift, .host = &byte, .read = true, .write = (addr >> 20) & 1 == 0 };
+        }
+    };
+    var dummy: u8 = 0;
+    var tlb = Tlb{ .fill = T.fill, .ctx = &dummy };
+    // Unknown after creation: the first select drops what was filled.
+    tlb.miss(0x1000);
+    tlb.select(1);
+    try testing.expect(tlb.slot(0x1000).tag == Tlb.no_tag);
+    tlb.miss(0x1000);
+    tlb.miss(0x20_8000);
+    try testing.expect(tlb.slot(0x1000).tag == 1);
+    // Set 0 starts empty; set 1's entries come back.
+    tlb.select(0);
+    try testing.expect(tlb.slot(0x1000).tag == Tlb.no_tag);
+    try testing.expect(tlb.slot(0x20_8000).tag == Tlb.no_tag);
+    tlb.miss(0x5000);
+    tlb.select(1);
+    try testing.expect(tlb.slot(0x1000).tag == 1);
+    try testing.expect(tlb.slot(0x20_8000).tag == 0x208);
+    try testing.expect(tlb.slot(0x5000).tag == Tlb.no_tag);
+    tlb.select(0);
+    try testing.expect(tlb.slot(0x5000).tag == 5);
+    try testing.expect(tlb.slot(0x1000).tag == Tlb.no_tag);
+    // A flush forgets every set, and the next select keeps nothing.
+    tlb.flush();
+    tlb.miss(0x7000);
+    tlb.select(1);
+    try testing.expect(tlb.slot(0x1000).tag == Tlb.no_tag);
+    try testing.expect(tlb.slot(0x7000).tag == Tlb.no_tag);
+    tlb.select(0);
+    try testing.expect(tlb.slot(0x5000).tag == Tlb.no_tag);
+    try testing.expect(tlb.slot(0x7000).tag == Tlb.no_tag);
+    // Every slot used: the whole set moves.
+    var i: u64 = 0;
+    while (i < Tlb.size) : (i += 1) tlb.miss(i << Tlb.page_shift);
+    tlb.select(2);
+    tlb.select(0);
+    i = 0;
+    while (i < Tlb.size) : (i += 1) try testing.expect(tlb.slot(i << Tlb.page_shift).tag == i);
 }
 
 test "arithmetic leaves the right values in the globals" {

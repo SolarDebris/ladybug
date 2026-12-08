@@ -5,13 +5,13 @@
 const std = @import("std");
 
 const emu = @import("../../emu.zig");
-const loader = @import("../../loader.zig");
-const session = @import("../../session.zig");
+const loader = @import("../../core/loader.zig");
+const session = @import("../../core/session.zig");
 const Setup = session.Setup;
 const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const cpu_mod = @import("cpu.zig");
-const regs = @import("../../gdbstub/regs.zig");
+const regs = @import("../../frontend/gdbstub/regs.zig");
 
 pub const name = "mips32";
 pub const arch_names = "mips32r2, mips32r2el";
@@ -140,7 +140,7 @@ pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64)
     }
 }
 
-/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's MIPS numbering
+/// The GDB stub's registers (src/frontend/gdbstub/regs.zig): GDB's MIPS numbering
 /// (status 32, lo 33, hi 34, badvaddr 35, cause 36, pc 37, the FPU from
 /// 38). GDB refuses a MIPS description without an FPU, so the 24Kc's
 /// absent one reads as zeros.

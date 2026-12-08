@@ -30,7 +30,8 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `systick` | Whether SysTick is implemented. Default true; false for parts that omit it (the nRF51). |
 | `vector_table_ns` | ARMv8-M with the Security Extension: the Non-secure vector table base (VTOR_NS at reset). Default 0. The core resets Secure, through `vector_table`. |
 | `idau` | The SoC's Implementation Defined Attribution Unit, under the SAU: `"none"` (the default: the SAU alone decides) or `"armsse"` (Arm's SSE-200/SSE-300, as on MPS2 AN505/AN521 and MPS3 AN547: address bit 28 set is Secure, the system space is exempt). |
-| `cpus` | How many cores (1 to 8; default 1), all of the machine's `cpu`: AArch64 with a GICv2 and `psci` (core 0 starts, the rest power on through PSCI CPU_ON) and RISC-V Linux boots (every hart from the reset ROM). They take turns as QEMU's round-robin TCG does under `-icount`: a round gives each core the instructions to the soonest timer deadline divided by the cores; a core's turn ends early when it sleeps (WFI), yields (WFE, YIELD) or arms a timer that becomes the soonest; the clock is all the cores' instructions together. Traces get ` cpu=N`, snapshots carry every core, the debugger's `cpu` and GDB's threads pick one (PLAN.md M19). |
+| `cpus` | How many cores (1 to 8; default 1), all of the machine's `cpu`: AArch64 with a GICv2 and `psci` (core 0 starts, the rest power on through PSCI CPU_ON) and RISC-V Linux boots (every hart from the reset ROM). They take turns as QEMU's round-robin TCG does under `-icount`: a round gives each core the instructions to the soonest timer deadline divided by the cores; a core's turn ends early when it sleeps (WFI; on AArch64 and the A32 cores a WFE with no event pending and the exclusive monitor clear, as QEMU 11's) or yields (YIELD), and a kick -- a timer armed that becomes the soonest, a TLB maintenance broadcast, PSCI CPU_ON/OFF, a UART's received byte read -- ends it with every other core's next turn (QEMU 11's rr_kick_vcpu_thread); the clock is all the cores' instructions together, from the AArch64 machine's `timebase.boot_ticks` (QEMU's six-instruction `-kernel` boot stub) (PLAN.md M29 EX-1). Traces get ` cpu=N`, snapshots carry every core, the debugger's `cpu` and GDB's threads pick one (PLAN.md M19). |
+| `schedule` | With several `cpus`: whose round-robin the cores take turns by -- `"qemu-rr-icount"`, `"qemu-rr"`, `"esp-fork"`, `"esp-fork-kick-one"` -- or `"single"` with one core. Without it, the machine's default, which is what ladybug did before the key existed. See [Schedule](#schedule) (PLAN.md M31 ST-3). |
 | `initrd` | RISC-V with `"boot": "linux"`: an initramfs (QEMU's `-initrd`), relative to the machine file, loaded where QEMU's riscv_load_initrd puts it (the kernel's address plus half of RAM, at most 128 MiB) and named in the device tree's `/chosen` (`linux,initrd-start`/`-end`, added to the `dtb`). The kernel unpacks it over its built-in initramfs: how tests/firmware/fuzz/machines/fz-linux-rv32.json adds a program and an inittab without rebuilding the kernel (PLAN.md M23 FZ-2). |
 | `idau_nsc` | With `"armsse"`: the security controller's NSCCFG, 0-3 (bit 0 lets the Secure code region 0x1xxxxxxx be Non-secure callable, bit 1 the Secure RAM region 0x3xxxxxxx). Fixed for the run: ladybug does not model the NSCCFG register itself. |
 
@@ -72,6 +73,103 @@ UNALIGN_TRP set). `machines/microbit.json` is an nRF51822 (micro:bit v1).
 ARMv8-M Baseline (Cortex-M23) is the same small system, plus CBZ/CBNZ,
 MOVW/MOVT, SDIV/UDIV, B.W, the exclusives, load-acquire/store-release and
 the Security Extension's instructions.
+
+The A-profile 32-bit cores (`"arch"` `"armv4t"`, `"armv5te"` or
+`"armv7a"`) are `arm7tdmi`, `arm926`, `arm946`, `cortex-a9`, `cortex-a15`
+and `max`. `max` is QEMU's `qemu-system-arm -cpu max`: ARMv8-A running
+AArch32 only (`"arch": "armv7a"`, MIDR 0x411FD070, `machines/virt-max.json`),
+which adds to ARMv7-A load-acquire/store-release and the acquire/release
+exclusives, CRC32, VSEL, VMAXNM/VMINNM, VRINT, VCVTA/N/P/M, VCVTB/T with
+doubles, and the Advanced SIMD crypto (AES, SHA-1, SHA-256, VMULL.P64),
+VMAXNM, VRINT and VCVT forms -- and what QEMU's max adds on top
+(aa32_max_features): FEAT_FP16 (half-precision VFP arithmetic, VMOV/VLDR/
+VSTR of a half, VMOVX, VINS, and the Advanced SIMD .f16 forms; FPSCR.FZ16),
+RDM, DotProd, FHM, FCMA, BF16, I8MM, JSCVT and SB, with QEMU's ID_ISAR5,
+ID_ISAR6 and MVFR1. The AArch32 EL0 of the `"armv8a"` cores runs the same
+ARMv8 instruction sets; their `"cpu"` `max` (the Cortex-A57 in AArch64,
+none of QEMU max's later AArch64 features and the A57's ID registers) runs
+max's AArch32 additions at EL0 too (`machines/virt-max64.json`).
+
+An `"armv8a"` machine's `interrupt_controller` of kind `"gicv3"` (`base`
+the distributor, `redist_base` the first redistributor) may name an ITS
+with `"its_base"` (QEMU's virt: `0x08080000`): every redistributor then has
+LPIs (GICR_PROPBASER/PENDBASER tables in guest memory) and the ITS its
+command queue and device, collection and translation tables, as QEMU's
+does. On a core with EL2 the GICv3 has its virtual CPU interface (the
+ICH_*_EL2 registers, ICV_* for EL1 under HCR_EL2.IMO/FMO, the maintenance
+interrupt on PPI 25) -- `machines/virt-a57-gicv3-el2-linux.json` runs KVM
+on it.
+
+An `"armv8a"` or `"armv7a"` machine with `"boot": "linux"`, one core and
+no `bios` starts from reset as QEMU's `-kernel` does: QEMU's boot stub at
+the bottom of RAM (hw/arm/boot.c's -- on AArch64 six instructions loading
+x0 with the tree, clearing x1-x3 and branching to the Image; on AArch32
+four, r0 0, r1 -1, r2 the tree, then the kernel), so a trace's first lines
+are the stub's, as QEMU's are. With several cores the AArch64 stub is
+time, not instructions (`timebase.boot_ticks`); the AArch32 one with a
+`timebase` runs on core 0 from reset, as QEMU's -icount turn list has it
+(PLAN.md M30 EX-4).
+
+An `"armv7a"` machine with a `timebase` (`{ "tick_ns": 16, "count_hz":
+62500000 }` is QEMU's `-icount shift=4`) has exact time, as the AArch64
+core with one: CNTPCT, CNTVCT and the CP15 timer registers are read and
+written at the instruction's own count (QEMU's ARM_CP_IO), the timers are
+deadlines of the scheduler as QEMU's timer list holds them, a faulting
+instruction's time is QEMU's icount's, and an Inner Shareable TLB
+maintenance operation kicks every core (the `qemu-rr-icount` schedule's
+`kickOnBroadcastTlbi`, below). On the ARMv7-A, ARMv8-A AArch32
+and AArch64 cores WFE is QEMU 11's helper_wfe on one core or several -- an event
+pending (SEV, SEVL on ARMv8, the event stream) is taken, the exclusive
+monitor set goes on, else the core halts until an event or an interrupt --
+and the Cortex-A15's identification registers and ACTLR are QEMU's
+(PLAN.md M30 EX-4; the AArch64 core's one-core WFE M31 EX-6).
+
+## Schedule
+
+A machine with several cores names whose scheduler it reproduces, as the
+rest of the file names QEMU's board: `"schedule"`. The cores and the
+scheduler ask this policy (src/emu/schedule.zig) for each decision
+below instead of testing flags of their own, so a new board of a kind
+ladybug knows needs a policy here, not a change to a core.
+
+| Decision | `single` | `qemu-rr-icount` | `qemu-rr` | `esp-fork` | `esp-fork-kick-one` |
+|---|---|---|---|---|---|
+| The cores take turns; YIELD ends one (EXCP_YIELD), as does a WFE that halts | no | yes | yes | yes | yes |
+| An Inner Shareable TLBI kicks every core (async_safe_run_on_cpu) | no | yes | no | no | no |
+| A RISC-V WFI ends the hart's turn, even when woken at once (helper_wfi's EXCP_HLT) | no | yes | yes | yes | yes |
+| A qemu_cpu_kick (PSCI CPU_ON/OFF, RunStall released) kicks every core | no | yes | yes | no: the running one | no: the running one |
+| The kicked core keeps its exit request, skipping its next turn too | no | yes | yes | no | no |
+| The top of the loop fires the cores' own timers, not only the devices' | no | yes | yes | no | no |
+| A turn with no budget kicks every core (icount_notify_aio_contexts) | no | yes | yes | no | no |
+| A timer armed that heads the list kicks every core (qemu_timer_notify_cb) | no | yes | yes | yes | no: the running one |
+| A deadline due at the top of the loop kicks every core | no | yes | yes | yes | no |
+| A top that finds every core idle kicks every core (qemu_notify_event's bottom half, icount_notify_exit) | no | yes | yes | no | no |
+| A machine reset keeps the virtual clock | no | no | no | yes | no |
+| A core just released starts a round one instruction short | no | no | no | yes | yes |
+| The trace pairs a line with the core's next instruction start (the fork's dumps) | no | no | no | yes | yes |
+
+- `qemu-rr-icount`: QEMU 11.1.1's round-robin TCG under `-icount`, judged
+  by its turn lists (PLAN.md M29 EX-1, M30 EX-4). Needs a `timebase`.
+- `qemu-rr`: the same without `-icount`. QEMU's turns are then bounded by
+  host time and cannot be matched, and a kick per broadcast TLBI costs
+  more than it buys (PLAN.md M29 SP-3: armv7-smp2 600 s to its prompt).
+- `esp-fork`: Espressif's QEMU 9.2 fork, as `-M esp32s3`'s traces show it
+  (PLAN.md M23 ESP-3).
+- `esp-fork-kick-one`: the fork with the kicks M19-M25 had, which keep
+  the ESP32's console nearest the fork's (PLAN.md M30 EX-4).
+
+Without the key: one core `single`; `"cpu": "esp32"` `esp-fork-kick-one`;
+`"esp32s3"` `esp-fork`; any other `qemu-rr-icount` with a `timebase`,
+`qemu-rr` without. A schedule that does not fit the machine is refused
+(`single` with several cores, the others with one, `qemu-rr-icount`
+without a timebase).
+
+**A new machine.** Pick the schedule of the emulator whose traces it is
+checked against: QEMU proper under `-icount` (the gate's reference runs)
+is `qemu-rr-icount`; Espressif's fork is `esp-fork`. Only when the
+reference schedules in a way no policy has does `schedule.zig` get a
+new member -- one row of each method's switch and a unit test per
+decision -- and the cores stay as they are.
 
 ## MIPS
 
@@ -115,6 +213,16 @@ IN and OUT reach it.
 An ELF is entered at its entry in M-mode with the registers QEMU's reset ROM
 leaves; a part whose flash is executed in place (a SiFive FE310's QSPI at
 0x20000000) is a `rom` memory region named by `"flash"`.
+
+`"cpu": "rv64gch"` (with `"arch": "rv64gc"`) is the RV64 gc hart with the
+hypervisor extension, QEMU's `-cpu rv64,h=on` as
+`tests/firmware/oracle_riscv.py`'s `H_CPU64` pins it (PLAN.md M24 RVF-4):
+VS and VU modes, the h*/vs* CSRs, two-stage translation (Sv39x4/Sv48x4),
+HLV/HLVX/HSV and HFENCE, the guest-page and virtual-instruction
+exceptions. `machines/riscv64-virt-bare-h.json` is the bare-metal board
+with it, `machines/riscv64h-virt-linux.json` the Linux one (KVM boots a
+nested guest on it). Without `rv64gch` the H instructions are illegal and
+the H CSRs do not exist, as on QEMU's harts with h=off.
 
 | Field | Meaning |
 |---|---|
@@ -182,6 +290,39 @@ read at 0x72300000 (the APB rate, then the CPU's).
 | `bios` | The PRO_CPU's ROM (the fork's `esp32-v3-rom.bin`); the APP_CPU's is the same name with `-app` before `.bin`. Required. |
 | `timebase` | `{ "tick_ns": 8, ... }`: the fork's `-icount shift=3`. |
 
+## ESP32-S3
+
+`"arch": "xtensa"`, `"cpu": "esp32s3"`, `"cpus": 2`: Espressif's ESP32-S3 as
+its QEMU fork's `-M esp32s3` models it (PLAN.md M23, ESP-3;
+`machines/esp32s3.json`). Both cores are the fork's `esp32s3` LX7: the ESP32's
+options less the DFP accelerator, plus SALT/SALTU, ERACCESS and the TIE (the
+vector unit's Q0-Q7, accumulators and GPIO_OUT; its instructions decoded from
+the fork's libisa tables, `src/arch/xtensa/gen/tie_esp32s3.zig`). Both run from
+power-on (the APP_CPU's ROM polls SYSTEM_CORE_1_CONTROL_1 for its entry). The
+core maps the interrupt matrix at 0x600c2000 and RTC_CNTL at 0x60008000
+(`src/arch/xtensa/esp32s3.zig`: the software resets and stalls, a core reset
+by the other held 20 ms as the fork holds it); the peripherals are
+`plugins/esp32s3.lua`'s and, where they are the same IP, `plugins/esp32c3.lua`'s.
+Each CPU has its own copy of the ROM at 0x40000000 (the image at 0x72000000
+and 0x72100000, `"cores"` aliases) and its DROM alias at 0x3ff00000; the
+flash cache's window is a ROM region at 0x3c000000 that EXTMEM's model keeps
+(ICACHE at 0x42000000 an alias of it), the flash image at 0x70000000. The word
+at 0x72300000 is the reset scope a machine reset leaves for the UARTs'
+plugins (`"scope"`): 1 when the SoC's peripheral bus is reset too (the
+digital system's reset), 0 when only a core is (a core resetting itself).
+
+`machines/esp32s3-psram.json` is the same machine with the fork's `-m 2M`
+of quad PSRAM (PLAN.md M29, CV-2): `"psram"` (a size) on the `spi` model
+puts hw/misc/ssi_psram.c's chip on SPI1's CS1 (`"octal": true` for its octal
+mode), and on the `extmem` model maps the chip's 64 KiB pages into the cache
+window, which is RAM there (a PSRAM page is read and written; a flash page
+written by the CPU keeps the write, where the fork ignores it).
+
+| Field | Meaning |
+|---|---|
+| `bios` | The ROM (the fork's `esp32s3_rev0_rom.bin`), copied for both CPUs. Required. |
+| `timebase` | `{ "tick_ns": 8, ... }`: the fork's `-icount shift=3`. |
+
 ## Memory regions
 
 Each entry in `memory`:
@@ -200,6 +341,10 @@ Each entry in `memory`:
 - `cores` (optional): the cores that see the region, as a list of core
   numbers (all by default). Regions seen by different cores may share
   addresses: per-CPU memory, such as the ESP32's ROMs and cache windows.
+- `file` (ram/rom, optional): a host file, relative to the machine file,
+  loaded at the region's base before the image -- a mask ROM the firmware
+  calls into, such as the RP2040's boot ROM (`"file": "bootrom.bin"`). It
+  may be shorter than the region, not longer.
 - `writes` (rom only, optional): the name of a plugin peripheral acting as the
   flash controller. Guest stores to the region are then passed to its
   `rom_write` callback instead of faulting -- see
@@ -225,6 +370,9 @@ Each entry in `peripherals` maps a device into the address space:
 | `base`, `size` | Where the device is mapped. On x86, `"io": PORT` in place of `base` maps it on the port. |
 | `irq` / `irqs` | The machine interrupt(s) the device's lines 0, 1, ... map to. |
 | `args` | An object passed to the plugin's `create`. |
+| `files` | Host files the model may read and write by name: `{ "eeprom": "ee.bin", "fb": { "path": "fb.png", "write": true, "size": "4K", "fill": "0xff" } }`, relative to the machine file (PLAN.md M28 IO-2, [`docs/devices.md`](devices.md)). |
+| `net` | An Ethernet port for the model: `{ "socket": PATH \| "pcap_in": FILE \| "tap": IFNAME \| "fuzz": true, "pcap": FILE }` ([`docs/devices.md`](devices.md)). |
+| `usb` | A USB port for a device controller model: `{ "usbip": "@NAME" \| PATH \| "HOST:PORT" \| "fuzz": true, "record": FILE, "timeout": N, "grace": N, "exit_on_detach": true }` -- a USB/IP server, or URBs from the fuzz input (PLAN.md M28 IO-3, [`docs/devices.md`](devices.md)). |
 
 ### Built-in models
 
@@ -250,6 +398,24 @@ so a register you only need to stub needs no plugin:
   "base": "0x40021000", "size": "0x400",
   "args": { "reset": { "0x0": "0x83", "0x4": "0x0f" }, "readonly": ["0x0"] } }
 ```
+
+## High-level emulation of functions
+
+`"hle"` replaces firmware functions with Lua handlers that read the call's
+arguments and set its result by the calling convention, returning to the
+caller without the body running (docs/hle.md):
+
+```json
+"hle": [ { "library": "stm32_hal", "functions": ["HAL_UART_Transmit", "HAL_Delay", "HAL_GetTick"],
+           "args": { "sysclk": 170000000 } },
+         { "library": "esp_idf", "symbols": "hello_world.elf" } ]
+```
+
+`library` is a handler library's name (`plugins/hle/`) or a `.lua` path
+relative to the machine file; `functions` are symbols, `SYMBOL=HANDLER` or
+`0xADDR=HANDLER` (none: every handler whose symbol the image has); `args`
+is the library's `args`; `symbols` an ELF to take addresses from.
+`emu --hle` adds entries on the command line.
 
 ## Fuzzing the unmapped space
 

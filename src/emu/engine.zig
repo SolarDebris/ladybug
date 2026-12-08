@@ -1,7 +1,9 @@
 //! The execution engine: find or translate a block, run it, repeat.
 //!
 //! Generic over the architecture, and that is the whole of the frontend
-//! interface. An architecture is a type in `src/arch/<name>/` that provides:
+//! interface (checked at compile time by contract.zig, whose lists are the
+//! authority; docs/frontends.md is the reference). An architecture is a
+//! type in `src/arch/<name>/` that provides:
 //!
 //!     fn stateBytes(self: *Arch) []u8        the CPU state IR globals address
 //!     fn pc(self: *Arch) u64
@@ -90,9 +92,10 @@ const AddressSpace = space_mod.AddressSpace;
 const AccessKind = space_mod.AccessKind;
 const AccessError = space_mod.AccessError;
 const Coverage = @import("coverage.zig").Coverage;
-const mmio_infer = @import("mmio_infer.zig");
+const mmio_infer = @import("modelling/mmio_infer.zig");
 const tbcache = @import("tbcache.zig");
 const chain_mod = @import("chain.zig");
+const contract = @import("contract.zig");
 
 /// Why the guest stopped. Shared by every architecture, so a harness can
 /// branch on it without knowing which one it is running.
@@ -113,10 +116,35 @@ pub const MemFault = struct {
     err: AccessError,
 };
 
+/// Is `at` the first byte of the page after the one `va` is in, within an
+/// access of at most 16 bytes from `va`: the half of a page-crossing access
+/// (`AddressSpace.splitAccess`) that faulted.
+fn secondPage(va: u64, at: u64) bool {
+    const page = AddressSpace.PAGE;
+    return at > va and at - va < 16 and at & (page - 1) == 0 and (va & ~(page - 1)) +% page == at;
+}
+
+test "a page-crossing access's fault names the second page's first byte (PLAN.md M31 EX-6)" {
+    try std.testing.expect(secondPage(0xffff87286fff, 0xffff87287000));
+    try std.testing.expect(secondPage(0x1ff9, 0x2000));
+    try std.testing.expect(!secondPage(0x2000, 0x2000));
+    try std.testing.expect(!secondPage(0x1000, 0x2000));
+    try std.testing.expect(!secondPage(0x1ffe, 0x2001));
+}
+
 /// Something outside the CPU that can stop a run: a peripheral script error.
 pub const Health = struct {
     ctx: *anyopaque,
     func: *const fn (ctx: *anyopaque) ?[]const u8,
+    /// Nonzero exactly when `func` has a message (the length of it): what
+    /// a chained boundary reads instead of calling `func` (PLAN.md M29
+    /// SP-3). Null: call `func`.
+    failed: ?*const usize = null,
+
+    pub inline fn ok(h: Health) bool {
+        if (h.failed) |p| return p.* == 0;
+        return h.func(h.ctx) == null;
+    }
 };
 
 pub const Stop = union(enum) {
@@ -290,9 +318,25 @@ pub const TimerSource = struct {
     /// from the cached figure -- so this is a load, not a walk, and can be
     /// asked on every dispatch (`traceUsable`).
     dueBy: *const fn (ctx: *anyopaque) u64,
+    /// Where `dueBy`'s figure is kept, to read it without the call (a
+    /// chained boundary asks every time; PLAN.md M29 SP-3). Null: call it.
+    due: ?*const u64 = null,
+
+    pub inline fn dueNow(t: TimerSource) u64 {
+        if (t.due) |p| return p.*;
+        return t.dueBy(t.ctx);
+    }
+};
+
+/// A translation's scratch (`Engine.txScratch`): the arena, and the block
+/// a lifter writes into, on it.
+pub const TxScratch = struct {
+    arena: std.heap.ArenaAllocator,
+    lift: ir.Block,
 };
 
 pub fn Engine(comptime Arch: type) type {
+    comptime contract.checkCpu(Arch);
     return struct {
         const Self = @This();
 
@@ -301,6 +345,7 @@ pub fn Engine(comptime Arch: type) type {
         // methods, written there. Pub, so that the three files can call
         // one another's.
         const Key = tbcache.Key;
+        const TbRef = tbcache.TbRef;
         pub const Tb = tbcache.Tb;
         pub const Opt = tbcache.Opt;
         pub const Epi = tbcache.Epi;
@@ -312,7 +357,13 @@ pub fn Engine(comptime Arch: type) type {
         pub const flush = cache_ops.flush;
         pub const evict = cache_ops.evict;
         pub const invalidateWritten = cache_ops.invalidateWritten;
-        pub const unlinkFrom = cache_ops.unlinkFrom;
+        pub const dropDead = cache_ops.dropDead;
+        pub const doomed = cache_ops.doomed;
+        pub const newTb = cache_ops.newTb;
+        pub const releaseTb = cache_ops.releaseTb;
+        pub const indexTb = cache_ops.indexTb;
+        pub const unindexTb = cache_ops.unindexTb;
+        pub const clearIndex = cache_ops.clearIndex;
         pub const freeTb = cache_ops.freeTb;
         pub const freeDeferred = cache_ops.freeDeferred;
         pub const codeHalf = cache_ops.codeHalf;
@@ -330,6 +381,7 @@ pub fn Engine(comptime Arch: type) type {
         pub const chainStep = chain_ops.chainStep;
         pub const linkTo = chain_ops.linkTo;
         pub const linkExit = chain_ops.linkExit;
+        pub const unlinkTb = chain_ops.unlinkTb;
 
         pub const Resume = enum(u8) {
             fresh,
@@ -364,10 +416,36 @@ pub fn Engine(comptime Arch: type) type {
         arch: *Arch,
         space: *AddressSpace,
         cache: std.AutoHashMapUnmanaged(Key, *Tb) = .empty,
+        /// Blocks dropped, for reuse (`newTb`): never given back to the
+        /// allocator while the engine lives, so a `TbRef` can always read
+        /// a serial. `tb_count` blocks exist in all.
+        tb_free: std.ArrayList(*Tb) = .empty,
+        tb_count: usize = 0,
+        tb_serial: u64 = 0,
+        /// The page index: per code page (`AddressSpace.codeKey`), the
+        /// cached blocks and traces fetched from it, and those whose pages
+        /// were more than fit (`Tb.pages_unknown`), which every code write
+        /// drops -- so a code write finds its blocks without a scan.
+        page_tbs: std.AutoHashMapUnmanaged(u64, std.ArrayList(*Tb)) = .empty,
+        unknown_tbs: std.ArrayList(*Tb) = .empty,
         jump_cache: [jump_cache_size]?*Tb = @splat(null),
+        /// Per jump-cache slot, the link a computed exit takes into the
+        /// block there (`chainStep`), made the first time and kept while
+        /// that slot holds that block and the link stands -- so a
+        /// computed exit need not read the block it goes on into. On the
+        /// heap (80 KiB: the engine is copied by value in places), made as
+        /// a run that may chain starts; without it a computed exit does
+        /// not chain.
+        jump_links: ?*[jump_cache_size]chain_mod.Link = null,
         /// How the last block ended, for the next lookup: its direct exit
         /// (to fill or follow `Tb.next`), or a computed branch.
         last_exit: Exited = .none,
+        /// The block just run left by a lookup of its successor (QEMU's
+        /// lookup_and_goto_ptr: a computed exit, or a direct one to
+        /// another page than the block's): the page it started in, or
+        /// `probe_any` for a computed exit. Read at the next boundary by
+        /// a frontend with `lookup_probes_fetch` (PLAN.md M31 EX-6).
+        lookup_probe: ?u64 = null,
         /// Chaining on (off: every block through the hash table).
         chain: bool = true,
         /// The fast memory path (`interp.Tlb`) for the compact form.
@@ -383,6 +461,10 @@ pub fn Engine(comptime Arch: type) type {
         /// Every block in the exact form (a debugger's watchpoints stop a
         /// run at the next instruction boundary).
         debug_exact: bool = false,
+        /// Called after every instruction retires (M28 AN-2: the C API's
+        /// timeline watching a register while it replays). Null: nobody.
+        /// Like a trace, it makes every block exact.
+        retire_observer: ?interp.RetireHook = null,
         /// Bumped whenever the `on_insn` hook or its pcs change, so each
         /// block works out again whether it holds one.
         hook_gen: u32 = 1,
@@ -437,12 +519,15 @@ pub fn Engine(comptime Arch: type) type {
         jit: ?ir.jit.Cache = null,
         /// Direct chaining between machine-code blocks (`--no-jit-chain`).
         jit_chain: bool = true,
-        /// Every link (`Tb.links`) made before this moved on is dead: it
-        /// does whenever a block is freed or loses its optimised form.
-        link_gen: u32 = 1,
-        /// While machine code runs: the block it is in, which chaining
-        /// moves on. The exit the engine sees is this block's.
-        chain_tb: ?*Tb = null,
+        /// A direct exit's jump patched straight into its target's machine
+        /// code (PLAN.md M31 SP-5); without, every chained boundary goes
+        /// through `chainStep`.
+        jit_patch: bool = true,
+        /// Moves on whenever a block is freed or loses its optimised form:
+        /// the loop's test of whether the block it just left still is one
+        /// to link from. (The links themselves are cut per target,
+        /// `Tb.jmp_in`.)
+        free_gen: u32 = 1,
         /// Chaining is allowed this run (`runLoop`): nothing that wants
         /// every block boundary is attached.
         chain_quiet: bool = false,
@@ -465,6 +550,8 @@ pub fn Engine(comptime Arch: type) type {
         dump_out: ?*std.Io.Writer = null,
         dump: struct { op: bool = false, op_opt: bool = false } = .{},
         scratch: std.ArrayList(u64) = .empty,
+        /// A translation's scratch (`TxScratch`), made at the first one.
+        tx: ?*TxScratch = null,
         env: interp.Env,
 
         /// Edge coverage, if a fuzzer wants it.
@@ -553,7 +640,7 @@ pub fn Engine(comptime Arch: type) type {
         /// in between) from a pager (a handler ran in between).
         last_fault_retired: u64 = 0,
 
-        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0, remaps: u64 = 0, rechecks: u64 = 0, chained: u64 = 0, evictions: u64 = 0 } = .{},
+        stats: struct { blocks_run: u64 = 0, translations: u64 = 0, flushes: u64 = 0, traces: u64 = 0, trace_runs: u64 = 0, invalidations: u64 = 0, remaps: u64 = 0, rechecks: u64 = 0, chained: u64 = 0, patched: u64 = 0, evictions: u64 = 0 } = .{},
         /// Per half of the address space, bumped when its translation may
         /// have changed (`takeRemap`); see `Tb.seen`.
         epochs: [2]u32 = .{ 0, 0 },
@@ -573,11 +660,37 @@ pub fn Engine(comptime Arch: type) type {
 
         pub fn deinit(self: *Self) void {
             self.flush();
+            if (self.jump_links) |j| self.gpa.destroy(j);
             self.cache.deinit(self.gpa);
+            self.clearIndex();
+            self.page_tbs.deinit(self.gpa);
+            self.unknown_tbs.deinit(self.gpa);
+            for (self.tb_free.items) |tb| self.gpa.destroy(tb);
+            self.tb_free.deinit(self.gpa);
             self.scratch.deinit(self.gpa);
             self.smc_counts.deinit(self.gpa);
             if (self.jit) |*j| j.deinit(self.gpa);
+            if (self.tx) |t| {
+                t.arena.deinit();
+                self.gpa.destroy(t);
+            }
             self.* = undefined;
+        }
+
+        /// The translation's scratch, emptied: an arena for what lifting
+        /// and optimising make and drop again, so a translation costs a
+        /// few allocations of what it keeps rather than one per list and
+        /// bit set it ever grew (PLAN.md M30 SP-4).
+        pub fn txScratch(self: *Self) Allocator.Error!*TxScratch {
+            const t = self.tx orelse blk: {
+                const t = try self.gpa.create(TxScratch);
+                t.* = .{ .arena = .init(self.gpa), .lift = undefined };
+                self.tx = t;
+                break :blk t;
+            };
+            _ = t.arena.reset(.retain_capacity);
+            t.lift = ir.Block.init(t.arena.allocator());
+            return t;
         }
 
         /// Run epilogue `e` of `tb` (on the block's own temps, which must
@@ -673,6 +786,8 @@ pub fn Engine(comptime Arch: type) type {
         /// Safe to call from a memory hook: it takes effect between blocks.
         pub fn requestStop(self: *Self) void {
             self.stop_requested = true;
+            // A patched jump between blocks reads only the deadline.
+            self.env.chain_until = 0;
         }
 
         /// Instructions retired since the engine was created.
@@ -696,7 +811,7 @@ pub fn Engine(comptime Arch: type) type {
         fn worthDeferring(self: *Self, tb: *Tb) Allocator.Error!bool {
             var el: [2]?*const ir.opt.StateBits = .{ null, null };
             if (self.exit_live) for (0..2) |n| {
-                const s = tb.next[n] orelse continue;
+                const s = tb.next[n].get() orelse continue;
                 el[n] = try self.liveInOf(s);
             };
             return ir.@"defer".hasCandidates(self.gpa, &tb.raw, el);
@@ -752,7 +867,7 @@ pub fn Engine(comptime Arch: type) type {
         /// exact? Tracing, taint, a breakpoint, the debugger, an
         /// instruction hook inside it, or a budget that ends inside it.
         pub fn needsExact(self: *Self, tb: *Tb) bool {
-            return self.env.taint != null or self.env.on_retire != null or
+            return self.env.taint != null or self.env.on_retire != null or self.env.cmplog != null or
                 self.env.breaks != null or self.blockHasHook(tb) or self.debug_exact or
                 (if (self.env.budget) |left| left < tb.insns else false) or
                 self.deadlineInside(tb) != null;
@@ -769,7 +884,7 @@ pub fn Engine(comptime Arch: type) type {
             const now = self.env.retired +% self.sleep_offset;
             var d: u64 = std.math.maxInt(u64);
             if (comptime @hasDecl(Arch, "nextDue")) d = self.arch.nextDue();
-            if (self.timer) |t| d = @min(d, t.dueBy(t.ctx));
+            if (self.timer) |t| d = @min(d, t.dueNow());
             if (d <= now or d - now >= tb.insns) return null;
             return self.env.retired + (d - now);
         }
@@ -802,18 +917,26 @@ pub fn Engine(comptime Arch: type) type {
                     // to this block's predecessor is discharged at its
                     // exit by the loop, which a chained jump would skip.
                     const chain = comptime @hasDecl(Arch, "quietBoundary");
+                    // Nothing may take a patched jump until `chainStep`
+                    // has let one through (`Env.chain_until`).
+                    self.env.chain_until = 0;
                     if (chain and self.chain_quiet and self.pending == null) {
                         self.env.chain = chainStep;
                         self.env.chain_ctx = self;
-                        self.chain_tb = tb;
+                        self.env.chain_epochs = @as(u64, self.epochs[0]) | @as(u64, self.epochs[1]) << 32;
+                        self.env.chain_clock = &self.clock;
+                        if (comptime @hasDecl(Arch, "lastRetiredPtr")) self.env.chain_note = self.arch.lastRetiredPtr();
                     }
-                    defer self.env.chain = null;
+                    defer {
+                        self.env.chain = null;
+                        self.env.chain_until = 0;
+                    }
                     return ir.jit.run(e, f, block, &self.env);
                 }
                 f.runs += 1;
                 if (f.runs < self.jit_after) break :jit;
                 f.runs = 0;
-                jc.compile(self.gpa, f, block) catch break :jit;
+                jc.compile(self.gpa, f, block, @intFromPtr(tb)) catch break :jit;
                 if (jc.entry(f)) |e| return ir.jit.run(e, f, block, &self.env);
             }
             return ir.fast.run(f, block, &self.env);
@@ -841,7 +964,8 @@ pub fn Engine(comptime Arch: type) type {
             }
             if (tb.fast) |*f| f.deinit(self.gpa);
             tb.fast = null;
-            self.link_gen +%= 1;
+            self.unlinkTb(tb);
+            self.free_gen +%= 1;
         }
 
         pub fn optimizeTb(self: *Self, tb: *Tb, deferral: bool) Allocator.Error!void {
@@ -853,12 +977,16 @@ pub fn Engine(comptime Arch: type) type {
             var succ: [2]?*Tb = .{ null, null };
             var self_succ: [2]bool = .{ false, false };
             if (self.exit_live and deferral) for (0..2) |n| {
-                const s = tb.next[n] orelse continue;
+                const s = tb.next[n].get() orelse continue;
                 el[n] = try self.liveInOf(s);
                 succ[n] = s;
                 self_succ[n] = s == tb;
             };
-            var o = try ir.opt.optimizeExits(self.gpa, &tb.raw, opts, el, self_succ, self.env.state.len);
+            // The passes' own lists and sets go with the arena; what is
+            // kept is copied out of it.
+            const tx = try self.txScratch();
+            const ran = try ir.opt.optimizeExits(tx.arena.allocator(), &tb.raw, opts, el, self_succ, self.env.state.len);
+            var o = try ran.dupe(self.gpa);
             errdefer o.deinit(self.gpa);
             // The optimiser's output is checked like the lifter's; a
             // failure is its bug (fatal in a safe build), and the raw block
@@ -937,7 +1065,9 @@ pub fn Engine(comptime Arch: type) type {
             if (epis.len != 0) {
                 try self.buildStops(ob, opt_block);
                 for (0..2) |n| {
-                    if (d.exit_epi[n] != null) ob.exit_succ[n] = succ[n];
+                    if (d.exit_epi[n] != null) if (succ[n]) |t| {
+                        ob.exit_succ[n] = TbRef.of(t);
+                    };
                 }
             }
             o.deinit(self.gpa);
@@ -991,6 +1121,7 @@ pub fn Engine(comptime Arch: type) type {
             self.traceRelease();
             if (self.trace_rec) |r| r.insn(pc, extra, self.env.state);
             self.traceHold(pc);
+            if (self.retire_observer) |h| h.func(h.ctx, pc, extra);
         }
 
         fn tracing(self: *const Self) bool {
@@ -1061,9 +1192,13 @@ pub fn Engine(comptime Arch: type) type {
         /// fetch the MMU refused is a translation fault, whatever the lifter
         /// saw, and an LDRT's fault keeps its unprivileged translation.
         fn fault(self: *Self, kind: AccessKind, va: u64, pc: u64, err: AccessError) MemFault {
-            if (self.space.last_fault) |f| if (f.kind == kind and f.va == va and (kind == .fetch or f.err == err)) {
+            if (self.space.last_fault) |f| if (f.kind == kind and (f.va == va or secondPage(va, f.va)) and (kind == .fetch or f.err == err)) {
                 self.space.last_fault = null;
-                return .{ .kind = kind, .va = va, .pa = f.pa, .pc = pc, .err = f.err };
+                // An access across a page whose second page faulted names
+                // that page's first byte, as QEMU's softmmu does (mmu_lookup
+                // fills the second page's TLB entry at its start): the
+                // fault address register gets it (PLAN.md M31 EX-6).
+                return .{ .kind = kind, .va = f.va, .pa = f.pa, .pc = pc, .err = f.err };
             };
             // No record (a fault raised outside the access path): the VA
             // is all there is.
@@ -1092,6 +1227,53 @@ pub fn Engine(comptime Arch: type) type {
         /// `counted`: the fault is an instruction of the count (and the
         /// budget) and has its trace line; a fetch that never ran is not,
         /// on an arch whose traces (QEMU's) leave it out.
+        /// The fetch of the block at `pc` faulted (`space.last_fault` says
+        /// how): deliver it, and the stop that follows, if any.
+        fn fetchFaulted(self: *Self, pc: u64) ?Stop {
+            // Which halfword failed, and why: a Thumb-2 instruction can
+            // straddle into another page, and then the faulting address is
+            // not the instruction's own. The fault registers want the
+            // address that failed; the exception return address is still
+            // the instruction.
+            const rec = self.space.last_fault;
+            const va = if (rec) |f| (if (f.kind == .fetch) f.va else pc) else pc;
+            const err = if (rec) |f| (if (f.kind == .fetch) f.err else error.Unmapped) else error.Unmapped;
+            if (self.arch.onMemFault(self.fault(.fetch, va, pc, err))) |s| return s;
+            // The fetch faulted: no `insn_start` ran, so this one still owes
+            // the budget. Its trace line holds the state the fault left --
+            // unless the arch counts, as QEMU does for it, no instruction
+            // for a fetch that never ran (RISC-V: the trap changes no
+            // register a line shows, and icount leaves it out).
+            const counted = comptime !@hasDecl(Arch, "fetch_fault_uncounted");
+            // Uncounted, the fault's state belongs to the line of the
+            // instruction before (QEMU's: x86's CALL into an NX page shows
+            // the #PF taken), as an exception taken between blocks does.
+            if (!counted) if (self.trace_held) |held| {
+                if (self.trace_rec) |r| r.rehold(self.env.state);
+                self.traceHold(held);
+            };
+            return self.retireFault(pc, true, false, counted);
+        }
+
+        /// `lookup_probe`'s value for a computed exit: any pc is looked up.
+        const probe_any: u64 = 1;
+
+        /// QEMU's helper_lookup_tb_ptr at the end of a block that left
+        /// through it (`lookup_probe`: the page the block started in, or
+        /// `probe_any`): the next pc translated for a fetch, a fault there
+        /// taken now. A direct exit within the block's page is goto_tb on
+        /// QEMU (translator_use_goto_tb): no lookup.
+        fn probeLookup(self: *Self, from: u64) ?Stop {
+            const pc = self.arch.pc();
+            if (from != probe_any and pc & ~(AddressSpace.PAGE - 1) == from) return null;
+            _ = self.space.translate(.fetch, pc, false) catch |e| {
+                self.space.last_fault = .{ .kind = .fetch, .va = pc, .pa = null, .err = e };
+                self.last_exit = .none;
+                return self.fetchFaulted(pc);
+            };
+            return null;
+        }
+
         fn retireFault(self: *Self, pc: u64, charge: bool, timed: bool, counted: bool) ?Stop {
             if (counted) self.env.retired += 1;
             // The faulting instruction has its trace line, but with exact
@@ -1157,15 +1339,21 @@ pub fn Engine(comptime Arch: type) type {
             self.env.budget = max_insns;
             self.env.break_armed = false;
             self.last_exit = .none;
-            self.env.on_retire = if (self.tracing()) .{ .ctx = self, .func = onRetire } else null;
+            self.env.on_retire = if (self.tracing()) .{ .ctx = self, .func = onRetire } else self.retire_observer;
             // Direct chaining skips the loop between blocks: only when
             // nothing attached wants to see each boundary or instruction
             // (the test `needsExact` and `traceUsable` make per block).
             self.chain_quiet = self.jit_chain and self.chain and
-                self.env.on_retire == null and self.env.taint == null and self.env.breaks == null and
+                self.env.on_retire == null and self.env.taint == null and self.env.cmplog == null and self.env.breaks == null and
                 self.env.on_insn == null and !self.debug_exact and self.coverage == null and
                 self.on_block == null and self.on_pc == null and self.stop_at == null and
                 self.space.models == null;
+            if (self.chain_quiet and self.jump_links == null) {
+                if (self.gpa.create([jump_cache_size]chain_mod.Link)) |j| {
+                    j.* = @splat(.{});
+                    self.jump_links = j;
+                } else |_| {}
+            }
             defer if (self.tracing()) {
                 if (!self.hold_trace) {
                     const held = self.trace_held != null;
@@ -1180,10 +1368,24 @@ pub fn Engine(comptime Arch: type) type {
             // spin the loop forever.
             var idle_wakes: u32 = 0;
             self.turn_over = false;
+            var first_iter = true;
             while (true) {
+                // Instructions the frontend's model of QEMU counts without
+                // running them (a RISC-V WFI's TB tail): their time.
+                if (comptime @hasDecl(Arch, "takeExtraTicks")) self.sleep_offset +%= self.arch.takeExtraTicks();
                 // A plugin that read past the end of the fuzz input could not
                 // report it through the C ABI; the latch catches it here.
                 if (self.space.input.exhausted) return .input_exhausted;
+                // The block left through a lookup of its successor: QEMU's
+                // helper_lookup_tb_ptr translates the next pc for its fetch
+                // with a fault (get_page_addr_code), so a Prefetch Abort
+                // there is taken at the end of this block -- before the
+                // interrupts are looked at, and before a turn that ran out
+                // of budget or was kicked ends (PLAN.md M31 EX-6).
+                if (comptime @hasDecl(Arch, "lookup_probes_fetch")) if (self.lookup_probe) |from| {
+                    self.lookup_probe = null;
+                    if (self.probeLookup(from)) |stop| return stop;
+                };
                 // WFE or YIELD on one of several cores: its turn is over
                 // (QEMU's EXCP_YIELD in a round-robin, non-parallel TB).
                 if (comptime @hasDecl(Arch, "takeYield")) {
@@ -1197,6 +1399,14 @@ pub fn Engine(comptime Arch: type) type {
                     self.turn_over = true;
                     return .max_insns;
                 }
+                // One of several cores whose turn's budget ran out after a
+                // block: QEMU's cpu_exec has returned, and what is due now (a
+                // timer, an interrupt) is looked at as the core next runs --
+                // QEMU fires the timers at the top of rr's loop or as the next
+                // core is prepared, whose budget sees the deadline still
+                // there (PLAN.md M29 EX-1).
+                if (self.smp and !first_iter and self.resume_at == .fresh) if (self.env.budget) |left| if (left == 0) return .max_insns;
+                first_iter = false;
                 // One machine clock: instructions retired plus time skipped
                 // while asleep. Everything -- SysTick, plugin icount, plugin
                 // deadlines -- is measured against it.
@@ -1340,37 +1550,11 @@ pub fn Engine(comptime Arch: type) type {
                 // what a trace is formed from. Cleared above wherever
                 // something other than the exit itself decided the pc.
                 var came_from = self.last_exit;
-                const gen_before = self.link_gen;
+                const gen_before = self.free_gen;
                 const found = self.find(pc, self.arch.mode()) catch |e| {
                     switch (e) {
                         error.FetchFault => {
-                            // Which halfword failed, and why: a Thumb-2
-                            // instruction can straddle into another page,
-                            // and then the faulting address is not the
-                            // instruction's own. The fault registers want
-                            // the address that failed; the exception
-                            // return address is still the instruction.
-                            const rec = self.space.last_fault;
-                            const va = if (rec) |f| (if (f.kind == .fetch) f.va else pc) else pc;
-                            const err = if (rec) |f| (if (f.kind == .fetch) f.err else error.Unmapped) else error.Unmapped;
-                            if (self.arch.onMemFault(self.fault(.fetch, va, pc, err))) |s| return s;
-                            // The fetch faulted: no `insn_start` ran, so
-                            // this one still owes the budget. Its trace
-                            // line holds the state the fault left -- unless
-                            // the arch counts, as QEMU does for it, no
-                            // instruction for a fetch that never ran
-                            // (RISC-V: the trap changes no register a line
-                            // shows, and icount leaves it out).
-                            const counted = comptime !@hasDecl(Arch, "fetch_fault_uncounted");
-                            // Uncounted, the fault's state belongs to the
-                            // line of the instruction before (QEMU's: x86's
-                            // CALL into an NX page shows the #PF taken), as
-                            // an exception taken between blocks does.
-                            if (!counted) if (self.trace_held) |held| {
-                                if (self.trace_rec) |r| r.rehold(self.env.state);
-                                self.traceHold(held);
-                            };
-                            if (self.retireFault(pc, true, false, counted)) |stop| return stop;
+                            if (self.fetchFaulted(pc)) |stop| return stop;
                             continue;
                         },
                         error.LifterError => return .{ .lifter_error = pc },
@@ -1379,7 +1563,7 @@ pub fn Engine(comptime Arch: type) type {
                 };
                 // A lookup that dropped blocks (a stale one, or the whole
                 // cache at its cap) may have dropped the one just left.
-                if (self.link_gen != gen_before) came_from = .none;
+                if (self.free_gen != gen_before) came_from = .none;
 
                 // A chain that keeps repeating is worth joining into one
                 // block (M12.P S1). Counted on the predecessor, which is
@@ -1389,6 +1573,11 @@ pub fn Engine(comptime Arch: type) type {
                 // and the run is long enough to repay a join.
                 if (self.trace_opt and found.runs >= self.hot and self.stats.blocks_run >= self.trace_warmup) {
                     self.noteChain(came_from, found) catch {};
+                    // A join that replaced a trace freed it, and the exit
+                    // that led here may have been the old trace's own (a
+                    // trace looping to its head): not to be linked from
+                    // (PLAN.md M29 CV-1's finding).
+                    if (self.free_gen != gen_before) came_from = .none;
                 }
 
                 if (self.coverage) |c| c.visit(pc);
@@ -1456,13 +1645,13 @@ pub fn Engine(comptime Arch: type) type {
                 // successor it was optimised for, run in the optimised
                 // form, which then carries it to its own stops and exit.
                 if (self.pending) |p| {
-                    if (!use_opt or p.tb.opt.?.exit_succ[p.n] != tb) self.settle();
+                    if (!use_opt or p.tb.opt.?.exit_succ[p.n].get() != tb) self.settle();
                 }
                 // The exit that led here may now jump straight into this
                 // block's machine code next time (M12.P S4 step 5).
                 self.linkExit(came_from, tb, use_opt);
                 const block = if (use_opt) &tb.opt.?.block else &tb.raw;
-                self.chain_tb = null;
+                self.env.chain_tb = null;
                 self.env.stop_retired = if (exact) self.deadlineInside(tb) else null;
                 const result = if (use_opt and tb.fast != null and tb.fast.?.state == self.env.state.ptr)
                     try self.runCompact(tb, block)
@@ -1473,9 +1662,17 @@ pub fn Engine(comptime Arch: type) type {
                 self.env.stop_retired = null;
                 // Machine code may have chained on: the exit, or the stop,
                 // is the last block's.
-                const ran = self.chain_tb orelse tb;
+                const ran: *Tb = if (self.env.chain_tb) |p| @ptrCast(@alignCast(p)) else tb;
                 const ran_block = if (ran == tb) block else &ran.opt.?.block;
-                self.chain_tb = null;
+                self.env.chain_tb = null;
+                // The jumps patched machine code took (`chainStep` counts
+                // its own).
+                if (self.env.chained != 0) {
+                    self.stats.blocks_run += self.env.chained;
+                    self.stats.chained += self.env.chained;
+                    self.stats.patched += self.env.chained;
+                    self.env.chained = 0;
+                }
                 // Deferred writes (ir.defer): at an exit, what the block
                 // did not write itself is discharged from the predecessor's
                 // pending epilogue (masked by what this block wrote), and
@@ -1487,6 +1684,7 @@ pub fn Engine(comptime Arch: type) type {
                     },
                     .goto_tb => |n| {
                         self.last_exit = .{ .direct = .{ .tb = ran, .slot = @intCast(n & 1) } };
+                        if (comptime @hasDecl(Arch, "lookup_probes_fetch")) self.lookup_probe = ran.key.pc & ~(AddressSpace.PAGE - 1);
                         if (use_opt) {
                             if (self.pending != null) {
                                 if (self.ensureStops(ran)) |dd| self.discharge(dd.exit_must[n & 1]);
@@ -1497,6 +1695,7 @@ pub fn Engine(comptime Arch: type) type {
                     },
                     .lookup_and_goto_ptr => {
                         self.last_exit = .computed;
+                        if (comptime @hasDecl(Arch, "lookup_probes_fetch")) self.lookup_probe = probe_any;
                         if (use_opt and self.pending != null) {
                             if (self.ensureStops(ran)) |dd| self.discharge(if (dd.other_must) |*m| m else null);
                         }
@@ -1573,7 +1772,7 @@ pub fn Engine(comptime Arch: type) type {
         /// Analyse the block that just ran for each newly discovered MMIO read
         /// site and record an inferred model, so later reads at that site fuzz
         /// only what the firmware uses.
-        fn inferPending(block: *const ir.Block, m: *@import("mmio_model.zig").Registry) void {
+        fn inferPending(block: *const ir.Block, m: *@import("modelling/mmio_model.zig").Registry) void {
             var i: usize = 0;
             while (i < m.pending.items.len) {
                 const key = m.pending.items[i];
@@ -1668,6 +1867,9 @@ const Toy = struct {
         _ = self;
         return &toy_no_trap;
     }
+    /// QEMU's helper_lookup_tb_ptr: an exit to another page looks its
+    /// target up, a fetch fault there taken at once (PLAN.md M31 EX-6).
+    pub const lookup_probes_fetch = {};
     pub fn onMemFault(self: *Toy, f: MemFault) ?Stop {
         _ = self;
         if (f.kind == .fetch) return .{ .unmapped_fetch = f.pc };
@@ -1939,6 +2141,30 @@ const ToyMmu = struct {
     }
 };
 
+test "an exit to an unmapped page faults at the block's end, budget or not (QEMU's lookup, PLAN.md M31 EX-6)" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x3000);
+    // Page 0 only is mapped: r0 += 1, then jump to 0x1000 (another page).
+    const PageZero = struct {
+        fn translate(_: *anyopaque, va: u64, _: space_mod.AccessKind, _: bool) space_mod.AccessError!u64 {
+            return if (va < 0x1000) va else error.Translation;
+        }
+    };
+    var dummy: u8 = 0;
+    s.mmu = .{ .ctx = &dummy, .translate = PageZero.translate };
+    try toyProgramAt(&s, 0, &.{ 0x0101, 0x0800 });
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    // The budget is spent with the block, and still the lookup of 0x1000
+    // faults before the run returns: QEMU's turn ends at the abort's
+    // vector, not at the branch target.
+    const stop = try e.run(2);
+    try testing.expectEqual(Stop{ .unmapped_fetch = 0x1000 }, stop);
+    try testing.expectEqual(1, toy.state.r0);
+}
+
 test "a remap keeps the blocks: each physical page's code at one VA, and no chain into the old one" {
     var s = AddressSpace.init(testing.allocator);
     defer s.deinit();
@@ -2130,4 +2356,249 @@ test "a code write on a trace's page drops the trace and the blocks there" {
     _ = try e.run(40);
     // 10 iterations of A (+1) and the new B (+5).
     try testing.expectEqual(r0 + 60, toy.state.r0);
+}
+
+/// Every block and trace the page index lists is alive and on that page,
+/// and every cached block (and its trace) is listed under each of its pages.
+fn checkIndex(e: anytype) !void {
+    var it = e.page_tbs.iterator();
+    while (it.next()) |en| for (en.value_ptr.items) |tb| {
+        try testing.expect(tb.serial != 0);
+        try testing.expect(tb.onPage(en.key_ptr.*));
+    };
+    var c = e.cache.valueIterator();
+    while (c.next()) |p| for ([_]?*Engine(Toy).Tb{ p.*, p.*.trace }) |m| {
+        const tb = m orelse continue;
+        try testing.expect(tb.npages != Engine(Toy).Tb.pages_unknown);
+        for (tb.pages[0..tb.npages]) |k| {
+            const list = e.page_tbs.get(k) orelse return error.NotIndexed;
+            try testing.expect(std.mem.indexOfScalar(*Engine(Toy).Tb, list.items, tb) != null);
+        }
+    };
+}
+
+test "the page index: a code write finds its blocks there, and a chain into a dropped one is not followed" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x2000);
+    // Page 0: A (0): r0 += 1 ; jump B   B (4): r0 += 2 ; jump A.
+    try toyProgram(&s, &.{ 0x0101, 0x0202, 0x0102, 0x0200 });
+    // Page 1: C (0x1000): r0 += 7 ; jump A.
+    try s.writeBytes(0x1000, &.{ 0x07, 0x01, 0x00, 0x02 });
+    var toy = Toy{};
+    toy.state.pc = 0x1000;
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    e.hot = 2;
+    e.trace_warmup = 0;
+    _ = try e.run(400);
+    try checkIndex(&e);
+    const c = e.cache.get(.{ .pc = 0x1000, .mode = 0, .pa = 0x1000 }).?;
+    const a = e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?;
+    try testing.expectEqual(a, c.next[0].get().?);
+    try testing.expect(e.page_tbs.get(0).?.items.len >= 2); // A, B (and the trace)
+
+    // Rewrite A to add 3: A, B and the trace go, C stays -- and its chain
+    // to the old A no longer leads anywhere, though the new A may well
+    // have the old one's memory.
+    try s.store(0, 2, .little, 0x0103);
+    toy.state.pc = 0x1000;
+    const r0 = toy.state.r0;
+    _ = try e.run(4); // C, then the new A (two instructions each)
+    try testing.expectEqual(r0 + 7 + 3, toy.state.r0);
+    try testing.expectEqual(c, e.cache.get(.{ .pc = 0x1000, .mode = 0, .pa = 0x1000 }).?);
+    const a2 = e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?;
+    try testing.expect(a2.serial != c.next[0].serial or c.next[0].get() == a2);
+    try checkIndex(&e);
+
+    // A flush empties it.
+    e.flush();
+    try testing.expectEqual(0, e.page_tbs.count());
+    try testing.expectEqual(0, e.unknown_tbs.items.len);
+}
+
+/// `Toy` with what chaining between machine-code blocks needs: a quiet
+/// boundary, a deadline (a timer that adds 1000 and the low byte of the
+/// clock last noted, every `period`), and the noted clock (PLAN.md M31
+/// SP-5).
+const ToyChain = struct {
+    toy: Toy = .{},
+    last_retired: u64 = 0,
+    due: u64 = 37,
+    period: u64 = 37,
+    fires: u64 = 0,
+    pub const engine_state = Toy.engine_state;
+
+    pub const direct_exit_mode_fixed = {};
+    pub fn stateBytes(self: *ToyChain) []u8 {
+        return self.toy.stateBytes();
+    }
+    pub fn pc(self: *ToyChain) u64 {
+        return self.toy.pc();
+    }
+    pub fn restoreState(self: *ToyChain, v: u64, extra: u64) void {
+        self.toy.restoreState(v, extra);
+    }
+    pub fn mode(self: *ToyChain) u64 {
+        return self.toy.mode();
+    }
+    pub fn helpers(self: *ToyChain) []const interp.Helper {
+        _ = self;
+        return &.{};
+    }
+    pub fn takeStop(self: *ToyChain) ?Stop {
+        return self.toy.takeStop();
+    }
+    pub fn redirected(self: *ToyChain) bool {
+        return self.toy.redirected();
+    }
+    pub fn trapUnalignedPtr(self: *ToyChain) *const bool {
+        return self.toy.trapUnalignedPtr();
+    }
+    pub fn onMemFault(self: *ToyChain, f: MemFault) ?Stop {
+        return self.toy.onMemFault(f);
+    }
+    pub fn beforeBlock(self: *ToyChain, space: *AddressSpace, now: u64, settle: Settle) ?Stop {
+        _ = space;
+        _ = settle;
+        if (now >= self.due) {
+            self.toy.state.r0 +%= 1000 + @as(u32, @truncate(self.last_retired & 0xff));
+            self.due += self.period;
+            self.fires += 1;
+        }
+        self.last_retired = now;
+        return null;
+    }
+    pub fn quietBoundary(self: *ToyChain, now: u64) bool {
+        if (now >= self.due) return false;
+        self.last_retired = now;
+        return true;
+    }
+    pub fn quietUntil(self: *const ToyChain, now: u64) u64 {
+        _ = now;
+        return self.due;
+    }
+    pub fn lastRetiredPtr(self: *ToyChain) *u64 {
+        return &self.last_retired;
+    }
+    pub fn isSleeping(self: *ToyChain) bool {
+        return self.toy.isSleeping();
+    }
+    pub fn wakeDeadline(self: *ToyChain, now: u64) ?u64 {
+        return self.toy.wakeDeadline(now);
+    }
+    pub fn sleepStop(self: *ToyChain) Stop {
+        return self.toy.sleepStop();
+    }
+    pub fn writeTrace(self: *ToyChain, w: *std.Io.Writer, at: u64) !void {
+        return self.toy.writeTrace(w, at);
+    }
+    pub fn translate(self: *ToyChain, space: *AddressSpace, start: u64, m: u64, max: u32, b: *ir.Block) TranslateError!void {
+        return self.toy.translate(space, start, m, max, b);
+    }
+};
+
+/// Page 0: A (0): r0 += 1 ; jump B   B (4): r0 += 2 ; r0 += 3 ; jump C
+/// Page 1: C (0x1000): r0 += 7 ; jump A -- a jump to another page, and
+/// back.
+fn toyChainProgram(s: *AddressSpace) !void {
+    try toyProgram(s, &.{ 0x0101, 0x0202, 0x0102, 0x0103, 0x0800 });
+    try toyProgramAt(s, 0x1000, &.{ 0x0107, 0x0200 });
+}
+
+fn toyChainEngine(e: *Engine(ToyChain), chain: bool) void {
+    e.hot = 2;
+    e.defer_after = 2;
+    e.jit_after = 1;
+    e.trace_opt = false; // the blocks themselves, so their exits chain
+    e.jit_chain = chain;
+}
+
+/// Run `n` instructions in budgets ending everywhere: between blocks and
+/// inside them.
+fn toyChainRun(e: *Engine(ToyChain), n: u64) !void {
+    var left = n;
+    var step: u64 = 1;
+    while (left > 0) {
+        const k = @min(left, 997 + step % 13);
+        _ = try e.run(k);
+        left -= k;
+        step += 1;
+    }
+}
+
+test "a link is cut with its target, and only its own (PLAN.md M31 SP-5)" {
+    if (!ir.jit.supported) return error.SkipZigTest;
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x2000);
+    try toyChainProgram(&s);
+    var toy = ToyChain{};
+    var e = Engine(ToyChain).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    toyChainEngine(&e, true);
+    try toyChainRun(&e, 5000);
+    try testing.expect(e.stats.chained > 500);
+    const a = e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?;
+    const b = e.cache.get(.{ .pc = 4, .mode = 0, .pa = 4 }).?;
+    const c = e.cache.get(.{ .pc = 0x1000, .mode = 0, .pa = 0x1000 }).?;
+    try testing.expectEqual(b, a.links[0].to.?);
+    try testing.expectEqual(a, c.links[0].to.?);
+    try testing.expectEqual(&a.links[0], b.jmp_in.?);
+    // Rewrite C: it goes, with the link into it (B's) and its own (into
+    // A); A's into B stands.
+    try s.store(0x1000, 2, .little, 0x0109);
+    e.space.code_written = true;
+    try e.invalidateWritten();
+    try testing.expectEqual(null, b.links[0].to);
+    try testing.expectEqual(null, a.jmp_in);
+    try testing.expectEqual(b, a.links[0].to.?);
+    try testing.expectEqual(&a.links[0], b.jmp_in.?);
+    // And the run goes on as an unchained one does.
+    try toyChainRun(&e, 5000);
+    var toy2 = ToyChain{};
+    var e2 = Engine(ToyChain).init(testing.allocator, &toy2, &s);
+    defer e2.deinit();
+    toyChainEngine(&e2, false);
+    try s.store(0x1000, 2, .little, 0x0107);
+    try toyChainRun(&e2, 5000);
+    try s.store(0x1000, 2, .little, 0x0109);
+    e2.space.code_written = true;
+    try toyChainRun(&e2, 5000);
+    try testing.expectEqual(toy2.toy.state.r0, toy.toy.state.r0);
+    try testing.expectEqual(toy2.fires, toy.fires);
+    try testing.expectEqual(0, e2.stats.chained);
+}
+
+test "patched jumps between blocks run as chainStep and the loop do: deadlines, budgets, the noted clock, a target cut (PLAN.md M31 SP-5)" {
+    if (!ir.jit.supported) return error.SkipZigTest;
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x2000);
+    try toyChainProgram(&s);
+    var got: [3]struct { r0: u32, fires: u64, chained: u64, patched: u64, patches: u64 } = undefined;
+    // Patched; chained through chainStep only; not chained at all.
+    for (0..3) |i| {
+        var toy = ToyChain{};
+        var e = Engine(ToyChain).init(testing.allocator, &toy, &s);
+        defer e.deinit();
+        toyChainEngine(&e, i != 2);
+        if (i == 1) e.jit_patch = false;
+        try s.store(0x1000, 2, .little, 0x0107);
+        try toyChainRun(&e, 20_000);
+        // Rewrite C: the jump from B into it is unpatched with it.
+        try s.store(0x1000, 2, .little, 0x0109);
+        e.space.code_written = true;
+        try toyChainRun(&e, 20_000);
+        got[i] = .{ .r0 = toy.toy.state.r0, .fires = toy.fires, .chained = e.stats.chained, .patched = e.stats.patched, .patches = if (e.jit) |j| j.patches else 0 };
+    }
+    try testing.expect(got[0].patches >= 3);
+    try testing.expect(got[0].patched > 1000);
+    try testing.expectEqual(0, got[1].patched);
+    try testing.expect(got[1].chained > 1000);
+    try testing.expectEqual(0, got[2].chained);
+    for (got[1..]) |g| {
+        try testing.expectEqual(got[0].r0, g.r0);
+        try testing.expectEqual(got[0].fires, g.fires);
+    }
 }

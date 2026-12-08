@@ -1,0 +1,123 @@
+{
+  "name": "nrf52840dk",
+  "description": "The rehosting benchmark's reference for zephyr-nrf52840 (PLAN.md M31 RE-3): the nRF52840 DK (nRF52840, Cortex-M4F at 64 MHz), 1 MiB flash, 256 KiB RAM; the model library's nRF models -- CLOCK, UARTE0, RTC1 (32768 Hz: 1953 instructions a tick at 64 MHz), GPIOTE, NVMC, the PPI (Zephyr connects UARTE0's ENDTX to STOPTX through it), the UICR with PSELRESET programmed -- and FICR with the part's values. Round a's agent and this reference's first version stood in for the PPI with TXSTOPPED after ENDTX.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x00000000",
+      "size": "1M"
+    },
+    {
+      "name": "sram",
+      "kind": "ram",
+      "base": "0x20000000",
+      "size": "256K"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "peripherals": [
+    {
+      "name": "clock",
+      "plugin": "../../../../plugins/lib/nrf.lua",
+      "model": "clock",
+      "base": "0x40000000",
+      "size": "0x1000",
+      "irq": 0
+    },
+    {
+      "name": "uarte0",
+      "plugin": "../../../../plugins/lib/nrf.lua",
+      "model": "uart",
+      "base": "0x40002000",
+      "size": "0x1000",
+      "irq": 2
+    },
+    {
+      "name": "gpiote",
+      "plugin": "../../../../plugins/lib/nrf.lua",
+      "model": "instant",
+      "base": "0x40006000",
+      "size": "0x1000",
+      "irq": 6
+    },
+    {
+      "name": "rtc1",
+      "plugin": "../../../../plugins/lib/nrf.lua",
+      "model": "rtc",
+      "base": "0x40011000",
+      "size": "0x1000",
+      "irq": 17,
+      "args": {
+        "insns_per_tick": 1953
+      }
+    },
+    {
+      "name": "nvmc",
+      "plugin": "../../../../plugins/lib/nrf.lua",
+      "model": "nvmc",
+      "base": "0x4001e000",
+      "size": "0x1000",
+      "args": {
+        "page_size": 4096,
+        "flash_size": "1M"
+      }
+    },
+    {
+      "name": "ppi",
+      "plugin": "../../../../plugins/lib/nrf.lua",
+      "model": "ppi",
+      "base": "0x4001f000",
+      "size": "0x1000"
+    },
+    {
+      "name": "p0",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "regfile",
+      "base": "0x50000000",
+      "size": "0x1000",
+      "args": {
+        "size": "0x1000"
+      }
+    },
+    {
+      "name": "ficr",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "regfile",
+      "base": "0x10000000",
+      "size": "0x1000",
+      "args": {
+        "size": "0x1000",
+        "fill": "0xffffffff",
+        "init": {
+          "0x10": "4096",
+          "0x14": "256",
+          "0x100": "0x52840",
+          "0x130": "8",
+          "0x134": "0"
+        }
+      }
+    },
+    {
+      "name": "uicr",
+      "plugin": "../../../../plugins/lib/stm32.lua",
+      "model": "regfile",
+      "base": "0x10001000",
+      "size": "0x1000",
+      "args": {
+        "size": "0x1000",
+        "fill": "0xffffffff",
+        "init": {
+          "0x200": "18",
+          "0x204": "18"
+        }
+      }
+    }
+  ],
+  "nvic_irqs": 48,
+  "nvic_prio_bits": 3,
+  "unmapped": "log"
+}

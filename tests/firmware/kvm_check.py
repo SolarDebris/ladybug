@@ -5,7 +5,7 @@ the reset vector, single-stepping; a session of the interpreter starts from
 a KVM snapshot at the start and at every tenth of the run, each running
 to the next, and every register is compared after every step (--to-end
 runs each to the halt, ten sessions at once by the end). What hardware
-and QEMU may differ on is taken from KVM and counted (src/x86_kvm.zig
+and QEMU may differ on is taken from KVM and counted (src/core/x86_kvm.zig
 says what).
 
 Skipped (exit 2) where /dev/kvm cannot be opened.

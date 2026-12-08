@@ -105,9 +105,33 @@ pub const Model = struct {
     fpsid: u32 = 0,
     mvfr0: u32 = 0,
     mvfr1: u32 = 0,
+    /// ARMv8: MVFR2 (VMRS reg 5) and ID_ISAR5 (CRC32, AES, SHA1, SHA2).
+    mvfr2: u32 = 0,
+    isar5: u32 = 0,
+    /// ID_ISAR6 (JSCVT, DotProd, FHM, SB, SPECRES, BF16, I8MM): QEMU's max.
+    isar6: u32 = 0,
     /// SDIV/UDIV in A32 and T32 (ID_ISAR0.Divide_instrs 2), as ARMv7VE
     /// has them; without, neither (0).
     idiv: bool = false,
+    /// The identification registers as QEMU reports them for this core on
+    /// virt (no EL2, no EL3), where ladybug models them (the Cortex-A15):
+    /// a guest decides from them -- Linux's tlb_ops_need_broadcast reads
+    /// ID_MMFR3, its cache maintenance CCSIDR (PLAN.md M30 EX-4). Null:
+    /// ladybug's own description of what the core does.
+    ids: ?Ids = null,
+
+    pub const Ids = struct {
+        revidr: u32,
+        pfr0: u32,
+        /// With the generic timer (a GIC to deliver it); without, its
+        /// GenTimer field clear.
+        pfr1: u32,
+        dfr0: u32,
+        mmfr: [4]u32,
+        isar: [5]u32,
+        /// By CSSELR: L1 data, L1 instruction, L2.
+        ccsidr: [3]u32,
+    };
 
     pub fn named(name: []const u8) ?Model {
         const eql = std.ascii.eqlIgnoreCase;
@@ -119,11 +143,29 @@ pub const Model = struct {
         // ("CPU: ARMv7 Processor [414fc0f0]") and sizes its cache
         // maintenance from the CTR.
         if (eql(name, "cortex-a9")) return .{ .arch = .v7a, .midr = 0x410f_c090, .ctr = 0x8000_3003, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4103_3090, .mvfr0 = 0x1111_0222, .mvfr1 = 0x0111_1111 };
-        if (eql(name, "cortex-a15")) return .{ .arch = .v7a, .midr = 0x414f_c0f0, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4104_30f0, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1111_1111 };
+        // The Cortex-A15's identification registers are QEMU's (cpu32.c's
+        // cortex_a15_initfn, less EL2's and EL3's fields as virt clears
+        // them), read back by tests/firmware/arch/v7a t_idregs.
+        if (eql(name, "cortex-a15")) return .{ .arch = .v7a, .midr = 0x414f_c0f0, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4104_30f0, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1111_1111, .ids = .{
+            .revidr = 0x414f_c0f0,
+            .pfr0 = 0x0000_1131,
+            .pfr1 = 0x0001_0001,
+            .dfr0 = 0x0200_0505,
+            .mmfr = .{ 0x1020_1105, 0x2000_0000, 0x0124_0000, 0x0210_2211 },
+            .isar = .{ 0x0210_1110, 0x1311_2111, 0x2123_2041, 0x1111_2131, 0x1001_1142 },
+            .ccsidr = .{ 0x701f_e00a, 0x201f_e00a, 0x711f_e07a },
+        } };
+        // QEMU's qemu-system-arm `-cpu max`: its Cortex-A57 in AArch32
+        // only (aarch64_aa32_a57_init) -- ARMv8-A's AArch32 with the
+        // Cryptographic Extension and CRC32 -- and what aa32_max_features
+        // adds (PLAN.md M30 CV-3): FP16, RDM, DotProd, FHM, BF16, I8MM,
+        // FCMA, JSCVT, SB, as ID_ISAR5 (RDM, VCMA), ID_ISAR6 and MVFR1
+        // (FPHP 3, SIMDHP 2) say.
+        if (eql(name, "max")) return .{ .arch = .v8a, .midr = 0x411f_d070, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true, .max = true }, .fpsid = 0x4103_4070, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1321_1111, .mvfr2 = 0x0000_0043, .isar5 = 0x1101_1121, .isar6 = 0x0111_1111 };
         return null;
     }
 
-    pub const known = "arm7tdmi, arm926, arm946, cortex-a9, cortex-a15";
+    pub const known = "arm7tdmi, arm926, arm946, cortex-a9, cortex-a15, max";
 };
 
 /// The CP15 system registers an ARMv7-A core keeps. Not part of `State`:
@@ -197,6 +239,11 @@ pub const Config = struct {
     /// This core's number (MPIDR's Aff0), of `cpus` (PLAN.md M25 MC-2).
     index: u8 = 0,
     cpus: u8 = 1,
+    /// The machine has a timebase (QEMU's -icount): the counter and the
+    /// timer registers are read at the instruction's own count, and a
+    /// faulting instruction takes its time as QEMU's icount has it
+    /// (PLAN.md M30 EX-4).
+    exact_time: bool = false,
 };
 
 /// Bank indices: User/System share one.
@@ -250,9 +297,18 @@ pub const Cpu = struct {
     redirect: bool = false,
     /// Exception entry and return, for the binary trace (`emu.trace`).
     trace_events: ?emu.trace.EventSink = null,
-    /// `off`: powered off, for PSCI's CPU_ON (a secondary core).
-    sleeping: enum { awake, wfi, idle, off } = .awake,
+    /// `off`: powered off, for PSCI's CPU_ON (a secondary core); `wfe`:
+    /// halted in WFE until an event or an interrupt (QEMU 11's HALT_WFE).
+    sleeping: enum { awake, wfi, idle, off, wfe } = .awake,
     sleep_pc: u32 = 0,
+    /// The event register (SEV, SEVL, the event stream) and, while in WFE
+    /// with the event stream on, when its timer is armed for (QEMU's
+    /// wfxt_timer; PLAN.md M30 EX-4).
+    event_reg: bool = false,
+    wfe_due: ?u64 = null,
+    /// The exception a helper raised takes its instruction's time
+    /// (`exceptionTimed`).
+    exc_timed: bool = false,
     /// Several cores: a CPU_ON waiting to be carried out (QEMU's queued
     /// work), and WFE or YIELD having ended the turn (`takeYield`).
     pending_on: ?PowerOn = null,
@@ -294,6 +350,8 @@ pub const Cpu = struct {
         unalign_trap: bool,
         exit_request: bool,
         last_retired: u64,
+        event_reg: bool,
+        wfe_due: ?u64,
         /// The VIC's registers (its `notify` is the core's own).
         vic: ?[@sizeOf(vic_mod.Vic)]u8,
         /// The GIC's, likewise.
@@ -314,6 +372,8 @@ pub const Cpu = struct {
             .unalign_trap = self.unalign_trap,
             .exit_request = self.exit_request,
             .last_retired = self.last_retired,
+            .event_reg = self.event_reg,
+            .wfe_due = self.wfe_due,
             .vic = null,
             .gic = null,
         };
@@ -350,6 +410,8 @@ pub const Cpu = struct {
         self.unalign_trap = c.unalign_trap;
         self.exit_request = c.exit_request;
         self.last_retired = c.last_retired;
+        self.event_reg = c.event_reg;
+        self.wfe_due = c.wfe_due;
         self.stop = null;
         self.redirect = false;
         self.pending_on = c.pending_on;
@@ -425,14 +487,14 @@ pub const Cpu = struct {
     /// core's number in Aff0, as QEMU's Cortex-A15 on virt reads it (one
     /// cluster of up to eight; the U bit clear, as QEMU leaves it).
     fn mpidr(self: *const Cpu) u32 {
-        if (self.cfg.model.arch != .v7a) return 0;
+        if (!self.cfg.model.arch.atLeast(.v7a)) return 0;
         return 0x8000_0000 | @as(u32, self.cfg.index);
     }
 
     /// Its turn (several cores): the address space translates as this core
     /// does.
     pub fn bindSpace(self: *Cpu) void {
-        const on = self.cfg.model.arch == .v7a and self.sctlr & 1 != 0;
+        const on = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 != 0;
         self.space.mmu = if (on) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
     }
 
@@ -442,10 +504,78 @@ pub const Cpu = struct {
         return self.yielded;
     }
 
+    /// The hints (args: the instruction's address, the hint): YIELD ends
+    /// the turn of one of several cores (QEMU's EXCP_YIELD); WFE, SEV and
+    /// SEVL as QEMU 11 has them (helper_wfe, helper_sev; PLAN.md M30 EX-4).
     fn hYield(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = args;
-        from(ctx).yielded = true;
+        const self = from(ctx);
+        const hint = if (args.len > 1) args[1] else 1;
+        switch (hint) {
+            2 => return self.wfe(@truncate(args[0])),
+            4 => {
+                // helper_sev: every core's event register (qemu_cpu_kick of
+                // the others is a no-op on round-robin's one thread).
+                if (self.peers) |p| {
+                    for (p.cpus[0..p.n]) |c| c.event_reg = true;
+                } else self.event_reg = true;
+                return 0;
+            },
+            5 => {
+                self.event_reg = true;
+                return 0;
+            },
+            else => {
+                self.yielded = true;
+                return 0;
+            },
+        }
+    }
+
+    /// helper_wfe (QEMU 11) at the instruction `at`: an event pending is
+    /// taken and WFE goes on; from PL0 on an ARMv8 core SCTLR.nTWE clear
+    /// traps it (UNDEFINED: no EL2 or EL3 here); with the exclusive monitor
+    /// set it goes on (QEMU does not model the global monitor's event);
+    /// else the core halts until an event or an interrupt -- with the
+    /// event stream on, its timer armed first (gt_calc_next_event_stream,
+    /// whose "absolute" tick is the counter's, taken as ns: due at once).
+    fn wfe(self: *Cpu, at: u32) interp.HelperError!u64 {
+        if (self.event_reg) {
+            self.event_reg = false;
+            return 0;
+        }
+        if (self.cfg.model.arch == .v8a and self.curMode() == MODE_USR and self.sctlr & (1 << 18) == 0) {
+            self.state.r[15] = at;
+            return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        }
+        if (self.monitor.valid) return 0;
+        if (self.eventStream()) |next| {
+            self.wfe_due = next;
+            if (self.peers != null) self.space.deadlineArmed(next, self.cfg.index);
+        }
+        self.sleeping = .wfe;
+        self.sleep_pc = self.state.r[15];
         return 0;
+    }
+
+    /// gt_calc_next_event_stream as QEMU 11 computes it on a core with no
+    /// EL2: CNTKCTL's stream of the virtual counter, or null.
+    fn eventStream(self: *const Cpu) ?u64 {
+        if (self.gic == null) return null;
+        const t = &self.cp15.timer;
+        const control = t.kctl;
+        if (control & (1 << 2) == 0) return null;
+        const bit: u6 = @intCast((control >> 4) & 0xf);
+        // EVNTI 0: QEMU's MAKE_64BIT_MASK(0, bit - 1) is a shift by 65,
+        // which x86-64 takes as 1 -- every bit but the top: the event comes
+        // so far ahead that its timer never fires (t_smp's own EVNTI 0
+        // halted QEMU for good; PLAN.md M30 EX-4).
+        if (bit == 0) return null;
+        const count = (self.last_retired + 1) -% t.voff;
+        const target: u64 = @as(u64, 1) << bit;
+        const lower: u64 = (@as(u64, 1) << (bit - 1)) - 1;
+        var next = target - (count & lower);
+        if ((count & target != 0) != (control & (1 << 3) != 0)) next += target;
+        return next +% t.voff;
     }
 
     /// Something to do at clock `now` (QEMU's cpu_has_work): awake, a
@@ -455,7 +585,9 @@ pub const Cpu = struct {
         switch (self.sleeping) {
             .awake => return true,
             .off => return false,
-            .wfi, .idle => {
+            .wfi, .idle, .wfe => {
+                // arm_cpu_has_work: in WFE, an event wakes it too.
+                if (self.sleeping == .wfe and self.event_reg) return true;
                 self.updateTimer(now);
                 const g = self.gic orelse return false;
                 return g.irqOut() or g.fiqOut();
@@ -501,6 +633,8 @@ pub const Cpu = struct {
         if (self.cfg.index != 0 and self.cfg.psci) self.sleeping = .off;
         self.pending_on = null;
         self.yielded = false;
+        self.event_reg = false;
+        self.wfe_due = null;
         return null;
     }
 
@@ -511,7 +645,7 @@ pub const Cpu = struct {
         self.sctlr = if (self.cfg.high_vectors) 1 << 13 else 0;
         self.cp15 = .{};
         self.mmu_tlb.flush();
-        if (self.cfg.model.arch == .v7a) {
+        if (self.cfg.model.arch.atLeast(.v7a)) {
             // Out of reset an ARMv7-A core has the MMU and caches off and
             // unaligned access allowed (SCTLR.A clear); the read-as-one
             // bits are already one, which is the 0x00c50078 a guest reads
@@ -570,7 +704,7 @@ pub const Cpu = struct {
         // privileged-only page must not be reused in User mode, where the
         // fetch aborts. Keyed rather than flushed, so switching mode does
         // not throw away the blocks of the mode being left.
-        if (self.cfg.model.arch == .v7a and self.curMode() == MODE_USR) m |= lift.MODE_UNPRIV;
+        if (self.cfg.model.arch.atLeast(.v7a) and self.curMode() == MODE_USR) m |= lift.MODE_UNPRIV;
         if (self.fpReady()) m |= lift.MODE_FP_READY;
         if (self.state.ctl & CTL_E != 0) m |= lift.MODE_BE;
         return m;
@@ -598,11 +732,12 @@ pub const Cpu = struct {
             .v4t => .a_v4t,
             .v5te => .a_v5te,
             .v7a => .a_v7a,
+            .v8a => .a_v8a,
         };
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu, .smp = self.cfg.cpus > 1 }, @truncate(at), m, max_insns, b);
+        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu, .smp = self.space.schedule.takesTurns() }, @truncate(at), m, max_insns, b);
     }
 
     pub fn monitorPtr(self: *Cpu) *interp.Monitor {
@@ -622,7 +757,7 @@ pub const Cpu = struct {
     /// Strongly-ordered memory, where an unaligned one faults whatever A
     /// says (DDI 0406C A3.5.1, B3.2.1). QEMU does the same.
     fn syncUnalign(self: *Cpu) void {
-        const mmu_off = self.cfg.model.arch == .v7a and self.sctlr & 1 == 0;
+        const mmu_off = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 == 0;
         self.unalign_trap = self.sctlr & 2 != 0 or mmu_off;
     }
 
@@ -644,7 +779,39 @@ pub const Cpu = struct {
     /// wakes itself for.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
         if (self.gic == null) return null;
-        return self.cp15.timer.nextDue(now);
+        const t = self.cp15.timer.nextDue(now);
+        const w = self.wfe_due orelse return t;
+        return if (t) |x| @min(x, w) else w;
+    }
+
+    /// QEMU fires the timers due at `now` at the top of rr's loop and as a
+    /// core with no budget is prepared (several cores; PLAN.md M29 EX-1):
+    /// the timer PPIs follow the counter at `now`, and what was due is gone.
+    pub fn fireTimers(self: *Cpu, now: u64) void {
+        if (self.gic == null or self.sleeping == .off) return;
+        // arm_wfxt_timer_cb: a core in WFE gets the event.
+        if (self.wfe_due) |d| if (d <= now) {
+            self.wfe_due = null;
+            if (self.sleeping == .wfe) self.event_reg = true;
+        };
+        const due = self.cp15.timer.nextDue(self.last_retired) orelse return;
+        if (due > now) return;
+        self.last_retired = now;
+        self.updateTimer(now);
+    }
+
+    /// When timer `ch` (0 the physical, 1 the virtual) is armed for on
+    /// QEMU's timer list, on the machine clock, as gt_recalc_timer arms
+    /// it: enabled and its condition not met yet -- IMASK or not -- or
+    /// null (timer_del; met, it is armed for the counter's wrap, which no
+    /// deadline here reaches).
+    fn channelArmed(self: *const Cpu, ch: usize, now: u64) ?u64 {
+        const t = &self.cp15.timer;
+        const c = if (ch == 0) t.phys else t.virt;
+        if (c.ctl & timer_mod.CTL_ENABLE == 0) return null;
+        const count = if (ch == 1) t.virtCount(now) else now;
+        if (count >= c.cval) return null;
+        return if (ch == 1) c.cval +% t.voff else c.cval;
     }
 
     /// The soonest clock at which the core has something to do by itself
@@ -652,7 +819,66 @@ pub const Cpu = struct {
     /// the boundary where it would have been taken.
     pub fn nextDue(self: *const Cpu) u64 {
         if (self.gic == null) return std.math.maxInt(u64);
-        return self.cp15.timer.nextDue(self.last_retired) orelse std.math.maxInt(u64);
+        var t = self.cp15.timer.nextDue(self.last_retired) orelse std.math.maxInt(u64);
+        // Several cores: the deadlines QEMU's timer list holds, which the
+        // round's budget runs to -- each timer enabled and not met, IMASK
+        // or not (gt_recalc_timer; PLAN.md M30 EX-4).
+        if (self.peers != null) for (0..2) |ch| {
+            if (self.channelArmed(ch, self.last_retired)) |d| t = @min(t, d);
+        };
+        return @min(t, self.wfe_due orelse std.math.maxInt(u64));
+    }
+
+    pub fn exactTime(self: *const Cpu) bool {
+        return self.cfg.exact_time;
+    }
+
+    /// A block that leaves through a lookup of its successor (a computed
+    /// branch, or a direct one to another page) has QEMU's
+    /// helper_lookup_tb_ptr translate the next pc with a fault: a Prefetch
+    /// Abort there is taken at that block's end, before the interrupts and
+    /// before a turn ends (PLAN.md M31 EX-6).
+    pub const lookup_probes_fetch = {};
+
+    /// The exception a helper raised takes its instruction's time, as
+    /// QEMU's does for one it raises without rewinding (an UNDEFINED
+    /// instruction or coprocessor access, decided at translation or in a
+    /// helper that does not unwind); memory faults (`onMemFault`) take
+    /// none.
+    pub fn exceptionTimed(self: *Cpu) bool {
+        defer self.exc_timed = false;
+        return self.exc_timed;
+    }
+
+    /// With exact time, the machine clock brought up to the instruction
+    /// running, mid-block: the timer registers are ARM_CP_IO on QEMU, so
+    /// the access ends its TB and its count is exact (PLAN.md M30 EX-4).
+    fn syncClock(self: *Cpu) void {
+        if (!self.cfg.exact_time) return;
+        if (self.clock_hook) |h| {
+            h.func(h.ctx);
+            self.last_retired = h.now.*;
+        }
+    }
+
+    /// The counter as a timer register access sees it: with exact time,
+    /// with the instruction itself counted, as QEMU's icount has it; else
+    /// the block's start.
+    fn timerNow(self: *Cpu) u64 {
+        if (!self.cfg.exact_time) return self.last_retired;
+        self.syncClock();
+        return self.last_retired + 1;
+    }
+
+    /// Several cores: timer `ch` was written -- the scheduler hears of it
+    /// armed (QEMU's gt_recalc_timer: timer_mod of that timer) when it
+    /// comes before this core's other one; it counts every other deadline
+    /// itself (PLAN.md M29 EX-1, M30 EX-4).
+    fn timerArmed(self: *Cpu, ch: usize) void {
+        if (self.peers == null) return;
+        const at = self.channelArmed(ch, self.last_retired) orelse return;
+        if (self.channelArmed(1 - ch, self.last_retired)) |o| if (o <= at) return;
+        self.space.deadlineArmed(at, self.cfg.index);
     }
 
     /// Drive the timer PPIs from the counter at `now`.
@@ -664,7 +890,7 @@ pub const Cpu = struct {
     }
 
     pub fn sleepStop(self: *Cpu) Stop {
-        return if (self.sleeping == .wfi) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
+        return if (self.sleeping == .wfi or self.sleeping == .wfe) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
     }
 
     pub fn resyncClock(self: *Cpu, now: u64) void {
@@ -709,8 +935,9 @@ pub const Cpu = struct {
         }
         s.ctl = (s.ctl & ~@as(u32, 0x1f)) | new;
         // Privilege decides what the fast path may cache under the MMU:
-        // crossing into or out of User mode drops it.
-        if ((old == MODE_USR) != (new == MODE_USR) and self.space.mmu != null) self.space.tlb.flush();
+        // User mode and the rest have a set of entries each (QEMU's
+        // mmu_idx), so crossing between them switches sets.
+        if ((old == MODE_USR) != (new == MODE_USR)) self.space.tlb.select(@intFromBool(new == MODE_USR));
     }
 
     /// Write the CPSR (an exception return, or MSR with `mask` per byte:
@@ -728,12 +955,12 @@ pub const Cpu = struct {
         }
         // E may be written at any privilege (DDI 0406C B1.3.3), as SETEND
         // can; the rest of that byte only at PL1.
-        if (mask & 2 != 0 and self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~CTL_E) | (v & CTL_E);
+        if (mask & 2 != 0 and self.cfg.model.arch.atLeast(.v7a)) s.ctl = (s.ctl & ~CTL_E) | (v & CTL_E);
         if (!privileged) return;
-        if (mask & 4 != 0 and self.cfg.model.arch == .v7a) s.ge = (v >> 16) & 0xf;
+        if (mask & 4 != 0 and self.cfg.model.arch.atLeast(.v7a)) s.ge = (v >> 16) & 0xf;
         if (mask & 2 != 0) {
             if (allow_t) s.itstate = (s.itstate & 3) | (((v >> 10) & 0x3f) << 2);
-            if (self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~@as(u32, 0x300)) | (v & 0x300);
+            if (self.cfg.model.arch.atLeast(.v7a)) s.ctl = (s.ctl & ~@as(u32, 0x300)) | (v & 0x300);
         }
         if (mask & 1 != 0) {
             const t_bit = if (allow_t) v & CTL_T else s.ctl & CTL_T;
@@ -765,15 +992,15 @@ pub const Cpu = struct {
         s.ctl |= CTL_I;
         if (e == .fiq or e == .reset) s.ctl |= CTL_F;
         // Exceptions are taken in the endianness SCTLR.EE names.
-        if (self.cfg.model.arch == .v7a) s.ctl = (s.ctl & ~CTL_E) | (if (self.sctlr & (1 << 25) != 0) CTL_E else 0);
-        if (self.cfg.model.arch == .v7a and (e == .pabt or e == .dabt or e == .irq or e == .fiq)) s.ctl |= CTL_A;
+        if (self.cfg.model.arch.atLeast(.v7a)) s.ctl = (s.ctl & ~CTL_E) | (if (self.sctlr & (1 << 25) != 0) CTL_E else 0);
+        if (self.cfg.model.arch.atLeast(.v7a) and (e == .pabt or e == .dabt or e == .irq or e == .fiq)) s.ctl |= CTL_A;
         s.itstate = 0;
         self.monitor.clear();
         // SCTLR.V picks the high vectors; otherwise ARMv7-A takes the base
         // from VBAR, where earlier architectures always used 0.
         const base: u32 = if (self.sctlr & (1 << 13) != 0)
             0xffff_0000
-        else if (self.cfg.model.arch == .v7a)
+        else if (self.cfg.model.arch.atLeast(.v7a))
             self.cp15.vbar & ~@as(u32, 0x1f)
         else
             0;
@@ -794,6 +1021,7 @@ pub const Cpu = struct {
         if (self.cfg.stop_on_fault) return self.stopWith(why);
         self.takeException(e, lr);
         self.redirect = true;
+        self.exc_timed = true;
         return interp.HelperError.Stop;
     }
 
@@ -809,7 +1037,7 @@ pub const Cpu = struct {
             return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
         }
         self.state.r[15] = at;
-        if (self.cfg.model.arch == .v7a) self.setFaultRegs(f);
+        if (self.cfg.model.arch.atLeast(.v7a)) self.setFaultRegs(f);
         if (f.kind == .fetch) {
             self.logFault(.pabt, at);
             self.takeException(.pabt, at +% 4);
@@ -854,6 +1082,10 @@ pub const Cpu = struct {
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
         self.last_retired = now;
+        if (self.wfe_due) |d| if (d <= now) {
+            self.wfe_due = null;
+            if (self.sleeping == .wfe) self.event_reg = true;
+        };
         self.updateTimer(now);
         const s = &self.state;
         const irq = if (self.vic) |v| v.irqOut() else if (self.gic) |g| g.irqOut() else false;
@@ -864,9 +1096,10 @@ pub const Cpu = struct {
         } else if (irq and s.ctl & CTL_I == 0) {
             settle.run();
             self.takeException(.irq, s.r[15] +% 4);
-        } else if ((self.sleeping == .wfi or self.sleeping == .idle) and (irq or fiq)) {
+        } else if ((self.sleeping == .wfi or self.sleeping == .idle or self.sleeping == .wfe) and (irq or fiq)) {
             self.sleeping = .awake; // masked, but WFI still wakes
         }
+        if (self.sleeping == .wfe and self.event_reg) self.sleeping = .awake;
         return null;
     }
 
@@ -886,6 +1119,34 @@ pub const Cpu = struct {
         self.last_retired = now;
         return true;
     }
+
+    /// The clock from which `quietBoundary` could first answer otherwise
+    /// with nothing changed but time -- a timer output's rise, which the GIC
+    /// has not seen yet -- or `nextDue` could bind a block boundary: what
+    /// of it is still to come (a deadline passed binds none).
+    pub fn quietUntil(self: *const Cpu, now: u64) u64 {
+        if (self.gic == null) return std.math.maxInt(u64);
+        var t = self.cp15.timer.nextDue(now) orelse std.math.maxInt(u64);
+        if (self.peers != null) for (0..2) |ch| {
+            if (self.channelArmed(ch, now)) |d| t = @min(t, d);
+        };
+        if (self.wfe_due) |d| if (d > now) {
+            t = @min(t, d);
+        };
+        return t;
+    }
+
+    /// The time `quietBoundary` notes, for a patched jump between blocks
+    /// to note it as it does (PLAN.md M31 SP-5).
+    pub fn lastRetiredPtr(self: *Cpu) *u64 {
+        return &self.last_retired;
+    }
+
+    /// The mode at a direct exit is its block's: every instruction that
+    /// changes it is a helper call or ends its block otherwise, or changes
+    /// it the same way on every path (the IT state's advance), so a direct exit
+    /// may be patched to its target once (PLAN.md M31 SP-5).
+    pub const direct_exit_mode_fixed = {};
 
     fn vicLines(ctx: ?*anyopaque) void {
         const self: *Cpu = @ptrCast(@alignCast(ctx.?));
@@ -982,8 +1243,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         const at: u32 = @truncate(args[0]);
         const raw: u32 = @truncate(args[1]);
-        const len: u32 = if (!self.thumb()) 4 else if (raw > 0xffff) 4 else 2;
-        return self.raise(.undef, at +% len, at, .{ .undefined_instruction = .{ .pc = at, .insn = raw } });
+        return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = raw } });
     }
 
     /// Where mode `m`'s SP lives now: r13 if it is the current bank's,
@@ -996,12 +1256,11 @@ pub const Cpu = struct {
         const self = from(ctx);
         const m: u5 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
-        const next: u32 = @truncate(args[2]);
         // SRS is UNDEFINED in User mode; in System mode, or to a mode that
         // does not exist, UNPREDICTABLE -- undefined here too.
         if (bankOf(self.curMode()) == 0 or !validMode(m) or m == MODE_USR or m == MODE_SYS) {
             self.state.r[15] = at;
-            return self.raise(.undef, next, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         }
         return self.bankedSp(m).*;
     }
@@ -1045,7 +1304,7 @@ pub const Cpu = struct {
         const ALREADY_ON: u32 = @bitCast(@as(i32, -4));
         const known = [_]u32{ 0x8400_0000, 0x8400_0001, 0x8400_0002, 0x8400_0003, 0x8400_0004, 0x8400_0005, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a, 0xc400_0001, 0xc400_0003, 0xc400_0004, 0xc400_0005 };
         if (!self.cfg.psci) {
-            return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         }
         // With PSCI on the HVC conduit every HVC is a PSCI call, as in
         // QEMU: a function it does not know answers NOT_SUPPORTED.
@@ -1108,6 +1367,8 @@ pub const Cpu = struct {
                 } else {
                     t.pending_on = .{ .entry = r[2], .context = r[3] };
                     r[0] = 0;
+                    // async_run_on_cpu's cpu_exit: QEMU 11's kicks every vCPU.
+                    self.space.kickRunning(null);
                 }
                 return true;
             },
@@ -1123,6 +1384,8 @@ pub const Cpu = struct {
                 self.sleeping = .off;
                 self.sleep_pc = at;
                 r[0] = 0;
+                // arm_set_cpu_off's async_run_on_cpu: every vCPU kicked.
+                self.space.kickRunning(null);
                 return true;
             },
             else => return false,
@@ -1226,7 +1489,7 @@ pub const Cpu = struct {
         const crn = (enc >> 8) & 0xf;
         const crm = (enc >> 4) & 0xf;
         const op2 = enc & 7;
-        if (self.cfg.model.arch == .v7a) {
+        if (self.cfg.model.arch.atLeast(.v7a)) {
             // User mode may read the two thread-ID registers meant for it
             // and nothing else; everything else is UNDEFINED there.
             const priv = self.curMode() != MODE_USR;
@@ -1262,10 +1525,16 @@ pub const Cpu = struct {
                         2 => 0, // TCMTR: no tightly coupled memory
                         3 => 0, // TLBTR: unified, not separate
                         5 => self.mpidr(),
-                        6 => 0x0f0f_0f0f, // REVIDR
+                        6 => if (self.cfg.model.ids) |ids| ids.revidr else 0x0f0f_0f0f, // REVIDR
                         else => self.cfg.model.midr,
                     },
-                    1 => switch (op2) {
+                    1 => if (self.cfg.model.ids) |ids| switch (op2) {
+                        0 => ids.pfr0,
+                        1 => if (self.gic != null) ids.pfr1 else ids.pfr1 & ~@as(u32, 0xf_0000),
+                        2 => ids.dfr0,
+                        3 => 0, // ID_AFR0
+                        else => ids.mmfr[op2 - 4],
+                    } else switch (op2) {
                         0 => 0x0000_1131, // ID_PFR0: A32 and T32, no ThumbEE
                         // ID_PFR1: programmers model v7, no Security/Virt;
                         // the generic timer with a GIC to deliver it.
@@ -1278,19 +1547,25 @@ pub const Cpu = struct {
                         7 => 0x0001_1142, // ID_MMFR3: hierarchical maintenance, no coherent walk
                         else => 0,
                     },
-                    2 => switch (op2) {
+                    2 => if (self.cfg.model.ids) |ids| switch (op2) {
+                        0...4 => ids.isar[op2],
+                        5 => self.cfg.model.isar5,
+                        7 => self.cfg.model.isar6,
+                        else => 0,
+                    } else switch (op2) {
                         0 => 0x0001_0110 | @as(u32, if (self.cfg.model.idiv) 0x0200_0000 else 0), // ID_ISAR0
                         1 => 0x1311_1011, // ID_ISAR1
                         2 => 0x2111_2041, // ID_ISAR2
                         3 => 0x1111_2131, // ID_ISAR3
                         4 => 0x0010_1142, // ID_ISAR4
-                        5 => 0, // ID_ISAR5
+                        5 => self.cfg.model.isar5, // ID_ISAR5
+                        7 => self.cfg.model.isar6, // ID_ISAR6
                         else => 0,
                     },
                     else => 0,
                 },
                 1 => switch (op2) {
-                    0 => 0x700f_e01a, // CCSIDR, as QEMU reports for a 32K L1
+                    0 => if (self.cfg.model.ids) |ids| (if (c.csselr < 3) ids.ccsidr[c.csselr] else 0) else 0x700f_e01a, // CCSIDR, as QEMU reports for a 32K L1
                     1 => 0x0a20_0023, // CLIDR: one level, instruction and data
                     7 => 0, // AIDR
                     else => 0,
@@ -1301,7 +1576,12 @@ pub const Cpu = struct {
             1 => switch (op1) {
                 0 => switch (op2) {
                     0 => self.sctlr,
-                    1 => c.actlr,
+                    // ACTLR: QEMU's is a constant (reset_auxcr, 0 on its
+                    // Cortex-A9, A15 and max) that ignores writes; Linux's
+                    // secondary_startup reads its SMP bit back. As QEMU's
+                    // on the core whose ID registers are QEMU's (`ids`, the
+                    // A15; PLAN.md M30 EX-4).
+                    1 => if (self.cfg.model.ids != null) 0 else c.actlr,
                     2 => c.cpacr,
                     else => 0,
                 },
@@ -1356,7 +1636,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         const enc: u32 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
-        if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
+        if ((enc >> 16) & 0xf != 15 or !self.cfg.model.arch.atLeast(.v7a)) return self.undefAt(at);
         if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, false)) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
@@ -1368,8 +1648,8 @@ pub const Cpu = struct {
             },
             7 => self.cp15.par,
             14 => switch (op1) {
-                0 => self.last_retired, // CNTPCT
-                1 => self.cp15.timer.virtCount(self.last_retired), // CNTVCT
+                0 => self.timerNow(), // CNTPCT
+                1 => self.cp15.timer.virtCount(self.timerNow()), // CNTVCT
                 2 => self.cp15.timer.phys.cval,
                 3 => self.cp15.timer.virt.cval,
                 else => 0,
@@ -1384,7 +1664,7 @@ pub const Cpu = struct {
         const enc: u32 = @truncate(args[0]);
         const v = args[1];
         const at: u32 = @truncate(args[2]);
-        if ((enc >> 16) & 0xf != 15 or self.cfg.model.arch != .v7a) return self.undefAt(at);
+        if ((enc >> 16) & 0xf != 15 or !self.cfg.model.arch.atLeast(.v7a)) return self.undefAt(at);
         if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, true)) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
@@ -1402,12 +1682,14 @@ pub const Cpu = struct {
             },
             7 => self.cp15.par = v,
             14 => {
+                _ = self.timerNow();
                 switch (op1) {
                     2 => self.cp15.timer.phys.cval = v,
                     3 => self.cp15.timer.virt.cval = v,
                     else => {},
                 }
                 self.updateTimer(self.last_retired);
+                if (op1 == 2 or op1 == 3) self.timerArmed(op1 - 2);
             },
             else => {},
         }
@@ -1419,7 +1701,7 @@ pub const Cpu = struct {
     /// use TEEHBR unless TEECR.XED says not.
     fn thumbEeReg(self: *Cpu, enc: u32, write: bool) ?*u32 {
         _ = write;
-        if (self.cfg.model.arch != .v7a or (enc >> 16) & 0xf != 14) return null;
+        if (!self.cfg.model.arch.atLeast(.v7a) or (enc >> 16) & 0xf != 14) return null;
         if ((enc >> 12) & 7 != 6 or (enc >> 4) & 0xf != 0 or enc & 7 != 0) return null;
         const user = self.curMode() == MODE_USR;
         return switch ((enc >> 8) & 0xf) {
@@ -1458,10 +1740,10 @@ pub const Cpu = struct {
 
     /// The generic timer's 32-bit registers (c14). With no GIC to deliver
     /// its interrupts there is no timer, and they read as zero.
-    fn timerRead(self: *const Cpu, op1: u32, crm: u32, op2: u32) u32 {
+    fn timerRead(self: *Cpu, op1: u32, crm: u32, op2: u32) u32 {
         if (self.gic == null or op1 != 0) return 0;
         const t = &self.cp15.timer;
-        const now = self.last_retired;
+        const now = self.timerNow();
         return switch (crm) {
             0 => if (op2 == 0) t.frq else 0,
             1 => if (op2 == 0) t.kctl else 0,
@@ -1482,7 +1764,14 @@ pub const Cpu = struct {
     fn timerWrite(self: *Cpu, op1: u32, crm: u32, op2: u32, v: u32) void {
         if (self.gic == null or op1 != 0) return;
         const t = &self.cp15.timer;
-        const now = self.last_retired;
+        const now = self.timerNow();
+        // gt_ctl_write recalculates (timer_mod) only when ENABLE toggles;
+        // an IMASK change leaves QEMU's timer as it was. A TVAL write always.
+        const recalc = switch (crm) {
+            2 => op2 == 0 or (op2 == 1 and (t.phys.ctl ^ v) & 1 != 0),
+            3 => op2 == 0 or (op2 == 1 and (t.virt.ctl ^ v) & 1 != 0),
+            else => false,
+        };
         switch (crm) {
             0 => if (op2 == 0) {
                 t.frq = v;
@@ -1502,12 +1791,13 @@ pub const Cpu = struct {
             },
             else => {},
         }
-        self.updateTimer(now);
+        self.updateTimer(self.last_retired);
+        if (recalc) self.timerArmed(crm - 2);
     }
 
     /// Is the long-descriptor (LPAE) format selected? TTBCR.EAE.
     pub fn lpae(self: *const Cpu) bool {
-        return self.cfg.model.arch == .v7a and self.cp15.ttbcr & (1 << 31) != 0;
+        return self.cfg.model.arch.atLeast(.v7a) and self.cp15.ttbcr & (1 << 31) != 0;
     }
 
     fn hCpWrite(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -1524,7 +1814,7 @@ pub const Cpu = struct {
         const crn = (enc >> 8) & 0xf;
         const crm = (enc >> 4) & 0xf;
         const op2 = enc & 7;
-        if (self.cfg.model.arch == .v7a) {
+        if (self.cfg.model.arch.atLeast(.v7a)) {
             // Writing any of these from User mode is UNDEFINED, including
             // the thread-ID register User mode may read -- but for the
             // timers CNTKCTL hands it.
@@ -1624,8 +1914,20 @@ pub const Cpu = struct {
                 // cores the Inner Shareable forms (CRm 3: TLBIALLIS,
                 // TLBIMVAIS, TLBIASIDIS, TLBIMVAAIS) reach every core's TLB,
                 // as QEMU's *_all_cpus do; with one they are the local ones.
+                // QEMU 11 does this through async_run_on_cpu on the others
+                // and async_safe_run_on_cpu on this one, whose cpu_exit kicks
+                // every vCPU; the machine's schedule says whether that kick
+                // is modelled (`kickOnBroadcastTlbi`, PLAN.md M31 ST-3): on
+                // QEMU's -icount, yes (PLAN.md M30 EX-4 -- whose armv7 boot
+                // spends 31 guest seconds in free_initmem's
+                // flush_tlb_kernel_range, a TLBIMVAAIS and a kick per page
+                // while the other core spins in stop_machine, as QEMU's
+                // does); without it, no: its reference turns are bounded by
+                // host time, and a kick per page made armv7-smp2 take 600 s
+                // to its prompt (PLAN.md M29 SP-3).
                 if (self.peers) |p| if (crm == 3) {
                     for (p.cpus[0..p.n]) |o| if (o != self) o.tlbMaint(op2, v);
+                    if (self.space.schedule.kickOnBroadcastTlbi()) self.space.kickRunning(null);
                 };
                 self.tlbMaint(op2, v);
             },
@@ -1695,7 +1997,7 @@ pub const Cpu = struct {
     /// address space translates nothing and keeps its fast path, which is
     /// what a bootloader (and every v4T/v5TE machine) runs with.
     fn syncMmu(self: *Cpu) void {
-        const want = self.cfg.model.arch == .v7a and self.sctlr & 1 != 0;
+        const want = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 != 0;
         const have = self.space.mmu != null;
         if (want == have) return;
         self.space.mmu = if (want) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
@@ -1755,8 +2057,14 @@ pub const Cpu = struct {
 
     fn undefAt(self: *Cpu, at: u32) interp.HelperError!u64 {
         self.state.r[15] = at;
-        const len: u32 = if (self.thumb()) 2 else 4;
-        return self.raise(.undef, at +% len, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// LR_und for an UNDEFINED instruction at `at`: +4 in ARM state, +2 in
+    /// Thumb whatever the instruction's length (QEMU's EXCP_UDEF offset; a
+    /// 32-bit T32 one got +4 before PLAN.md M30 CV-3's fuzzer found it).
+    fn undefLr(self: *const Cpu, at: u32) u32 {
+        return at +% @as(u32, if (self.thumb()) 2 else 4);
     }
 
     /// Helpers only the M profile has: an A-profile block never calls them.
@@ -1773,7 +2081,7 @@ pub const Cpu = struct {
         const self = from(ctx);
         if (self.fpReady()) return 0;
         const at: u32 = @truncate(args[0]);
-        return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
     }
 
     /// May VMRS/VMSR reach `reg` now? FPSCR needs the FPU on; FPSID, MVFR0/1
@@ -1784,6 +2092,7 @@ pub const Cpu = struct {
         if (self.curMode() == MODE_USR) return false;
         return switch (reg) {
             0, 6, 7, 8 => true,
+            5 => self.cfg.model.arch == .v8a, // MVFR2
             else => false,
         };
     }
@@ -1791,11 +2100,12 @@ pub const Cpu = struct {
     fn hVmrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at: u32 = @truncate(args[1]);
-        if (!self.fpSysOk(args[0])) return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        if (!self.fpSysOk(args[0])) return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         const m = &self.cfg.model;
         return switch (args[0]) {
             0 => m.fpsid,
             1 => self.state.fpscr,
+            5 => m.mvfr2,
             6 => m.mvfr1,
             7 => m.mvfr0,
             8 => self.state.fpexc,
@@ -1806,12 +2116,13 @@ pub const Cpu = struct {
     fn hVmsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const at: u32 = @truncate(args[2]);
-        if (!self.fpSysOk(args[0])) return self.raise(.undef, at +% 4, at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        if (!self.fpSysOk(args[0])) return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         const v: u32 = @truncate(args[1]);
         switch (args[0]) {
             // NZCV, QC, AHP, DN, FZ, RMode and the cumulative flags; no
-            // short vectors and no trapped exceptions on these cores.
-            1 => self.state.fpscr = v & 0xffc0_009f,
+            // short vectors and no trapped exceptions on these cores; FZ16
+            // with FEAT_FP16 (`max`).
+            1 => self.state.fpscr = v & (0xffc0_009f | @as(u32, if (self.cfg.model.fpu != null and self.cfg.model.fpu.?.max) 0x0008_0000 else 0)),
             8 => self.state.fpexc = v & 0x4000_0000,
             else => {},
         }
@@ -1863,6 +2174,7 @@ pub const Cpu = struct {
             .banked_sp_set = hBankedSpSet,
             .rfe = hRfe,
             .yield = hYield,
+            .crc32 = lift.crc32Helper,
         };
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;
@@ -1914,3 +2226,157 @@ pub const Cpu = struct {
         return &helper_table;
     }
 };
+
+test "two cores on qemu-rr: an Inner Shareable TLBI reaches the other core's TLB and kicks no core" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    space.schedule = .qemu_rr;
+    const cfg = Config{ .model = Model.named("cortex-a15").?, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 }, .cpus = 2 };
+    const c0 = try Cpu.create(gpa, &space, cfg);
+    defer c0.destroy(gpa);
+    const c1 = try Cpu.createSecondary(gpa, c0, 1);
+    defer c1.destroy(gpa);
+    const Kicks = struct {
+        n: u32 = 0,
+        fn f(ctx: *anyopaque, at: u64, core: ?u8) void {
+            _ = at;
+            _ = core;
+            const k: *@This() = @ptrCast(@alignCast(ctx));
+            k.n += 1;
+        }
+    };
+    var kicks: Kicks = .{};
+    space.kick_hook = .{ .ctx = &kicks, .func = Kicks.f };
+    c1.remap = 0;
+    // TLBIMVAAIS (c8, c3, 3), as v7wbi_flush_kern_tlb_range issues per page.
+    c0.cp15Write(0, 8, 3, 3, 0xc000_1000, 0);
+    try std.testing.expectEqual(@as(u2, 3), c1.remap);
+    try std.testing.expectEqual(@as(u32, 0), kicks.n);
+}
+
+test "two cores on qemu-rr-icount: an Inner Shareable TLBI kicks every core, as QEMU 11's async_safe_run_on_cpu (PLAN.md M30 EX-4)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    space.schedule = .qemu_rr_icount;
+    const cfg = Config{ .model = Model.named("cortex-a15").?, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 }, .cpus = 2, .exact_time = true };
+    const c0 = try Cpu.create(gpa, &space, cfg);
+    defer c0.destroy(gpa);
+    const c1 = try Cpu.createSecondary(gpa, c0, 1);
+    defer c1.destroy(gpa);
+    const Kicks = struct {
+        n: u32 = 0,
+        fn f(ctx: *anyopaque, at: u64, core: ?u8) void {
+            _ = at;
+            _ = core;
+            const k: *@This() = @ptrCast(@alignCast(ctx));
+            k.n += 1;
+        }
+    };
+    var kicks: Kicks = .{};
+    space.kick_hook = .{ .ctx = &kicks, .func = Kicks.f };
+    c0.cp15Write(0, 8, 3, 3, 0xc000_1000, 0);
+    try std.testing.expectEqual(@as(u32, 1), kicks.n);
+    // The local form kicks nothing.
+    c0.cp15Write(0, 8, 7, 3, 0xc000_1000, 0);
+    try std.testing.expectEqual(@as(u32, 1), kicks.n);
+}
+
+test "WFE, SEV and SEVL as QEMU 11's helpers: an event taken, the monitor, a halt woken by another core's SEV (PLAN.md M30 EX-4)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    space.schedule = .qemu_rr_icount;
+    try space.addRam("ram", 0x4000_0000, 0x10000);
+    const cfg = Config{ .model = Model.named("cortex-a15").?, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 }, .cpus = 2, .psci = true };
+    const c0 = try Cpu.create(gpa, &space, cfg);
+    defer c0.destroy(gpa);
+    const c1 = try Cpu.createSecondary(gpa, c0, 1);
+    defer c1.destroy(gpa);
+    _ = c0.resetAt(0x4000_0000);
+    _ = c1.resetAt(0x4000_0000);
+    c1.sleeping = .awake;
+    const hint = struct {
+        fn f(c: *Cpu, h: u64) void {
+            _ = Cpu.hYield(c, &.{ 0x4000_0100, h }) catch unreachable;
+        }
+    }.f;
+    // SEV sets every core's event register; WFE takes it and goes on.
+    hint(c0, 4);
+    try std.testing.expect(c0.event_reg and c1.event_reg);
+    hint(c1, 2);
+    try std.testing.expect(c1.sleeping == .awake and !c1.event_reg);
+    // No event: WFE halts, and only an event (or an interrupt) is work.
+    hint(c1, 2);
+    try std.testing.expect(c1.sleeping == .wfe);
+    try std.testing.expect(!c1.hasWork(0));
+    hint(c0, 4);
+    try std.testing.expect(c1.hasWork(0));
+    // With the exclusive monitor set WFE goes on.
+    c0.event_reg = false;
+    c0.monitor.valid = true;
+    hint(c0, 2);
+    try std.testing.expect(c0.sleeping == .awake);
+    // SEVL: this core's register only. YIELD on several cores ends the turn.
+    c0.monitor.clear();
+    c1.event_reg = false;
+    hint(c0, 5);
+    try std.testing.expect(c0.event_reg and !c1.event_reg);
+    hint(c0, 1);
+    try std.testing.expect(c0.takeYield());
+}
+
+test "the A32 generic timer on exact time: QEMU's timer list -- an IMASK change re-arms nothing, a masked timer is still a deadline (PLAN.md M30 EX-4)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    space.schedule = .qemu_rr_icount;
+    const cfg = Config{ .model = Model.named("cortex-a15").?, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 }, .cpus = 2, .exact_time = true };
+    const c0 = try Cpu.create(gpa, &space, cfg);
+    defer c0.destroy(gpa);
+    const c1 = try Cpu.createSecondary(gpa, c0, 1);
+    defer c1.destroy(gpa);
+    const Rec = struct {
+        n: u32 = 0,
+        at: u64 = 0,
+        fn hook(ctx: *anyopaque, at: u64, core: ?u8) void {
+            _ = core;
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.n += 1;
+            r.at = at;
+        }
+    };
+    var rec: Rec = .{};
+    space.deadline_hook = .{ .ctx = &rec, .func = Rec.hook };
+    c0.last_retired = 1000;
+    c0.timerWrite(0, 3, 1, 1); // CNTV_CTL enable: CVAL 0, met -- no deadline
+    c0.timerWrite(0, 3, 0, 500); // CNTV_TVAL: armed for 1001 + 500
+    try std.testing.expectEqual(@as(u32, 1), rec.n);
+    try std.testing.expectEqual(@as(u64, 1501), rec.at);
+    // CNTV_TVAL reads at the instruction's own count.
+    try std.testing.expectEqual(@as(u32, 500), c0.timerRead(0, 3, 0));
+    c0.timerWrite(0, 3, 1, 3); // IMASK: gt_ctl_write recalculates only on ENABLE
+    c0.timerWrite(0, 3, 1, 1);
+    try std.testing.expectEqual(@as(u32, 1), rec.n);
+    c0.timerWrite(0, 3, 1, 3);
+    try std.testing.expectEqual(@as(u64, 1501), c0.nextDue());
+    // The physical timer after the virtual: armed later, so not the head.
+    c0.timerWrite(0, 2, 1, 1);
+    c0.timerWrite(0, 2, 0, 900);
+    try std.testing.expectEqual(@as(u32, 1), rec.n);
+}
+
+test "the Cortex-A15's identification registers and ACTLR are QEMU's (PLAN.md M30 EX-4)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-a15").?, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 } });
+    defer c.destroy(gpa);
+    try std.testing.expectEqual(@as(u64, 0x0210_2211), c.cp15Read(0, 0, 1, 7)); // ID_MMFR3: TLB maintenance broadcast
+    try std.testing.expectEqual(@as(u64, 0x0001_0001), c.cp15Read(0, 0, 1, 1)); // ID_PFR1
+    c.cp15.csselr = 2;
+    try std.testing.expectEqual(@as(u64, 0x711f_e07a), c.cp15Read(1, 0, 0, 0)); // CCSIDR, L2
+    c.cp15Write(0, 1, 0, 1, 0x40, 0); // ACTLR.SMP: ignored
+    try std.testing.expectEqual(@as(u64, 0), c.cp15Read(0, 1, 0, 1));
+}

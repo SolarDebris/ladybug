@@ -1,0 +1,5 @@
+FreeRTOS V11.1.0 on RP2040, sys clock 125000000 Hz
+tick 1 at 100 ms
+tick 2 at 200 ms
+blink 1 at 250 ms
+tick 3 at 300 ms

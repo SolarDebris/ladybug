@@ -29,22 +29,42 @@ or as a project `.mcp.json`:
 ```
 
 It runs `python3` (or `$LADYBUG_PYTHON`) with the build's own library.
+Besides the rehosting loop it holds several machines and forks them
+(`fork`, `compare`, `keep`), answers data-flow queries (`dataflow`) and
+goes back in time (`reverse`). `tests/agent-bench/` measures agents
+rehosting with these tools (it spends agent tokens: not in the gate).
 `ladybug diff` is the same divergence finder on the command line.
+
+A firmware project runs its ladybug checks, and `bdiff` against a pull
+request's base, in its own CI with `ladybug ci` and the GitHub Action in
+`tools/action/` (docs/ci.md; the gate's `ci` check drives both).
+
+On a machine without this checkout, `tools/setup.sh --from DIST/` (a
+release directory from `tools/release.py build`) or `tools/setup.sh
+--docker` installs ladybug, checks it and registers the MCP server
+(docs/packaging.md).
 
 ## Layout
 
 | Where | What |
 |---|---|
-| `src/main.zig`, `src/cli.zig` | the `ladybug` command and its option parsing |
-| `src/session.zig` | one emulated machine: build it from a machine file, run, snapshot |
-| `src/emu/` | the emulator core: address space (`space.zig`), engine and block cache, machine files, Lua and native plugins, fuzzing, traces, snapshots, the MMIO report |
-| `src/arch/` | the frontends (decoder, lifter to the IR, CPU state, disassembler): `arm/{m,a,a64}`, `mips`, `riscv`, `xtensa`, `x86` |
+| `src/main.zig`, `src/root.zig` | the two entry points: the `ladybug` command's dispatch, the library root |
+| `src/frontend/` | what a person or program talks to: option parsing (`cli.zig`), `--json` objects, the C API, the GDB stub, the debuggers, the Python launcher |
+| `src/core/` | one emulated machine (`session.zig`: build it from a machine file, run, snapshot), machine files, loaders and image formats, snapshots and the snapshot tree, the timeline, the KVM machine |
+| `src/emu/` | the engine: address space (`space.zig`), engine and block cache, chaining, the system, traces, snapshot files, coverage; `emu/modelling/` the MMIO report and inferred models, `emu/plugins/` Lua and native plugins, `emu/io/` USB, network, host I/O, console input |
+| `src/fuzz/` | the fuzzer, crash buckets and triage, the sanitizer, `ladybug fuzz` |
+| `src/rehost/` | scaffold, the model library, high-level handlers |
+| `src/arch/` | the frontends (decoder, lifter to the IR, CPU state, disassembler): `arm/{m,a,a64}`, `mips`, `riscv`, `xtensa`, `x86`; the contract each meets, and the checklist for adding one, is docs/frontends.md (checked at compile time by `src/emu/contract.zig`); a frontend's generated tables and tests in its `gen/`, written by `tools/gen_*.py` (do not edit; the gate's gen-tables check regenerates them) |
 | `src/ir/` | the IR, its optimiser, interpreter and JIT (docs/ir.md) |
 | `machines/` | machine files for real boards; `tests/firmware/machines/` for the test boards |
-| `plugins/` | shipped peripheral models (Lua, C) |
+| `plugins/` | shipped peripheral models (Lua, C); `plugins/lib/` the model library scaffold wires in (docs/model-library.md), `plugins/hle/` the high-level handler libraries (docs/hle.md) |
 | `docs/` | the reference: machine files, plugins, JSON output, traces, snapshots, Python, the MCP server, the debugger |
-| `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`) and `ladybug diff` (`diff.py`) |
-| `tests/firmware/` | the firmware checks and the gate (`percommit.py`) |
+| `python/ladybug/` | the bindings over `include/ladybug.h`, the MCP server (`mcp.py`), `ladybug diff` (`diff.py`), `ladybug bdiff` (`bdiff.py`, docs/bdiff.md), `ladybug ci` (`ci.py`, docs/ci.md), recorded hardware (`hwtrace.py`) and `ladybug model` (`modelgen.py`: draft models from recordings, docs/hw-trace.md) |
+| `tools/release.py`, `tools/docker/`, `tools/setup.sh` | release tarballs and wheels, the Docker image, one-command setup (docs/packaging.md) |
+| `tools/action/` | the GitHub Action for firmware projects: `ladybug ci` on a push or pull request (docs/ci.md) |
+| `src/analysis/`, `tools/sigs/` | static analysis: library functions by signature (`identify.zig`, `sigs/`), triage and the static device map (docs/static-analysis.md); data flow, instrumentation and Lua analysis scripts |
+| `tools/ghidra/`, `tools/ida/` | importers of identify/triage JSON and drcov coverage into Ghidra and IDA |
+| `tests/firmware/` | the firmware checks and the gate (`percommit.py`; its checks by area in `gate/`, a new check goes into its area's module) |
 | `firmware/images/` | large images (fetched or built by `firmware/*.sh`; not in git) |
 | `PLAN.md` | the roadmap: each milestone's design, results and findings. Read the milestone you are working in before coding |
 

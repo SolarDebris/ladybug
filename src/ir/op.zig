@@ -202,10 +202,12 @@ pub const FpKind = enum(u4) {
     u32,
     s64,
     u64,
+    /// bfloat16 (FEAT_BF16): only as `fcvt`'s result, from f32.
+    bf16,
 
     pub fn isFloat(self: FpKind) bool {
         return switch (self) {
-            .f16, .f32, .f64 => true,
+            .f16, .f32, .f64, .bf16 => true,
             else => false,
         };
     }
@@ -237,6 +239,10 @@ pub const FpAttr = struct {
     exact: bool = false,
     /// `fcmp`: signal invalid on a quiet NaN too (VCMPE, FCMPE).
     signal: bool = false,
+    /// `fcvt` f64 to s32: JavaScript's conversion (FEAT_JSCVT's VJCVT and
+    /// FJCVTZS) -- toward zero, the result modulo 2^32, out of range only
+    /// invalid (QEMU's float64_to_int32_modulo).
+    js: bool = false,
     /// RISC-V's flavour of the arithmetic (PLAN.md M24): the default NaN
     /// always, tininess after rounding, a NaN converting to the largest
     /// integer, `fminnm`/`fmaxnm` as IEEE 754-2019 minimumNumber and
@@ -639,7 +645,7 @@ pub const Opcode = enum {
 /// The width of an FP kind's values, in bits.
 pub fn fpBits(k: FpKind) u8 {
     return switch (k) {
-        .f16, .s16, .u16 => 16,
+        .f16, .s16, .u16, .bf16 => 16,
         .f32, .s32, .u32 => 32,
         .f64, .s64, .u64 => 64,
     };

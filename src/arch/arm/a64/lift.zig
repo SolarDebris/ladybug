@@ -72,8 +72,8 @@ pub const HelperId = enum(u32) {
     /// (pc): the instruction after an illegal exception return, with
     /// PSTATE.IL set: the Illegal State exception (EC 0x0e).
     illegal_state,
-    /// (pc): YIELD or WFE on one of several cores. PC is the next
-    /// instruction.
+    /// (pc, hint): YIELD (1), WFE (2), SEV (4) or SEVL (5) on one of
+    /// several cores. PC is the next instruction's.
     yield,
     /// (value): the second doubleword LDXP of two X registers read, kept
     /// beside the exclusive monitor (which holds the first).
@@ -102,8 +102,8 @@ pub const Layout = struct {
 pub const Target = struct {
     /// DC ZVA zeroes this many bytes (DCZID_EL0: 4 << BS).
     dcz_bytes: u64 = 64,
-    /// One of several cores (PLAN.md M19): YIELD and WFE end the core's
-    /// turn, as they do in QEMU's round-robin (non-parallel) TCG.
+    /// One of several cores (PLAN.md M19): YIELD ends the core's turn, as
+    /// it does in QEMU's round-robin (non-parallel) TCG.
     smp: bool = false,
 };
 
@@ -118,6 +118,15 @@ pub const MODE_FP: u64 = 1 << 2;
 /// PSTATE.IL: an illegal exception return left it set, and the block's
 /// first instruction is an Illegal State exception instead.
 pub const MODE_IL: u64 = 1 << 3;
+
+/// PSTATE.nRW (PLAN.md M25 EL-2): AArch32 at EL0. The block is the shared
+/// A32/T32 lifter's, and the rest of the word is that lifter's mode word
+/// (ITSTATE in bits 7:0, Thumb, FP-ready, big-endian) -- none of A64's bits
+/// above apply.
+pub const MODE_AA32: u64 = 1 << 16;
+
+/// AArch32 with PSTATE.IL set: the block is the Illegal State exception.
+pub const MODE_AA32_IL: u64 = 1 << 17;
 
 const G = struct {
     x: [31]TempRef,
@@ -744,14 +753,23 @@ pub const L = struct {
         const rt = bits(x, 4, 0);
         if (l == 0 and op0 == 0) {
             if (crn == 0b0010 and rt == 31) {
-                // Hints. WFI waits; the rest (NOP, YIELD, WFE, SEV, SEVL,
-                // and those this core does not have) do nothing here.
+                // Hints. WFI and WFE wait; SEV and SEVL set the event
+                // register; YIELD ends the turn of one of several cores; the
+                // rest (NOP and those this core does not have) do nothing.
                 const hint = (crm << 3) | op2;
-                if ((hint == 1 or hint == 2) and self.target.smp) {
+                // WFE on one core or several (QEMU 11's helper_wfe halts
+                // either way; PLAN.md M31 EX-6), YIELD of several cores
+                // (PLAN.md M29 EX-1): each ends the block (QEMU's DISAS_WFE,
+                // DISAS_YIELD), SEV and SEVL do not.
+                if (hint == 2 or (hint == 1 and self.target.smp)) {
                     try self.b.movi(.i64, self.g.pc, self.next);
-                    try self.call(.yield, .i64, null, &.{try self.k(.i64, self.pc)}, .{});
+                    try self.call(.yield, .i64, null, &.{ try self.k(.i64, self.next), try self.k(.i64, hint) }, .{});
                     try self.b.exitTb(0);
                     return .jumped;
+                }
+                if (hint == 4 or hint == 5) {
+                    try self.call(.yield, .i64, null, &.{ try self.k(.i64, self.next), try self.k(.i64, hint) }, .{});
+                    return .next;
                 }
                 if (hint == 3) {
                     try self.b.movi(.i64, self.g.pc, self.next);

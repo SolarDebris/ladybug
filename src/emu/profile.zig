@@ -8,7 +8,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const loader = @import("../loader.zig");
+const loader = @import("../core/loader.zig");
 
 pub const Profile = struct {
     gpa: Allocator,

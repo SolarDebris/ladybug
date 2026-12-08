@@ -32,6 +32,9 @@ const crypto = @import("crypto.zig");
 const gic_mod = @import("../a/gic.zig");
 const timer_mod = @import("../a/timer.zig");
 const sysreg = lift.sysreg;
+// AArch32 at EL0: the 32-bit profiles' lifter, run on this core's state.
+const a32_lift = @import("../common/lift.zig");
+const a32_neon = @import("../common/neon.zig");
 
 pub const HelperId = lift.HelperId;
 
@@ -57,6 +60,38 @@ pub const State = extern struct {
     fpcr: u32 = 0,
     fpsr: u32 = 0,
     v: [64]u64 = @splat(0),
+    // AArch32 at EL0 (PLAN.md M25 EL-2). r0-r14 are the low words of
+    // x0-x14 and r15 the low word of `pc` (`aa32_layout`), NZCV the flags
+    // above, D0-D31 the halves of V0-V15; what AArch64 has no place for is
+    // here, meaningful only while `aa32` is set.
+    /// PSTATE.nRW: 1 while the core runs AArch32 at EL0.
+    aa32: u32 = 0,
+    /// The rest of the CPSR: M[4:0] (0x10, User), T (5), E (9), IL (20).
+    /// NZCV, Q, GE, IT and A/I/F live in their own fields.
+    cpsr_ctl: u32 = 0,
+    /// Thumb-2 ITSTATE, Q, GE[3:0] and FPSCR (FPSR and FPCR's AArch32
+    /// view: split into them on the way out to AArch64).
+    itstate: u32 = 0,
+    qf: u32 = 0,
+    ge: u32 = 0,
+    fpscr: u32 = 0,
+};
+
+/// The shared A32/T32 lifter's view of the same state, for AArch32 at EL0.
+const aa32_layout = a32_lift.Layout{
+    .r = @offsetOf(State, "x"),
+    .stride = 8,
+    .pc = @offsetOf(State, "pc"),
+    .nf = @offsetOf(State, "nf"),
+    .zf = @offsetOf(State, "zf"),
+    .cf = @offsetOf(State, "cf"),
+    .vf = @offsetOf(State, "vf"),
+    .itstate = @offsetOf(State, "itstate"),
+    .qf = @offsetOf(State, "qf"),
+    .ge = @offsetOf(State, "ge"),
+    .fp = @offsetOf(State, "v"),
+    .fpscr = @offsetOf(State, "fpscr"),
+    .sp_align = false,
 };
 
 const layout = lift.Layout{
@@ -77,6 +112,8 @@ const layout = lift.Layout{
 /// of ID_AA64PFR0 cleared as QEMU clears them on `virt` without either.
 pub const Model = struct {
     midr: u64,
+    /// REVIDR_EL1 (QEMU's cpu->revidr: 0x100 on the A53, 0 on the A57).
+    revidr: u64 = 0,
     ctr: u64,
     sctlr_reset: u64,
     aa64pfr0: u64 = 0x0000_0022,
@@ -89,10 +126,15 @@ pub const Model = struct {
     dcz_bs: u6 = 4,
     /// PMCR_EL0 at reset: IMP Arm, the core's IDCODE, 6 counters.
     pmcr: u64 = 0x4105_3000,
+    /// AArch32 (EL0) decodes what QEMU's `-cpu max` adds to it
+    /// (aa32_max_features: FP16, RDM, DotProd, FHM, BF16, I8MM, FCMA,
+    /// JSCVT, SB; PLAN.md M30 CV-3).
+    aa32_max: bool = false,
 
     pub fn named(name: []const u8) ?Model {
         const eql = std.mem.eql;
         if (eql(u8, name, "cortex-a53")) return .{
+            .revidr = 0x100,
             .midr = 0x410f_d034,
             .ctr = 0x8444_8004,
             .sctlr_reset = 0x00c5_0838,
@@ -107,10 +149,18 @@ pub const Model = struct {
             .pmcr = 0x4101_3000,
             .ccsidr = .{ 0x701f_e00a, 0x201f_e012, 0x70ff_e07a },
         };
+        // QEMU's `-cpu max` as far as this core goes (PLAN.md M30 CV-3):
+        // the A57 in AArch64 -- none of max's later AArch64 features, and
+        // the A57's ID registers -- with max's AArch32 additions at EL0.
+        if (eql(u8, name, "max")) {
+            var m = named("cortex-a57").?;
+            m.aa32_max = true;
+            return m;
+        }
         return null;
     }
 
-    pub const known = "cortex-a53, cortex-a57";
+    pub const known = "cortex-a53, cortex-a57, max";
 };
 
 pub const Config = struct {
@@ -255,7 +305,17 @@ const HCR = struct {
     const DC: u64 = 1 << 12;
     const TWI: u64 = 1 << 13;
     const TWE: u64 = 1 << 14;
+    const TID1: u64 = 1 << 16;
+    const TID2: u64 = 1 << 17;
+    const TID3: u64 = 1 << 18;
     const TSC: u64 = 1 << 19;
+    const TIDCP: u64 = 1 << 20;
+    const TACR: u64 = 1 << 21;
+    const TSW: u64 = 1 << 22;
+    const TPCP: u64 = 1 << 23;
+    const TPU: u64 = 1 << 24;
+    const TVM: u64 = 1 << 26;
+    const TRVM: u64 = 1 << 30;
     const TGE: u64 = 1 << 27;
     const RW: u64 = 1 << 31;
     const HCD: u64 = 1 << 29;
@@ -328,8 +388,13 @@ pub const Cpu = struct {
     stop: ?Stop = null,
     redirect: bool = false,
     trace_events: ?emu.trace.EventSink = null,
-    /// Awake, in WFI, or (one of several cores) powered off.
-    sleeping: enum { awake, wfi, off } = .awake,
+    /// Awake, in WFI, in WFE, or (one of several cores) powered off.
+    sleeping: enum { awake, wfi, off, wfe } = .awake,
+    /// The event register (SEV, SEVL, the event stream; PLAN.md M29 EX-1,
+    /// one core too since M31 EX-6) and, while in WFE with the event stream on, when its
+    /// timer fires (QEMU's wfxt_timer), on the machine clock.
+    event_reg: bool = false,
+    wfe_due: ?u64 = null,
     sleep_pc: u64 = 0,
     monitor: interp.Monitor = .{},
     /// The second doubleword LDXP of two X registers read (`hExclHi`).
@@ -393,6 +458,8 @@ pub const Cpu = struct {
         il: bool,
         sleeping: @FieldType(Cpu, "sleeping"),
         sleep_pc: u64,
+        event_reg: bool,
+        wfe_due: ?u64,
         monitor: interp.Monitor,
         unalign_trap: bool,
         exit_request: bool,
@@ -423,6 +490,8 @@ pub const Cpu = struct {
             .il = self.il,
             .sleeping = self.sleeping,
             .sleep_pc = self.sleep_pc,
+            .event_reg = self.event_reg,
+            .wfe_due = self.wfe_due,
             .monitor = self.monitor,
             .unalign_trap = self.unalign_trap,
             .exit_request = self.exit_request,
@@ -440,6 +509,8 @@ pub const Cpu = struct {
         self.il = c.il;
         self.sleeping = c.sleeping;
         self.sleep_pc = c.sleep_pc;
+        self.event_reg = c.event_reg;
+        self.wfe_due = c.wfe_due;
         self.monitor = c.monitor;
         self.unalign_trap = c.unalign_trap;
         self.exit_request = c.exit_request;
@@ -536,11 +607,92 @@ pub const Cpu = struct {
         return 0;
     }
 
+    /// The hints (args: pc of the next instruction, the hint): YIELD ends
+    /// the turn of one of several cores (QEMU's EXCP_YIELD); WFE, SEV and
+    /// SEVL as QEMU 11 has them, on one core or several (PLAN.md M29 EX-1,
+    /// M31 EX-6).
     fn hYield(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = args;
         const self = from(ctx);
-        self.yielded = true;
+        const hint = if (args.len > 1) args[1] else 1;
+        switch (hint) {
+            2 => return self.wfe(args[0] -% 4),
+            4 => {
+                // helper_sev: every core's event register (qemu_cpu_kick of
+                // the others is a no-op on round-robin's one thread).
+                if (self.peers) |p| {
+                    for (p.cpus[0..p.n]) |c| c.event_reg = true;
+                } else self.event_reg = true;
+                return 0;
+            },
+            5 => {
+                self.event_reg = true;
+                return 0;
+            },
+            else => {
+                self.yielded = true;
+                return 0;
+            },
+        }
+    }
+
+    /// helper_wfe (QEMU 11): an event pending is taken and WFE goes on; the
+    /// WFx traps; with the exclusive monitor set it goes on (QEMU does not
+    /// model the global monitor's event); else the core halts until an
+    /// event or an interrupt -- with the event stream on, its timer armed
+    /// first (gt_calc_next_event_stream, whose "absolute" tick is the
+    /// counter delta plus the offset, taken as ns: due at once, here as in
+    /// QEMU).
+    fn wfe(self: *Cpu, at: u64) interp.HelperError!u64 {
+        if (self.event_reg) {
+            self.event_reg = false;
+            return 0;
+        }
+        const el = self.state.el;
+        const esr = esrOf(EC.wfx, (1 << 24) | (0xe << 20) | 1);
+        const why: Stop = .{ .undefined_instruction = .{ .pc = at, .insn = 0 } };
+        if (el == 0 and self.sys.sctlr & (1 << 18) == 0) return self.raise(at, at, esr, null, why);
+        if (el < 2 and self.hcrEff() & (1 << 14) != 0) return self.raiseTo(2, at, at, esr, null, why);
+        if (el < 3 and self.hasEl3() and self.sys.scr & (1 << 13) != 0) return self.raiseTo(3, at, at, esr, null, why);
+        if (self.monitor.valid) return 0;
+        // The deadline QEMU arms is a few counter ticks plus CNTVOFF, as ns:
+        // long past by any clock a booted machine has (at most this many
+        // instructions), so due at once.
+        if (self.eventStreamNs()) |ns| {
+            self.wfe_due = ns;
+            if (self.peers != null) self.space.deadlineArmed(ns, self.cfg.index);
+        }
+        self.sleeping = .wfe;
+        self.sleep_pc = at +% 4;
         return 0;
+    }
+
+    /// gt_calc_next_event_stream, as QEMU 11 computes it: the next event of
+    /// CNTHCTL_EL2's stream (with EL2) or CNTKCTL_EL1's, or null.
+    fn eventStreamNs(self: *const Cpu) ?u64 {
+        const now = self.last_retired + 1;
+        var next: ?u64 = null;
+        if (self.hasEl2()) next = evtOne(@truncate(self.sys.cnthctl), now, 0);
+        if (evtOne(self.sys.timer.kctl, now, self.sys.timer.voff)) |v| {
+            if (next == null or v < next.?) next = v;
+        }
+        return next;
+    }
+
+    /// gt_recalc_one_evt: EVNTEN (bit 2), EVNTDIR (3), EVNTI (7:4); EVNTIS
+    /// is not there on this core.
+    fn evtOne(control: u32, count_now: u64, offset: u64) ?u64 {
+        if (control & (1 << 2) == 0) return null;
+        const bit: u6 = @intCast((control >> 4) & 0xf);
+        // EVNTI 0: QEMU's MAKE_64BIT_MASK(0, bit - 1) shifts by 65, which
+        // x86-64 takes as 1: the next event is so far ahead its timer never
+        // fires (PLAN.md M30 EX-4, v7a t_smp's first form).
+        if (bit == 0) return null;
+        const count = count_now -% offset;
+        const target: u64 = @as(u64, 1) << bit;
+        const lower: u64 = (@as(u64, 1) << (bit - 1)) - 1;
+        var next = target - (count & lower);
+        if ((count & target != 0) != (control & (1 << 3) != 0)) next += target;
+        return next +% offset;
     }
 
     /// Something to do at clock `now` (QEMU's cpu_has_work): awake, a
@@ -550,12 +702,15 @@ pub const Cpu = struct {
         switch (self.sleeping) {
             .awake => return true,
             .off => return false,
-            .wfi => {
+            .wfi, .wfe => {
+                // arm_cpu_has_work: in WFE, an event wakes it too.
+                if (self.sleeping == .wfe and self.event_reg) return true;
                 self.updateTimer(now);
                 const g = self.gic orelse return false;
                 const hcr = self.hcrEff();
                 const virt = self.state.el <= 1 and hcr & HCR.TGE == 0 and
-                    (hcr & (HCR.IMO | HCR.VI) == HCR.IMO | HCR.VI or hcr & (HCR.FMO | HCR.VF) == HCR.FMO | HCR.VF);
+                    ((hcr & HCR.IMO != 0 and (hcr & HCR.VI != 0 or g.virqOut())) or
+                        (hcr & HCR.FMO != 0 and (hcr & HCR.VF != 0 or g.vfiqOut())));
                 return g.irqOut() or g.fiqOut() or virt;
             },
         }
@@ -666,17 +821,35 @@ pub const Cpu = struct {
     pub const engine_state: []const [2]u32 = &.{
         .{ @offsetOf(State, "pc"), 8 },
         .{ @offsetOf(State, "el"), 4 },
+        .{ @offsetOf(State, "aa32"), 4 },
+        .{ @offsetOf(State, "cpsr_ctl"), 4 },
+        .{ @offsetOf(State, "itstate"), 4 },
     };
 
+    /// Back to the start of the instruction at `at`; for AArch32, with
+    /// its ITSTATE (the `insn_start` word the A32/T32 lifter gives it).
     pub fn restoreState(self: *Cpu, at: u64, extra: u64) void {
-        _ = extra;
         self.state.pc = at;
+        if (self.state.aa32 != 0) self.state.itstate = @truncate(extra);
     }
 
     pub fn mode(self: *Cpu) u64 {
+        if (self.state.aa32 != 0) return self.aa32Mode();
         var m: u64 = self.state.el & lift.MODE_EL_MASK;
         if (self.fpTrapEl() == null) m |= lift.MODE_FP;
         if (self.il) m |= lift.MODE_IL;
+        return m;
+    }
+
+    /// AArch32's key: the A32/T32 lifter's mode word (ITSTATE, Thumb,
+    /// FP-ready, big-endian data) under `MODE_AA32`.
+    fn aa32Mode(self: *Cpu) u64 {
+        const s = &self.state;
+        var m: u64 = lift.MODE_AA32 | (s.itstate & 0xff);
+        if (s.cpsr_ctl & CPSR_T != 0) m |= a32_lift.MODE_THUMB;
+        if (s.cpsr_ctl & CPSR_E != 0) m |= a32_lift.MODE_BE;
+        if (self.fpTrapEl() == null) m |= a32_lift.MODE_FP_READY;
+        if (self.il) m |= lift.MODE_AA32_IL;
         return m;
     }
 
@@ -764,7 +937,13 @@ pub const Cpu = struct {
     /// new regime's.
     fn regimeChanged(self: *Cpu) void {
         const k = self.regimeKey();
-        if (k == self.regime) return;
+        if (k == self.regime) {
+            // EL0 and EL1 share a regime but not permissions (a fill asks
+            // whether the EL is 0): each has its set of the fast path's
+            // entries, as each has its mmu_idx in QEMU.
+            self.space.tlb.select(@intFromBool(self.state.el == 0));
+            return;
+        }
         self.regime = k;
         self.flushTranslation();
         self.syncMmu();
@@ -790,7 +969,47 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, layout, .{ .dcz_bytes = @as(u64, 4) << self.cfg.model.dcz_bs, .smp = self.cfg.cpus > 1 }, at, m, max_insns, b);
+        const target: lift.Target = .{ .dcz_bytes = @as(u64, 4) << self.cfg.model.dcz_bs, .smp = self.space.schedule.takesTurns() };
+        if (m & lift.MODE_AA32 == 0) return lift.translate(space, layout, target, at, m, max_insns, b);
+        // AArch32 with PSTATE.IL: the Illegal State exception, as A64's.
+        if (m & lift.MODE_AA32_IL != 0) return lift.translate(space, layout, target, at, lift.MODE_IL, 1, b);
+        try a32_lift.translate(space, .{
+            .profile = .a_v8a,
+            .layout = aa32_layout,
+            .a_arch = .v8a,
+            .idiv = true,
+            .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true, .max = self.cfg.model.aa32_max },
+            .smp = self.space.schedule.takesTurns(),
+        }, @truncate(at), m & ~(lift.MODE_AA32 | lift.MODE_AA32_IL), max_insns, b);
+        try aa32Calls(b);
+    }
+
+    /// An A32/T32 block's helper calls go to this core's AArch32 table
+    /// (after A64's), and those that may raise an exception at the
+    /// instruction get what they need for its ELR and SPSR: the
+    /// instruction's address where they have none, then its ITSTATE before
+    /// it (`aa32Extra`) -- the state holds ITSTATE after it by then.
+    fn aa32Calls(b: *ir.Block) !void {
+        var at: u64 = 0;
+        var it: u64 = 0;
+        for (b.insts.items) |*inst| switch (inst.op) {
+            .insn_start => {
+                at = inst.imm;
+                it = inst.extra;
+            },
+            .call => {
+                const id: a32_lift.HelperId = @enumFromInt(inst.imm);
+                inst.imm += aa32_helper_base;
+                const add = aa32Extra(id);
+                var n = inst.argCount();
+                if (add.pc) {
+                    inst.args[n] = try b.constant(.i32, at);
+                    n += 1;
+                }
+                if (add.it) inst.args[n] = try b.constant(.i32, it);
+            },
+            else => {},
+        };
     }
 
     pub fn monitorPtr(self: *Cpu) *interp.Monitor {
@@ -827,6 +1046,13 @@ pub const Cpu = struct {
     /// fold_fetch_faults made of ladybug's old extra line).
     pub const fetch_fault_uncounted = {};
 
+    /// A block that leaves through a lookup of its successor (a computed
+    /// branch, or a direct one to another page) has QEMU's
+    /// helper_lookup_tb_ptr translate the next pc with a fault: a Prefetch
+    /// Abort there is taken at that block's end, before the interrupts and
+    /// before a turn ends (PLAN.md M31 EX-6).
+    pub const lookup_probes_fetch = {};
+
     pub fn exactTime(self: *const Cpu) bool {
         return self.cfg.exact_time;
     }
@@ -854,6 +1080,34 @@ pub const Cpu = struct {
         self.last_retired = now;
         return true;
     }
+
+    /// The clock from which `quietBoundary` could first answer otherwise
+    /// with nothing changed but time -- one of the four timer outputs'
+    /// rise -- or `nextDue` could bind a block boundary: what of it is
+    /// still to come (a deadline passed binds none).
+    pub fn quietUntil(self: *const Cpu, now: u64) u64 {
+        if (self.gic == null) return std.math.maxInt(u64);
+        var t = self.timerDue(now) orelse std.math.maxInt(u64);
+        if (self.peers != null) for (0..4) |ch| {
+            if (self.channelArmed(ch, now)) |d| t = @min(t, d);
+        };
+        if (self.wfe_due) |d| if (d > now) {
+            t = @min(t, d);
+        };
+        return t;
+    }
+
+    /// The time `quietBoundary` notes, for a patched jump between blocks
+    /// to note it as it does (PLAN.md M31 SP-5).
+    pub fn lastRetiredPtr(self: *Cpu) *u64 {
+        return &self.last_retired;
+    }
+
+    /// The mode at a direct exit is its block's: every instruction that
+    /// changes it is a helper call or ends its block otherwise, or changes
+    /// it the same way on every path (AArch32's IT state's advance), so a direct exit
+    /// may be patched to its target once (PLAN.md M31 SP-5).
+    pub const direct_exit_mode_fixed = {};
 
     /// A lower-half context seen recently, and the epoch it had.
     const LowerCtx = struct { valid: bool = false, base: u64 = 0, asid: u16 = 0, gen: u32 = 0, epoch: u32 = 0 };
@@ -928,11 +1182,13 @@ pub const Cpu = struct {
         return self.sleeping != .awake;
     }
 
-    /// The generic timer's next rising output, the only thing the core
-    /// wakes itself for.
+    /// The generic timer's next rising output and, in WFE, the event
+    /// stream's next event: what the core wakes itself for.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
         if (self.gic == null) return null;
-        return self.timerDue(now);
+        const t = self.timerDue(now);
+        const w = self.wfe_due orelse return t;
+        return if (t) |x| @min(x, w) else w;
     }
 
     /// The soonest a timer output rises: EL1's physical and virtual
@@ -945,11 +1201,74 @@ pub const Cpu = struct {
         return d;
     }
 
+    /// The timer channel a timer register is of: 0 the physical, 1 the
+    /// virtual, 2 EL2's, 3 the secure physical.
+    fn channelOf(which: TimerReg) ?usize {
+        return switch (which) {
+            .p_tval, .p_ctl, .p_cval => 0,
+            .v_tval, .v_ctl, .v_cval => 1,
+            .hp_tval, .hp_ctl, .hp_cval => 2,
+            .ps_tval, .ps_ctl, .ps_cval => 3,
+            .frq, .pct, .vct => null,
+        };
+    }
+
+    /// Channel `ch`'s CTL (as `channelOf` numbers them).
+    fn channelCtl(self: *const Cpu, ch: usize) u32 {
+        return switch (ch) {
+            0 => self.sys.timer.phys.ctl,
+            1 => self.sys.timer.virt.ctl,
+            2 => self.sys.cnthp.ctl,
+            else => self.sys.cntps.ctl,
+        };
+    }
+
+    /// When channel `ch`'s QEMU timer is armed for, on the machine clock, as
+    /// gt_recalc_timer arms it: enabled and its condition not met yet --
+    /// IMASK or not -- or null (timer_del; met, it is armed for the
+    /// counter's wrap, which no deadline here reaches).
+    fn channelArmed(self: *const Cpu, ch: usize, now: u64) ?u64 {
+        const t = &self.sys.timer;
+        const c = switch (ch) {
+            0 => t.phys,
+            1 => t.virt,
+            2 => self.sys.cnthp,
+            else => self.sys.cntps,
+        };
+        if (c.ctl & timer_mod.CTL_ENABLE == 0) return null;
+        const count = if (ch == 1) t.virtCount(now) else now;
+        if (count >= c.cval) return null;
+        return if (ch == 1) c.cval +% t.voff else c.cval;
+    }
+
+    /// QEMU fires the timers due at `now` at the top of rr's loop and as a
+    /// core with no budget is prepared (several cores; PLAN.md M29 EX-1):
+    /// the timer PPIs follow the counter at `now`, and what was due is gone.
+    pub fn fireTimers(self: *Cpu, now: u64) void {
+        if (self.gic == null or self.sleeping == .off) return;
+        // arm_wfxt_timer_cb: a core in WFE gets the event.
+        if (self.wfe_due) |d| if (d <= now) {
+            self.wfe_due = null;
+            if (self.sleeping == .wfe) self.event_reg = true;
+        };
+        const due = self.timerDue(self.last_retired) orelse return;
+        if (due > now) return;
+        self.last_retired = now;
+        self.updateTimer(now);
+    }
+
     /// The soonest clock at which the core has something to do by itself,
     /// so a superblock trace is not run past it.
     pub fn nextDue(self: *const Cpu) u64 {
         if (self.gic == null) return std.math.maxInt(u64);
-        return self.timerDue(self.last_retired) orelse std.math.maxInt(u64);
+        var t = self.timerDue(self.last_retired) orelse std.math.maxInt(u64);
+        // Several cores: the deadlines QEMU's timer list holds, which the
+        // round's budget runs to -- every channel enabled and not met,
+        // IMASK or not (gt_recalc_timer; PLAN.md M30 EX-4).
+        if (self.peers != null) for (0..4) |ch| {
+            if (self.channelArmed(ch, self.last_retired)) |d| t = @min(t, d);
+        };
+        return @min(t, self.wfe_due orelse std.math.maxInt(u64));
     }
 
     /// Drive the timer PPIs from the counter at `now`.
@@ -964,6 +1283,17 @@ pub const Cpu = struct {
 
     pub fn sleepStop(self: *Cpu) Stop {
         return .{ .wfi = self.sleep_pc };
+    }
+
+    /// With exact time, the machine clock brought up to the instruction
+    /// running, mid-block (PLAN.md M30 EX-4: a timer register access in the
+    /// middle of a block read the block's start).
+    fn syncClock(self: *Cpu) void {
+        if (!self.cfg.exact_time) return;
+        if (self.clock_hook) |h| {
+            h.func(h.ctx);
+            self.last_retired = h.now.*;
+        }
     }
 
     pub fn resyncClock(self: *Cpu, now: u64) void {
@@ -1165,6 +1495,10 @@ pub const Cpu = struct {
         self.last_retired = now;
         // Powered off (one of several cores): nothing to take.
         if (self.sleeping == .off) return null;
+        if (self.wfe_due) |d| if (d <= now) {
+            self.wfe_due = null;
+            if (self.sleeping == .wfe) self.event_reg = true;
+        };
         self.updateTimer(now);
         const g = self.gic;
         const irq = if (g) |x| x.irqOut() else false;
@@ -1185,8 +1519,11 @@ pub const Cpu = struct {
         // EL1, masked by PSTATE.I/F (QEMU's order: VIRQ before VFIQ).
         const hcr = self.hcrEff();
         const virt_ok = s.el <= 1 and hcr & HCR.TGE == 0;
-        const virq = virt_ok and hcr & (HCR.IMO | HCR.VI) == HCR.IMO | HCR.VI;
-        const vfiq = virt_ok and hcr & (HCR.FMO | HCR.VF) == HCR.FMO | HCR.VF;
+        // ... or the GIC's virtual CPU interface signals (PLAN.md M25 EL-1).
+        const gv = if (g) |x| x.virqOut() else false;
+        const gf = if (g) |x| x.vfiqOut() else false;
+        const virq = virt_ok and hcr & HCR.IMO != 0 and (hcr & HCR.VI != 0 or gv);
+        const vfiq = virt_ok and hcr & HCR.FMO != 0 and (hcr & HCR.VF != 0 or gf);
         if (virq and s.daif & 2 == 0) {
             settle.run();
             self.takeExceptionTo(1, .irq, s.pc, null, null);
@@ -1198,6 +1535,7 @@ pub const Cpu = struct {
             return null;
         }
         if (self.sleeping != .awake and (irq or fiq or virq or vfiq)) self.sleeping = .awake;
+        if (self.sleeping == .wfe and self.event_reg) self.sleeping = .awake;
         return null;
     }
 
@@ -1241,12 +1579,27 @@ pub const Cpu = struct {
         const n = @min(bytes.len, @sizeOf(State));
         @memcpy(std.mem.asBytes(&st)[0..n], bytes[0..n]);
         try w.print("pc={x:0>16}", .{at});
+        if (st.aa32 != 0) return formatTrace32(&st, flags, w);
         for (0..31) |i| try w.print(" x{d}={x:0>16}", .{ i, st.x[i] });
         const nzcv: u64 = (@as(u64, st.nf) << 3) | (@as(u64, st.zf) << 2) | (@as(u64, st.cf) << 1) | st.vf;
         try w.print(" sp={x:0>16} nzcv={x} el={x} daif={x} spsel={x}", .{ st.sp, nzcv, st.el, st.daif, st.spsel });
         if (flags & emu.trace.FLAG_FP != 0) {
             for (0..32) |i| try w.print(" q{d}={x:0>16}{x:0>16}", .{ i, st.v[2 * i + 1], st.v[2 * i] });
             try w.print(" fpcr={x:0>8} fpsr={x:0>8}", .{ st.fpcr, st.fpsr });
+        }
+        try w.writeByte('\n');
+    }
+
+    /// After an instruction that leaves the core in AArch32 (PLAN.md M25
+    /// EL-2): what QEMU's AArch32 register dump has -- `r0-r12 sp lr` (the
+    /// low words of x0-x14) and `cpsr` in %08x; with FLAG_FP, `d0..d31`
+    /// (%016x) and `fpscr`.
+    fn formatTrace32(st: *const State, flags: u32, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (0..13) |i| try w.print(" r{d}={x:0>8}", .{ i, @as(u32, @truncate(st.x[i])) });
+        try w.print(" sp={x:0>8} lr={x:0>8} cpsr={x:0>8}", .{ @as(u32, @truncate(st.x[13])), @as(u32, @truncate(st.x[14])), Cpu.cpsr32Of(st) });
+        if (flags & emu.trace.FLAG_FP != 0) {
+            for (0..32) |i| try w.print(" d{d}={x:0>16}", .{ i, st.v[i] });
+            try w.print(" fpscr={x:0>8}", .{st.fpscr});
         }
         try w.writeByte('\n');
     }
@@ -1349,12 +1702,24 @@ pub const Cpu = struct {
     fn takeExceptionTo(self: *Cpu, target: u2, v: Vector, ret: u64, esr: ?u64, far: ?u64) void {
         const s = &self.state;
         const from_el = s.el;
-        const group: u64 = if (target > from_el) 0x400 else if (s.spsel == 0) 0x000 else 0x200;
+        const from_aa32 = s.aa32 != 0;
+        // From a lower EL: the group for a lower EL in AArch64 (0x400) or
+        // AArch32 (0x600) -- the EL just below the target's state, as
+        // QEMU's arm_cpu_do_interrupt_aarch64 decides it: the current one
+        // for EL1, HCR_EL2.RW for EL2, SCR_EL3.RW for EL3 (only looked at
+        // coming from AArch32, which an AArch64 EL1 or EL2 never is).
+        const lower: u64 = if (!from_aa32) 0x400 else switch (target) {
+            1 => 0x600,
+            2 => if (self.hcrEff() & HCR.RW != 0) 0x400 else 0x600,
+            else => if (self.sys.scr & SCR.RW != 0) 0x400 else 0x600,
+        };
+        const group: u64 = if (target > from_el) lower else if (s.spsel == 0) 0x000 else 0x200;
         const x = self.excRegs(target);
-        x.spsr.* = self.pstate();
+        x.spsr.* = if (from_aa32) cpsr32Of(s) else self.pstate();
         x.elr.* = ret;
         if (esr) |e| x.esr.* = e;
         if (far) |a| x.far.* = a;
+        if (from_aa32) self.leaveAa32();
         self.spStash();
         s.el = target;
         s.spsel = 1;
@@ -1563,6 +1928,8 @@ pub const Cpu = struct {
                     const context = if (fid == 0x8400_0003) x[3] & 0xffff_ffff else x[3];
                     t.pending_on = .{ .entry = entry, .context = context };
                     x[0] = 0;
+                    // async_run_on_cpu's cpu_exit: QEMU 11's kicks every vCPU.
+                    self.space.kickRunning(null);
                 }
                 return 0;
             },
@@ -1578,6 +1945,8 @@ pub const Cpu = struct {
                 self.sleeping = .off;
                 self.sleep_pc = at;
                 x[0] = 0;
+                // arm_set_cpu_off's async_run_on_cpu: every vCPU kicked.
+                self.space.kickRunning(null);
                 return 0;
             },
             else => {
@@ -1609,7 +1978,8 @@ pub const Cpu = struct {
 
     /// ERET: PSTATE from the current EL's SPSR, PC from its ELR.
     /// UNDEFINED at EL0. A return the architecture calls illegal (QEMU's
-    /// exception_return) -- to AArch32, which this core does not have, or
+    /// exception_return) -- to AArch32 anywhere but EL0's User mode (an
+    /// AArch32 EL1 or EL2 is a state this core does not have), or
     /// with a reserved M, to a higher EL, to EL2 where it is not enabled
     /// (Secure, or absent), to an EL whose SCR_EL3.RW or HCR_EL2.RW say
     /// AArch32, to EL1 under HCR_EL2.TGE -- keeps the EL and stack pointer,
@@ -1624,25 +1994,36 @@ pub const Cpu = struct {
         const x = self.excRegs(cur);
         const spsr = x.spsr.*;
         const m = spsr & 0x1f;
-        const new: u2 = @truncate(m >> 2);
-        const illegal = m & 0x10 != 0 or m & 2 != 0 or m == 1 or new > cur or
-            (new == 2 and !self.el2Enabled()) or (new != 0 and !self.isAa64(new)) or
-            (new == 1 and self.hcrEff() & HCR.TGE != 0);
+        // M[4] (nRW): a return to AArch32 (PLAN.md M25 EL-2), legal to EL0
+        // in User mode on a core whose EL0 has AArch32 (ID_AA64PFR0.EL0 2)
+        // and not to an AArch32 EL1 or EL2, which this core has not.
+        const to_aa32 = m & 0x10 != 0;
+        const new: u2 = if (to_aa32) (if (m == 0x10) 0 else 1) else @truncate(m >> 2);
+        const illegal = if (to_aa32)
+            m != 0x10 or self.cfg.model.aa64pfr0 & 0xf != 2
+        else
+            m & 2 != 0 or m == 1 or new > cur or
+                (new == 2 and !self.el2Enabled()) or (new != 0 and !self.isAa64(new)) or
+                (new == 1 and self.hcrEff() & HCR.TGE != 0);
         s.nf = @truncate((spsr >> 31) & 1);
         s.zf = @truncate((spsr >> 30) & 1);
         s.cf = @truncate((spsr >> 29) & 1);
         s.vf = @truncate((spsr >> 28) & 1);
-        s.daif = @truncate((spsr >> 6) & 0xf);
         if (illegal) {
+            s.daif = @truncate((spsr >> 6) & 0xf);
             self.il = true;
+            s.pc = x.elr.*;
+        } else if (to_aa32) {
+            self.enterAa32(@truncate(spsr), x.elr.*);
         } else {
+            s.daif = @truncate((spsr >> 6) & 0xf);
             self.spStash();
             s.el = new;
             s.spsel = @truncate(m & 1);
             self.spLoad();
             self.il = (spsr >> 20) & 1 != 0;
+            s.pc = x.elr.*;
         }
-        s.pc = x.elr.*;
         self.monitor.clear();
         self.regimeChanged();
         if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = 0, .from = at, .to = s.pc });
@@ -1712,6 +2093,8 @@ pub const Cpu = struct {
     /// op1, CRn, Rt, CRm and the direction (1 a read). Returns when nothing
     /// traps it; UNDEFINED is readSys/writeSys's to say.
     fn sysAccessTrap(self: *Cpu, enc: u32, rt: u5, read: bool, at: u64) interp.HelperError!void {
+        try self.hcrSysregTrap(enc, rt, read, at);
+        try self.gicSysTrap(enc, rt, read, at);
         const which = self.timerReg(enc) orelse return;
         // The counters are read-only, and CNTFRQ is at EL0: a
         // write is UNDEFINED before any trap is looked at.
@@ -1724,6 +2107,85 @@ pub const Cpu = struct {
         const op2: u64 = enc & 7;
         const iss = (op0 << 20) | (op2 << 17) | (op1 << 14) | (crn << 10) | (@as(u64, rt) << 5) | (crm << 1) | @intFromBool(read);
         _ = try self.raiseTo(target, at, at, esrOf(EC.sysreg_trap, iss), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// HCR_EL2's traps of EL1's system registers (PLAN.md M25 EL-1; QEMU's
+    /// access_aa64_tid1, access_tid4/ctr_el0_access, access_aa64_tid3,
+    /// access_tvm_trvm, access_tacr and helper_tidcp_el1): to EL2 with EC
+    /// 0x18 and the access in the syndrome. All of them apply at EL1 only
+    /// (EL0 cannot name these registers, but CTR_EL0, which TID2 traps only
+    /// once SCTLR_EL1.UCT let EL0 read it). TIDCP (CRn 11 or 15) traps
+    /// whether or not the register exists; TID3 takes all of op0 3, op1 0,
+    /// CRn 0, CRm 1-7, every one of which QEMU defines.
+    fn hcrSysregTrap(self: *Cpu, enc: u32, rt: u5, read: bool, at: u64) interp.HelperError!void {
+        const el = self.state.el;
+        if (el >= 2) return;
+        const h = self.hcrEff();
+        if (h == 0) return;
+        const crn = (enc >> 7) & 0xf;
+        const crm = (enc >> 3) & 0xf;
+        const top = enc & ~@as(u32, 0x7f); // op0, op1, CRn
+        const trap = if (el == 0)
+            h & HCR.TID2 != 0 and enc == sysreg(3, 3, 0, 0, 1) and self.sys.sctlr & (1 << 15) != 0
+        else if (h & HCR.TIDCP != 0 and (crn == 11 or crn == 15))
+            true
+        else if (h & HCR.TID1 != 0 and (enc == sysreg(3, 0, 0, 0, 6) or enc == sysreg(3, 1, 0, 0, 7)))
+            true
+        else if (h & HCR.TID2 != 0 and (enc == sysreg(3, 1, 0, 0, 0) or enc == sysreg(3, 1, 0, 0, 1) or enc == sysreg(3, 2, 0, 0, 0) or enc == sysreg(3, 3, 0, 0, 1)))
+            true
+        else if (h & HCR.TID3 != 0 and top == sysreg(3, 0, 0, 0, 0) and crm >= 1 and crm <= 7)
+            true
+        else if (h & (if (read) HCR.TRVM else HCR.TVM) != 0 and tvmReg(enc))
+            true
+        else
+            h & HCR.TACR != 0 and enc == sysreg(3, 0, 1, 0, 1);
+        if (!trap) return;
+        _ = try self.raiseTo(2, at, at, esrOf(EC.sysreg_trap, sysregIss(enc, rt, read)), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// HCR_EL2's traps of EL1's cache maintenance (QEMU's access_tsw,
+    /// access_tpcp, access_tpu): DC ISW/CSW/CISW by TSW at EL1; DC IVAC,
+    /// CVAC, CIVAC by TPCP and IC IVAU, DC CVAU, IC IALLU(IS) by TPU, at
+    /// EL1 and at EL0 where EL0 may issue them at all (SCTLR_EL1.UCI). EC
+    /// 0x18, op0 1, a write.
+    fn hcrSysTrap(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32, rt: u5, at: u64) interp.HelperError!void {
+        const el = self.state.el;
+        if (el >= 2 or crn != 7) return;
+        const h = self.hcrEff();
+        if (h == 0) return;
+        const k = (op1 << 8) | (crm << 4) | op2;
+        const el0_ok = self.sys.sctlr & (1 << 26) != 0;
+        const trap = switch (k) {
+            0x062, 0x0a2, 0x0e2 => el == 1 and h & HCR.TSW != 0,
+            0x061 => el == 1 and h & HCR.TPCP != 0,
+            0x3a1, 0x3e1 => (el == 1 or el0_ok) and h & HCR.TPCP != 0,
+            0x351, 0x3b1 => (el == 1 or el0_ok) and h & HCR.TPU != 0,
+            0x050, 0x010 => el == 1 and h & HCR.TPU != 0,
+            else => false,
+        };
+        if (!trap) return;
+        const enc = sysreg(1, op1, crn, crm, op2);
+        _ = try self.raiseTo(2, at, at, esrOf(EC.sysreg_trap, sysregIss(enc, rt, false)), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// The stage 1 controls HCR_EL2.TVM and TRVM trap (PAR_EL1 not among
+    /// them).
+    fn tvmReg(enc: u32) bool {
+        return switch (enc) {
+            sysreg(3, 0, 1, 0, 0), sysreg(3, 0, 2, 0, 0), sysreg(3, 0, 2, 0, 1), sysreg(3, 0, 2, 0, 2), sysreg(3, 0, 5, 2, 0), sysreg(3, 0, 6, 0, 0), sysreg(3, 0, 5, 1, 0), sysreg(3, 0, 5, 1, 1), sysreg(3, 0, 10, 2, 0), sysreg(3, 0, 10, 3, 0), sysreg(3, 0, 13, 0, 1) => true,
+            else => false,
+        };
+    }
+
+    /// EC 0x18's ISS (QEMU's syn_aa64_sysregtrap): op0, op2, op1, CRn, Rt,
+    /// CRm, and the direction (1 a read).
+    fn sysregIss(enc: u32, rt: u5, read: bool) u64 {
+        const op0: u64 = enc >> 14;
+        const op1: u64 = (enc >> 11) & 7;
+        const crn: u64 = (enc >> 7) & 0xf;
+        const crm: u64 = (enc >> 3) & 0xf;
+        const op2: u64 = enc & 7;
+        return (op0 << 20) | (op2 << 17) | (op1 << 14) | (crn << 10) | (@as(u64, rt) << 5) | (crm << 1) | @intFromBool(read);
     }
 
     /// Where an access to a generic-timer register from here traps, if it
@@ -1769,6 +2231,7 @@ pub const Cpu = struct {
         const crn = (x >> 12) & 0xf;
         const crm = (x >> 8) & 0xf;
         const op2 = (x >> 5) & 7;
+        try self.hcrSysTrap(op1, crn, crm, op2, @truncate(x & 0x1f), at);
         if (crn == 7 and crm == 8 and (op1 == 0 or op1 == 4 or op1 == 6)) {
             // AT: translate, and say how in PAR_EL1. S1E1R/W and S1E0R/W
             // (op1 0) from EL1; S1E2R/W and S12E1R/W/S12E0R/W (op1 4) from
@@ -1825,6 +2288,11 @@ pub const Cpu = struct {
         // VAE1IS, ...) reaches every core's TLB, as QEMU's *_all_cpus does.
         if (self.peers) |p| if (crm == 3) {
             for (p.cpus[0..p.n]) |c| if (c != self) c.tlbiLocal(op1, crm, op2, xt);
+            // ... through async_run_on_cpu on the others and
+            // async_safe_run_on_cpu on this one (tlb_flush_*_all_cpus_synced),
+            // whose cpu_exit kicks every vCPU on QEMU 11 (PLAN.md M29 EX-1),
+            // where the machine's schedule models it (PLAN.md M31 ST-3).
+            if (self.space.schedule.kickOnBroadcastTlbi()) self.space.kickRunning(null);
         };
         self.tlbiLocal(op1, crm, op2, xt);
     }
@@ -1949,28 +2417,36 @@ pub const Cpu = struct {
     /// MRS: the value, or null when the register does not exist here or
     /// this EL may not read it.
     /// A GICv3's CPU interface: the ICC_*_EL1 registers (op0 3, op1 0, CRn
-    /// 4 or 12), EL1 only. ICC_SRE_EL1 reads SRE, DFB and DIB as one: there
-    /// is no memory-mapped interface to fall back on.
+    /// 4 or 12), at EL1 and up. ICC_SRE_EL1 reads SRE, DFB and DIB as one
+    /// (ICC_SRE_EL2 those and Enable): there is no memory-mapped interface
+    /// to fall back on. At EL1 while HCR_EL2.FMO/IMO route group 0/1 to
+    /// EL2, the ICC encodings are the virtual interface's ICV_* (PLAN.md
+    /// M29 CV-1, QEMU's icv_access); the ICH_*_EL2 registers are EL2's.
     fn iccRead(self: *Cpu, enc: u32) ?u64 {
         const g = self.gic orelse return null;
         if (g.version != .v3 or self.state.el == 0) return null;
+        if (self.ichRead(g, enc)) |v| return v;
+        if (enc == sysreg(3, 4, 12, 9, 5)) return if (self.state.el >= 2 and self.hasEl2()) 0xf else null; // ICC_SRE_EL2
+        const both = self.icvRoute(HCR.IMO | HCR.FMO);
+        const v0 = self.icvRoute(HCR.FMO);
+        const v1 = self.icvRoute(HCR.IMO);
         return switch (enc) {
-            sysreg(3, 0, 4, 6, 0) => g.iccPmr(),
-            sysreg(3, 0, 12, 8, 0) => g.iccAck(false),
-            sysreg(3, 0, 12, 8, 2) => g.iccHppir(false),
-            sysreg(3, 0, 12, 8, 3) => g.iccBpr(false),
-            sysreg(3, 0, 12, 8, 4) => g.iccApr(false),
+            sysreg(3, 0, 4, 6, 0) => if (both) g.icvPmr() else g.iccPmr(),
+            sysreg(3, 0, 12, 8, 0) => if (v0) g.icvAck(false) else g.iccAck(false),
+            sysreg(3, 0, 12, 8, 2) => if (v0) g.icvHppir(false) else g.iccHppir(false),
+            sysreg(3, 0, 12, 8, 3) => if (v0) g.icvBpr(false) else g.iccBpr(false),
+            sysreg(3, 0, 12, 8, 4) => if (v0) g.ichApr(false) else g.iccApr(false),
             sysreg(3, 0, 12, 8, 5), sysreg(3, 0, 12, 8, 6), sysreg(3, 0, 12, 8, 7) => 0,
-            sysreg(3, 0, 12, 9, 0) => g.iccApr(true),
+            sysreg(3, 0, 12, 9, 0) => if (v1) g.ichApr(true) else g.iccApr(true),
             sysreg(3, 0, 12, 9, 1), sysreg(3, 0, 12, 9, 2), sysreg(3, 0, 12, 9, 3) => 0,
-            sysreg(3, 0, 12, 11, 3) => g.iccRpr(),
-            sysreg(3, 0, 12, 12, 0) => g.iccAck(true),
-            sysreg(3, 0, 12, 12, 2) => g.iccHppir(true),
-            sysreg(3, 0, 12, 12, 3) => g.iccBpr(true),
-            sysreg(3, 0, 12, 12, 4) => g.iccCtlr(),
+            sysreg(3, 0, 12, 11, 3) => if (both) g.icvRpr() else g.iccRpr(),
+            sysreg(3, 0, 12, 12, 0) => if (v1) g.icvAck(true) else g.iccAck(true),
+            sysreg(3, 0, 12, 12, 2) => if (v1) g.icvHppir(true) else g.iccHppir(true),
+            sysreg(3, 0, 12, 12, 3) => if (v1) g.icvBpr(true) else g.iccBpr(true),
+            sysreg(3, 0, 12, 12, 4) => if (both) g.icvCtlr() else g.iccCtlr(),
             sysreg(3, 0, 12, 12, 5) => 7,
-            sysreg(3, 0, 12, 12, 6) => g.iccIgrpen(false),
-            sysreg(3, 0, 12, 12, 7) => g.iccIgrpen(true),
+            sysreg(3, 0, 12, 12, 6) => if (v0) g.icvIgrpen(false) else g.iccIgrpen(false),
+            sysreg(3, 0, 12, 12, 7) => if (v1) g.icvIgrpen(true) else g.iccIgrpen(true),
             else => null,
         };
     }
@@ -1978,25 +2454,114 @@ pub const Cpu = struct {
     fn iccWrite(self: *Cpu, enc: u32, v: u64) bool {
         const g = self.gic orelse return false;
         if (g.version != .v3 or self.state.el == 0) return false;
+        if (self.ichWrite(g, enc, v)) |ok| return ok;
+        if (enc == sysreg(3, 4, 12, 9, 5)) return self.state.el >= 2 and self.hasEl2(); // ICC_SRE_EL2: RAO/WI
+        const both = self.icvRoute(HCR.IMO | HCR.FMO);
+        const v0 = self.icvRoute(HCR.FMO);
+        const v1 = self.icvRoute(HCR.IMO);
         switch (enc) {
-            sysreg(3, 0, 4, 6, 0) => g.iccSetPmr(v),
-            sysreg(3, 0, 12, 8, 1), sysreg(3, 0, 12, 12, 1) => g.iccEoi(v),
-            sysreg(3, 0, 12, 8, 3) => g.iccSetBpr(false, v),
-            sysreg(3, 0, 12, 12, 3) => g.iccSetBpr(true, v),
+            sysreg(3, 0, 4, 6, 0) => if (both) g.icvSetPmr(v) else g.iccSetPmr(v),
+            sysreg(3, 0, 12, 8, 1) => if (v0) g.icvEoi(false, v) else g.iccEoi(v),
+            sysreg(3, 0, 12, 12, 1) => if (v1) g.icvEoi(true, v) else g.iccEoi(v),
+            sysreg(3, 0, 12, 8, 3) => if (v0) g.icvSetBpr(false, v) else g.iccSetBpr(false, v),
+            sysreg(3, 0, 12, 12, 3) => if (v1) g.icvSetBpr(true, v) else g.iccSetBpr(true, v),
             // The active priorities: Linux clears them at start; there is
-            // nothing to clear that an EOI would not.
-            sysreg(3, 0, 12, 8, 4), sysreg(3, 0, 12, 8, 5), sysreg(3, 0, 12, 8, 6), sysreg(3, 0, 12, 8, 7) => {},
-            sysreg(3, 0, 12, 9, 0), sysreg(3, 0, 12, 9, 1), sysreg(3, 0, 12, 9, 2), sysreg(3, 0, 12, 9, 3) => {},
-            sysreg(3, 0, 12, 11, 1) => g.iccDir(v),
+            // nothing to clear that an EOI would not. The virtual ones are
+            // ICH_AP0R0/AP1R0.
+            sysreg(3, 0, 12, 8, 4) => if (v0) g.ichSetApr(false, v),
+            sysreg(3, 0, 12, 9, 0) => if (v1) g.ichSetApr(true, v),
+            sysreg(3, 0, 12, 8, 5), sysreg(3, 0, 12, 8, 6), sysreg(3, 0, 12, 8, 7) => {},
+            sysreg(3, 0, 12, 9, 1), sysreg(3, 0, 12, 9, 2), sysreg(3, 0, 12, 9, 3) => {},
+            sysreg(3, 0, 12, 11, 1) => if (both) g.icvDir(v) else g.iccDir(v),
             sysreg(3, 0, 12, 11, 5) => g.iccSgi(v, true),
             sysreg(3, 0, 12, 11, 6), sysreg(3, 0, 12, 11, 7) => g.iccSgi(v, false),
-            sysreg(3, 0, 12, 12, 4) => g.iccSetCtlr(v),
+            sysreg(3, 0, 12, 12, 4) => if (both) g.icvSetCtlr(v) else g.iccSetCtlr(v),
             sysreg(3, 0, 12, 12, 5) => {}, // SRE: RAO/WI
-            sysreg(3, 0, 12, 12, 6) => g.iccSetIgrpen(false, v),
-            sysreg(3, 0, 12, 12, 7) => g.iccSetIgrpen(true, v),
+            sysreg(3, 0, 12, 12, 6) => if (v0) g.icvSetIgrpen(false, v) else g.iccSetIgrpen(false, v),
+            sysreg(3, 0, 12, 12, 7) => if (v1) g.icvSetIgrpen(true, v) else g.iccSetIgrpen(true, v),
             else => return false,
         }
         return true;
+    }
+
+    /// An ICC access at EL1 goes to the virtual interface: HCR_EL2 routes
+    /// the group (`flags`, IMO and/or FMO) to EL2, Non-secure (QEMU's
+    /// icv_access).
+    fn icvRoute(self: *const Cpu, flags: u64) bool {
+        return self.state.el == 1 and !self.secureBelowEl3() and self.hcrEff() & flags & (HCR.IMO | HCR.FMO) != 0;
+    }
+
+    /// The ICH_*_EL2 registers (op0 3, op1 4, CRn 12, CRm 8-12): EL2's
+    /// and EL3's, on a core with EL2. Null: not one of them.
+    fn ichRead(self: *Cpu, g: *gic_mod.Gic, enc: u32) ??u64 {
+        if (!isIch(enc)) return null;
+        if (self.state.el < 2 or !self.hasEl2()) return @as(?u64, null);
+        return @as(?u64, switch (enc) {
+            sysreg(3, 4, 12, 8, 0) => g.ichApr(false),
+            sysreg(3, 4, 12, 9, 0) => g.ichApr(true),
+            sysreg(3, 4, 12, 11, 0) => g.ichHcr(),
+            sysreg(3, 4, 12, 11, 1) => g.ichVtr(),
+            sysreg(3, 4, 12, 11, 2) => g.ichMisr(),
+            sysreg(3, 4, 12, 11, 3) => g.ichEisr(),
+            sysreg(3, 4, 12, 11, 5) => g.ichElrsr(),
+            sysreg(3, 4, 12, 11, 7) => g.ichVmcr(),
+            sysreg(3, 4, 12, 12, 0), sysreg(3, 4, 12, 12, 1), sysreg(3, 4, 12, 12, 2), sysreg(3, 4, 12, 12, 3) => g.ichLr(enc & 7),
+            else => null,
+        });
+    }
+
+    /// And their writes: null when not one of them, else whether the
+    /// write was allowed.
+    fn ichWrite(self: *Cpu, g: *gic_mod.Gic, enc: u32, v: u64) ?bool {
+        if (!isIch(enc)) return null;
+        if (self.state.el < 2 or !self.hasEl2()) return false;
+        switch (enc) {
+            sysreg(3, 4, 12, 8, 0) => g.ichSetApr(false, v),
+            sysreg(3, 4, 12, 9, 0) => g.ichSetApr(true, v),
+            sysreg(3, 4, 12, 11, 0) => g.ichSetHcr(v),
+            sysreg(3, 4, 12, 11, 7) => g.ichSetVmcr(v),
+            sysreg(3, 4, 12, 12, 0), sysreg(3, 4, 12, 12, 1), sysreg(3, 4, 12, 12, 2), sysreg(3, 4, 12, 12, 3) => g.ichSetLr(enc & 7, v),
+            else => return false,
+        }
+        return true;
+    }
+
+    fn isIch(enc: u32) bool {
+        const crm = (enc >> 3) & 0xf;
+        return enc & ~@as(u32, 0x7f) == sysreg(3, 4, 12, 0, 0) and crm >= 8 and crm <= 13 and enc != sysreg(3, 4, 12, 9, 5);
+    }
+
+    /// The GICv3 CPU interface's traps of EL1 (Non-secure) to EL2, EC
+    /// 0x18 (QEMU's gicv3_sgi_access, gicv3_dir_access,
+    /// gicv3_irqfiq_access, gicv3_fiq_access, gicv3_irq_access): the
+    /// SGI registers while HCR_EL2.IMO or FMO is set; ICH_HCR_EL2.TDIR
+    /// for DIR; TC for the registers of both groups (PMR, RPR, CTLR, DIR,
+    /// the SGI registers); TALL0 and TALL1 for each group's.
+    fn gicSysTrap(self: *Cpu, enc: u32, rt: u5, read: bool, at: u64) interp.HelperError!void {
+        if (self.state.el != 1 or self.secureBelowEl3()) return;
+        const g = self.gic orelse return;
+        if (g.version != .v3) return;
+        const h = g.ichHcr();
+        const H = gic_mod.Gic.ICH_HCR;
+        const Kind = enum { none, both, dir, sgi, g0, g1 };
+        const kind: Kind = switch (enc) {
+            sysreg(3, 0, 4, 6, 0), sysreg(3, 0, 12, 11, 3), sysreg(3, 0, 12, 12, 4) => .both,
+            sysreg(3, 0, 12, 11, 1) => .dir,
+            sysreg(3, 0, 12, 11, 5), sysreg(3, 0, 12, 11, 6), sysreg(3, 0, 12, 11, 7) => .sgi,
+            sysreg(3, 0, 12, 8, 0), sysreg(3, 0, 12, 8, 1), sysreg(3, 0, 12, 8, 2), sysreg(3, 0, 12, 8, 3), sysreg(3, 0, 12, 8, 4), sysreg(3, 0, 12, 12, 6) => .g0,
+            sysreg(3, 0, 12, 9, 0), sysreg(3, 0, 12, 12, 0), sysreg(3, 0, 12, 12, 1), sysreg(3, 0, 12, 12, 2), sysreg(3, 0, 12, 12, 3), sysreg(3, 0, 12, 12, 7) => .g1,
+            else => .none,
+        };
+        const trap = switch (kind) {
+            .none => false,
+            .both => h & H.TC != 0,
+            .dir => h & (H.TDIR | H.TC) != 0,
+            .sgi => self.hcrEff() & (HCR.IMO | HCR.FMO) != 0 or h & H.TC != 0,
+            .g0 => h & H.TALL0 != 0,
+            .g1 => h & H.TALL1 != 0,
+        };
+        if (!trap) return;
+        _ = try self.raiseTo(2, at, at, esrOf(EC.sysreg_trap, sysregIss(enc, rt, read)), null, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
     }
 
     fn readSys(self: *Cpu, enc: u32) ?u64 {
@@ -2021,7 +2586,10 @@ pub const Cpu = struct {
             if (!self.highTimerOk(which)) return null;
             const t = &r.timer;
             // The counter as the reading (or TVAL-writing) instruction sees
-            // it: with itself counted, as QEMU's icount has it.
+            // it: with itself counted, as QEMU's icount has it (the timer
+            // registers are ARM_CP_IO: the instruction ends its TB, so the
+            // count is exact -- here, the clock brought up to it).
+            self.syncClock();
             const now = self.last_retired + 1;
             return switch (which) {
                 .hp_tval => r.cnthp.readTval(now),
@@ -2078,7 +2646,7 @@ pub const Cpu = struct {
             // Identification.
             sysreg(3, 0, 0, 0, 0) => if (virt_id) r.vpidr else m.midr,
             sysreg(3, 0, 0, 0, 5) => if (virt_id) r.vmpidr else self.mpidr(),
-            sysreg(3, 0, 0, 0, 6) => 0, // REVIDR
+            sysreg(3, 0, 0, 0, 6) => m.revidr, // REVIDR
             sysreg(3, 0, 0, 4, 0) => self.pfr0(),
             sysreg(3, 0, 0, 5, 0) => m.aa64dfr0,
             sysreg(3, 0, 0, 6, 0) => m.aa64isar0,
@@ -2147,7 +2715,7 @@ pub const Cpu = struct {
                 return true;
             },
             sysreg(3, 3, 4, 4, 0) => {
-                self.state.fpcr = @truncate(v & 0x07f7_9f00);
+                self.state.fpcr = @truncate(v & (0x07f7_9f00 | @as(u64, if (self.cfg.model.aa32_max) 0x0008_0000 else 0)));
                 return true;
             },
             sysreg(3, 3, 4, 4, 1) => {
@@ -2170,8 +2738,17 @@ pub const Cpu = struct {
             if (!self.highTimerOk(which)) return false;
             const t = &r.timer;
             // The counter as the reading (or TVAL-writing) instruction sees
-            // it: with itself counted, as QEMU's icount has it.
+            // it: with itself counted, as QEMU's icount has it (the timer
+            // registers are ARM_CP_IO: the instruction ends its TB, so the
+            // count is exact -- here, the clock brought up to it).
+            self.syncClock();
             const now = self.last_retired + 1;
+            // gt_ctl_write recalculates (timer_mod) only when ENABLE
+            // toggles; an IMASK change leaves QEMU's timer as it was.
+            const recalc = switch (which) {
+                .p_ctl, .v_ctl, .hp_ctl, .ps_ctl => (self.channelCtl(channelOf(which).?) ^ v) & 1 != 0,
+                else => true,
+            };
             switch (which) {
                 .hp_tval => r.cnthp.writeTval(now, @truncate(v)),
                 .hp_ctl => r.cnthp.writeCtl(@truncate(v)),
@@ -2193,8 +2770,17 @@ pub const Cpu = struct {
             }
             self.updateTimer(self.last_retired);
             // Several cores: the scheduler hears of the timer armed (QEMU's
-            // gt_recalc_timer, timer_mod).
-            if (self.peers != null) if (self.timerDue(self.last_retired)) |due| self.space.deadlineArmed(due, self.cfg.index);
+            // gt_recalc_timer: timer_mod of that channel's timer, any write
+            // to it) when it comes before this core's other channels -- the
+            // scheduler counts every other deadline (PLAN.md M29 EX-1).
+            if (self.peers != null and recalc) if (channelOf(which)) |ch| if (self.channelArmed(ch, self.last_retired)) |at| {
+                var others: u64 = std.math.maxInt(u64);
+                for (0..4) |k| {
+                    if (k == ch) continue;
+                    if (self.channelArmed(k, self.last_retired)) |d| others = @min(others, d);
+                }
+                if (at < others) self.space.deadlineArmed(at, self.cfg.index);
+            };
             return true;
         }
         if (el0) return false;
@@ -2219,7 +2805,10 @@ pub const Cpu = struct {
             sysreg(3, 0, 1, 0, 1) => r.actlr = v,
             sysreg(3, 0, 1, 0, 2) => {
                 r.cpacr = v & (3 << 20);
-                self.tb_flush = true;
+                // Whether SIMD&FP may run is in the block key (MODE_FP,
+                // `mode`), and an MSR ends its block with exit_tb, so the next
+                // lookup sees it: the blocks stay. (They all went here once;
+                // KVM writes CPTR_EL2 on every guest entry and exit.)
             },
             // A new table base or ASID changes what a VA means: the fast
             // path's TLB and the translated blocks (keyed by VA) go. The
@@ -2391,7 +2980,10 @@ pub const Cpu = struct {
             sysreg(3, 4, 1, 1, 1) => r.mdcr2 = v,
             sysreg(3, 4, 1, 1, 2) => {
                 r.cptr2 = v;
-                self.tb_flush = true;
+                // Whether SIMD&FP may run is in the block key (MODE_FP,
+                // `mode`), and an MSR ends its block with exit_tb, so the next
+                // lookup sees it: the blocks stay. (They all went here once;
+                // KVM writes CPTR_EL2 on every guest entry and exit.)
             },
             sysreg(3, 4, 1, 1, 3) => r.hstr = v,
             sysreg(3, 4, 1, 1, 7) => r.hacr = v,
@@ -2449,7 +3041,10 @@ pub const Cpu = struct {
             sysreg(3, 6, 1, 1, 1) => r.sder32 = v,
             sysreg(3, 6, 1, 1, 2) => {
                 r.cptr3 = v;
-                self.tb_flush = true;
+                // Whether SIMD&FP may run is in the block key (MODE_FP,
+                // `mode`), and an MSR ends its block with exit_tb, so the next
+                // lookup sees it: the blocks stay. (They all went here once;
+                // KVM writes CPTR_EL2 on every guest entry and exit.)
             },
             sysreg(3, 6, 1, 3, 1) => r.mdcr3 = v,
             sysreg(3, 6, 2, 0, 0) => {
@@ -2544,6 +3139,455 @@ pub const Cpu = struct {
         };
     }
 
+    // -- AArch32 at EL0 (PLAN.md M25 EL-2) ------------------------------------
+    //
+    // An AArch64 EL1 (or EL2) may ERET to AArch32 at EL0: SPSR.M[4] set,
+    // M[3:0] User. The core then runs the 32-bit profiles' A32/T32 lifter
+    // over its own state (`aa32_layout`: r0-r14 the low words of x0-x14,
+    // r15 of the PC), keyed by `lift.MODE_AA32`, and its helpers are these
+    // (`aa32_helper_table`, after A64's). Exceptions go back to AArch64 at
+    // the 0x600 group with the AArch32 syndromes QEMU gives them.
+
+    /// CPSR.T, CPSR.E and PSTATE.IL's bit in an AArch32 PSR.
+    const CPSR_T: u32 = 1 << 5;
+    const CPSR_E: u32 = 1 << 9;
+    const CPSR_IL: u32 = 1 << 20;
+
+    /// The AArch32 exception classes (ESR_ELx.EC) beside A64's.
+    const EC32 = struct {
+        const cp15_rt: u6 = 0x03;
+        const cp15_rrt: u6 = 0x04;
+        const svc: u6 = 0x11;
+        const bkpt: u6 = 0x38;
+    };
+
+    /// FPSCR's AArch32 view of FPCR (AHP, DN, FZ, RMode, Stride, Len) and of
+    /// FPSR (NZCV, QC, the cumulative flags).
+    const FPSCR_FPCR: u32 = 0x07f7_0000;
+    const FPSCR_FPSR: u32 = 0xf800_009f;
+
+    /// The CPSR an AArch32 state has (QEMU's cpsr_read): the flags, Q, IT,
+    /// GE, A/I/F from DAIF, and M, T, E and IL.
+    pub fn cpsr32Of(st: *const State) u32 {
+        return (st.nf << 31) | (st.zf << 30) | (st.cf << 29) | (st.vf << 28) | (st.qf << 27) |
+            ((st.itstate & 3) << 25) | (st.ge << 16) | ((st.itstate & 0xfc) << 8) | ((st.daif & 7) << 6) | st.cpsr_ctl;
+    }
+
+    /// ERET to AArch32 EL0 (QEMU's exception_return, cpsr_write_from_spsr_elx
+    /// and aarch64_sync_64_to_32): SP_ELx put away and SP_EL0 current (no
+    /// AArch32 register reaches it), the CPSR from SPSR -- A, I and F into
+    /// DAIF, D left as it is -- FPSCR made from FPCR and FPSR, PC from ELR
+    /// with its low bit (Thumb) or two (A32) clear.
+    fn enterAa32(self: *Cpu, spsr: u32, elr: u64) void {
+        const s = &self.state;
+        self.spStash();
+        s.el = 0;
+        s.spsel = 0;
+        self.spLoad();
+        s.aa32 = 1;
+        s.cpsr_ctl = spsr & (0x1f | CPSR_T | CPSR_E | CPSR_IL);
+        self.il = spsr & CPSR_IL != 0;
+        s.qf = (spsr >> 27) & 1;
+        s.ge = (spsr >> 16) & 0xf;
+        s.itstate = ((spsr >> 25) & 3) | ((spsr >> 8) & 0xfc);
+        s.daif = (s.daif & 8) | ((spsr >> 6) & 7);
+        s.fpscr = (s.fpcr & self.fpscrFpcr()) | (s.fpsr & FPSCR_FPSR);
+        const pc32: u32 = @truncate(elr);
+        s.pc = pc32 & ~@as(u32, if (spsr & CPSR_T != 0) 1 else 3);
+    }
+
+    /// An exception from AArch32 EL0 (QEMU's aarch64_sync_32_to_64): the X
+    /// registers are the AArch32 ones zero-extended -- x0-x14 r0-r14, x15-x30
+    /// the other modes' banked registers, which EL0 cannot change, so what
+    /// they held truncated -- FPSCR goes back into FPSR and FPCR, and the
+    /// AArch32-only state is cleared.
+    fn leaveAa32(self: *Cpu) void {
+        const s = &self.state;
+        for (&s.x) |*r| r.* &= 0xffff_ffff;
+        s.fpsr = s.fpscr & FPSCR_FPSR;
+        s.fpcr = (s.fpcr & ~self.fpscrFpcr()) | (s.fpscr & self.fpscrFpcr());
+        s.aa32 = 0;
+        s.cpsr_ctl = 0;
+        s.itstate = 0;
+        s.qf = 0;
+        s.ge = 0;
+        s.fpscr = 0;
+    }
+
+    /// FPSCR's FPCR bits: and FZ16 where AArch32 has FEAT_FP16 (`max`).
+    fn fpscrFpcr(self: *const Cpu) u32 {
+        return FPSCR_FPCR | @as(u32, if (self.cfg.model.aa32_max) 0x0008_0000 else 0);
+    }
+
+    fn thumb32(self: *const Cpu) bool {
+        return self.state.cpsr_ctl & CPSR_T != 0;
+    }
+
+    /// An ESR with its IL bit as given (a 16-bit Thumb instruction has it
+    /// clear).
+    fn esr32(ec: u6, wide: bool, iss: u64) u64 {
+        return (@as(u64, ec) << 26) | (if (wide) @as(u64, 1 << 25) else 0) | (iss & 0x1ff_ffff);
+    }
+
+    /// The A32 or T32 instruction at `at`, as one word (T32: hw1 high).
+    fn insn32(self: *Cpu, at: u64) u32 {
+        if (!self.thumb32()) return @truncate(self.space.fetch(at, 4, .little) catch 0);
+        const hw1: u32 = @truncate(self.space.fetch(at, 2, .little) catch 0);
+        if (hw1 >> 11 < 0b11101) return hw1;
+        const hw2: u32 = @truncate(self.space.fetch(at +% 2, 2, .little) catch 0);
+        return (hw1 << 16) | hw2;
+    }
+
+    /// An exception at the AArch32 instruction `at` (its ELR), SPSR with
+    /// the ITSTATE `it` it had before it.
+    fn raise32(self: *Cpu, at: u64, it: u64, target: ?u2, esr: u64, why: Stop) interp.HelperError!u64 {
+        self.state.itstate = @truncate(it);
+        return self.raiseTo(target orelse self.syncTarget(), at, at, esr, null, why);
+    }
+
+    /// UNDEFINED: EC 0, IL set (QEMU's syn_uncategorized).
+    fn undef32(self: *Cpu, at: u64, it: u64) interp.HelperError!u64 {
+        return self.raise32(at, it, null, esrOf(EC.unknown, 0), .{ .undefined_instruction = .{ .pc = at, .insn = self.insn32(at) } });
+    }
+
+    /// SIMD&FP trapped (`fpTrapEl`): EC 0x07 with QEMU's AArch32 syndrome
+    /// squashed to AArch64's (CV, COND 0xe), uncategorized when HCR_EL2.TGE
+    /// sends EL1's trap to EL2 -- as `hFpTrap`.
+    fn fpTrap32(self: *Cpu, at: u64, it: u64) interp.HelperError!u64 {
+        var target = self.fpTrapEl() orelse 1;
+        var esr = esrOf(EC.fp, (1 << 24) | (0xe << 20));
+        if (target == 1 and self.hcrEff() & HCR.TGE != 0) {
+            target = 2;
+            esr = esrOf(EC.unknown, 0);
+        }
+        return self.raise32(at, it, target, esr, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+    }
+
+    /// What `aa32Calls` appends to a helper call: the instruction's
+    /// address (for those not given it) and its ITSTATE before it (for
+    /// those that may raise an exception at the instruction, which QEMU
+    /// takes with the instruction's own ITSTATE; SVC's and a trapped WFI's
+    /// are the state after it, as QEMU's are, so they need none).
+    fn aa32Extra(id: a32_lift.HelperId) struct { pc: bool = false, it: bool = false } {
+        return switch (id) {
+            .undefined_insn, .bkpt, .cp_read, .cp_write, .cp_read64, .cp_write64, .fp_check, .vmrs, .vmsr, .hvc, .exc_return, .banked_sp => .{ .it = true },
+            .neon, .user_get, .user_set, .rfe, .setend, .psr_read => .{ .pc = true, .it = true },
+            else => .{},
+        };
+    }
+
+    /// The helpers of the shared lifter's table that only the M profile
+    /// calls: a stop.
+    fn h32NotHere(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        return self.stopWith(.{ .lifter_error = self.state.pc });
+    }
+
+    fn h32Nop(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = ctx;
+        _ = args;
+        return 0;
+    }
+
+    /// BXWritePC as QEMU's gen_bx has it: bit 0 the Thumb bit, cleared from
+    /// the PC (bit 1 of an A32 target is left for the fetch to fault on).
+    fn h32BxWritePc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const s = &from(ctx).state;
+        const t: u32 = @truncate(args[0]);
+        if (t & 1 != 0) s.cpsr_ctl |= CPSR_T else s.cpsr_ctl &= ~CPSR_T;
+        s.pc = t & ~@as(u32, 1);
+        return 0;
+    }
+
+    /// (pc, encoding, it).
+    fn h32Undefined(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (self.cfg.fault_log) |w| {
+            w.print("fault: undef at pc=0x{x:0>16} (AArch32 insn 0x{x:0>8})\n", .{ args[0], @as(u32, @truncate(args[1])) }) catch {};
+            w.flush() catch {};
+        }
+        return self.undef32(args[0], args[2]);
+    }
+
+    /// SVC (pc, imm): EC 0x11, the immediate's low 16 bits, IL clear for
+    /// Thumb's (QEMU's syn_aa32_svc); ELR the next instruction, which PC
+    /// already is.
+    fn h32Svc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        self.takeException(.sync, self.state.pc, esr32(EC32.svc, !self.thumb32(), args[1] & 0xffff), null);
+        return 0;
+    }
+
+    /// WFI, trapped as `hWfi` traps it, with the AArch32 syndrome (QEMU's
+    /// syn_wfx(1, 0xe, 0, false, WFI, 16-bit)) and ITSTATE after it.
+    fn h32Wfi(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at = args[0];
+        const wide = !self.thumb32() or self.insn32(at) > 0xffff;
+        const esr = esr32(EC.wfx, wide, (1 << 24) | (0xe << 20));
+        const why: Stop = .{ .undefined_instruction = .{ .pc = at, .insn = 0 } };
+        if (self.sys.sctlr & (1 << 16) == 0) return self.raise(at, at, esr, null, why);
+        if (self.hcrEff() & HCR.TWI != 0) return self.raiseTo(2, at, at, esr, null, why);
+        if (self.hasEl3() and self.sys.scr & SCR.TWI != 0) return self.raiseTo(3, at, at, esr, null, why);
+        self.sleeping = .wfi;
+        self.sleep_pc = at;
+        return 0;
+    }
+
+    /// BKPT (pc, imm, it): EC 0x38 (QEMU's syn_aa32_bkpt), or a stop with
+    /// --stop-on-fault, as A64's BRK.
+    fn h32Bkpt(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const at = args[0];
+        if (self.cfg.stop_on_fault) return self.stopWith(.{ .bkpt = .{ .pc = at, .imm = @truncate(args[1]) } });
+        return self.raise32(at, args[2], null, esr32(EC32.bkpt, !self.thumb32(), args[1] & 0xffff), .{ .bkpt = .{ .pc = at, .imm = @truncate(args[1]) } });
+    }
+
+    /// HVC (pc, imm, it): UNDEFINED at EL0.
+    fn h32Hvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[0], args[2]);
+    }
+
+    /// (target, pc, it): an exception return (MOVS PC, LR; LDM with PC
+    /// and ^), UNDEFINED in User mode as QEMU chooses.
+    fn h32ExcReturn(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[1], args[2]);
+    }
+
+    /// LDM/STM of the User registers (r, [v,] pc, it): UNDEFINED in User
+    /// mode (QEMU).
+    fn h32UserGet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[1], args[2]);
+    }
+
+    fn h32UserSet(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[2], args[3]);
+    }
+
+    /// SRS (mode, pc, next, it) and RFE (cpsr, target, pc, it): UNDEFINED
+    /// in User mode.
+    fn h32BankedSp(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[1], args[3]);
+    }
+
+    fn h32Rfe(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        return from(ctx).undef32(args[2], args[3]);
+    }
+
+    /// SETEND (e, pc, it): CPSR.E (QEMU has no SCTLR_EL1.SED trap).
+    fn h32Setend(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const s = &from(ctx).state;
+        if (args[0] != 0) s.cpsr_ctl |= CPSR_E else s.cpsr_ctl &= ~CPSR_E;
+        return 0;
+    }
+
+    /// MRS (spsr, pc, it): the CPSR less its execution-state bits (T, IT,
+    /// J, IL: QEMU's helper_cpsr_read); SPSR is UNDEFINED in User mode.
+    fn h32PsrRead(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (args[0] == 1) return self.undef32(args[1], args[2]);
+        return cpsr32Of(&self.state) & ~@as(u32, 0x0710_fc20);
+    }
+
+    /// MSR (spsr, mask, value, pc): User mode writes only NZCV, Q and GE
+    /// (QEMU's msr_mask, CPSR_USER); SPSR is UNDEFINED (with the ITSTATE
+    /// the state holds: this call has no room for the one before it).
+    fn h32PsrWrite(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const s = &self.state;
+        if (args[0] == 1) return self.undef32(args[3], s.itstate);
+        const mask: u4 = @truncate(args[1]);
+        const v: u32 = @truncate(args[2]);
+        if (mask & 8 != 0) {
+            s.nf = v >> 31;
+            s.zf = (v >> 30) & 1;
+            s.cf = (v >> 29) & 1;
+            s.vf = (v >> 28) & 1;
+            s.qf = (v >> 27) & 1;
+        }
+        if (mask & 4 != 0) s.ge = (v >> 16) & 0xf;
+        return 0;
+    }
+
+    /// The AArch64 register a CP15 access at EL0 reaches, as its MRS/MSR
+    /// encoding: the thread ID registers and the generic timer's, the ones
+    /// User mode can name at all. `wide` is MRRC/MCRR's (opc1, CRm).
+    fn cp15Reg(enc: u32, wide: bool) ?u32 {
+        if (wide) {
+            const op1 = (enc >> 12) & 0xf;
+            if (enc & 0xf != 14) return null;
+            return switch (op1) {
+                0 => sysreg(3, 3, 14, 0, 1), // CNTPCT
+                1 => sysreg(3, 3, 14, 0, 2), // CNTVCT
+                2 => sysreg(3, 3, 14, 2, 2), // CNTP_CVAL
+                3 => sysreg(3, 3, 14, 3, 2), // CNTV_CVAL
+                else => null,
+            };
+        }
+        const op1 = (enc >> 12) & 7;
+        const crn = (enc >> 8) & 0xf;
+        const crm = (enc >> 4) & 0xf;
+        const op2 = enc & 7;
+        if (op1 != 0) return null;
+        if (crn == 13 and crm == 0 and (op2 == 2 or op2 == 3)) return sysreg(3, 3, 13, 0, @intCast(op2));
+        if (crn == 14 and ((crm == 0 and op2 == 0) or ((crm == 2 or crm == 3) and op2 <= 1))) return sysreg(3, 3, 14, @intCast(crm), @intCast(op2));
+        return null;
+    }
+
+    /// A CP15 access at EL0, before it is made: UNDEFINED for a register
+    /// User mode has none of (or may not write: TPIDRURO, the counters,
+    /// CNTFRQ), a trap where CNTKCTL_EL1 or CNTHCTL_EL2 close a timer
+    /// register (EC 0x03, or 0x04 for MRRC/MCRR, with QEMU's syndrome:
+    /// CV 1, COND 0xe, the fields and AArch64's numbers of Rt and Rt2), or
+    /// the AArch64 encoding to read or write.
+    fn cp15Access(self: *Cpu, enc: u32, wide: bool, read: bool, at: u64, it: u64) interp.HelperError!u32 {
+        if ((enc >> 16) & 0xf != 15) return @intCast(try self.undef32(at, it));
+        const a64 = cp15Reg(enc, wide) orelse return @intCast(try self.undef32(at, it));
+        if (!read) switch (a64) {
+            sysreg(3, 3, 13, 0, 3), sysreg(3, 3, 14, 0, 0), sysreg(3, 3, 14, 0, 1), sysreg(3, 3, 14, 0, 2) => return @intCast(try self.undef32(at, it)),
+            else => {},
+        };
+        if (self.timerReg(a64)) |which| if (self.timerTrap(which)) |target| {
+            const raw = self.insn32(at);
+            const rt: u64 = (raw >> 12) & 0xf;
+            const dir: u64 = @intFromBool(read);
+            const iss = if (wide)
+                (1 << 24) | (0xe << 20) | (@as(u64, (enc >> 12) & 0xf) << 16) | (@as(u64, (raw >> 16) & 0xf) << 10) | (rt << 5) | (@as(u64, enc & 0xf) << 1) | dir
+            else
+                (1 << 24) | (0xe << 20) | (@as(u64, enc & 7) << 17) | (@as(u64, (enc >> 12) & 7) << 14) | (@as(u64, (enc >> 8) & 0xf) << 10) | (rt << 5) | (@as(u64, (enc >> 4) & 0xf) << 1) | dir;
+            return @intCast(try self.raise32(at, it, target, esrOf(if (wide) EC32.cp15_rrt else EC32.cp15_rt, iss), .{ .undefined_instruction = .{ .pc = at, .insn = raw } }));
+        };
+        return a64;
+    }
+
+    /// MRC (enc, pc, it): TPIDRURW and TPIDRURO are TPIDR_EL0's and
+    /// TPIDRRO_EL0's low words; the timer's 32-bit registers.
+    fn h32CpRead(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const enc: u32 = @truncate(args[0]);
+        const a64 = try self.cp15Access(enc, false, true, args[1], args[2]);
+        const v = self.readSys(a64) orelse return self.undef32(args[1], args[2]);
+        return v & 0xffff_ffff;
+    }
+
+    /// MCR (enc, value, pc, it): the CP15 barriers (CP15ISB, CP15DSB,
+    /// CP15DMB: QEMU's v6_cp_reginfo, writable at EL0, no CP15BEN check);
+    /// TPIDRURW's low word.
+    fn h32CpWrite(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const enc: u32 = @truncate(args[0]);
+        const v: u32 = @truncate(args[1]);
+        if ((enc >> 16) & 0xf == 15 and (enc >> 12) & 7 == 0 and (enc >> 8) & 0xf == 7) {
+            const crm = (enc >> 4) & 0xf;
+            const op2 = enc & 7;
+            if ((crm == 5 and op2 == 4) or (crm == 10 and (op2 == 4 or op2 == 5))) return 0;
+        }
+        const a64 = try self.cp15Access(enc, false, false, args[2], args[3]);
+        if (a64 == sysreg(3, 3, 13, 0, 2)) {
+            self.sys.tpidr_el0 = (self.sys.tpidr_el0 & ~@as(u64, 0xffff_ffff)) | v;
+            return 0;
+        }
+        if (!self.writeSys(a64, v)) return self.undef32(args[2], args[3]);
+        return 0;
+    }
+
+    /// MRRC (enc, pc, it) and MCRR (enc, value, pc, it): the timer's 64-bit
+    /// registers.
+    fn h32CpRead64(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const a64 = try self.cp15Access(@truncate(args[0]), true, true, args[1], args[2]);
+        return self.readSys(a64) orelse self.undef32(args[1], args[2]);
+    }
+
+    fn h32CpWrite64(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const a64 = try self.cp15Access(@truncate(args[0]), true, false, args[2], args[3]);
+        if (!self.writeSys(a64, args[1])) return self.undef32(args[2], args[3]);
+        return 0;
+    }
+
+    /// (pc, it): before an FP instruction of a block not keyed FP-ready.
+    fn h32FpCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (self.fpTrapEl() == null) return 0;
+        return self.fpTrap32(args[0], args[1]);
+    }
+
+    /// VMRS (reg, pc, it) and VMSR (reg, value, pc, it): only FPSCR at EL0
+    /// (QEMU: FPSID, FPEXC and the MVFRs are UNDEFINED there, before the
+    /// FP access check); a write keeps what VFPv4 has (as the A profile's).
+    fn h32Vmrs(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (args[0] != 1) return self.undef32(args[1], args[2]);
+        if (self.fpTrapEl() != null) return self.fpTrap32(args[1], args[2]);
+        return self.state.fpscr;
+    }
+
+    fn h32Vmsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        if (args[0] != 1) return self.undef32(args[2], args[3]);
+        if (self.fpTrapEl() != null) return self.fpTrap32(args[2], args[3]);
+        self.state.fpscr = @as(u32, @truncate(args[1])) & (0xffc0_009f | @as(u32, if (self.cfg.model.aa32_max) 0x0008_0000 else 0));
+        return 0;
+    }
+
+    /// Advanced SIMD (enc, core, pc, it), on D0-D31: V0-V15's halves.
+    fn h32Neon(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const d: *[64]u32 = @ptrCast(&self.state.v);
+        return a32_neon.exec(@truncate(args[0]), d, &self.state.fpscr, @truncate(args[1])) catch self.undef32(args[2], args[3]);
+    }
+
+    const aa32_helper_base: u64 = std.enums.values(HelperId).len;
+
+    const aa32_helper_table = blk: {
+        const impl = .{
+            .bx_write_pc = h32BxWritePc,
+            .undefined_insn = h32Undefined,
+            .svc = h32Svc,
+            .wfi = h32Wfi,
+            .idle = h32Nop,
+            .bkpt = h32Bkpt,
+            .mrs = h32NotHere,
+            .msr = h32NotHere,
+            .cps = h32Nop,
+            .div0 = h32Nop,
+            .fp_check = h32FpCheck,
+            .vmrs = h32Vmrs,
+            .vmsr = h32Vmsr,
+            .tt = h32NotHere,
+            .sg = h32NotHere,
+            .bxns = h32NotHere,
+            .blxns = h32NotHere,
+            .stack_limit = h32NotHere,
+            .sec_fetch = h32NotHere,
+            .vlsm = h32NotHere,
+            .exc_return = h32ExcReturn,
+            .user_get = h32UserGet,
+            .user_set = h32UserSet,
+            .cp_read = h32CpRead,
+            .cp_write = h32CpWrite,
+            .cp_read64 = h32CpRead64,
+            .cp_write64 = h32CpWrite64,
+            .clock_sync = hClockSync,
+            .psr_read = h32PsrRead,
+            .psr_write = h32PsrWrite,
+            .hvc = h32Hvc,
+            .neon = h32Neon,
+            .setend = h32Setend,
+            .banked_sp = h32BankedSp,
+            .banked_sp_set = h32Nop,
+            .rfe = h32Rfe,
+            .yield = hYield,
+            .crc32 = a32_lift.crc32Helper,
+        };
+        const ids = std.enums.values(a32_lift.HelperId);
+        var t: [ids.len]interp.Helper = undefined;
+        for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
+        break :blk t;
+    };
+
     const helper_table = blk: {
         const impl = .{
             .undefined_insn = hUndefined,
@@ -2569,7 +3613,7 @@ pub const Cpu = struct {
         const ids = std.enums.values(HelperId);
         var t: [ids.len]interp.Helper = undefined;
         for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
-        break :blk t;
+        break :blk t ++ aa32_helper_table;
     };
 
     pub fn helpers(self: *Cpu) []const interp.Helper {
@@ -2577,3 +3621,242 @@ pub const Cpu = struct {
         return &helper_table;
     }
 };
+
+// -- tests -----------------------------------------------------------------------
+
+const testing = std.testing;
+const Schedule = emu.schedule.Schedule;
+
+/// A Cortex-A53 at EL1 with RAM at 0x40000000, `code` words written at
+/// their addresses; with `stop_on_fault`, BRK stops.
+const TestCore = struct {
+    space: AddressSpace,
+    cpu: *Cpu,
+
+    fn init(self: *TestCore, code: []const struct { u64, u32 }, stop_on_fault: bool) !void {
+        self.space = AddressSpace.init(testing.allocator);
+        errdefer self.space.deinit();
+        try self.space.addRam("ram", 0x4000_0000, 0x10000);
+        for (code) |c| {
+            var w: [4]u8 = undefined;
+            std.mem.writeInt(u32, &w, c[1], .little);
+            try self.space.writeBytes(c[0], &w);
+        }
+        self.cpu = try Cpu.create(testing.allocator, &self.space, .{ .model = Model.named("cortex-a53").?, .stop_on_fault = stop_on_fault });
+        _ = self.cpu.resetAt(0x4000_0000);
+    }
+
+    fn run(self: *TestCore, max: u64) !Stop {
+        var e = emu.engine.Engine(Cpu).init(testing.allocator, self.cpu, &self.space);
+        defer e.deinit();
+        return e.run(max);
+    }
+
+    fn deinit(self: *TestCore) void {
+        self.cpu.destroy(testing.allocator);
+        self.space.deinit();
+    }
+};
+
+test "ERET to AArch32 EL0 and an SVC back: registers, ESR, ELR and SPSR as QEMU has them" {
+    // EL1: ERET to A32 at 0x40002000 (SPSR 0x10: User, A32); the A32
+    // program adds 1 to r0 and SVCs; the lower-EL AArch32 group's
+    // synchronous vector (VBAR + 0x600) is a BRK.
+    var t: TestCore = undefined;
+    try t.init(&.{
+        .{ 0x4000_0000, 0xd69f03e0 }, // eret
+        .{ 0x4000_2000, 0xe2900001 }, // adds r0, r0, #1
+        .{ 0x4000_2004, 0xef123456 }, // svc #0x123456
+        .{ 0x4000_1600, 0xd4200000 }, // brk #0
+    }, true);
+    defer t.deinit();
+    const c = t.cpu;
+    c.sys.vbar = 0x4000_1000;
+    c.sys.elr = 0x4000_2000;
+    c.sys.spsr = 0x10;
+    c.state.x[0] = 0xffff_ffff_ffff_ffff;
+    c.state.x[20] = 0xaaaa_0000_0000_0014;
+    const stop = try t.run(100);
+    try testing.expect(stop == .bkpt);
+    const s = &c.state;
+    try testing.expectEqual(@as(u32, 1), s.el);
+    try testing.expectEqual(@as(u32, 0), s.aa32);
+    // r0 wrapped to 0 (Z and C set); x0 and x20 zero-extended.
+    try testing.expectEqual(@as(u64, 0), s.x[0]);
+    try testing.expectEqual(@as(u64, 0x14), s.x[20]);
+    try testing.expectEqual(@as(u64, 0x4600_3456), c.sys.esr); // EC 0x11, IL, imm16
+    try testing.expectEqual(@as(u64, 0x4000_2008), c.sys.elr);
+    try testing.expectEqual(@as(u64, 0x6000_0010), c.sys.spsr); // Z C, User
+    try testing.expectEqual(@as(u64, 0x4000_1600), s.pc);
+}
+
+test "an UNDEFINED T32 instruction in an IT block: SPSR has its own ITSTATE, ELR the instruction" {
+    // Thumb at EL0: ITE EQ; MRCEQ p15 (SCTLR, EL1's: UNDEFINED); MOVNE.
+    var t: TestCore = undefined;
+    try t.init(&.{
+        .{ 0x4000_0000, 0xd69f03e0 }, // eret
+        .{ 0x4000_2000, 0xee11_bf0c }, // ite eq; mrceq (first half)
+        .{ 0x4000_2004, 0x22072f10 }, // (second half); movne r2, #7
+    }, false);
+    defer t.deinit();
+    const c = t.cpu;
+    c.sys.vbar = 0x4000_1000;
+    c.sys.elr = 0x4000_2000;
+    c.sys.spsr = 0x4000_0030; // Z, Thumb, User
+    // ERET, ITE, and the MRC that takes the exception.
+    _ = try t.run(3);
+    try testing.expectEqual(@as(u64, 0x4000_1600), c.state.pc);
+    try testing.expectEqual(@as(u64, 0x0200_0000), c.sys.esr); // EC 0, IL
+    try testing.expectEqual(@as(u64, 0x4000_2002), c.sys.elr);
+    // ITSTATE 0x0c (EQ, then one more): IT[1:0] in 26:25, IT[7:2] in 15:10.
+    try testing.expectEqual(@as(u64, 0x4000_0c30), c.sys.spsr);
+}
+
+test "an AArch32 state's trace line is QEMU's AArch32 dump" {
+    var st: State = .{};
+    st.aa32 = 1;
+    st.cpsr_ctl = 0x10 | Cpu.CPSR_T;
+    st.nf = 1;
+    st.itstate = 0x0c;
+    st.daif = 0;
+    st.x[0] = 0xdead_0000_0000_0001;
+    st.x[13] = 0x4000_8000;
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try Cpu.formatTrace(std.mem.asBytes(&st), 0, &w, 0x4000_2002);
+    try testing.expectEqualStrings("pc=0000000040002002 r0=00000001 r1=00000000 r2=00000000 r3=00000000 r4=00000000 r5=00000000 r6=00000000 r7=00000000 r8=00000000 r9=00000000 r10=00000000 r11=00000000 r12=00000000 sp=40008000 lr=00000000 cpsr=80000c30\n", w.buffered());
+}
+
+test "two cores: an Inner Shareable TLBI kicks every core as the schedule says (PLAN.md M31 ST-3)" {
+    const Kicks = struct {
+        n: u32 = 0,
+        fn f(ctx: *anyopaque, at: u64, core: ?u8) void {
+            _ = at;
+            _ = core;
+            const k: *@This() = @ptrCast(@alignCast(ctx));
+            k.n += 1;
+        }
+    };
+    for ([_]Schedule{ .qemu_rr_icount, .qemu_rr }) |sched| {
+        var space = AddressSpace.init(testing.allocator);
+        defer space.deinit();
+        space.schedule = sched;
+        const cfg: Config = .{ .model = Model.named("cortex-a57").?, .cpus = 2, .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 } };
+        const c0 = try Cpu.create(testing.allocator, &space, cfg);
+        defer c0.destroy(testing.allocator);
+        const c1 = try Cpu.createSecondary(testing.allocator, c0, 1);
+        defer c1.destroy(testing.allocator);
+        var kicks: Kicks = .{};
+        space.kick_hook = .{ .ctx = &kicks, .func = Kicks.f };
+        c0.tlbi(0, 3, 0, 0); // TLBI VMALLE1IS
+        try testing.expectEqual(@as(u32, @intFromBool(sched == .qemu_rr_icount)), kicks.n);
+        c0.tlbi(0, 7, 0, 0); // TLBI VMALLE1: local, no kick
+        try testing.expectEqual(@as(u32, @intFromBool(sched == .qemu_rr_icount)), kicks.n);
+    }
+}
+
+test "two cores: QEMU's timer list -- an IMASK change re-arms nothing, a masked timer is still a deadline (PLAN.md M30 EX-4)" {
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    space.schedule = .qemu_rr_icount;
+    try space.addRam("ram", 0x4000_0000, 0x10000);
+    const cpu = try Cpu.create(testing.allocator, &space, .{
+        .model = Model.named("cortex-a57").?,
+        .cpus = 2,
+        .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 },
+    });
+    defer cpu.destroy(testing.allocator);
+    _ = cpu.resetAt(0x4000_0000);
+    cpu.state.el = 1;
+    const Rec = struct {
+        n: u32 = 0,
+        at: u64 = 0,
+        fn hook(ctx: *anyopaque, at: u64, core: ?u8) void {
+            _ = core;
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.n += 1;
+            r.at = at;
+        }
+    };
+    var rec: Rec = .{};
+    space.deadline_hook = .{ .ctx = &rec, .func = Rec.hook };
+    cpu.last_retired = 1000;
+    const tval = sysreg(3, 3, 14, 3, 0);
+    const ctl = sysreg(3, 3, 14, 3, 1);
+    try testing.expect(cpu.writeSys(ctl, 1)); // enable: no deadline yet (CVAL 0, met)
+    try testing.expect(cpu.writeSys(tval, 500)); // armed for 1001 + 500
+    try testing.expectEqual(@as(u32, 1), rec.n);
+    try testing.expectEqual(@as(u64, 1501), rec.at);
+    // IMASK set and cleared: gt_ctl_write recalculates only on ENABLE.
+    try testing.expect(cpu.writeSys(ctl, 3));
+    try testing.expect(cpu.writeSys(ctl, 1));
+    try testing.expectEqual(@as(u32, 1), rec.n);
+    // Masked, the timer is still on QEMU's list: the round's budget runs to it.
+    try testing.expect(cpu.writeSys(ctl, 3));
+    try testing.expectEqual(@as(u64, 1501), cpu.nextDue());
+}
+
+test "one core: WFE halts as QEMU 11's helper_wfe, SEV and SEVL reach it, the event stream wakes it (PLAN.md M31 EX-6)" {
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try testing.expectEqual(Schedule.single, space.schedule);
+    try space.addRam("ram", 0x4000_0000, 0x10000);
+    const cpu = try Cpu.create(testing.allocator, &space, .{
+        .model = Model.named("cortex-a57").?,
+        .gic = .{ .dist = 0x0800_0000, .cpu = 0x0801_0000 },
+    });
+    defer cpu.destroy(testing.allocator);
+    _ = cpu.resetAt(0x4000_0000);
+    cpu.state.el = 1;
+    // The lifter hands WFE, SEV and SEVL to the helper on one core too
+    // (YIELD only with several): WFE (d503205f) ends its block.
+    var b = ir.Block.init(testing.allocator);
+    defer b.deinit();
+    try space.writeBytes(0x4000_0000, &.{ 0x5f, 0x20, 0x03, 0xd5 });
+    try cpu.translate(&space, 0x4000_0000, cpu.mode(), 1, &b);
+    var calls: u32 = 0;
+    for (b.insts.items) |inst| if (inst.op == .call) {
+        calls += 1;
+    };
+    try testing.expectEqual(@as(u32, 1), calls);
+    const hint = struct {
+        fn f(c: *Cpu, h: u64) void {
+            _ = Cpu.hYield(c, &.{ 0x4000_0104, h }) catch unreachable;
+        }
+    }.f;
+    hint(cpu, 5); // SEVL: WFE takes the event and goes on
+    hint(cpu, 2);
+    try testing.expect(cpu.sleeping == .awake and !cpu.event_reg);
+    hint(cpu, 4); // SEV: the same
+    hint(cpu, 2);
+    try testing.expect(cpu.sleeping == .awake);
+    hint(cpu, 2); // nothing: it halts
+    try testing.expect(cpu.sleeping == .wfe and cpu.isSleeping());
+    // The event stream (EVNTEN, EVNTI 4) arms a wake the engine sleeps to.
+    cpu.sleeping = .awake;
+    cpu.sys.timer.kctl = 0x44;
+    cpu.last_retired = 100;
+    hint(cpu, 2);
+    try testing.expect(cpu.sleeping == .wfe);
+    const due = cpu.wakeDeadline(100).?;
+    try testing.expectEqual(cpu.wfe_due.?, due);
+    const nop = struct {
+        fn f(_: *anyopaque) void {}
+    }.f;
+    var dummy: u8 = 0;
+    _ = cpu.beforeBlock(&space, due, .{ .ctx = &dummy, .func = nop });
+    try testing.expect(cpu.sleeping == .awake);
+}
+
+test "the event stream's next event as QEMU 11's gt_recalc_one_evt computes it (PLAN.md M29 EX-1)" {
+    // EVNTEN, EVNTI 4, rising edge (EVNTDIR 0): bit 4 next rises at 16 from
+    // 0, after the low bits QEMU's mask keeps (three of them) at 0x13.
+    try std.testing.expectEqual(@as(?u64, 16), Cpu.evtOne(0x44, 0, 0));
+    try std.testing.expectEqual(@as(?u64, 13), Cpu.evtOne(0x44, 3, 0));
+    // The bit set already: twice round.
+    try std.testing.expectEqual(@as(?u64, 32), Cpu.evtOne(0x44, 0x10, 0));
+    // EVNTDIR: the falling edge.
+    try std.testing.expectEqual(@as(?u64, 16), Cpu.evtOne(0x4c, 0x10, 0));
+    // Off without EVNTEN.
+    try std.testing.expectEqual(@as(?u64, null), Cpu.evtOne(0x40, 0, 0));
+}

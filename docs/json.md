@@ -16,6 +16,11 @@ output is the default and does not change.
 | `scaffold ...` | one object describing what it wrote | `ladybug.scaffold/1` |
 | `diff ...` | the first divergence from a reference (docs/mcp.md) | `ladybug.diff/1` |
 | `mcp` (MCP tools) | a run, the report, a diff: the objects here; a session's state | `ladybug.session/1` |
+| `identify IMAGE --json` | the library functions named by signature | `ladybug.identify/1` |
+| `triage IMAGE --json` | what the image is, and its static device map | `ladybug.triage/1` |
+| `bdiff -M M OLD NEW` | where two versions' behaviour parts (docs/bdiff.md) | `ladybug.bdiff/1` |
+| `ci [--base OLD]` | a firmware project's checks and bdiff against its base (docs/ci.md); written to `--out`/result.json, stdout with `--json` | `ladybug.ci/1` |
+| `model --from-log REC --json` | a draft model drafted from a recording (docs/hw-trace.md) | `ladybug.model-draft/1` |
 | C API `lb_stop_json` | the last run (`console` empty) | `ladybug.emu/1` |
 
 ## Conventions
@@ -102,6 +107,9 @@ else stderr's last line; `null` when the run reached its stop.
 | `registers` | Every register of the trace schema (docs/trace-format.md's names) up to 8 bytes wide. |
 | `mmio_report` | The `--mmio-report` path, or `null`. |
 | `snapshot` | The `--snapshot-out` path, or `null`. |
+| `hle` | Only when functions are replaced by high-level handlers (docs/hle.md): one `{function, address, library, handler, calls}` per function, `calls` the calls its handler replaced, and `passed` (when nonzero) the calls it let the body run. |
+| `net` | Only when a peripheral has an Ethernet port (`"net"`, docs/devices.md): one `{peripheral, backend, tx_frames, tx_bytes, rx_frames, rx_bytes}` per port, `backend` `pcap`, `socket`, `tap`, `fuzz` or `none`. |
+| `usb` | Only when a peripheral has a USB port (`"usb"`, docs/devices.md): one object per port -- `peripheral`; `backend` (`usbip`, `fuzz` or `none`); `urbs` (given to the model, the port's own descriptor reads included), `setups`, `in_bytes`, `out_bytes`; `stalls` (URBs ended -EPIPE), `errors` (other non-zero statuses), `resets`, `unlinks` (USBIP_CMD_UNLINKs), `timeouts`, `imports` (OP_REQ_IMPORTs answered); `vid`, `pid` (from the last device descriptor the firmware returned) and `configuration` (the last SET_CONFIGURATION that completed), each `null` until seen. |
 
 ### The stop
 
@@ -197,6 +205,7 @@ is for deciding what to model next (the rehosting loop in
 
 | Field | |
 |---|---|
+| `summary` | How far the run got, in numbers -- the measure two machines for one image are compared by (PLAN.md M28 RH-1): `windows` and `unmodelled_windows` (as below), `registers`, `sites` (distinct instructions that touched a device: it only grows as a boot gets further), `stuck_polls`, and `first_stuck` (the first stuck poll's summary, or `null`). |
 | `inference` | Whether M10f's IR inference ran for the report's read sites. It does under `"unmapped": "log"` and `"fault"`, and under `"fuzz"` with `--mmio-models` (sharing that registry); not under `"fuzz"` without models, where it would change what reads return. |
 | `unmodelled_stop` | With `--stop-on unmodelled`, the access that stopped the run (`pc`, `symbol`, `access`, `address`, `size`), else `null`. |
 | `patterns` | What the accesses say, most useful first: stuck polls, then polls the firmware left, then read-backs and read-once registers. `summary` is a sentence for a reader. |
@@ -273,6 +282,60 @@ The `done:` and `first crash:` lines' facts. Saved crash inputs are
 `crash_dir/id-000001`, ...; `first_crash` is `null` without a crash.
 `--afl` mode has no JSON (AFL++ owns the output).
 
+Added by PLAN.md M28 (new fields, the same schema version):
+
+- `cmplog` (with `--cmplog`): `input_to_state_execs`, the execs the
+  input-to-state stage ran (colorization, the logged runs, the
+  candidates), and `finds`, the candidates that reached new code.
+- `first_crash.sanitizer` (with `--sanitize`, when a sanitizer finding
+  ended the exec): the finding, below. The `stop` is then where the run
+  stopped for it (`requested`, at the next block boundary); the finding
+  has the access itself.
+- `triage_execs` and `crashes`: the campaign's crashes deduplicated,
+  minimised and classified (always under `--json`; `--triage` prints the
+  same as text). Triage runs after the campaign: `execs`, `edges` and
+  `crashing_execs` are the campaign's alone.
+
+```json
+"crashes":[{"signature":"0997af565da2df67","class":"heap-buffer-overflow",
+  "count":10,"first_exec":118,
+  "stop":{"kind":"requested","fault":false,"pc":"0x000002f2","symbol":"parse+0x8a",...},
+  "sanitizer":{"kind":"heap-buffer-overflow","pc":"0x000002ee","symbol":"parse+0x86",
+    "address":"0x2000003c","size":1,"access":"write",
+    "chunk":{"address":"0x20000030","size":12,
+      "allocated_by":[{"pc":"0x000002c8","symbol":"parse+0x60"},
+                      {"pc":"0x0000042a","symbol":"main+0x36"},...],
+      "freed_by":null}},
+  "backtrace":[{"pc":"0x000002ee","symbol":"parse+0x86"},{"pc":"0x0000042a","symbol":"main+0x36"},
+               {"pc":"0x0000044a","symbol":"Reset_Handler+0x6"}],
+  "input_controlled":null,
+  "input":"OUT/triage/0997af565da2df67/input","input_len":52,
+  "minimized":"OUT/triage/0997af565da2df67/minimized","minimized_len":52}]
+```
+
+One object per bucket, in the order first seen:
+
+| Field | |
+|---|---|
+| `signature` | 16 hex digits: the bucket. A hash of the kind (the stop's, or the sanitizer's), where (the pc; for a fetch from nowhere, the link register at the stop: where the wild pc came from) and the backtrace's return addresses |
+| `class` | `bad-pc` (a fetch from where no code is, an invalid state, an undefined instruction outside the image's code: a corrupted pointer or return address), `write-what-where` (a faulting write whose address the input decided, by taint), `write-out-of-bounds`, `read-out-of-bounds`, a sanitizer kind (`heap-buffer-overflow`, `use-after-free`, `double-free`, `invalid-free`, `null-deref`, `code-write`, `stack-overflow`), `crash-output`, or the stop's kind |
+| `count` | crashing execs in this bucket (of `crashing_execs`) |
+| `first_exec` | the first of them |
+| `stop`, `sanitizer` | as `first_crash`'s, from the bucket's replay |
+| `backtrace` | the crash's pc, then the return addresses of the calls open at the stop, innermost first: a shadow call stack kept in the replay (a link register that changed to just past a block that ran recently is a call; reaching an address on the stack its return). No unwinder or frame pointers needed, so a heuristic: a function that keeps its return address in a register and reuses the link register can add a frame |
+| `input_controlled` | was the faulting address (a data fault) or the pc (a bad pc) computed from the input, by a taint replay with the fuzz input as the source; `null` where it does not apply or the input is not the fuzz stream |
+| `input`, `minimized` | the files: the bucket's first input, and that input minimised (chunks removed, then bytes zeroed, while the replay still gives the same kind at the same place); `input_len`, `minimized_len` their sizes |
+
+A sanitizer finding:
+
+| Field | |
+|---|---|
+| `kind` | as `class` |
+| `pc`, `symbol` | the instruction that made the access (for a free, its call site) |
+| `address`, `size`, `access` | the access (`size` and `access` absent for a free) |
+| `chunk` | the heap's kinds: `address` and `size` as the program asked for them, `allocated_by` (the allocator's call site, then its callers when a backtrace was kept: in triage), `freed_by` (a held chunk's free call site, or `null`) |
+| `stack_bottom` | a stack overflow: the running task's `pxStack` |
+
 ## `ladybug.info/1`
 
 `version`, `kvm_api_version`, `max_vcpus`, `max_memslots`, and
@@ -285,15 +348,31 @@ What `ladybug scaffold` wrote and why; see [scaffold](#scaffold) below.
 ```json
 {"schema":"ladybug.scaffold/1","exit_code":0,"out":"board","machine":"board/machine.json",
  "arch":"armv7m","cpu":"cortex-m4","flash":{"base":"0x08000000","size":"0x00008000"},
- "ram":{"base":"0x20000000","size":"0x00040000"},"vector_table":"0x08000000",
- "plugins":[{"file":"board/rcc.lua","peripheral":"RCC","base":"0x40023800","registers":5}],
+ "ram":{"base":"0x20000000","size":"0x00040000"},"vector_table":"0x08000000","family":"stm32f4",
+ "plugins":[{"file":"/src/ladybug/plugins/lib/stm32.lua","peripheral":"RCC","base":"0x40023800",
+             "size":"0x00000400","registers":0,"library":"stm32f4.rcc","matched_by":"address",
+             "model":"rcc","covers":"...","leaves_out":"..."},
+            {"file":"board/periph_dev_40023000.lua","peripheral":null,"base":"0x40023000",
+             "size":"0x00000400","registers":1,"library":null}],
  "notes":["..."]}
 ```
 
 ### scaffold
 
 `notes` are the guesses scaffold made that a person (or agent) should
-check: where a base or a size came from, a peripheral with no SVD name.
+check: where a base or a size came from, a peripheral with no SVD name,
+which family the model library took the part for and why, each library
+model wired in and what it leaves out.
+
+`family` is the part's family for the model library (docs/model-library.md;
+`null`: unknown, or `--no-library`). In `plugins`, an entry with a
+`library` id is a library model: `file` is the library's plugin (nothing is
+written for it), `matched_by` is `svd` (the SVD's peripheral name) or
+`address` (an instance's base in the family), `covers` and `leaves_out` say
+what it models. A library entry that sets machine-file keys (the FE310's
+CLINT: `interrupt_controller`, `timebase`) has `file` `null`. An entry with
+`library` `null` is a stub scaffold wrote, with `registers` the report's
+registers in it.
 
 ## `ladybug.diff/1`
 
@@ -335,6 +414,104 @@ instruction where ladybug's trace and a reference's differ.
 | `exit_code` | 0 agree, 1 diverged, 3 a side produced no trace (2 is a bad command line, with no object) |
 | `error` | why there is nothing to compare, else `null` |
 
+## `ladybug.hw-diff/1`
+
+`ladybug diff --ref hw:FILE` and the MCP `diff` tool with `hw:FILE`: ladybug
+against device accesses recorded on real hardware (docs/hw-trace.md).
+
+```json
+{
+  "schema": "ladybug.hw-diff/1", "reference": "i2c1.jsonl", "device": "STM32G474RE", "source": "openocd",
+  "scope": "windows", "ladybug_exit": 0, "registers_compared": 9,
+  "accesses": {
+    "matched": 160, "polls_skipped": 0, "events": { "reference": 2584, "ladybug": 2584 },
+    "first_divergence": {
+      "kind": "read-value", "index": 160,
+      "reference": { "op": "r", "addr": "0x40005424", "size": 4, "value": "0x1a", "register": "i2c1+0x24" },
+      "ladybug":   { "op": "r", "addr": "0x40005424", "size": 4, "value": "0x19", "register": "i2c1+0x24",
+                     "t": 61237, "pc": "0x8000f3a" },
+      "context": [ { "op": "r", "addr": "0x40005418", "value": "0x8005", "register": "i2c1+0x18" } ]
+    },
+    "registers": [ { "addr": "0x40005424", "register": "i2c1+0x24",
+                     "reference": { "reads": 120, "writes": 0, "values": ["0x0", "0x1a"] },
+                     "ladybug":   { "reads": 120, "writes": 0, "values": ["0x0", "0x19"] } } ]
+  },
+  "bus": { "transactions": { "reference": 29, "ladybug": 29 }, "matched": 29, "first_divergence": null },
+  "diverged": true, "exit_code": 1
+}
+```
+
+| Field | |
+|---|---|
+| `scope` | the recording's: `windows` (ladybug's accesses in the 1 KiB windows it touched are compared) or `addresses` (only its addresses and directions) |
+| `accesses` | register accesses, polls collapsed (`repeat` on an event that was several). `first_divergence.kind`: `read-value`, `write-value`, `path`, `ladybug-short`; `index` the events matched before it; `context` the last matched events. `registers`: where the two sides' write counts or read values differ. Absent when the recording has no register accesses |
+| `bus` | bus transactions in order (I2C: direction, address, bytes, NACK; SPI: MOSI and MISO), against the controllers' `"log": true` lines. Absent when the recording has none |
+| `exit_code` | 0 agree, 1 diverged, 3 ladybug produced no log (`error` says why) |
+
+`ladybug hwtrace info FILE --json` and the MCP `hwtrace` tool's `info`
+give `ladybug.hw-trace-info/1`: `header`, `records`, `accesses`,
+`registers`, `windows` (hex bases), `bus` (`i2c`, `spi` counts),
+`exceptions` (exception number -> entries recorded),
+`i2c_addresses` (address -> transactions), `busiest` (per register:
+`addr`, `reads`, `writes`, up to 8 `values`). `hwtrace import` prints
+`ladybug.hw-trace-import/1`: `output`, `records` (exit 1 when there were
+none). The recording format itself, `ladybug.hw-trace/1`, is in
+docs/hw-trace.md.
+
+## `ladybug.model-draft/1`
+
+`ladybug model --from-log REC --json` and the MCP `model_from_log` tool:
+the draft models of a recording's device windows (PLAN.md M31 RE-2;
+docs/hw-trace.md, "A model from a recording").
+
+```json
+{
+  "schema": "ladybug.model-draft/1", "recording": "board.jsonl", "source": "ladybug",
+  "models": [
+    { "name": "timer1", "base": "0x40009000", "size": "0x1000", "lua": "timer1.lua", "accesses": 59343,
+      "registers": [
+        { "offset": "0x14c", "kind": "status", "reads": 18890, "writes": 243,
+          "rule": ["bit 0: after w:0x48, 0x0", "..."] },
+        { "offset": "0x548", "kind": "replay", "reads": 15984, "writes": 0, "replayed_bits": "0xffffffff",
+          "rule": ["bits 0-31: no rule fits; the recording's 15984 values replayed, from each w:0x48 on"] } ],
+      "irqs": [ { "exc": 25, "entries": 2906, "mode": "after", "on": { "r:0x14c": 124452 },
+                  "lower": ["r:0x140"], "precision": { "r:0x14c": [2662, 18890] }, "machine_irq": 9 } ],
+      "kinds": { "replay": 2, "status": 1, "wo": 10 }, "replayed_registers": 2,
+      "agreement": { "reads": 34874, "agree": 34874, "first_difference": null, "registers": { "0x14c": { "reads": 18890, "agree": 18890 } } },
+      "peripheral": { "name": "timer1", "plugin": "/abs/timer1.lua", "model": "timer1",
+                      "base": "0x40009000", "size": "0x1000", "irq": 9 } } ],
+  "machine": "board-draft.json",
+  "check": { "diverged": false, "exit_code": 0, "matched": 59343, "events": { "reference": 59343, "ladybug": 59343 },
+             "first_divergence": null, "stuck_polls": [], "retired": 3000000 },
+  "exit_code": 0
+}
+```
+
+| Field | |
+|---|---|
+| `models[]` | one per device window: the machine file's peripheral the records fall in, else the 1 KiB windows touched (adjacent ones merged), else `--window`. `lua` is where the draft was written (`null` without `-o`/`--library`) |
+| `registers[].kind` | what the register is, `+`-joined: `const`, `rw` (bits read back from the last write), `wo` (never read), `console` (written bytes are text: printed), `counter`, `status` (bits that follow events), `replay` (bits no rule explains, replayed). `rule` says it in words, a line per rule; `replayed_bits` the mask replayed |
+| `irqs[]` | each exception whose handler touched the window: `mode` `after` (raised `on[event]` clock units after the event; `precision`: per event, the entries it preceded and the times it occurred), `periodic` (`first`, `period`), `times` (how many recorded instants), `none` (the recording has no clock); `lower` the event that lowers the line (`any`); `machine_irq` the machine file's `irq` on the M profile |
+| `agreement` | the recording replayed through the draft (modelgen's simulator of the Lua runtime): reads answered as recorded. All of them unless a counter is off by a tick: a check of the inference, not of the device |
+| `peripheral` | the machine file entry for the draft; `machine` the copy of `-M` with it in place (`--machine-out`) |
+| `check` | `--check IMAGE`: the image run on `machine` against the recording's drafted windows (as `diff --ref hw:`): `matched`, `events`, `first_divergence` (`ladybug.hw-diff/1`'s), `stuck_polls` (the peripheral report's, in words), `retired` |
+| `exit_code` | 0, 2 a bad command line, 3 the recording could not be read or has no accesses (`error`) |
+
+## `ladybug.usb-session/1`
+
+The MCP `usb` tool and `python3 -m ladybug.usbip --run` (PLAN.md M28
+IO-3; docs/devices.md): a USB/IP session with the open machine's device.
+
+| Field | |
+|---|---|
+| `peripheral` | the controller exported |
+| `devlist` | OP_REP_DEVLIST's devices: `path`, `busid`, `busnum`, `devnum`, `speed` (2 full), `vid`, `pid`, `bcd_device`, `class`, `subclass`, `protocol`, `configuration`, `num_configurations`, `num_interfaces`, `interfaces` (`[class, subclass, protocol]` each) |
+| `import` | OP_REP_IMPORT's device (the same fields, no interfaces) |
+| `enumeration` | `steps` (`[name, status, bytes]` per control transfer, in order: status 0, or -32 for a STALL), `device` (the device descriptor's fields), `config_raw` (hex), `configuration` (`value`, `interfaces` with `number`/`class`/`subclass`/`protocol`/`endpoints`, `endpoints` with `address`/`attributes`/`mps`, `total_length`), `strings` (`manufacturer`, `product`, `serial`), `configured`, `get_configuration`, `status`, `unsupported_stalls` (a BOS request STALLed) |
+| `cdc` | with `cdc`: `set_line_coding`, `get_line_coding` (hex), `line_coding_ok`, `set_control_line_state`, `encapsulated_command` (statuses), `echoes` (`sent`, `out_status`, `back`, `same` per message), `echo_ok`, `unlink_status` (-104 ECONNRESET), `unlink_ok`, `after_unlink` |
+| `usb`, `stop`, `console` | the run's emu --json `usb` (above), its stop's text and the console's last 4 KiB |
+| `error` | what went wrong, when something did |
+
 ## `ladybug.session/1`
 
 The MCP `open`, `status` and `reload` tools: what is open.
@@ -360,3 +537,361 @@ machine; `reload` adds `reloaded` (the files read again), `state` (`kept`
 or `reset`) and, if the old state could not be put back, `note`. A
 snapshot's `kind` is `memory` or `file`; `before_reload` means it restores
 forced onto a machine whose plugins changed since.
+
+## `ladybug.identify/1`
+
+`ladybug identify IMAGE --json` (PLAN.md M28 RH-3): the library functions
+of a stripped image, named from signatures of the objects tools/sigs/
+builds (newlib, libgcc, STM32 HAL, ESP-IDF and its FreeRTOS). The image's
+own symbols are never read.
+
+```json
+{
+  "schema": "ladybug.identify/1", "exit_code": 0,
+  "image": "PLC.elf", "format": "ELF32", "isa": ["thumb"], "base": null,
+  "min_bytes": 12, "signatures": 24933,
+  "libraries": [ { "lib": "stm32f4-hal 1.7.6 gcc-6.3.1 -O0/-Og/-Os/-O2", "isa": "thumb",
+                   "signatures": 4542, "named": 37 } ],
+  "functions": [
+    { "address": "0x08001ff8", "name": "HAL_RCC_OscConfig", "size": 1100,
+      "lib": "stm32f4-hal 1.7.6 gcc-6.3.1 -O0/-Og/-Os/-O2", "how": "bytes", "strong": 984 },
+    { "address": "0x08000e0c", "name": "HAL_GetTick", "size": 12, "lib": "...",
+      "how": "callgraph_bytes", "strong": 6, "caller": "0x08002dac" },
+    { "address": "0x08005ab8", "name": "HAL_DBGMCU_EnableDBGSleepMode", "size": 28, "lib": "...",
+      "how": "bytes", "strong": 24, "aliases": ["HAL_EnableDBGSleepMode"] }
+  ],
+  "ambiguous": [ { "address": "0x08003860", "size": 2, "names": ["HAL_I2C_MemTxCpltCallback", "HAL_I2C_MemRxCpltCallback"] } ],
+  "counts": { "bytes": 57, "bytes_calls": 11, "callgraph_bytes": 6, "callgraph": 25, "ambiguous": 4, "call_conflicts": 0 },
+  "scanned": 24592, "error": null
+}
+```
+
+| Field | |
+|---|---|
+| `isa` | The instruction sets scanned: from the ELF (`thumb` for an ARM ELF with a Thumb entry or a Cortex-M vector table, else `arm` and `thumb`), a raw image's vector table, or `--arch`. |
+| `base` | A raw image's base (`--base`, else M17's base finder); `null` for an ELF or container. |
+| `functions[].how` | `bytes`: its bytes matched signatures of this one name. `bytes_calls`: they matched several names, and the calls it makes chose this one. `callgraph_bytes`: too short to scan for (fewer than `min_bytes` unmasked bytes), named by a named function's call to it and confirmed by its signature. `callgraph`: named by a call only (its bytes differ from every signature of that name, or there is none): `size` is `null`. |
+| `functions[].strong` | The signature's unmasked bytes: how much evidence the match is. |
+| `functions[].aliases` | Other names of the same code: an older HAL's (`stm32_hal_legacy.h`) or CMSIS's (`NVIC_SetPriority` for `__NVIC_SetPriority`). |
+| `functions[].caller` | For `callgraph*`: the function whose call named it. |
+| `ambiguous` | Matches whose bytes fit several names and nothing chose one: not in `functions`. |
+| `counts.call_conflicts` | Calls from a named function to an address named otherwise: a sign of a wrong name on one side. |
+| `exit_code` | 0, or 3 when the image or the signatures could not be read (then the object has only `schema`, `exit_code`, `error`). 2 is a bad command line. |
+
+Measured on this repository's images as if stripped
+(tests/firmware/identify_check.py): precision 0.99 and recall 0.80 over 15
+images; PLAN.md M28 RH-3 has each image's numbers.
+
+## `ladybug.triage/1`
+
+`ladybug triage IMAGE [--svd F] --json` (PLAN.md M28 RH-4): what a
+firmware image is, without running it.
+
+```json
+{
+  "schema": "ladybug.triage/1", "exit_code": 0,
+  "image": "PLC.elf", "format": "ELF32", "elf_arch": "arm", "isa": ["thumb"],
+  "base": null, "base_how": "the image's own addresses", "entry": "0x08000d19",
+  "segments": [ { "addr": "0x08000000", "size": 24592, "zeroed": 0, "perms": "rwx" } ],
+  "symbols": 371,
+  "vector_table": { "address": "0x08000000", "initial_sp": "0x20030000",
+    "entries": [ { "index": 1, "name": "reset", "handler": "0x08000d18", "function": "Reset_Handler" } ] },
+  "findings": [
+    { "kind": "sdk", "name": "STM32Cube HAL", "version": "1.7.6", "version_from": "signatures",
+      "evidence": ["function HAL_Init at 0x08000dc1", "identify: HAL_RCC_OscConfig [stm32f4-hal 1.7.6 ...]"] },
+    { "kind": "compiler", "name": "GCC", "version": "6.3.1", "version_from": "elf_comment", "evidence": ["..."] }
+  ],
+  "esp_app_desc": null,
+  "strings": { "count": 312, "interesting": [ { "address": "0x08005c40", "why": "format", "text": "%d\r\n" } ] },
+  "identify": { "named": 101, "ambiguous": 4, "functions": [ { "address": "...", "name": "...", "size": 12, "lib": "...", "how": "bytes" } ] },
+  "peripherals": [ { "name": "RCC", "base": "0x40023800", "size": 1024,
+                     "registers": [ { "name": "CR", "address": "0x40023800", "size": 4 } ] } ],
+  "device_map": {
+    "layout": "cortex_m", "functions_walked": 302, "blocks": 7199, "lift_failures": 0,
+    "truncated": false, "passes": 3, "accesses": 177,
+    "functions": [ { "address": "0x08001ff8", "name": "HAL_RCC_OscConfig", "source": "symbol",
+      "accesses": [ { "pc": "0x08002002", "address": "0x40023808", "access": "read", "size": 4,
+                      "peripheral": "RCC", "register": "CFGR" },
+                    { "pc": "0x0800205c", "address": "0x40023800", "access": "write", "size": 4,
+                      "value": null, "peripheral": "RCC", "register": "CR" } ] } ],
+    "devices": [ { "name": "RCC", "base": "0x40023800",
+      "registers": [ { "address": "0x40023800", "name": "CR", "reads": 9, "writes": 6,
+                       "functions": ["HAL_RCC_OscConfig", "HAL_RCC_ClockConfig"] } ] } ]
+  },
+  "svd": "STM32F429.svd", "error": null
+}
+```
+
+| Field | |
+|---|---|
+| `isa`, `base`, `base_how` | As `identify` opens the image (M17's detection and base finder). |
+| `vector_table` | A Cortex-M table at the image's (first segment's) start: the initial SP and each nonzero handler, by exception name (`reset`, `hardfault`, ..., `systick`, then `irqN`), with the function named there. `null` for other architectures. An image linked to run from an alias of its flash (an STM32's boot alias at 0) is seen at both. |
+| `findings` | The RTOS (`rtos`: FreeRTOS, Zephyr, ThreadX, NuttX, RIOT, Keil RTX, Contiki, the CMSIS-RTOS API), SDK (`sdk`: STM32Cube HAL, ESP-IDF, nRF5 SDK, Arduino, Mbed OS, MicroPython, Espruino, ...), libraries (`library`: newlib, libgcc) and compiler (`compiler`: GCC, clang, IAR, Arm Compiler), each with up to six pieces of `evidence` (a function name from the symbols or `identify`, a string, the ELF's `.comment`, ESP-IDF's app descriptor). `version_from`: `string`, `elf_comment`, `esp_app_desc`, `function_return` (what `HAL_GetHalVersion` returns, by the device map's propagation), or `signatures` -- the version of the signatures that matched, the closest the database has: a lower bound on how sure to be. |
+| `esp_app_desc` | ESP-IDF's `esp_app_desc_t` (magic 0xABCD5432): project, app version, IDF version. |
+| `strings` | Printable runs of 5 bytes or more in the image (`count`) and up to `--strings N` (default 60) of the interesting ones: `why` is `version`, `copyright`, `error`, `url`, `rtos`, `boot`, `sdk`, `secret`, `source`, `device` or `format` (a `%` conversion). |
+| `identify` | `identify`'s names (`--no-identify`: `null`). |
+| `peripherals` | With `--svd`: the SVD's peripherals and registers, for an importer (tools/ghidra, tools/ida) to make memory blocks and labels of. |
+| `device_map` | Which functions touch which device registers, found by constant propagation over each frontend's lifted IR (Cortex-M and RISC-V; otherwise `{ "note": "..." }`). `layout`: what counts as a device -- `cortex_m` (0x40000000-0x5fffffff, 0xa0000000's first 4 KiB, 0xe0000000 up), `esp32c3` (0x60000000-0x600d0fff), `outside_image`. `functions_walked`: the image's symbols, `identify`'s names, the vector table, the entry, and the calls and code pointers found on the way (`source`: `symbol`, `identify`, `vector`, `entry`, `call`, `pointer`). `passes`: the interprocedural rounds (arguments every direct call agrees on; RAM words every constant-address store writes with one value). `truncated`: `--max-blocks` (per pass) ran out. An access's `value` is the stored value when it is a constant, else `null`. `devices` groups the accesses by the SVD's peripheral, else by 4 KiB page. |
+
+What the device map cannot see: an address computed from what is not a
+constant at that point -- a handle a caller passes through a pointer it
+loaded, a table indexed at run time -- and code reached only through
+tables. Measured against real runs (tests/firmware/triage_check.py): every
+device access site the P2IM PLC and MicroPython make in their first
+millions of instructions is in the static map; on ESP-IDF, whose HAL
+passes register blocks through context structs, PLAN.md M28 RH-4 has the
+share.
+
+## `ladybug.dataflow/1`
+
+A data-flow query (PLAN.md M28 AN-1): `emu --taint SPEC ... --dataflow
+FILE`, the C API's `lb_dataflow_json`, MCP's `dataflow` tool. Taint
+tracking with one label per source, over the run from where the query
+began (`from`) to `retired`.
+
+```json
+{
+  "schema": "ladybug.dataflow/1", "from": 0, "retired": 6000000,
+  "queries": ["console"],
+  "labels": [ { "id": 0, "name": "console[0]", "kind": "console", "address": "0x40004404",
+                "pc": "0x08007dd8", "symbol": "usart_getc+0xc", "at": 71650 } ],
+  "other_sources": 0,
+  "decisions": [ { "pc": "0x08003f04", "symbol": "protocol_process+0xc", "kind": "branch",
+                   "executions": 3, "tainted": 3, "taken": 3,
+                   "sources": ["console[0]", "console[1]", "console[2]"],
+                   "last": { "compared": ["0x00000001", "0x00000000"], "taken": true, "sources": ["console[2]"] } } ],
+  "branches": [ { "pc": "0x08003c36", "symbol": "protocol_execute_line+0xe", "reached": true,
+                  "decided_by": ["console[0]"], "executions": 1, "tainted": 1, "taken": 0,
+                  "last": { "compared": ["0x00000000", "0x00000000"], "taken": false, "sources": ["console[0]"] },
+                  "note": "its condition depends on the sources listed" } ],
+  "pointers": [ { "pc": "0x...", "symbol": "...", "loads": 2, "stores": 0, "last_address": "0x...", "sources": ["..."] } ],
+  "jumps": [ { "pc": "0x...", "symbol": "...", "count": 1, "sources": ["..."] } ],
+  "device_writes": [ { "address": "0x4000c000", "count": 6, "last_pc": "0x...", "symbol": "uart_putc+0x4", "sources": ["mem 0x00000000+8192"] } ],
+  "memory": [ { "address": "0x20000d10", "size": 1, "sources": ["console[0]"] } ],
+  "registers": [ { "name": "r3", "sources": ["console[2]"] } ]
+}
+```
+
+- `queries` are the sources asked for: `console` (the bytes the console's
+  receive side hands the firmware; a label per byte, named `console[i]`
+  for the i-th byte read: a byte taken from the input on one access waits,
+  and labels the next device read whose value it is), `fuzz` (bytes of the
+  fuzz input, `fuzz[i]` by offset), `devices` (every device register read,
+  `mmio 0x...` per register), `mmio:ADDR[+LEN]` (those registers),
+  `mem:ADDR+LEN[:bytes]` (memory as it was when the query began: one label,
+  or one per byte). None given: console, fuzz and devices.
+- `labels`: each source that came in, where (`address`: the register or
+  the byte) and by which instruction (`pc`, `at` the instruction count).
+  At most 63; then every new source is "other" (`other_sources` counts
+  them).
+- `decisions`: each conditional instruction (`kind: branch`: a conditional
+  branch or skip; `select`: a conditional move) whose operands a source
+  reached at least once, the most tainted first: how often it ran, how
+  often with tainted operands, how often taken, every source that reached
+  it, and its last execution (`compared`: the two compared values -- on ARM
+  often a flag and 0 -- and the outcome).
+- `branches`: each address asked about (`--taint-branch`, MCP `branches`),
+  whether a condition there ran, and what decided it; `decided_by` empty
+  means no source reaches it (constants, code, state from before the query).
+- `pointers`: loads and stores whose address came from a source (an
+  input-indexed table, a wild pointer); `jumps`: instructions that set the
+  pc from a source, other than conditional branches on one.
+- `device_writes`: a source's value written to a device (input reaching a
+  UART's transmit register, a DMA address); `memory`: RAM holding a
+  source's value at the end, as ranges of bytes with the same sources (at
+  most 256 ranges); `registers`: the CPU state's registers holding one.
+
+Propagation over-approximates (a result is tainted when any operand is),
+as crash triage's does; control dependences are not followed (a value
+chosen by an input-decided branch is clean unless its operands are). The
+query runs in the interpreter's exact form: several times slower than a
+plain run.
+
+## `ladybug.timeline/1`, `ladybug.last-write/1`, `ladybug.last-change/1`
+
+Reverse execution in a driven session (PLAN.md M28 AN-2): the C API's
+`lb_timeline_json`, `lb_last_write_json`, `lb_reg_last_change_json`, and
+MCP's `reverse` tool.
+
+```json
+{ "schema": "ladybug.timeline/1", "start": 0, "now": 6000000, "frontier": 6000000,
+  "keyframe_every": 500000, "keyframes": 13, "stores": 873420, "stores_dropped": false, "restarts": 0 }
+```
+
+`start` is where the timeline begins (its first keyframe), `now` the
+instruction count, `frontier` the furthest instruction run; the machine
+can be put anywhere between `start` and `frontier`. `restarts` counts the
+times a snapshot restore or reset started it again.
+
+```json
+{ "schema": "ladybug.last-write/1", "address": "0x20000d10", "size": 1, "now": 6000000, "timeline_start": 0,
+  "writes": [ { "at": 71717, "pc": "0x08003fc4", "symbol": "protocol_process+0xcc",
+                "address": "0x20000d10", "size": 1, "value": "0x00000024", "by": "instruction" } ],
+  "complete": true }
+```
+
+`writes`, newest first: the instruction count after the store (`at`: go
+there to be just after it), who made it (`by`: `instruction`,
+`exception_entry` -- a stacked frame --, `peripheral` -- a device's DMA
+for that pc --, or `host`: an injection), where it landed and what it
+wrote. `complete` is false once the store log (4 million entries) has
+dropped its oldest.
+
+```json
+{ "schema": "ladybug.last-change/1", "register": "r4", "now": 6000000, "searched_from": 0,
+  "found": true, "at": 5550985, "pc": "0x0800794e", "symbol": "debounce_isr+0x86",
+  "old": "0x00000001", "new": "0x00000000" }
+```
+
+The last instruction (no further back than `searched_from`) after which
+the register held a different value; `found: false` if none did.
+
+## `ladybug.fork/1`, `ladybug.compare/1`
+
+MCP's `fork` and `compare` tools (PLAN.md M28 AG-8).
+
+```json
+{ "schema": "ladybug.fork/1", "from": "clocks",
+  "base": { "retired": 1205, "pc": "0x08000738", "symbol": "HAL_RCC_OscConfig" },
+  "forks": [ { "machine": "agents", "pid": 3120001, "applied": ["machine"],
+               "pc": "0x08000738", "symbol": "HAL_RCC_OscConfig", "retired": 1205 } ] }
+```
+
+`applied` says what a candidate changed in its fork (`machine`,
+`plugins`, `hle`); a candidate that failed has `error` instead, and the
+fork is still listed (with the base's models).
+
+```json
+{ "schema": "ladybug.compare/1", "goal": { "output": "tick 2" }, "run": { "max_insns": 120000000, "until_output": "tick 2" },
+  "results": [ { "machine": "agents", "reached": true, "stop": "end_output", "pc": "0x...", "symbol": "...",
+                 "retired": 34342598, "console_bytes": 120, "console_tail": "...",
+                 "sites": 120, "stuck_polls": 0, "first_stuck": null, "unmodelled_windows": 0,
+                 "memory": { "rss_kib": 40600, "pss_kib": 21809, "private_dirty_kib": 13988 } } ],
+  "best": "agents" }
+```
+
+`results` are ranked: the goal reached, then fewer `stuck_polls`, then more
+`sites` (both from each machine's report `summary`, which counts from its
+`open` or last reload), then more console output. `memory` (a fork's, from
+/proc) shows what copy-on-write costs it.
+
+## `ladybug.agent-bench/1`, `ladybug.agent-bench-score/1`
+
+The rehosting benchmark (tests/agent-bench/, PLAN.md M28 AG-9).
+`score.py` prints one `ladybug.agent-bench-score/1` object: `task`,
+`machine`, `goal`, `success`, `stop`, `retired`, `reached_at` (the
+instruction count at the goal, null if not reached), `console_bytes`,
+`console_tail`, `seconds`, or `error` (the machine did not open). Exit 0
+reached, 1 not, 2 a bad task, 3 the machine did not open. `run.py` writes
+`ladybug.agent-bench/1`: `commit`, `mode` (`mcp` or `cli`), `model`,
+`results` (per task and run: `success`, `score`, `tool_calls`, `tools` by
+name, `rounds` -- firmware runs --, `scaffold_calls`, `tool_errors`,
+`mcp_tools`, `mcp_servers`, `turns`, `wall_s`, `agent_ms`, `cost_usd`,
+`agent_says` -- its last line --, `looked_at_answers`), `succeeded`, `runs`.
+
+## `ladybug.bdiff/1`
+
+`ladybug bdiff -M MACHINE OLD NEW [--console-in F] [--input F]` and the MCP
+`bdiff` tool (PLAN.md M28 PK-3, [bdiff.md](bdiff.md)): two versions of a
+firmware run on the same input, aligned by function name. `a` is OLD, `b`
+is NEW throughout.
+
+```json
+{
+  "schema": "ladybug.bdiff/1", "exit_code": 1, "error": null, "diverged": true,
+  "a": { "image": "v1.elf", "machine": "board.json", "names": "symbols", "functions": 13,
+         "insns": 998, "stop": "halt at pc=0x000001b4", "exit": 0, "console_bytes": 23,
+         "device_accesses": 83, "segments": 173 },
+  "b": { "image": "v2.elf", "...": "..." },
+  "input": { "console_in": "in.txt", "input": null }, "max_insns": 1000000,
+  "control_flow": {
+    "same": false,
+    "first": { "...": "divergences[0]" },
+    "divergences": [
+      { "kind": "call", "segment_a": 72, "segment_b": 72, "in": "cmd_set",
+        "from": { "a": { "index": 646, "pc": "0x0000010e", "function": "cmd_set", "symbol": "cmd_set+0x28" },
+                  "b": { "index": 650, "pc": "0x00000108", "function": "cmd_set", "symbol": "cmd_set+0x22" } },
+        "a": { "index": 647, "pc": "0x00000230", "function": "pwm_write", "symbol": "pwm_write" },
+        "b": { "index": 651, "pc": "0x00000230", "function": "log_reject", "symbol": "log_reject" },
+        "previous": [ { "function": "parse_uint", "insns_a": 30, "insns_b": 30 } ],
+        "resynced": { "a": { "...": "" }, "b": { "...": "" }, "skipped_a": 2, "skipped_b": 1 } },
+      { "kind": "path", "in": "_ZN6Modbus4pollEPth",
+        "branch": { "a": { "pc": "0x08000b48", "symbol": "_ZN6Modbus4pollEPth+0x14", "...": "" }, "b": { "...": "" } },
+        "a": { "pc": "0x08000b56", "...": "" }, "b": { "pc": "0x08000b4a", "...": "" },
+        "then": { "a": { "...": "" }, "b": { "...": "" } } }
+    ],
+    "code_changed": ["cmd_set"],
+    "executed_a": 12, "executed_b": 13, "executed_both": 12, "differ": 7,
+    "only_a": [], "only_b": ["log_reject"],
+    "functions": [ { "function": "pwm_write", "a": { "entries": 2, "segments": 2, "insns": 14, "offsets": 7 },
+                     "b": { "entries": 1, "segments": 1, "insns": 7, "offsets": 7 } } ],
+    "functions_omitted": 0
+  },
+  "device": {
+    "same": false, "accesses_a": 83, "accesses_b": 100,
+    "first": { "n": 14, "a": { "n": 14, "index": 652, "pc": "0x00000236", "symbol": "pwm_write+0x6",
+                               "access": "write", "address": "0x40020020", "size": 4, "value": "0x00000001" },
+               "b": { "...": "" } },
+    "only_a": [ { "function": "pwm_write", "access": "write", "address": "0x40020020", "size": 4,
+                  "value": "0x00000001", "count": 1 } ],
+    "only_b": [ "..." ], "omitted": 0
+  },
+  "output": { "same": false, "bytes_a": 23, "bytes_b": 32, "first": 13,
+              "a": "pwm ready\nOK\nOK\n5\nbye\n", "b": "pwm ready\nOK\nERR range 8\n5\nbye\n",
+              "diff": ["--- a", "+++ b", "@@ -2,3 +2,3 @@", " OK", "-OK", "+ERR range 8", " 5"] },
+  "static": { "functions_a": 13, "functions_b": 15, "only_a": [], "only_b": ["log_reject", "rejected"],
+              "resized": [ { "function": "print_uint", "size_a": 70, "size_b": 72 } ] }
+}
+```
+
+| Field | |
+|---|---|
+| `a.names` | Where the function names came from: `symbols` (the ELF's; data objects with a size are in the table too, harmlessly), `identify` (a stripped image), or `names:FILE`. `functions` counts the table. |
+| `a.insns`, `a.stop`, `a.exit` | The run: instructions retired, `emu`'s stop line, its exit status (0, 1 a fault, 4 `--stop-on unmodelled`; 2 and 3 are an `error`). |
+| segment, `function`, `symbol` | A segment is a maximal run of instructions in one function. `function` is the table's name for a pc, or `after:NAME` for code past the end of NAME that no entry covers (a stripped image's application code), or `<unnamed>` before the first entry; `symbol` adds `+0xOFF`. `index` is the instruction's number in its run. |
+| `control_flow.divergences[].kind` | `call`: the next function differs (a call or return one version makes and the other does not); `in` is the function both were in and `from` the instruction each left it at. `path`: the same function, a different path: `branch` is the last instruction both ran alike (the branch that went the other way; `null` if they differ from its first), `a`/`b` the next instruction each ran, `then` the different calls it led to. `path_length`: one left the function where the other went on in it. `ended`: one run ended (`ended`) while the other went on. |
+| `resynced` | Where the walk picked both runs up again (both in the same functions for 4 segments), and how many segments it skipped on each side; `false` if they never realign within 4000 segments (the walk stops there). |
+| `code_changed` | Functions whose copies have different instruction boundaries (from the disassembler): their offsets are not compared, only what they call. |
+| `functions` | The functions whose `entries` (segments starting at offset 0), `segments` or `insns` differ, or that only one version ran (`a` or `b` `null`), in order of first execution; `offsets` is the count of distinct instructions run. At most `--limit` (default 50) rows. |
+| `device` | Every MMIO and unmapped access, as (function, access, address, size, value). `first` is the first position where the two sequences differ (`n` its position in the sequence, `index` the instruction); `only_a`/`only_b` the accesses one made more often than the other, with how many more (`count`). |
+| `output` | The console (stdout): the first differing byte, 32 bytes either side of it from each, and a unified line diff (`diff_omitted` beyond `--limit` lines). |
+| `static` | The function tables: names only one has, and same-named functions whose size changed. |
+| `exit_code` | 0 the versions behave the same on this input, 1 they diverge, 2 a bad command line (`--align`), 3 a version could not be run or named (`error`). |
+
+## `ladybug.ci/1`
+
+`ladybug ci` (PLAN.md M31 RE-1, [ci.md](ci.md)): a firmware project's
+checks and, with a base, bdiff against it. Written to `--out`/result.json;
+`--json` prints it too.
+
+```json
+{
+  "schema": "ladybug.ci/1", "exit_code": 1, "error": null, "passed": false, "name": "bdiff-app",
+  "config": "/w/fw/ladybug-ci.json", "root": "/w/fw", "out": "/w/fw/ladybug-ci-out",
+  "machine": "/w/fw/board.json", "image": "/w/fw/build/fw.elf", "ladybug": "/opt/ladybug/bin/ladybug",
+  "head_sha": "14616a9de0ff...", "base": "/w/fw/ladybug-ci-out/base/build/fw.elf",
+  "base_label": "HEAD~1 at a815a640e3c6", "base_sha": "a815a640e3c6...",
+  "checks": [
+    { "name": "set-ctrl", "kind": "emu", "passed": false,
+      "reasons": ["console lacks 'OK\\nOK\\n5'", "console has 'ERR'"], "exit": 0, "seconds": 9.56,
+      "retired": 1120, "stop": "halt at pc=0x000001b4", "stop_kind": "halt", "console": "pwm ready\n...",
+      "console_bytes": 31, "command": ["ladybug", "emu", "..."], "json": "set-ctrl.json", "stderr_tail": "..." },
+    { "name": "trace-v1", "kind": "diff", "passed": false, "reasons": ["diverges from trace:... at instruction 6, ..."],
+      "exit": 1, "seconds": 0.17, "ref": "trace:/w/fw/test/v1.lbt", "compared": 7, "ended": null,
+      "divergence": { "...": "ladybug.diff/1's" }, "command": ["..."], "json": "trace-v1.json", "stderr_tail": "" }
+  ],
+  "base_checks": [ { "name": "set-ctrl", "passed": true, "...": "..." } ],
+  "bdiff": { "exit": 1, "seconds": 3.1, "command": ["..."], "result": { "schema": "ladybug.bdiff/1", "...": "..." } },
+  "comment": { "posted": true, "action": "edited", "id": 101, "url": "https://github.com/..." },
+  "seconds": 70.7
+}
+```
+
+| Field | |
+|---|---|
+| `exit_code`, `passed` | 0 every check passed; 1 a check failed (or bdiff diverged with the config's `bdiff.fail`); 3 a build, the base's worktree, bdiff or the comment could not be done (`error` says which). 2 (a bad command line or checks file) has no result. |
+| `checks[]` | In the checks file's order. `reasons`: why it failed, empty when it passed. `exit`: the tool's exit status (137: killed at its `timeout`). An `emu` check has the run's `retired`, `stop` (its text), `console` (the last 4000 bytes); a `diff` check `ref`, `compared`, `ended` and `divergence` as `ladybug.diff/1`'s. `json`: the tool's own output in `--out`. `stderr_tail`: the end of its stderr, for a failed check. |
+| `base_checks` | The same checks on the base (`--base-checks`), else `null`. |
+| `base`, `base_label`, `base_sha` | The base image, and with `--base-ref` the ref and commit; `null` without a base. |
+| `bdiff` | With a base: bdiff's exit status and its `ladybug.bdiff/1` object (`result`; `result.error` when it could not compare), else `null`. |
+| `comment` | With `--comment`: `posted`, and `action` (`created`/`edited`), `id`, `url`; or `dry_run`, or `why` it was not posted. Else `null`. |

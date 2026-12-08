@@ -1,0 +1,16 @@
+v82: mvfr1 13211111
+v82: mvfr2 00000043
+v82: isar5 11011121
+v82: isar6 01111111
+v82: vfp_arith 0e547ae5
+v82: vfp_misc cc78472f
+v82: vfp_cvt c5d6503e
+v82: vfp_move 08dde857
+v82: jscvt_bf16_sb 843ed451
+v82: neon_hp_3s 91e04819
+v82: neon_hp_misc a11f711e
+v82: neon_int cdf1cc28
+v82: fcma 725288d4
+v82: fhm 83a19b01
+v82: bf16 01e349d4
+DONE 4ec8497d

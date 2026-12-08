@@ -28,6 +28,9 @@ can be expressed without losing observable semantics.
 - A new architecture should primarily require a decoder, a lifter, a CPU-state
   layout, and its exception handling. It should not require changes to the
   common IR for ordinary arithmetic, branches, or memory accesses.
+  What the engine and the session need of it beside the IR -- the frontend
+  contract, its optional hooks and a checklist -- is
+  [frontends.md](frontends.md).
 
 ## Values and storage
 

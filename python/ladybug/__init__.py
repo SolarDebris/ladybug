@@ -435,6 +435,11 @@ class Machine:
     ):
         if (machine is None) == (machine_json is None):
             raise ArgumentError("give either a machine file or machine_json, not both")
+        # A wheel (PLAN.md M28 PK-1) bundles the install prefix: its lib/
+        # holds the shipped plugins (uart.lua, ...) a machine names bare.
+        bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_prefix", "lib")
+        if os.path.isdir(bundled):
+            plugin_dirs = [*plugin_dirs, bundled]
         L = _capi.lib()
         self._handle = None
         self._hooks: dict[int, Hook] = {}
@@ -960,6 +965,69 @@ class Machine:
 
         text = self._json_call("lb_disas_json", addr, count, what=f"disassembling at 0x{addr:x}")
         return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    # -- reverse execution (C API version 3) --
+
+    def timeline_enable(self, keyframe_every: int = 0) -> None:
+        """Keep a timeline from now on (a keyframe every `keyframe_every`
+        instructions, 0: 1,000,000, and a log of every store), so the
+        machine can go back (`seek`) and say who wrote what
+        (`last_write`, `last_change`)."""
+        h = self._live()
+        _check(self._v2("lb_timeline_enable")(h, keyframe_every), h, "lb_timeline_enable")
+
+    def timeline_disable(self) -> None:
+        h = self._live()
+        _check(self._v2("lb_timeline_disable")(h), h, "lb_timeline_disable")
+
+    def timeline(self) -> dict:
+        """`ladybug.timeline/1`: start, now, frontier, keyframes, stores."""
+        import json
+
+        return json.loads(self._json_call("lb_timeline_json", what="lb_timeline_json"))
+
+    def seek(self, n: int) -> None:
+        """Put the machine at instruction count `n` of the timeline."""
+        h = self._live()
+        _check(self._v2("lb_timeline_seek")(h, n), h, f"seeking to instruction {n}")
+
+    def last_write(self, addr: int, size: int = 1, count: int = 1) -> dict:
+        """The last `count` stores to `[addr, addr+size)`, newest first
+        (`ladybug.last-write/1`)."""
+        import json
+
+        return json.loads(self._json_call("lb_last_write_json", addr, size, count, what="lb_last_write_json"))
+
+    def last_change(self, reg: str, max_back: int = 0) -> dict:
+        """The last instruction that changed register `reg`
+        (`ladybug.last-change/1`)."""
+        import json
+
+        return json.loads(self._json_call("lb_reg_last_change_json", reg.encode(), max_back,
+                                          what="lb_reg_last_change_json"))
+
+    # -- data-flow queries (C API version 3) --
+
+    def dataflow_begin(self, sources=(), branches=()) -> None:
+        """Start a data-flow query: runs from now on follow the `sources`
+        ("console", "fuzz", "devices", "mmio:ADDR[+LEN]",
+        "mem:ADDR+LEN[:bytes]"; none: console, fuzz and devices) and say
+        what decides the `branches` (addresses)."""
+        import json
+
+        spec = json.dumps({"sources": list(sources), "branches": [f"0x{b:x}" for b in branches]})
+        h = self._live()
+        _check(self._v2("lb_dataflow_begin")(h, spec.encode()), h, "lb_dataflow_begin")
+
+    def dataflow(self) -> dict:
+        """The query so far: a `ladybug.dataflow/1` object."""
+        import json
+
+        return json.loads(self._json_call("lb_dataflow_json", what="lb_dataflow_json"))
+
+    def dataflow_end(self) -> None:
+        h = self._live()
+        _check(self._v2("lb_dataflow_end")(h), h, "lb_dataflow_end")
 
     def symbol_at(self, addr: int) -> str | None:
         """The symbol `addr` is in, as `name` or `name+0x1c`; None if none."""

@@ -41,8 +41,11 @@ or check this into the project as `.mcp.json`:
 
 `ladybug mcp --machine board.json --image fw.elf` opens a machine when the
 server starts (the agent can still `open` another). Any other MCP client
-takes the same command line. One server process is one session with one
-machine; start another server for a second machine.
+takes the same command line. One server process holds the machine `open`
+made (`main`) and any others: `machines {action: open}` opens another in
+the same process, and `fork` copies one N ways into child processes (see
+"Several machines and forks" below). Every tool takes `target` to say
+which; without it a tool acts on the current machine.
 
 ## The tools
 
@@ -67,9 +70,23 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `mmio_report` | the report so far (`patterns_only` for just the patterns) | `ladybug.mmio-report/1` |
 | `console` | output since the last call (or byte offset `since`); `input` / `input_hex` to the UART | `{output, offset, sent}` |
 | `reload` | rebuild the machine from its files after editing a model or the machine file; `keep_state` (default true) carries the CPU, memory and devices over | `ladybug.session/1` + `reloaded`, `state` |
-| `scaffold` | Lua models for what the report saw unmodelled, extending the open machine, into `out` | `ladybug.scaffold/1` |
-| `diff` | the open machine's image against `reference` (below) | `ladybug.diff/1` |
+| `scaffold` | models for what the report saw unmodelled, extending the open machine, into `out`: the model library's where one matches the part's `family` (docs/model-library.md), Lua stubs for the rest; `library: false` for stubs only | `ladybug.scaffold/1` |
+| `hle` | replace functions with high-level handlers (docs/hle.md): `library`, `functions`, `args`, `symbols`; adds the entry to a copy of the session's machine and reloads it (`keep_state`, default true). A run's result then has `hle` | `ladybug.session/1` + `hle`, `machine_file` |
+| `diff` | the open machine's image against `reference` (below); `hw:FILE` a recording made on real hardware ([hw-trace.md](hw-trace.md)), `strict` | `ladybug.diff/1`, `ladybug.hw-diff/1` |
+| `fuzz` | a `ladybug fuzz` campaign on the open machine's image and machine file, in its own process (the session's machine is untouched): `seeds` (hex strings) or `corpus`, `iters` (default 10,000), `seed`, `max_insns` (default 100,000), `start`, `cmplog`, `sanitize`, `stop_on_crash`, `out`, `timeout` (default 900 s); the crashes deduplicated, minimised and classified (PLAN.md M28 FZ-3..5) | `ladybug.fuzz/1` with `crashes` |
+| `identify` | name a stripped image's library functions by signature (`ladybug identify`); `image` (default the open one's), `arch`, `base`, `sigs`. No machine needed | `ladybug.identify/1` |
+| `bdiff` | two versions of a firmware on the same input, aligned by function name (`ladybug bdiff`, [bdiff.md](bdiff.md)): `new` (and `old`, default the open image), `machine` (default the open one's), `machine_b`, `console_in` (text) or `console_in_file`, `input_hex` or `input_file` (the fuzz stream), `max_insns` (default 1,000,000), `align` (`auto`, `symbols`, `identify`), `limit` (default 30), `timeout`. Where control flow parts (each divergence, resynchronised), the device accesses only one made, the output diff (PLAN.md M28 PK-3) | `ladybug.bdiff/1` |
+| `triage` | what an image is and which functions touch which device registers, statically (`ladybug triage`); `image`, `svd`, `arch`, `base`, `functions_limit` (default 60: the device map's per-function list trimmed, `functions_omitted` says how many; `peripherals` is a count). No machine needed | `ladybug.triage/1` |
+| `usb` | the open machine's USB device controller (a peripheral with a `"usb"` port, or the library's `stm32_otg.lua`/`nrf_usbd.lua`) exported over USB/IP and enumerated as a host does ([devices.md](devices.md)): `peripheral` (default: found), `cdc` (then CDC-ACM class traffic: line coding, echoes of `messages`, an unlinked IN), `record` (the session as a fuzz seed for `"usb": {"fuzz": true}`), `timeout` (per request, default 60 s). The device list, each control transfer's status, the descriptors and strings, and the run's emu --json `usb`, stop and console (PLAN.md M28 IO-3) | `ladybug.usb-session/1` |
+| `hwtrace` | `action` `import` (`input`, `format`: csv, openocd, gdb, itm, saleae-i2c, saleae-spi; `output`; `dwt` for itm) or `info` (`input`): recorded hardware ([hw-trace.md](hw-trace.md)) | `ladybug.hw-trace-import/1`, `ladybug.hw-trace-info/1` |
+| `model_from_log` | a draft Lua model of each device in a recording (`ladybug model --from-log`, [hw-trace.md](hw-trace.md)): `recording`, `output` (the Lua; default in the session's directory), `machine` (default the open one's), `window` (`[NAME=]LO+LEN`, repeatable), `name`; `load` puts the draft in place of the window's peripheral and reloads the machine (fresh state), `check` runs the open image on the drafted machine against the recording (`max_insns`, default 30M) (PLAN.md M31 RE-2) | `ladybug.model-draft/1` |
 | `close` | close the machine | |
+| `dataflow` | a run (as `run`, with its arguments) tracking taint from `sources` -- `console`, `fuzz`, `devices`, `mmio:ADDR[+LEN]`, `mem:ADDR+LEN[:bytes]` -- and what decides the `branches` | the run's `stop`, `console`, and `dataflow`: `ladybug.dataflow/1` |
+| `reverse` | `start` a timeline (`keyframe_every`), then `last_write` (`address`, `size`, `count`, `goto`), `registers` / `memory` `ago` N or `at` N, `last_change` (`register`, `max_back`), `goto`, `status`, `stop` | `ladybug.timeline/1`, `ladybug.last-write/1`, `ladybug.last-change/1` |
+| `machines` | `list` (each machine, its process and private memory), `select` (`target`), `open` (`name`, `open`'s arguments in `open`), `close` (`target`) | `{current, machines}` |
+| `fork` | copy `target` (default the current machine) from snapshot `from` into `count` forks or one per `candidates` entry (`{name, machine, plugins, hle}`) | `ladybug.fork/1` |
+| `compare` | run every machine in `targets` (default all) with `run`'s arguments to `goal` (`{output}` or `{pc}`), in parallel, and rank them | `ladybug.compare/1` |
+| `keep` | make `target` the current machine (a fork comes into the server's process) and, unless `close_others: false`, close the rest | `ladybug.session/1` + `kept`, `closed` |
 
 A typical round:
 
@@ -121,6 +138,74 @@ run {until_output: "> "}
   corrupt the stream. ladybug's own notes (`unmapped read ...`, a Lua
   `print`) come back in a run's `log`.
 
+### Where an input goes: `dataflow`
+
+```
+snapshot {action: "save", name: "before"}
+dataflow {sources: ["console"], branches: ["protocol_execute_line+0xe"], max_insns: 6000000, console_in: "$$\n"}
+  -> labels: console[0..2] read by usart_getc from USART2.DR;
+     decisions: serial_rx_hook, protocol_process, protocol_execute_line;
+     branches[0].decided_by: ["console[0]"]; memory: 0x20000d10 <- console[0]
+snapshot {action: "restore", name: "before"}
+```
+
+The run moves the machine on, as `run` does: snapshot first to ask again
+from the same place. While it runs the tracker is attached (the
+interpreter's exact form: several times slower); it is detached when the
+run returns. With no `sources`: console, fuzz and every device read. A
+branch's `decided_by` names the sources its condition depends on; empty,
+no source reaches it. docs/json.md has the whole object.
+
+### Going back: `reverse`
+
+```
+reverse {action: "start"}                         # keyframes every 1M, a log of every store
+run {max_insns: 6000000}
+reverse {action: "last_write", address: "0x20000d10"}   -> protocol_process+0xcc at instruction 71717
+reverse {action: "registers", ago: 1000}          # the machine stays where it is
+reverse {action: "last_change", register: "r4"}   -> debounce_isr+0x86 at 5550985
+reverse {action: "goto", at: 71717}               # and stay there; `run` goes on from it
+```
+
+Instruction N is the state after N instructions retired (`retired`). A
+replay (to answer a question, or a `goto`) is quiet: nothing reaches the
+console or the log, the report does not count, breakpoints, watchpoints
+and unmodelled stops are off; it sees the console input it saw the first
+time (input given later is not seen early). Running from a point in the
+past re-executes and prints again, as the firmware would. Editing
+registers, memory or the console input drops the timeline's future; a
+snapshot restore, a reset or a reload starts it again from there. The
+store-logging hook takes the fast memory path away: runs on a timeline
+are slower (GRBL's 6M instructions: 2.7 s against about 1 s). The pc has
+no `last_change` (the state holds it only at block ends): ask
+`last_write` of the stack, or a trace.
+
+### Several machines and forks
+
+```
+open {image: "app.elf", svd: "part.svd"}            # main
+run {until_pc: "HAL_RCC_OscConfig"}
+snapshot {action: "save", name: "clocks"}
+fork {from: "clocks", candidates: [{name: "a", machine: "r2/machine.json"},
+                                   {name: "b", plugins: ["my_rcc.lua"]},
+                                   {name: "c", hle: {library: "stm32_hal"}}]}
+compare {goal: {output: "tick 2"}, run: {max_insns: 120000000}}   -> results ranked, best: "a"
+keep {target: "a"}
+```
+
+A fork is a child process of the server: `os.fork` after restoring the
+snapshot, so it starts as a copy-on-write image of the whole machine --
+guest memory, devices, every in-memory snapshot -- and pays only for what
+it changes (about 2 MiB for an STM32 firmware; a candidate with its own
+machine file or plugins rebuilds the machine with the state kept, about
+14 MiB). Forks run on separate cores: `compare` sends every fork its run
+before reading any result. The ranking is the goal reached, then fewer
+stuck polls, then more device-access sites (each machine's report
+`summary`), then more console output. `keep` of a fork brings it into the
+server's process (its state, snapshots, breakpoints and files), so it can
+be forked again; forks fork only from an in-process machine. POSIX only.
+A fork's Lua timeout watchdog is off (the watchdog thread is not copied).
+
 ## The protocol
 
 JSON-RPC 2.0, one message per line on stdin and stdout. Both eras of the
@@ -164,6 +249,7 @@ produced no trace (`error` says why).
 | `esp32c3`, `esp32` | Espressif's QEMU fork (`oracle_esp32c3.py`, `oracle_esp32.py`) |
 | `oracle:SCRIPT` | any `tests/firmware/oracle_*.py`, with `--oracle-args` |
 | `trace:FILE` | a recorded trace: text (`emu --trace`'s stderr, an oracle's `--trace-file`) or binary (`emu --trace-out`). The reference for a target only hardware runs |
+| `hw:FILE` | device accesses recorded on real hardware (`ladybug.hw-trace/1`; `ladybug hwtrace import` converts a debugger log, an ITM capture or a logic analyser's export): compared per register and per bus transaction, not per instruction (`ladybug.hw-diff/1`, [hw-trace.md](hw-trace.md)) |
 
 The traces are compared line by line in ladybug's text format
 ([trace-format.md](trace-format.md)): line *i* is instruction *i* with

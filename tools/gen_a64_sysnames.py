@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate src/arch/arm/a64/sysnames.zig from capstone: the names the A64
+"""Generate src/arch/arm/a64/gen/sysnames.zig from capstone: the names the A64
 disassembler (a64/disas.zig) prints for system registers, SYS operations,
 hints, barriers and PSTATE fields, so that its listing reads as capstone's
 (which tools/a64_disas_diff.py checks).
@@ -10,7 +10,7 @@ hints, barriers and PSTATE fields, so that its listing reads as capstone's
   - hints (HINT #n's aliases), barriers (CRn 3) and MSR (immediate): the
     whole instruction text for each, with Rt = 31.
 
-Usage: tools/gen_a64_sysnames.py > src/arch/arm/a64/sysnames.zig
+Usage: tools/gen_a64_sysnames.py > src/arch/arm/a64/gen/sysnames.zig
 """
 import struct
 import sys

@@ -38,6 +38,10 @@ Sv39/Sv48), every value %016x.
 --gc (PLAN.md M24): the rv32gc/rv64gc hart instead (`GC_CPU`, `GC_CPU64`:
 F, D, Zba, Zbb, Zbc, Zbs and Zicond on). --fpu: each line also has the F
 state, from QEMU's `-d cpu,fpu`: ` fcsr=XX f0=X{16} ... f31=X{16}`.
+
+--h (PLAN.md M24 RVF-4): the rv64gc hart with the hypervisor extension
+(`H_CPU64`: GC_CPU64 with h=on; RV64 only). QEMU's dump then has a `V`
+line after `priv`, which the trace leaves out (the pinned line has none).
 """
 from __future__ import annotations
 
@@ -66,12 +70,15 @@ CPU64 = "rv64" + CPU[len("rv32"):] + ",sv57=off"
 GC_CPU = ("rv32,h=off,zfa=off,zicbom=off,zicbop=off,zicboz=off,zawrs=off,sstc=off,svadu=off,"
           "zicond=on")
 GC_CPU64 = "rv64" + GC_CPU[len("rv32"):] + ",sv57=off"
+# ... with H (PLAN.md M24 RVF-4): misa A C D F H I M S U (0x80000000001411ad).
+H_CPU64 = GC_CPU64.replace("h=off", "h=on")
 
 # The width the trace is in (--xlen): 32 or 64; the gc hart (--gc); the F
 # state in each line (--fpu).
 XLEN = 32
 GC = False
 FPU = False
+H = False
 
 
 def qemu():
@@ -79,6 +86,8 @@ def qemu():
 
 
 def cpu():
+    if H:
+        return H_CPU64
     if GC:
         return GC_CPU64 if XLEN == 64 else GC_CPU
     return CPU64 if XLEN == 64 else CPU
@@ -93,7 +102,7 @@ def mask():
     return (1 << XLEN) - 1
 
 _X = r"\s+x\d+/\w+\s+([0-9a-f]+)"
-_STATE = (r"^ priv\s+(\w)\s*\n pc\s+([0-9a-f]+)\s*\n(?:.*\n)*?"
+_STATE = (r"^ priv\s+(\w)\s*\n(?: V\s+\d\s*\n)? pc\s+([0-9a-f]+)\s*\n(?:.*\n)*?"
           r" x0/zero\s+[0-9a-f]+" + _X * 3 + r"\s*\n" + (r"" + _X * 4 + r"\s*\n") * 7)
 STATE_RE = re.compile(_STATE, re.M)
 # ... with -d fpu: fflags, frm, fcsr, then f0-f31 four to a line.
@@ -187,12 +196,14 @@ def main(argv=None):
     ap.add_argument("--xlen", type=int, choices=(32, 64), default=32)
     ap.add_argument("--gc", action="store_true", help="the rv32gc/rv64gc hart (GC_CPU, GC_CPU64)")
     ap.add_argument("--fpu", action="store_true", help="the F state in each line (-d cpu,fpu)")
+    ap.add_argument("--h", action="store_true", help="the rv64gc hart with H (H_CPU64; --xlen 64)")
     ap.add_argument("image")
     a = ap.parse_args(argv)
-    global XLEN, GC, FPU
+    global XLEN, GC, FPU, H
     XLEN = a.xlen
     GC = a.gc
     FPU = a.fpu
+    H = a.h
     wd = Q.workdir(a.workdir, "lb-riscv-")
     if a.stream:
         if not a.trace_file:

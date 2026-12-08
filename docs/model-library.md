@@ -1,0 +1,110 @@
+# The peripheral model library
+
+`plugins/lib/` holds ready-made models of the common peripheral blocks, and a
+manifest saying which part each is for. `ladybug scaffold` wires a library
+model in for a device the report saw, instead of a stub with a register
+table, whenever one matches:
+
+```sh
+ladybug scaffold fw.elf --out board/r1                       # the machine
+ladybug emu -M board/r1/machine.json --mmio-report board/r1/report.json fw.elf
+ladybug scaffold fw.elf --machine board/r1/machine.json \
+    --report board/r1/report.json --out board/r2 --json      # library models + stubs
+```
+
+With `--json`, each `plugins[]` entry with a `library` id is a library model
+(`matched_by`, `covers`, `leaves_out`), the rest are stubs (docs/json.md).
+`--no-library` gives stubs only (PLAN.md M27 AG-3's behaviour); `--family F`
+names the part's family; `--library DIR` uses another library.
+
+## What is in it
+
+| Family | Models |
+|---|---|
+| STM32F1 | RCC, PWR, FLASH, GPIO (CRL/CRH), USART v1, TIM |
+| STM32F2/F4/F7 | RCC, PWR (over-drive), FLASH, GPIO, USART v1 (F7: v2), TIM |
+| STM32L4/G4 | RCC (L4 with MSI; G4), PWR, FLASH, GPIO, USART/LPUART v2, TIM |
+| nRF51/nRF52 | CLOCK/POWER, UART/UARTE, RTC, TIMER, RNG, TWI, GPIOTE/TEMP/ECB/ADC (events at once), NVMC (with the flash's stores routed to it), the PPI (an `nrf.lua` model's event triggers the tasks its channels name: Zephyr's UARTE driver waits for TXSTOPPED through ENDTX -> STOPTX; M31 RE-3), GPIO/WDT as storage, nRF51 FICR, an nRF52 UICR with PSELRESET programmed (M31 RE-3) |
+| ESP32-C3 | UART, TIMG, SYSTIMER, AES, SHA, RSA, HMAC, DS, GDMA (`plugins/esp32c3.lua`'s) |
+| ESP32-S3 (M29 CV-2) | AES, SHA (with the SHA-512 family), RSA and DS (4096 bits), HMAC, GDMA (the S3's map): `plugins/esp32c3.lua`'s with the S3's args |
+| SiFive FE310 | PRCI, UART, AON/GPIO/QSPI as storage, the CLINT (ladybug's own, at the 32768 Hz RTC rate); the memory map (XIP flash, DTIM) |
+| Raspberry Pi RP2040 (M31 RE-3) | RESETS, CLOCKS, XOSC, PLL_SYS/PLL_USB, TIMER (four alarms, four interrupt lines), UART0/1 (a PL011), SIO (spinlocks, the divider), SYSINFO, the rest as storage -- every block with its SET/CLR/XOR aliases (`plugins/lib/rp2040.lua`); the memory map (XIP flash, SRAM, the boot ROM's region, which the B2 ROM's file fills: `"file"`, docs/machine-file.md) |
+| QEMU boards (`--family` only) | 16550 (riscv virt), PL011 (versatilepb, arm virt), SP804 (versatilepb) |
+| nRF52 and ESP32-C3/S3 buses (M29 CV-2) | the nRF52's TWIM and SPIM (`nrf.lua`'s `twim`, `spim`, and `gpio` for a SPIM chip select), the C3's and S3's I2C master and GP-SPI2 (`esp_bus.lua`): masters with `plugins/lib/busdev.lua`'s devices in `args.devices` (docs/devices.md). Scaffold wires the controller with no devices: add them |
+| STM32 buses (M28 IO-2) | I2C v1 (F1/F2/F4) and v2 (F7/L4/G4), SPI v1 and v2: masters with `plugins/lib/busdev.lua`'s devices in `args.devices` -- 24Cxx EEPROM, SPI NOR flash, a scriptable sensor, an SSD1306 (docs/devices.md). Scaffold wires the controller with no devices: add them |
+| Ethernet (M28 IO-1) | the STM32F2/F4/F7 MAC and DMA (`stm32_eth.lua`), the ESP32's EMAC (`esp32_emac.lua`, family `esp32`, `--family` only; M29 CV-2), the MPS2 boards' LAN9118 (`lan9118.lua`, family `mps2`, `--family` only): frames through the machine file's `"net"` (docs/devices.md) |
+| USB (M28 IO-3) | the STM32F2/F4/F7/L4 OTG_FS (`stm32_otg.lua`: the DWC2 core in device mode) and the nRF52840/52833/52820 USBD (`nrf_usbd.lua`): URBs through the machine file's `"usb"` -- a USB/IP server or the fuzz input (docs/devices.md) |
+| Any (M28 IO-4) | `replay.lua`: a device answered from a hardware recording (docs/hw-trace.md); not matched by scaffold |
+
+`plugins/lib/manifest.json` has each model's `covers` and `leaves_out`; the
+Lua files' headers say the same per register. The STM32 models are in
+`plugins/lib/stm32.lua` (from tests/firmware/plugins/stm32.lua and AG-7's
+G4 trial model), the nRF ones in `plugins/lib/nrf.lua` (the test models,
+receiving from the console), the FE310's in `plugins/lib/sifive.lua`
+(AG-7's trial model); the rest are the shipped plugins themselves.
+
+## How a model is matched
+
+1. **The family.** `--family`, else the SVD's device name (`STM32G474xx`:
+   `stm32g4`), else the family the image's bytes name most often (a HAL
+   build carries `stm32f4xx_hal_rcc.c` in its asserts; freedom-e-sdk names
+   `freedom-e300-hifive1`). Scaffold's notes say which and why.
+2. **The device.** With an SVD, a report window is one peripheral: the
+   first model of the family whose `svd` globs match its name (`USART*`),
+   at the peripheral's base, with the SVD's interrupt. Without one, a window
+   is a 4 KiB page: every instance of the family's models that the page
+   overlaps, each at its own base with the manifest's interrupt (an F4's
+   RCC at 0x40023800 and FLASH at 0x40023c00 share a page). With no family
+   nothing matches by address: an address alone is no evidence.
+3. **What is left.** Registers in the window that no matched model covers
+   get a stub over their 1 KiB block(s), as before.
+
+A model whose window the machine already maps is not added again; a model
+of machine-file keys (the FE310's CLINT: `interrupt_controller`,
+`timebase`) sets them only if the machine has none. A family with a
+`memory` map (the FE310's, the RP2040's) gives a new machine its memory,
+for an image whose segments do not say where its RAM is, or (a Cortex-M
+part) do not say where its boot ROM is; the family's `note` is one of
+scaffold's notes. A model placed for one window covers the windows it
+spans: the RP2040's aliases 0x1000 apart are one model 0x4000 long, not
+four.
+
+## The manifest
+
+```json
+{ "schema": "ladybug.model-library/1",
+  "families": { "stm32f4": { "match": ["stm32f4"], "description": "..." }, "...": {} },
+  "models": [
+    { "id": "stm32f4.rcc", "families": ["stm32f2", "stm32f4", "stm32f7"], "svd": ["RCC"],
+      "plugin": "stm32.lua", "model": "rcc", "args": { "family": "f4" }, "size": "0x400",
+      "instances": [{ "name": "RCC", "base": "0x40023800" }],
+      "covers": "...", "leaves_out": "..." } ] }
+```
+
+| Field | |
+|---|---|
+| `families.<id>.match` | lower-case strings naming the family: a prefix of an SVD device name, or a string in the image |
+| `families.<id>.memory` | optional: a machine file's `memory` for a new machine |
+| `families.<id>.note` | optional: what scaffold says about the family's machine (a ROM file it cannot supply) |
+| `models[].plugin`, `model`, `args` | what the machine file's peripheral entry gets (`plugin` relative to the manifest, or `builtin`) |
+| `models[].machine` | instead of a plugin: machine-file keys to set |
+| `models[].svd` | SVD peripheral-name globs |
+| `models[].instances` | `name`, `base`, optional `irq` (or `irqs`, a list, for a device with several lines: the RP2040's TIMER), `families` (a subset of the model's) and `args` (merged over the model's) |
+| `models[].size` | the window the model takes |
+| `models[].rom_writes` | a flash controller: the machine's flash region sends its stores here (`"writes"`) |
+| `covers`, `leaves_out` | for the reader, and the scaffold JSON |
+
+To add a model: write it (docs/plugins.md), add its entry, and run
+`zig build test` (a unit test loads the shipped manifest and checks every
+plugin it names exists) and tests/firmware/library_check.py.
+
+## What it gets you
+
+tests/firmware/library_check.py runs the rehosting loop -- run, report,
+scaffold the next round -- from the same first machine with stubs and with
+the library (8 rounds at most, 3M instructions each). On the five targets
+(PLAN.md M28 RH-1 has the numbers): the stubs stall at the first poll they
+cannot answer on every one (scaffold does not regenerate a device it
+modelled before); the library's boots reach the P2IM PLC's Modbus loop,
+GRBL's settings on the P2IM CNC, MicroPython's REPL prompt, the STM32G474
+trial firmware's clock line and the FE310's `hello world!`.

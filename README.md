@@ -8,6 +8,8 @@
 - [The trace format](/docs/trace-format.md)
 - [Machine files](/docs/machine-file.md) and [peripheral plugins](/docs/plugins.md)
 - [Machine-readable output (`--json`), the MMIO report, exit codes](/docs/json.md); rehosting a new image: [AGENTS.md](/AGENTS.md) and [the rehost skill](/.claude/skills/rehost/SKILL.md)
+- [Behavioural diff of two firmware versions](/docs/bdiff.md) (`ladybug bdiff`)
+- [Packaging: release builds, the wheel, the Docker image, one-command setup](/docs/packaging.md)
 
 A hypervisor for reverse engineering and security research, in Zig. Point it at
 a blob of x86 code and watch what it does: trace every instruction, break on
@@ -265,6 +267,50 @@ instead, so only a lockup or hang ends the run. Replay a saved crash with
 used it); the emulator stops in fault-delivery mode so the crash reproduces at
 the faulting instruction.
 
+**Getting past checks: `--cmplog`.** A magic value or a length the input
+must match takes havoc a long time to guess. With `--cmplog` each queue
+entry is run once more with its compares logged -- the operands of every
+compare-and-branch and flag-setting compare in the IR, so every frontend
+has it, and the buffers of memcmp/strcmp-family calls, by symbol -- and
+then as inputs that put one operand's bytes where the input held the
+other's (input-to-state, after REDQUEEN, with its colorization: bytes that
+do not decide the path are made unlike anything else first, so a compared
+byte is found in one place). Every exec counts against `--iters` and the
+stage takes no random numbers, so a campaign stays deterministic by seed.
+FZ-1's five targets, from an all-zero seed, crash in 81 to 1,625 execs
+with it and not in 20,000 without.
+
+**Bugs that do not crash: `--sanitize`.** The allocator is hooked by
+symbol (malloc/free/calloc/realloc, newlib's `_r` forms, FreeRTOS's
+pvPortMalloc/vPortFree, Zephyr's k_malloc/k_free, ESP-IDF's heap_caps_*)
+through the target's calling convention: each allocation gets 16-byte
+redzones either side, and a free is held in a quarantine (the free that
+releases it is a later one's, its argument swapped). An access to a
+redzone is a heap-buffer-overflow, to a held chunk a use-after-free, a
+second free a double-free; besides, a write to the image's code, an access
+to an unmapped null page, and a write into the bottom of the running
+FreeRTOS task's stack (from `pxCurrentTCB`). A finding ends the exec as a
+crash, reported with the access and where the chunk was allocated and
+freed; `ladybug emu --input CRASH --sanitize` replays it (`stop: sanitizer
+...`, exit 1).
+
+**Triage: `--triage`** (always under `--json`). After the campaign, its
+crashes are bucketed by stop kind and a backtrace (a shadow call stack kept
+in a replay), each bucket's input is minimised and the bug classified
+(`bad-pc`, `write-what-where`, `read-out-of-bounds`, the sanitizer's kind,
+...), into `findings/triage/<signature>/`; the MCP server's `fuzz` tool
+returns the same. tests/firmware/fuzz/arch/heap.c is a target with a
+planted overflow, use-after-free and double free none of which crashes:
+
+```
+ladybug fuzz --machine tests/firmware/fuzz/machines/fz-heap-cm.json --corpus seeds/ --out f/ \
+    --iters 20000 --sanitize --cmplog --triage tests/firmware/fuzz/arch/build/fz-heap-cm.elf
+...
+crash 2: use-after-free, 13 exec(s) (first 3383), signature 026c78ec1c5df192, minimized 52 -> 52 bytes: f/triage/026c78ec1c5df192/minimized
+  stop: sanitizer use-after-free write of 4 at 0x2000006c, pc=0x00000380; chunk 0x20000068 of 8 bytes allocated from 0x00000346, freed from 0x000003aa
+  backtrace: 0x00000380 parse+0x118 <- 0x0000042a main+0x36 <- 0x0000044a Reset_Handler+0x6
+```
+
 **Per-site MMIO models** (`--mmio-models FILE`) make each `(pc, addr)` access
 site draw only the bits the firmware uses; ladybug infers a model for each new
 site from the lifted IR. The file passed to `--mmio-models` is read-only input;
@@ -314,6 +360,12 @@ on PyPI:
 ```
 pip install ziglang && python -m ziglang version
 ```
+
+For another machine -- an agent's sandbox, CI -- `tools/release.py build`
+makes release tarballs and wheels for Linux x86-64/aarch64 and macOS,
+`tools/docker/build.sh` a Docker image with QEMU and the oracles, and
+`tools/setup.sh` installs any of them and registers the MCP server in one
+command ([docs/packaging.md](/docs/packaging.md)).
 
 To run anything, once there is something to run, you will need `/dev/kvm`:
 
@@ -457,10 +509,10 @@ src/emu/engine.zig       run loop, the frontend interface
 src/emu/tbcache.zig      block cache: lookup, invalidation, code-write counts
 src/emu/chain.zig        superblock traces, direct chaining
 src/emu/coverage.zig     AFL-style edge coverage
-src/emu/device.zig       a peripheral instance: timers, IRQs, snapshots, ...
-src/emu/lua_plugin.zig   Lua plugins: the script API and sandbox
-src/emu/plugin.zig       native plugins: the C ABI loader
-src/emu/machine_file.zig machine descriptions
+src/emu/plugins/device.zig a peripheral instance: timers, IRQs, snapshots, ...
+src/emu/plugins/lua_plugin.zig Lua plugins: the script API and sandbox
+src/emu/plugins/plugin.zig native plugins: the C ABI loader
+src/core/machine_file.zig machine descriptions
 src/emu/system.zig       a machine file, assembled
 src/arch/arm/common/     ARM T32: decode, disas, lift (shared by the profiles)
 src/arch/arm/m/          Cortex-M: cpu, nvic (M-profile system model)
@@ -469,18 +521,18 @@ tools/                   decoder/lifter differential tests, QEMU trace diff
 tests/emu.zig            the emulator end to end
 examples/cortex-m/       example firmware
 src/main.zig             CLI front end
-src/cli.zig              argument parsing
+src/frontend/cli.zig     argument parsing
 src/root.zig             library root -- the binary is a thin shell over this
-src/machine.zig          memory + vCPU + the exit loop
-src/mem.zig              guest physical memory
+src/core/machine.zig     memory + vCPU + the exit loop
+src/core/mem.zig         guest physical memory
 src/arch/x86_64.zig      CPU modes, GDT, page tables
-src/loader.zig           flat and ELF images
-src/devices.zig          port I/O and MMIO buses
-src/devices/serial.zig   16550A UART
-src/devices/debug.zig    exit port, debug console, control port
-src/snapshot.zig         whole-machine save and restore
-src/debugger.zig         the interactive REPL
-src/dump.zig             hexdumps
+src/core/loader.zig      flat and ELF images
+src/core/devices.zig     port I/O and MMIO buses
+src/core/devices/serial.zig 16550A UART
+src/core/devices/debug.zig exit port, debug console, control port
+src/core/snapshot.zig    whole-machine save and restore
+src/frontend/debugger.zig the interactive REPL
+src/core/dump.zig        hexdumps
 src/ir.zig               the intermediate representation
 src/ir/op.zig            opcodes, operands, validation
 src/ir/block.zig         temporaries, labels, translation blocks

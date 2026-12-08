@@ -119,6 +119,21 @@ pub fn format(comptime cfg: Config, w: *std.Io.Writer, i: Insn) !bool {
     const t = i.t;
     switch (i.op) {
         .invalid => return false,
+        // The ESP32-S3's TIE: libisa's name and its visible operands, as
+        // binutils prints them.
+        .tie => {
+            const d = i.tie;
+            try w.writeAll(dec.tie_isa.names[d.opc]);
+            for (dec.tie_isa.operands(d.tie().?), 0..) |o, n| {
+                try w.writeAll(if (n == 0) "\t" else ", ");
+                switch (o.kind) {
+                    .ar => try w.print("a{d}", .{d.v[n]}),
+                    .qr => try w.print("q{d}", .{d.v[n]}),
+                    .fr => try w.print("f{d}", .{d.v[n]}),
+                    .imm => try imm(w, d.v[n]),
+                }
+            }
+        },
         .ill, .ret, .retw, .isync, .rsync, .esync, .dsync, .excw, .memw, .extw, .nop, .rfe, .rfde, .rfwo, .rfwu,
         .syscall, .simcall, .ret_n, .retw_n, .nop_n, .ill_n,
         => try w.writeAll(mnemonic(i.op)),
@@ -137,7 +152,7 @@ pub fn format(comptime cfg: Config, w: *std.Io.Writer, i: Insn) !bool {
         },
         .@"break" => try w.print("break\t{d}, {d}", .{ s, t }),
         .rsil => try w.print("rsil\ta{d}, {d}", .{ t, i.imm }),
-        .@"and", .@"or", .xor, .add, .addx2, .addx4, .addx8, .sub, .subx2, .subx4, .subx8, .src, .mul16u, .mul16s, .mull, .muluh, .mulsh, .quou, .quos, .remu, .rems, .min, .max, .minu, .maxu, .moveqz, .movnez, .movltz, .movgez, .add_n => try w.print("{s}\ta{d}, a{d}, a{d}", .{ mnemonic(i.op), r, s, t }),
+        .@"and", .@"or", .xor, .add, .addx2, .addx4, .addx8, .sub, .subx2, .subx4, .subx8, .src, .mul16u, .mul16s, .mull, .salt, .saltu, .muluh, .mulsh, .quou, .quos, .remu, .rems, .min, .max, .minu, .maxu, .moveqz, .movnez, .movltz, .movgez, .add_n => try w.print("{s}\ta{d}, a{d}, a{d}", .{ mnemonic(i.op), r, s, t }),
         .neg, .abs, .srl, .sra => try w.print("{s}\ta{d}, a{d}", .{ mnemonic(i.op), r, t }),
         .sll => try w.print("sll\ta{d}, a{d}", .{ r, s }),
         .slli => try w.print("slli\ta{d}, a{d}, {d}", .{ r, s, i.imm }),
@@ -319,7 +334,11 @@ pub fn listing(comptime cfg: Config, w: *std.Io.Writer, bytes: []const u8, addr:
         for (0..len) |k| word |= @as(u32, bytes[off + k]) << @intCast(8 * k);
         const insn = dec.decode(cfg, word, addr +% @as(u32, @intCast(off)));
         try w.print("{x:>8}:\t", .{addr + off});
-        if (len == 3) try w.print("{x:0>6}  \t", .{word}) else try w.print("{x:0>4}    \t", .{word});
+        switch (len) {
+            3 => try w.print("{x:0>6}  \t", .{word}),
+            4 => try w.print("{x:0>8}\t", .{word}),
+            else => try w.print("{x:0>4}    \t", .{word}),
+        }
         if (!try format(cfg, w, insn)) try w.writeAll(".word (undecoded)");
         try w.writeByte('\n');
         off += len;

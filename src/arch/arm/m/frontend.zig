@@ -4,14 +4,14 @@
 const std = @import("std");
 
 const emu = @import("../../../emu.zig");
-const loader = @import("../../../loader.zig");
-const session = @import("../../../session.zig");
+const loader = @import("../../../core/loader.zig");
+const session = @import("../../../core/session.zig");
 const Setup = session.Setup;
 const Machine = emu.machine_file.Machine;
 const Stop = emu.engine.Stop;
 const disas = @import("../common/disas.zig");
 const cpu_mod = @import("cpu.zig");
-const regs = @import("../../../gdbstub/regs.zig");
+const regs = @import("../../../frontend/gdbstub/regs.zig");
 
 pub const name = "arm-m";
 pub const arch_names = "armv6m, armv7m, armv8m.base, armv8m.main, armv8.1m.main";
@@ -125,7 +125,7 @@ pub fn listing(cpu: *const Cpu, w: *std.Io.Writer, bytes: []const u8, addr: u64)
     try disas.listingFor(w, cpu.cfg.model.profile, bytes, @truncate(addr));
 }
 
-/// The GDB stub's registers (src/gdbstub/regs.zig): GDB's M-profile
+/// The GDB stub's registers (src/frontend/gdbstub/regs.zig): GDB's M-profile
 /// features, as QEMU serves them. xPSR is composed; MSP and PSP are r13
 /// and `other_sp` by SPSEL and the mode; the Security Extension's banked
 /// pair is the running state's or the other bank's.

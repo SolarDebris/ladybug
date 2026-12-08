@@ -1,0 +1,13 @@
+spim3: start
+spim3 init (hardware chip select): ok
+spim3: psel.csn 00000014 csnpol 0 csndur 16
+csn registers: ok
+flash: jedec ef 40 16
+flash selected by the hardware chip select: ok
+flash: read 01 08 .. fa, then ff
+flash page read back: ok
+spim3 init (active high): ok
+spim3: csnpol 1
+flash: jedec ff ff ff
+flash not selected while the active-high select is up: ok
+spim3: done, 0 failed

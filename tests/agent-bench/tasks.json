@@ -1,0 +1,81 @@
+{
+  "schema": "ladybug.agent-bench-tasks/1",
+  "about": "PLAN.md M28 AG-9: a fixed set of firmware, each with a goal a fresh agent must reach by writing a machine file and models. Paths are relative to the repository. `reference` is a known-good machine (the gate scores it; it is never shown to an agent).",
+  "tasks": [
+    {
+      "id": "g474-hal",
+      "image": "firmware/images/agent-trial/stm32g474/app.elf",
+      "svd": "firmware/images/agent-trial/stm32g474/STM32G474xx.svd",
+      "about": "An STM32G474 HAL application (NUCLEO-G474RE, LPUART1 at 115200) printing a banner, its clock and `tick N` every 100 ms.",
+      "goal": {"kind": "console", "text": "tick 2"},
+      "budget": 400000000,
+      "time_limit_s": 1800,
+      "reference": "tests/firmware/agent-trial/stm32g474/machine.json",
+      "source": "AG-7"
+    },
+    {
+      "id": "fe310-hello",
+      "image": "firmware/images/agent-trial/fe310/hello.elf",
+      "about": "SiFive freedom-e-sdk `hello` for the FE310 (RV32IMAC): measures the core clock against mtime, then prints.",
+      "goal": {"kind": "console", "text": "hello world!"},
+      "budget": 200000000,
+      "time_limit_s": 1800,
+      "reference": "tests/firmware/agent-trial/fe310/machine.json",
+      "source": "AG-7"
+    },
+    {
+      "id": "cnc-grbl",
+      "image": "firmware/images/fuzzware/02-comparison-with-state-of-the-art/P2IM/CNC/CNC.elf",
+      "about": "GRBL 0.8c on an STM32F407 (the P2IM CNC target, HAL, no SVD): boots to its banner on USART2.",
+      "goal": {"kind": "console", "text": "Grbl 0.8c"},
+      "budget": 20000000,
+      "time_limit_s": 1800,
+      "reference": "tests/firmware/machines/stm32f4.json",
+      "source": "RH-1"
+    },
+    {
+      "id": "plc-modbus",
+      "image": "firmware/images/fuzzware/02-comparison-with-state-of-the-art/P2IM/PLC/PLC.elf",
+      "about": "A Modbus PLC on an STM32F429 (the P2IM PLC target, HAL, no SVD, no console): its main loop polls Modbus.",
+      "goal": {"kind": "function", "symbol": "_ZN6Modbus4pollEPth", "name": "Modbus::poll"},
+      "budget": 20000000,
+      "time_limit_s": 1800,
+      "reference": "tests/agent-bench/reference/plc-modbus/machine.json",
+      "source": "RH-1"
+    },
+    {
+      "id": "upy-microbit",
+      "image": "firmware/images/cortex-m/micropython-microbit.elf",
+      "svd": "tests/firmware/svd/nrf51-trimmed.svd",
+      "about": "MicroPython for the BBC micro:bit (nRF51822): boots to its REPL prompt on the UART.",
+      "goal": {"kind": "console", "text": ">>> "},
+      "budget": 60000000,
+      "time_limit_s": 1800,
+      "reference": "tests/firmware/machines/nrf51-microbit.json",
+      "source": "RH-1"
+    },
+    {
+      "id": "zephyr-nrf52840",
+      "image": "firmware/images/agent-bench/zephyr-nrf52840/zephyr.elf",
+      "svd": "firmware/images/agent-bench/zephyr-nrf52840/nrf52840.svd",
+      "about": "A Zephyr 3.7.1 application on the nRF52840 DK: a kernel timer every 100 ms feeds a message queue that a thread prints from (`tick N at T ms`), on the UARTE0 console.",
+      "goal": {"kind": "console", "text": "tick 3 at 300 ms"},
+      "budget": 20000000,
+      "time_limit_s": 1800,
+      "reference": "tests/agent-bench/reference/zephyr-nrf52840/machine.json",
+      "source": "RE-3"
+    },
+    {
+      "id": "freertos-rp2040",
+      "image": "firmware/images/agent-bench/freertos-rp2040/app.elf",
+      "svd": "firmware/images/agent-bench/freertos-rp2040/rp2040.svd",
+      "inputs": [{"path": "firmware/images/agent-bench/freertos-rp2040/bootrom.bin", "about": "the RP2040's mask ROM (B2, 16 KiB), at address 0 on the chip"}],
+      "about": "A FreeRTOS V11.1.0 application on the Raspberry Pi Pico (RP2040, pico-sdk 1.5.1): a software timer every 100 ms feeds a queue that a task prints from (`tick N at T ms`), on UART0.",
+      "goal": {"kind": "console", "text": "tick 3 at 300 ms"},
+      "budget": 100000000,
+      "time_limit_s": 1800,
+      "reference": "tests/agent-bench/reference/freertos-rp2040/machine.json",
+      "source": "RE-3"
+    }
+  ]
+}

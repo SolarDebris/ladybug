@@ -5,14 +5,16 @@
 //! the sources and each hart's own `Plic` its two contexts (`readHarts`,
 //! `writeHarts`).
 //!
-//! As QEMU 11's does it (tests/firmware/riscv t_plic): a source's pending
-//! bit is set while its line is high and stays set when the line drops; a
-//! claim takes the highest-priority source that is pending, enabled, not
-//! claimed and above the context's threshold (the lowest number on a tie),
-//! clears its pending bit -- which the line, if still high, sets again at
-//! once -- and marks it claimed; a completion of a source below 96
-//! unclaims it. A context's output is high while some source would be
-//! claimed.
+//! As QEMU 11's does it (tests/firmware/riscv t_plic, t_plic2): a source's
+//! pending bit is set by each raise of its line (sifive_plic_irq_request:
+//! every qemu_set_irq with level 1, so the machine forwards a raise of a
+//! line already high, `System.repeat_raises`) and stays set when the line
+//! drops; a claim takes the highest-priority source that is pending,
+//! enabled, not claimed and above the context's threshold (the lowest
+//! number on a tie), clears its pending bit -- a line still high leaves it
+//! clear until the device raises it again (PLAN.md M29 EX-2) -- and marks
+//! it claimed; a completion of a source below 96 unclaims it. A context's
+//! output is high while some source would be claimed.
 
 const std = @import("std");
 
@@ -27,7 +29,8 @@ pub const Plic = extern struct {
     claimed: [WORDS]u32 = @splat(0),
     enable: [2][WORDS]u32 = @splat(@splat(0)),
     threshold: [2]u32 = @splat(0),
-    /// The lines as the devices drive them.
+    /// The lines as the devices drive them (kept, not consulted: QEMU's
+    /// PLIC has no level of its own).
     level: [WORDS]u32 = @splat(0),
 
     /// The source a claim by `ctx` would take, or 0.
@@ -104,7 +107,7 @@ pub const Plic = extern struct {
                     const irq = self.bestFor(own, ctx % 2);
                     if (irq != 0) {
                         const b = @as(u32, 1) << @intCast(irq % 32);
-                        self.pending[irq / 32] = (self.pending[irq / 32] & ~b) | (self.level[irq / 32] & b);
+                        self.pending[irq / 32] &= ~b;
                         self.setClaimed(irq, true);
                     }
                     return irq;
@@ -152,8 +155,12 @@ test "claim takes the highest priority above the threshold, completion frees it"
     try std.testing.expectEqual(@as(u32, 10), p.read(0x20_1004));
     try std.testing.expectEqual(@as(u32, 0), p.read(0x20_1004));
     try std.testing.expect(!p.output(1));
-    // The lines are still high: completion makes 11 claimable again.
+    // The lines are still high, but a claim un-pended them: completion
+    // leaves 11 idle until its device raises the line again.
+    try std.testing.expectEqual(@as(u32, 0), p.read(0x1000));
     p.write(0x20_1004, 11);
+    try std.testing.expect(!p.output(1));
+    p.setLine(11, true);
     try std.testing.expect(p.output(1));
     // A dropped line leaves pending set.
     p.setLine(11, false);

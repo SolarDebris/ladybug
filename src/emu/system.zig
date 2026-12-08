@@ -10,16 +10,22 @@ const Allocator = std.mem.Allocator;
 
 const space_mod = @import("space.zig");
 const AddressSpace = space_mod.AddressSpace;
-const machine_file = @import("machine_file.zig");
+const machine_file = @import("../core/machine_file.zig");
 const engine_mod = @import("engine.zig");
-const plugin_mod = @import("plugin.zig");
-const native_mmio = @import("native_mmio.zig");
-const lua_plugin = @import("lua_plugin.zig");
+const plugin_mod = @import("plugins/plugin.zig");
+const native_mmio = @import("plugins/native_mmio.zig");
+const lua_plugin = @import("plugins/lua_plugin.zig");
 const Script = lua_plugin.Script;
 const Plugin = plugin_mod.Plugin;
-const device = @import("device.zig");
+const device = @import("plugins/device.zig");
 const Instance = device.Instance;
 const IrqSink = device.IrqSink;
+const hostio = @import("io/hostio.zig");
+const netdev = @import("io/netdev.zig");
+const usbdev = @import("io/usbdev.zig");
+/// The machine's scheduling policy: the machine file picks it, the
+/// address space carries it to the cores (`AddressSpace.schedule`).
+pub const Schedule = @import("schedule.zig").Schedule;
 
 pub const Options = struct {
     /// Plugins to load before looking at the machine file, in addition to
@@ -44,6 +50,12 @@ pub const Options = struct {
 pub const Error = error{
     /// A built-in MMIO model (`"plugin": "builtin"`) was misconfigured.
     BadBuiltin,
+    /// A peripheral's `"files"` could not be read (missing, too large).
+    HostFileFailed,
+    /// A peripheral's `"net"` port could not be set up (a pcap file that is
+    /// missing or not one, a socket nobody listens on, a TAP refused).
+    NetFailed,
+    UsbFailed,
     /// A plugin could not be loaded; see the diagnostic.
     PluginLoadFailed,
     /// A peripheral names a plugin that was not loaded and could not be found.
@@ -80,6 +92,18 @@ pub const Peripheral = struct {
     name: []const u8,
     base: u64,
     instance: *Instance,
+};
+
+/// A peripheral's Ethernet port, for `emu --json`'s `net`.
+pub const NetPort = struct {
+    name: []const u8,
+    port: *netdev.Port,
+};
+
+/// A peripheral's USB port, for `emu --json`'s `usb`.
+pub const UsbPort = struct {
+    name: []const u8,
+    port: *usbdev.Port,
 };
 
 /// The machine's clock, as plugins see it through `icount`. Points at the
@@ -135,6 +159,12 @@ pub const System = struct {
     failure: device.Failure = .{},
     /// Owned copies of plugin paths, since `Plugin.path` borrows.
     paths: std.ArrayList([:0]u8) = .empty,
+    /// Peripherals' host files (`"files"`), written back at teardown.
+    host_files: std.ArrayList(*hostio.Files) = .empty,
+    /// Peripherals' Ethernet ports (`"net"`).
+    net_ports: std.ArrayList(NetPort) = .empty,
+    /// Peripherals' USB ports (`"usb"`).
+    usb_ports: std.ArrayList(UsbPort) = .empty,
 
     pub fn create(
         gpa: Allocator,
@@ -148,6 +178,7 @@ pub const System = struct {
         errdefer self.destroy();
 
         self.space.policy = desc.unmapped;
+        self.space.schedule = desc.schedule;
         self.space.log_out = opts.log_out;
 
         for (desc.memory) |r| {
@@ -203,6 +234,9 @@ pub const System = struct {
                 .base = p.base,
                 .size = p.size,
                 .failure = &self.failure,
+                .files = try self.openFiles(p, opts, diag),
+                .net = try self.openNet(p, opts, diag),
+                .usb = try self.openUsb(p, opts, diag),
             };
             try self.peripherals.ensureUnusedCapacity(gpa, 1);
             const inst = switch (try self.resolve(p.plugin, opts, diag)) {
@@ -257,10 +291,81 @@ pub const System = struct {
         return self;
     }
 
+    fn openFiles(self: *System, p: machine_file.Peripheral, opts: Options, diag: *Diagnostic) Error!?*hostio.Files {
+        if (p.files.len == 0) return null;
+        try self.host_files.ensureUnusedCapacity(self.gpa, 1);
+        var failed: []const u8 = "";
+        const f = hostio.Files.open(self.gpa, opts.io, opts.machine_dir, p.files, &failed) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                var w = std.Io.Writer.fixed(&diag.subject);
+                w.print("{s}: files.{s}: {s}", .{ p.name, failed, @errorName(e) }) catch {};
+                diag.subject_len = w.buffered().len;
+                return Error.HostFileFailed;
+            },
+        };
+        self.host_files.appendAssumeCapacity(f);
+        return f;
+    }
+
+    fn openNet(self: *System, p: machine_file.Peripheral, opts: Options, diag: *Diagnostic) Error!?*netdev.Port {
+        const spec = p.net orelse return null;
+        try self.net_ports.ensureUnusedCapacity(self.gpa, 1);
+        const port = netdev.Port.create(self.gpa, opts.io, opts.machine_dir, spec) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                var w = std.Io.Writer.fixed(&diag.subject);
+                const hint: []const u8 = switch (e) {
+                    error.TapFailed => " (TAP needs CAP_NET_ADMIN, or a persistent tap you own: ip tuntap add NAME mode tap user $USER)",
+                    error.ConnectFailed => " (nothing listening on the socket)",
+                    else => "",
+                };
+                w.print("{s}: net: {s}{s}", .{ p.name, @errorName(e), hint }) catch {};
+                diag.subject_len = w.buffered().len;
+                return Error.NetFailed;
+            },
+        };
+        port.name = p.name;
+        self.net_ports.appendAssumeCapacity(.{ .name = p.name, .port = port });
+        return port;
+    }
+
+    fn openUsb(self: *System, p: machine_file.Peripheral, opts: Options, diag: *Diagnostic) Error!?*usbdev.Port {
+        const spec = p.usb orelse return null;
+        try self.usb_ports.ensureUnusedCapacity(self.gpa, 1);
+        const port = usbdev.Port.create(self.gpa, opts.machine_dir, spec) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                var w = std.Io.Writer.fixed(&diag.subject);
+                const hint: []const u8 = switch (e) {
+                    error.ListenFailed => " (cannot listen there: in use, or not a socket address)",
+                    else => "",
+                };
+                w.print("{s}: usb: {s}{s}", .{ p.name, @errorName(e), hint }) catch {};
+                diag.subject_len = w.buffered().len;
+                return Error.UsbFailed;
+            },
+        };
+        port.name = p.name;
+        self.usb_ports.appendAssumeCapacity(.{ .name = p.name, .port = port });
+        return port;
+    }
+
+    /// Write every peripheral's changed host files back now.
+    pub fn flushFiles(self: *System) void {
+        for (self.host_files.items) |f| f.flush() catch {};
+    }
+
     pub fn destroy(self: *System) void {
         const gpa = self.gpa;
         for (self.peripherals.items) |p| p.instance.destroy(gpa);
         self.peripherals.deinit(gpa);
+        for (self.host_files.items) |f| f.destroy();
+        self.host_files.deinit(gpa);
+        for (self.net_ports.items) |n| n.port.destroy();
+        self.net_ports.deinit(gpa);
+        for (self.usb_ports.items) |u| u.port.destroy();
+        self.usb_ports.deinit(gpa);
         for (self.natives.items) |n| n.destroy();
         self.natives.deinit(gpa);
         for (self.scripts.items) |sc| sc.destroy();
@@ -447,7 +552,7 @@ pub const System = struct {
     /// The engine's health check for this system: a script error stops the
     /// run.
     pub fn health(self: *System) engine_mod.Health {
-        return .{ .ctx = self, .func = healthCheck };
+        return .{ .ctx = self, .func = healthCheck, .failed = &self.failure.len };
     }
 
     fn healthCheck(ctx: *anyopaque) ?[]const u8 {
@@ -457,7 +562,7 @@ pub const System = struct {
 
     /// The engine's timer source for this system.
     pub fn timerSource(self: *System) engine_mod.TimerSource {
-        return .{ .ctx = self, .service = timerService, .nextDeadline = timerNext, .dueBy = timerDueBy };
+        return .{ .ctx = self, .service = timerService, .nextDeadline = timerNext, .dueBy = timerDueBy, .due = &self.next_due };
     }
 
     fn timerService(ctx: *anyopaque, now: u64) void {
@@ -524,6 +629,18 @@ pub const System = struct {
     /// A plugin by name among those loaded, else by path, else by searching:
     /// a native shared object or a Lua script.
     fn resolve(self: *System, ref: []const u8, opts: Options, diag: *Diagnostic) Error!Provider {
+        // A script file beside the machine file is that file, even when a
+        // script of the same file name was loaded from elsewhere first: a
+        // local copy of a library script (nrf.lua edited in the rehost
+        // directory) is not the library's (PLAN.md M31 RE-3).
+        if (std.mem.endsWith(u8, ref, ".lua") and !std.fs.path.isAbsolute(ref)) {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const local = std.fmt.bufPrint(&buf, "{s}/{s}", .{ opts.machine_dir, ref }) catch return Error.PluginNotFound;
+            for (self.scripts.items) |sc| {
+                if (std.mem.eql(u8, sc.path, local)) return .{ .script = sc };
+            }
+            if (self.loadScript(local, opts, diag)) |sc| return .{ .script = sc } else |e| if (e != Error.PluginNotFound) return e;
+        }
         for (self.scripts.items) |sc| {
             if (std.mem.eql(u8, sc.name, ref) or std.mem.eql(u8, std.fs.path.basename(sc.path), ref)) return .{ .script = sc };
         }
@@ -531,6 +648,12 @@ pub const System = struct {
             // Relative to the machine file, then in each search directory.
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const first = if (std.fs.path.isAbsolute(ref)) ref else std.fmt.bufPrint(&buf, "{s}/{s}", .{ opts.machine_dir, ref }) catch return Error.PluginNotFound;
+            // The same file named again by a path: one script, as a bare
+            // name is (its instances share the script's globals, which is
+            // how the library's SPI sees its GPIO's chip select).
+            for (self.scripts.items) |sc| {
+                if (std.mem.eql(u8, sc.path, first)) return .{ .script = sc };
+            }
             if (self.loadScript(first, opts, diag)) |sc| return .{ .script = sc } else |e| if (e != Error.PluginNotFound) return e;
             if (!std.fs.path.isAbsolute(ref)) for (opts.search_dirs) |dir| {
                 const cand = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, ref }) catch continue;

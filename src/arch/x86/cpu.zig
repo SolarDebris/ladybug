@@ -612,8 +612,11 @@ pub const Cpu = struct {
     fn setCpl(self: *Cpu, c: u2) void {
         if (self.sys.cpl == c) return;
         self.sys.cpl = c;
-        // The U/S checks the fast path cached were the old CPL's.
-        self.space.tlb.flush();
+        // The U/S checks the fast path cached were the old CPL's: CPL 3
+        // and the rest have a set of entries each (QEMU's mmu_idx; a fill
+        // asks only whether the CPL is 3), so a change between them
+        // switches sets.
+        self.space.tlb.select(@intFromBool(c == 3));
     }
 
     fn pagingRegs(self: *const Cpu) paging.Regs {
@@ -927,6 +930,23 @@ pub const Cpu = struct {
         const at = self.pc();
         if (!self.raiseEvent(vec, 0, .hw, rip, rip, at)) return .{ .lockup = at };
         return null;
+    }
+
+    /// Would `beforeBlock` at `now` do anything but note the time (PLAN.md
+    /// M26, M29 SP-3)? Not with a stop owed, an interrupt shadow to age, a
+    /// timer (the LAPIC's, the PIT's) due, an interrupt line up, the core
+    /// asleep, translation to check again (`remap`), or a code write or a
+    /// device having asked to be looked at (`exit_request`): then machine
+    /// code may jump straight on into the next block.
+    pub fn quietBoundary(self: *Cpu, now: u64) bool {
+        if (self.exit_request or self.remap != 0 or self.sleeping) return false;
+        if (self.deferred_stop != null or self.sys.shadow != 0) return false;
+        if (self.cfg.board) {
+            if (now >= self.timer_due or now >= self.pit_due) return false;
+            if (self.board.hard) return false;
+        }
+        self.last_retired = now;
+        return true;
     }
 
     pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
@@ -2703,11 +2723,11 @@ test "random code runs to a stop without a panic" {
         var space = AddressSpace.init(t.allocator);
         defer space.deinit();
         try space.addRam("ram", 0, 0x10000);
-        try @import("tests.zig").identityMap(&space);
+        try @import("gen/tests.zig").identityMap(&space);
         var code: [4096]u8 = undefined;
         rnd.bytes(&code);
         try space.writeBytes(0x1000, &code);
-        var e = @import("tests.zig").longMode(0x1000);
+        var e = @import("gen/tests.zig").longMode(0x1000);
         for (&e.r) |*r| r.* = if (rnd.boolean()) rnd.int(u64) else rnd.uintLessThan(u64, 0x10000);
         e.r[4] = 0x8000;
         e.rflags = 2 | (rnd.int(u64) & 0x8d5);
@@ -2749,7 +2769,7 @@ test "long mode: a #PF is delivered with its error code and CR2" {
     var space = AddressSpace.init(t.allocator);
     defer space.deinit();
     try space.addRam("ram", 0, 0x10000);
-    const tests = @import("tests.zig");
+    const tests = @import("gen/tests.zig");
     try tests.identityMap(&space);
     // A 4 KiB page table for the first 2 MiB with page 5 not present.
     var q: [8]u8 = undefined;
@@ -2808,7 +2828,7 @@ const SysTest = struct {
 
     fn run(code: []const u8, setup: ?*const fn (*Entry) void) !*SysTest {
         const t = std.testing;
-        const tests = @import("tests.zig");
+        const tests = @import("gen/tests.zig");
         const self = try t.allocator.create(SysTest);
         self.space = AddressSpace.init(t.allocator);
         try self.space.addRam("ram", 0, 0x20000);
