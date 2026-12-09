@@ -31,7 +31,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     const march = desc.mArch().?;
     const cpu_name = if (desc.cpu.len == 0) march.defaultCpu() else desc.cpu;
     var model = cpu_mod.Model.named(cpu_name) orelse {
-        return b.fail("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, desc.cpu, cpu_mod.Model.known });
+        return b.fail("{s}: unknown cpu '{s}' (ladybug models {s}; also accepted: {s})", .{ opts.machine_path, desc.cpu, cpu_mod.Model.known, emu.machine_file.cpu_alias_help });
     };
     // "fpu" overrides the core's FPU, and puts the FP registers in traces.
     var trace_fp = false;

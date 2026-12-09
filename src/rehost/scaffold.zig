@@ -39,6 +39,7 @@ const basefind = @import("../analysis/basefind.zig");
 const svd = @import("../analysis/svd.zig");
 const agent_json = @import("../frontend/agent_json.zig");
 const modellib = @import("modellib.zig");
+const machine_file = @import("../core/machine_file.zig");
 
 pub const usage =
     \\usage: ladybug scaffold IMAGE --out DIR [options]
@@ -493,6 +494,8 @@ const Plan = struct {
     notes: std.ArrayList([]const u8) = .empty,
     arch: []const u8 = "",
     cpu: []const u8 = "",
+    /// The part's core has no FPU (`"fpu": "none"`).
+    fpu_none: bool = false,
     flash: ?Region = null,
     ram: ?Region = null,
     /// A second RAM cluster (a non-Cortex-M ELF's, from `runtimeRam`).
@@ -778,6 +781,13 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         }
     }
     if (o.cpu.len > 0) plan.cpu = o.cpu;
+    // A core named another way (`cortex-m4f`, `STM32F407`): the core
+    // (PLAN.md M32 RE-4), so the arch follows from it.
+    if (machine_file.cpuAlias(plan.cpu)) |al| {
+        try plan.note("cpu {s}: what '{s}' names", .{ al.core, plan.cpu });
+        plan.cpu = al.core;
+        plan.fpu_none = al.fpu_none;
+    }
     if (plan.cpu.len == 0) if (device) |*dv| if (dv.ladybugCpu()) |c| {
         plan.cpu = c;
         try plan.note("cpu {s}: the SVD's <cpu> ({s})", .{ c, dv.cpu.?.name });
@@ -966,6 +976,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         try machine_obj.put(a, "description", .{ .string = try std.fmt.allocPrint(a, "Written by `ladybug scaffold` for {s}: a starting point, every value a guess (see the notes it printed).", .{std.fs.path.basename(o.image)}) });
         try machine_obj.put(a, "arch", .{ .string = plan.arch });
         try machine_obj.put(a, "cpu", .{ .string = plan.cpu });
+        if (plan.fpu_none) try machine_obj.put(a, "fpu", .{ .string = "none" });
         var mem: std.json.Array = .init(a);
         if (plan.flash) |f| {
             var r: std.json.ObjectMap = .empty;

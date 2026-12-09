@@ -64,6 +64,90 @@ pub const Interrupts = struct {
 /// The ARMv6-M cores, by machine-file `"cpu"` name.
 pub const v6m_cpus = [_][]const u8{ "cortex-m0", "cortex-m0+", "cortex-m0plus", "cortex-m1" };
 
+/// A `"cpu"` that names a core another way (PLAN.md M32 RE-4): the core
+/// with its FPU spelled out (`cortex-m4f`), an SVD's `<cpu>` (`CM4`), or the
+/// part (`STM32F407`, `nRF52840`, `RP2040`), as agents and SDKs write it.
+/// `name` is matched without regard to case, whole (`exact`) or as a prefix
+/// of the part number (`STM32F407VGTx`); the machine gets `core`, so
+/// `--json`, traces and snapshots name the core. `fpu_none`: the part's
+/// core has no FPU (an nRF52810's Cortex-M4), as `"fpu": "none"` unless the
+/// file gives its own.
+pub const CpuAlias = struct { name: []const u8, core: []const u8, exact: bool = false, fpu_none: bool = false };
+
+pub const cpu_aliases = [_]CpuAlias{
+    // The core, as written with its FPU or as an SVD's <cpu> says it.
+    .{ .name = "cortex-m4f", .core = "cortex-m4", .exact = true },
+    .{ .name = "cortex-m7f", .core = "cortex-m7", .exact = true },
+    .{ .name = "cortex-m33f", .core = "cortex-m33", .exact = true },
+    .{ .name = "cortex-m55f", .core = "cortex-m55", .exact = true },
+    .{ .name = "cm0", .core = "cortex-m0", .exact = true },
+    .{ .name = "cm0+", .core = "cortex-m0+", .exact = true },
+    .{ .name = "cm0plus", .core = "cortex-m0+", .exact = true },
+    .{ .name = "cm1", .core = "cortex-m1", .exact = true },
+    .{ .name = "cm3", .core = "cortex-m3", .exact = true },
+    .{ .name = "cm4", .core = "cortex-m4", .exact = true },
+    .{ .name = "cm7", .core = "cortex-m7", .exact = true },
+    .{ .name = "cm23", .core = "cortex-m23", .exact = true },
+    .{ .name = "cm33", .core = "cortex-m33", .exact = true },
+    .{ .name = "cm55", .core = "cortex-m55", .exact = true },
+    // Parts, by the prefix of their part numbers (the longest wins).
+    .{ .name = "stm32f0", .core = "cortex-m0" },
+    .{ .name = "stm32f1", .core = "cortex-m3" },
+    .{ .name = "stm32f2", .core = "cortex-m3" },
+    .{ .name = "stm32l1", .core = "cortex-m3" },
+    .{ .name = "stm32f3", .core = "cortex-m4" },
+    .{ .name = "stm32f4", .core = "cortex-m4" },
+    .{ .name = "stm32g4", .core = "cortex-m4" },
+    .{ .name = "stm32l4", .core = "cortex-m4" },
+    .{ .name = "stm32wb", .core = "cortex-m4" },
+    .{ .name = "stm32wl", .core = "cortex-m4", .fpu_none = true },
+    .{ .name = "stm32f7", .core = "cortex-m7" },
+    .{ .name = "stm32h7", .core = "cortex-m7" },
+    .{ .name = "stm32g0", .core = "cortex-m0+" },
+    .{ .name = "stm32l0", .core = "cortex-m0+" },
+    .{ .name = "stm32c0", .core = "cortex-m0+" },
+    .{ .name = "stm32l5", .core = "cortex-m33" },
+    .{ .name = "stm32u5", .core = "cortex-m33" },
+    .{ .name = "stm32h5", .core = "cortex-m33" },
+    .{ .name = "nrf51", .core = "cortex-m0" },
+    .{ .name = "nrf52", .core = "cortex-m4" },
+    .{ .name = "nrf52805", .core = "cortex-m4", .fpu_none = true },
+    .{ .name = "nrf52810", .core = "cortex-m4", .fpu_none = true },
+    .{ .name = "nrf52811", .core = "cortex-m4", .fpu_none = true },
+    .{ .name = "nrf53", .core = "cortex-m33" },
+    .{ .name = "nrf91", .core = "cortex-m33" },
+    .{ .name = "rp2040", .core = "cortex-m0+" },
+    .{ .name = "rp2350", .core = "cortex-m33" },
+    .{ .name = "atsamd21", .core = "cortex-m0+" },
+    .{ .name = "samd21", .core = "cortex-m0+" },
+    .{ .name = "atsamd51", .core = "cortex-m4" },
+    .{ .name = "samd51", .core = "cortex-m4" },
+    .{ .name = "lm3s", .core = "cortex-m3" },
+    .{ .name = "lpc11", .core = "cortex-m0" },
+    .{ .name = "lpc17", .core = "cortex-m3" },
+    .{ .name = "lpc55", .core = "cortex-m33" },
+    .{ .name = "gd32f1", .core = "cortex-m3" },
+    .{ .name = "gd32f3", .core = "cortex-m4" },
+    .{ .name = "gd32f4", .core = "cortex-m4" },
+    .{ .name = "mimxrt10", .core = "cortex-m7" },
+};
+
+/// The alias names, for a refusal's message.
+pub const cpu_alias_help = "cortex-m4f, cortex-m7f, cortex-m33f, cortex-m55f, an SVD's CM0/CM0+/CM3/CM4/CM7/CM23/CM33/CM55, " ++
+    "or a part: STM32F0/F1/F2/F3/F4/F7/G0/G4/H5/H7/L0/L1/L4/L5/U5/WB/WL/C0..., nRF51/nRF52/nRF53/nRF91..., RP2040, RP2350, " ++
+    "(AT)SAMD21/SAMD51..., LM3S..., LPC11/LPC17/LPC55..., GD32F1/F3/F4..., MIMXRT10...";
+
+/// The alias `name` is, or null (a core's own name, or one ladybug does
+/// not know: left for the frontend to accept or refuse).
+pub fn cpuAlias(name: []const u8) ?CpuAlias {
+    var best: ?CpuAlias = null;
+    for (cpu_aliases) |al| {
+        const hit = if (al.exact) std.ascii.eqlIgnoreCase(name, al.name) else name.len >= al.name.len and std.ascii.eqlIgnoreCase(name[0..al.name.len], al.name);
+        if (hit and (best == null or al.name.len > best.?.name.len)) best = al;
+    }
+    return best;
+}
+
 pub const MemRegion = struct {
     name: []const u8,
     kind: MemKind,
@@ -523,6 +607,11 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         },
     };
     m.fpu = try optString(obj, "fpu", diag);
+    // A core named another way (`cortex-m4f`, `STM32F407`): the core.
+    if (m.isMProfile()) if (cpuAlias(m.cpu)) |al| {
+        m.cpu = al.core;
+        if (al.fpu_none and m.fpu == null) m.fpu = "none";
+    };
     if (obj.get("systick")) |v| m.systick = switch (v) {
         .bool => |b| b,
         else => {
@@ -1178,6 +1267,46 @@ test "numbers accept hex, decimal and size suffixes" {
     try testing.expectEqual(1 << 20, parseNumber("1M").?);
     try testing.expect(parseNumber("") == null);
     try testing.expect(parseNumber("lots") == null);
+}
+
+test "a core named with its FPU, by an SVD or by the part is the core (M32 RE-4)" {
+    const Case = struct { []const u8, []const u8, []const u8, ?[]const u8 };
+    for ([_]Case{
+        .{ "armv7m", "cortex-m4f", "cortex-m4", null },
+        .{ "armv7m", "Cortex-M7F", "cortex-m7", null },
+        .{ "armv7m", "STM32F407", "cortex-m4", null },
+        .{ "armv7m", "stm32f407vgtx", "cortex-m4", null },
+        .{ "armv7m", "nRF52840", "cortex-m4", null },
+        .{ "armv7m", "nrf52810_xxaa", "cortex-m4", "none" },
+        .{ "armv6m", "RP2040", "cortex-m0+", null },
+        .{ "armv6m", "nRF51822", "cortex-m0", null },
+        .{ "armv7m", "STM32H743", "cortex-m7", null },
+        .{ "armv7m", "CM4", "cortex-m4", null },
+        .{ "armv7m", "cortex-m4", "cortex-m4", null },
+        // Not an alias: left as written, for the frontend to refuse.
+        .{ "armv7m", "cortex-m85", "cortex-m85", null },
+        .{ "armv7m", "cortex-m4fx", "cortex-m4fx", null },
+    }) |c| {
+        var diag = Diagnostic{};
+        const text = try std.fmt.allocPrint(testing.allocator, "{{ \"arch\": \"{s}\", \"cpu\": \"{s}\", \"memory\": [] }}", .{ c[0], c[1] });
+        defer testing.allocator.free(text);
+        var m = try parse(testing.allocator, text, &diag);
+        defer m.deinit();
+        try testing.expectEqualStrings(c[2], m.cpu);
+        if (c[3]) |f| try testing.expectEqualStrings(f, m.fpu.?) else try testing.expect(m.fpu == null);
+    }
+    // A file's own "fpu" stands; an A-profile machine's "cpu" is not looked up.
+    var diag = Diagnostic{};
+    var m = try parse(testing.allocator,
+        \\{ "arch": "armv7m", "cpu": "nRF52810", "fpu": "fpv4-sp", "memory": [] }
+    , &diag);
+    defer m.deinit();
+    try testing.expectEqualStrings("fpv4-sp", m.fpu.?);
+    var a = try parse(testing.allocator,
+        \\{ "arch": "armv7a", "cpu": "cm4", "memory": [] }
+    , &diag);
+    defer a.deinit();
+    try testing.expectEqualStrings("cm4", a.cpu);
 }
 
 test "an unknown top-level key is an error, not a silent default" {

@@ -49,6 +49,24 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `cortex-m33` | ARMv8-M Mainline (DSP) | 0x410FD213 | Security Extension, FPv5-SP |
 | `cortex-m55` | ARMv8.1-M Mainline (DSP) | 0x410FD221 | Security Extension, FPv5-D16; no MVE |
 
+Other names for these cores are accepted (case aside) and become the
+core's own name, which is what `--json`, traces and snapshots say
+(PLAN.md M32 RE-4): the core with its FPU spelled out (`cortex-m4f`,
+`cortex-m7f`, `cortex-m33f`, `cortex-m55f`), an SVD's `<cpu>` (`CM0`,
+`CM0+`, `CM3`, `CM4`, `CM7`, `CM23`, `CM33`, `CM55`), and a part, by the
+start of its part number: `STM32F0` (M0), `STM32F1`/`F2`/`L1` (M3),
+`STM32F3`/`F4`/`G4`/`L4`/`WB`/`WL` (M4), `STM32F7`/`H7` (M7),
+`STM32G0`/`L0`/`C0` (M0+), `STM32L5`/`U5`/`H5` (M33), `nRF51` (M0),
+`nRF52` (M4), `nRF53`/`nRF91` (M33), `RP2040` (M0+), `RP2350` (M33),
+`ATSAMD21`/`SAMD21` (M0+), `ATSAMD51`/`SAMD51` (M4), `LM3S` (M3),
+`LPC11` (M0), `LPC17` (M3), `LPC55` (M33), `GD32F1` (M3), `GD32F3`/`F4`
+(M4), `MIMXRT10` (M7) -- so `"cpu": "STM32F407VG"` is a Cortex-M4 and
+`"nRF52840"` one too. A part whose core has no FPU (`STM32WL`, `nRF52805`,
+`nRF52810`, `nRF52811`) also gets `"fpu": "none"` unless the file names an
+FPU. Any other name is refused, with the accepted ones in the message:
+an unknown core never runs as another. The table is
+`src/core/machine_file.zig`'s `cpu_aliases`.
+
 ARMv8-M cores (`machines/mps2-an505.json`, `mps2-an519.json`,
 `mps3-an547.json`, `cortex-m33-generic.json`) boot in Secure state and model
 the Security Extension: the SAU and the `idau`, the banked registers and
