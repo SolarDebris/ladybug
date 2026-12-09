@@ -78,7 +78,7 @@ fn primed(
     /// feature wants them; freed by `Extras.deinit` after the fuzzer.
     extras: *Extras,
 ) !?*fuzz.Fuzzer {
-    for (opts.markers.items()) |m| watch.add(m.text, if (m.crash) .crash else .end) catch unreachable;
+    ladybug.emu_run.addMarkers(watch, opts.markers.items());
     var sdiag = session_mod.Diagnostic{};
     const s = session_mod.Session.create(gpa, io, .{
         .machine_path = opts.machine,
@@ -109,14 +109,7 @@ fn primed(
     // Start from a snapshot: the machine as it holds it, before priming.
     if (opts.start == .snapshot) {
         const path = opts.start.snapshot;
-        const bytes = Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| {
-            try err.print("ladybug: cannot read snapshot '{s}': {t}\n", .{ path, e });
-            s.destroy();
-            return null;
-        };
-        defer gpa.free(bytes);
-        var snap = ladybug.emu.snapfile.Snapshot.read(gpa, bytes) catch |e| {
-            try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ path, e });
+        var snap = (try ladybug.emu_run.readSnapshot(gpa, io, path, err)) orelse {
             s.destroy();
             return null;
         };
@@ -132,8 +125,7 @@ fn primed(
         };
     }
 
-    if (opts.start == .pc and opts.start.pc.addr == null and s.symbol(opts.start.pc.name) == null) {
-        try err.print("ladybug: --start pc={s}: not a number, and no such symbol in the image\n", .{opts.start.pc.name});
+    if (!try ladybug.emu_run.startPcKnown(s, opts.start, err)) {
         s.destroy();
         return null;
     }
@@ -209,71 +201,8 @@ const Extras = struct {
     }
 };
 
-const fuzz_usage =
-    \\ladybug fuzz -- snapshot fuzzing of firmware
-    \\
-    \\usage: ladybug fuzz --machine M.json [options] <firmware> [@@]
-    \\
-    \\one mode is required:
-    \\      --corpus DIR       seed inputs (standalone loop)
-    \\      --out DIR          where finds and crashes are written
-    \\      --afl              act as an AFL++ forkserver (testcase is @@)
-    \\      --no-trace-opt     no superblock traces (a campaign has none anyway:
-    \\                         the coverage map needs every block boundary)
-    \\
-    \\options:
-    \\  -M, --machine FILE     the machine description (required)
-    \\      --plugin FILE      load a peripheral plugin (.lua script or .so);
-    \\                         may be repeated
-    \\      --start SPEC        snapshot at entry|pc=ADDR|mmio=NAME|snapshot:FILE
-    \\                          (a file from emu --snapshot-out) [default: entry];
-    \\                          pc= may name an ELF symbol
-    \\      --max-insns N       instructions per input before a hang [default: 1000000]
-    \\      --iters N          standalone: stop after N execs (0 = forever)
-    \\      --seed N           standalone: the mutator's seed [default: 0xfaceb00c];
-    \\                         the same seed, corpus, image and budget find the
-    \\                         same inputs at the same execs
-    \\      --stop-on-crash    standalone: end at the first crashing exec
-    \\      --map-size N        coverage map size (power of two) [default: 64K]
-    \\      --mmio-models FILE per-site MMIO models, loaded (read-only input)
-    \\      --mmio-models-out F  write discovered/inferred models here
-    \\                         [default: back into --mmio-models]
-    \\      --deliver-faults   run fault handlers instead of stopping (for
-    \\                         firmware whose handlers are part of normal flow,
-    \\                         and an OS, whose page faults are)
-    \\      --console-input    the input is console receive data (a UART with
-    \\                         "rx": "console"), all there at the exec's start,
-    \\                         not the fuzz stream; replay with emu --console-in
-    \\      --crash-output TEXT  an exec whose console prints TEXT is a crash
-    \\                         (a kernel's "unhandled signal"); may be repeated
-    \\      --end-output TEXT  an exec whose console prints TEXT ends there, ok
-    \\                         (the harness's prompt for its next input)
-    \\      --semihosting      treat BKPT 0xAB as semihosting
-    \\      --cmplog           standalone: input-to-state mutation -- each queue
-    \\                         entry run once logging its compares (and memcmp/
-    \\                         strcmp-family calls, by symbol), then inputs
-    \\                         with one operand put where the input held the
-    \\                         other; every exec counts against --iters
-    \\      --sanitize         heap, stack, null-page and code-write checks: the
-    \\                         allocator (malloc/free, newlib's _r, pvPortMalloc/
-    \\                         vPortFree, k_malloc, heap_caps_*) hooked by symbol
-    \\                         with redzones and a quarantine; a finding (heap-
-    \\                         buffer-overflow, use-after-free, double-free, ...)
-    \\                         is a crash
-    \\      --triage           standalone: after the campaign, deduplicate the
-    \\                         crashes (stop kind, backtrace), minimise and
-    \\                         classify each, into <out>/triage/ (always with
-    \\                         --json, as its "crashes")
-    \\      --json             standalone: the result as one JSON object on stdout
-    \\                         (docs/json.md, ladybug.fuzz/1) in place of done:
-    \\
-    \\A fault is a crash: fuzzing stops at the first one (use --deliver-faults
-    \\to run handlers). An input is a crash, a hang (over --max-insns), or ok.
-    \\`--start` must name a point the boot deterministically reaches; the input
-    \\is fed only from there, so `ladybug emu --input CRASH` replays a find.
-    \\Under AFL, set afl-fuzz -t above a normal run but under a runaway one.
-    \\
-;
+/// The table-made usage (cli.zig, PLAN.md M32 ST-13).
+const fuzz_usage = cli.fuzz_usage;
 
 pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     for (args) |a| {

@@ -1,0 +1,119 @@
+# Command-line options
+
+Every option `emu`, `fuzz`, `disas` and `run` accept, one line each, with
+the document that says more. `ladybug --help` and `ladybug fuzz --help`
+give the same options with their usage lines. Both come from one table per
+command in `src/frontend/cli.zig` (the parser, the help); a unit test
+there checks that every option it parses is in the help and on this page.
+
+The other commands (`scaffold`, `inspect`, `identify`, `triage`, `diff`,
+`bdiff`, `ci`, `model`, `hwtrace`, `kvmcheck`) take few options and say
+them in their own `--help` and documents.
+
+## emu
+
+`ladybug emu -M MACHINE [options] IMAGE` runs firmware on a machine file
+(docs/machine-file.md). Exit statuses and `--json`: docs/json.md.
+
+| Option | What it does |
+|---|---|
+| `-M`, `--machine FILE` | the machine description (required) |
+| `--plugin FILE` | load a peripheral plugin, Lua or a shared object; repeatable (docs/plugins.md) |
+| `-t`, `--trace` | one line per instruction on stderr (docs/trace-format.md) |
+| `--trace-out FILE` | the binary trace (docs/trace-format.md) |
+| `--snapshot-at WHEN`, `--snapshot-out FILE` | write a snapshot at `insn=N`, `pc=ADDR`, `stop` or `output=TEXT` and end the run (docs/snapshot-format.md) |
+| `--crash-output TEXT`, `--end-output TEXT` | stop as a crash (exit 1), or cleanly, when the console prints TEXT |
+| `--restore FILE`, `--force` | continue from a snapshot; `--force` even when the machine, image or plugins differ |
+| `--from-kvm FILE` | x86: start from a KVM snapshot (`run --snapshot`, `kvmcheck --snapshot-out`) |
+| `-i`, `--debug` | the debugger before the first instruction (docs/debugger.md) |
+| `-b`, `--break ADDR` | the debugger at ADDR; repeatable |
+| `--gdb [HOST:]PORT` | serve GDB's remote protocol (docs/debugger.md) |
+| `--keyframe-every N` | instructions between reverse-execution keyframes |
+| `--script FILE.lua` | an analysis script; repeatable (docs/instrumentation.md) |
+| `--mmio-log FILE`, `--mmio-log-range LO-HI` | device accesses as hw-trace lines, optionally only some addresses (docs/hw-trace.md) |
+| `--hle LIB[:FN,...]` | replace functions with high-level handlers (docs/hle.md) |
+| `--coverage FILE` | block coverage in drcov format |
+| `--profile` | where the instructions went, by function |
+| `--max-insns N` | stop after N instructions (0: no limit) |
+| `-d op,op_opt` | each block's IR as lifted and as optimised (docs/ir.md) |
+| `--no-opt`, `--opt-promote`, `--opt-after N` | the optimiser off; keeping globals in locals; the run on which a block is optimised (docs/ir.md) |
+| `--no-chain`, `--no-compact` | no block chaining; optimised blocks in the IR interpreter |
+| `--jit`, `--no-jit`, `--jit-after N`, `--no-jit-chain`, `--jit-cache MIB` | machine code for hot blocks: on (the default) or off, after how many runs, without chaining, the cache's size (at most 2047 MiB) (docs/ir.md) |
+| `--no-trace-opt`, `--trace-warmup N` | no superblock traces; block runs before the first is built |
+| `--engine-stats` | blocks, translations, traces and the JIT at the stop |
+| `--no-fast-mem` | every guest access through the address space |
+| `--defer`, `--no-defer`, `--defer-after N`, `--no-exit-live` | deferred writes at stop points (off by default), when a block is re-optimised with them, and every exit writing every global (docs/ir.md) |
+| `--state-hash`, `--state-dump` | at the stop, a hash of the CPU state and the count retired; the whole state as hex |
+| `--input FILE` | bytes for the fuzz input stream |
+| `--console-in FILE` | UART receive data (`-`: the terminal) |
+| `--record-input FILE`, `--replay-input FILE` | log when each console byte reached the guest; replay such a log |
+| `--mmio-models FILE`, `--mmio-models-out FILE` | per-site MMIO models to read, and where discovered ones go |
+| `--deliver-faults` | deliver faults even when replaying an input |
+| `--stop-on-reset` | stop at SYSRESETREQ instead of warm-resetting |
+| `--start SPEC` | reach `entry`, `pc=ADDR` or `mmio=NAME` before feeding `--input` |
+| `--semihosting` | BKPT 0xAB as semihosting |
+| `--stop-on-fault` | stop at the first fault instead of delivering it |
+| `--mmio-stats` | per-register MMIO statistics at the stop |
+| `--triage` | on a crash, whether the input steered the fault (taint) |
+| `--sanitize` | `fuzz --sanitize`'s checks on this run |
+| `--vector-table ADDR` | override the machine file's vector table |
+| `--base ADDR\|auto`, `--entry ADDR`, `--format F` | where a raw image goes (or found), where to start, the image's format |
+| `--json` | stdout is one JSON object (docs/json.md) |
+| `--mmio-report FILE`, `--svd FILE`, `--names FILE` | the peripheral report, an SVD naming its registers, identify/triage names (docs/json.md) |
+| `--taint SPEC`, `--taint-branch ADDR`, `--dataflow FILE` | a data-flow query and its report (docs/json.md) |
+| `--stop-on unmodelled` | stop (exit 4) at the first access nothing claims |
+
+## fuzz
+
+`ladybug fuzz -M MACHINE (--corpus DIR --out DIR | --afl) [options]
+IMAGE [@@]` (docs/json.md has `--json`'s object).
+
+| Option | What it does |
+|---|---|
+| `--corpus DIR`, `--out DIR` | standalone: the seeds, and where finds and crashes go |
+| `--afl` | an AFL++ forkserver (the testcase is `@@`) |
+| `--no-trace-opt` | accepted; a campaign has no superblock traces anyway |
+| `-M`, `--machine FILE`, `--plugin FILE` | as `emu` |
+| `--start SPEC` | snapshot at `entry`, `pc=ADDR`, `mmio=NAME` or `snapshot:FILE` |
+| `--max-insns N` | instructions per input before a hang |
+| `--iters N`, `--seed N`, `--stop-on-crash` | standalone: how many execs, the mutator's seed, end at the first crash |
+| `--map-size N` | the coverage map's size |
+| `--mmio-models FILE`, `--mmio-models-out FILE` | per-site MMIO models, and where discoveries go |
+| `--deliver-faults` | run fault handlers instead of stopping |
+| `--console-input` | the input is console receive data, not the fuzz stream (replay with `emu --console-in`) |
+| `--crash-output TEXT`, `--end-output TEXT` | console markers: a crash, or the end of an exec |
+| `--semihosting` | BKPT 0xAB as semihosting |
+| `--cmplog`, `--sanitize`, `--triage` | input-to-state mutation; heap, stack and code checks; crash deduplication and minimisation |
+| `--json` | the result as one JSON object |
+
+## disas
+
+`ladybug disas [--arch ARCH] [--base ADDR] [--stride N] [--json] FILE`.
+
+| Option | What it does |
+|---|---|
+| `--arch ARCH` | the instruction set (`ladybug --help` lists them; default armv7m) |
+| `--base ADDR` | the address of a flat file's first byte |
+| `--stride N` | x86: one instruction at the start of each N-byte slot |
+| `--json` | JSON lines, one per instruction (docs/json.md) |
+
+## run
+
+`ladybug run [options] IMAGE` boots an x86 image under KVM.
+
+| Option | What it does |
+|---|---|
+| `-m`, `--memory SIZE` | guest RAM (default 64M) |
+| `--mode MODE` | real, protected or long (the default) |
+| `--load ADDR`, `--entry ADDR`, `--stack ADDR` | where a flat image goes, where to start, the stack pointer |
+| `--gdt-addr ADDR`, `--pt-base ADDR`, `--identity-map SZ` | where the GDT and the page tables are built, and how much is identity mapped |
+| `--max-exits N` | stop after N VM exits |
+| `--dump-regs` | registers when the guest stops |
+| `-q`, `--quiet` | only what the guest prints |
+| `-t`, `--trace`, `--trace-regs`, `--max-steps N` | a line per instruction, the registers that changed, a step limit |
+| `-b`, `--break ADDR` | a software breakpoint; repeatable |
+| `-w`, `--watch SPEC` | a hardware watchpoint `ADDR[:x\|w\|rw[:LEN]]`; four at most |
+| `-i`, `--interactive` | the debugger before the first instruction |
+| `--snapshot FILE`, `--restore FILE` | a snapshot when the guest stops; start from one |
+| `--no-serial`, `--pio-trace`, `--mmio-trace` | no 16550A at 0x3f8; log port I/O; log MMIO |
+| `--mmio SPEC` | an MMIO region `BASE:LEN[:zero\|ram\|fixed=VALUE[:NAME]]`; repeatable |

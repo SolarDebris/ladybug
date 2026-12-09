@@ -117,6 +117,43 @@ def t_json(lb, plc, tmp):
           f"json: a usage error names the option: exit {rc4}, error {j4.get('error')!r}")
     rc4, j4, _ = jrun(lb, ["emu", "-M", plc, "--stop-on", "sideways", PLC])
     check(rc4 == 2 and j4.get("exit_code") == 2, f"json: a usage error: exit {rc4}, {j4.get('error')!r}")
+    t_boot_stop(lb, tmp)
+
+
+def t_boot_stop(lb, tmp):
+    """A guest that stops in its reset (PLAN.md M32 BUG-6): a Cortex-M
+    reset vector without the Thumb bit is an invalid state before the
+    first instruction. The run's object all the same (not the setup
+    failure's), and the report, the coverage and the binary trace
+    finished as at any other stop."""
+    mach = os.path.join(tmp, "boot-stop.json")
+    json.dump({"name": "boot-stop", "arch": "armv7m", "cpu": "cortex-m4",
+               "memory": [{"name": "flash", "kind": "rom", "base": "0x0", "size": "0x10000"},
+                          {"name": "ram", "kind": "ram", "base": "0x20000000", "size": "0x10000"}],
+               "flash": "flash", "vector_table": "0x0"}, open(mach, "w"))
+    img = os.path.join(tmp, "boot-stop.bin")
+    with open(img, "wb") as f:
+        f.write((0x20001000).to_bytes(4, "little") + (0x100).to_bytes(4, "little") + bytes(0x200))
+    rep, cov, tr = (os.path.join(tmp, "boot-stop." + x) for x in ("report.json", "drcov", "trace"))
+    for p in (rep, cov, tr):
+        if os.path.exists(p):
+            os.remove(p)
+    rc, j, err = jrun(lb, ["emu", "-M", mach, "--format", "bin", "--mmio-report", rep, "--coverage", cov,
+                           "--trace-out", tr, img])
+    st = j.get("stop", {})
+    r = json.load(open(rep)) if os.path.exists(rep) else {}
+    drcov = open(cov, "rb").read(5) if os.path.exists(cov) else b""
+    _, info, _ = run(lb, ["trace", "info", tr]) if os.path.exists(tr) else (1, "", "")
+    check(rc == 1 and j.get("schema") == "ladybug.emu/1" and j.get("exit_code") == 1 and "error" in j
+          and j.get("error") is None and st.get("kind") == "invalid_state" and j.get("retired") == 0
+          and "r15" in j.get("registers", {}) and last_stop(err).startswith("stop: ")
+          and r.get("schema") == "ladybug.mmio-report/1" and drcov == b"DRCOV" and "stop" in info,
+          f"json: a stop in the reset: exit {rc}, {st.get('kind')}, error {j.get('error', '(absent)')!r}, "
+          f"{j.get('retired')} retired, {len(j.get('registers', {}))} registers; report "
+          f"{r.get('schema')}, coverage {drcov!r}, trace info {'has' if 'stop' in info else 'lacks'} the stop")
+    rc2, out, err2 = run(lb, ["emu", "-M", mach, "--format", "bin", img])
+    check(rc2 == 1 and out == "" and last_stop(err2) == last_stop(err),
+          f"json: ... and the text run's stop line the same: exit {rc2}, {last_stop(err2)!r}")
 
 
 def t_unmodelled(lb, plc, tmp):

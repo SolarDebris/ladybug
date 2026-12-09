@@ -55,6 +55,8 @@ pub const debugger = @import("frontend/debugger.zig");
 pub const cli = @import("frontend/cli.zig");
 /// `--json` output (PLAN.md M27 AG-1).
 pub const agent_json = @import("frontend/agent_json.zig");
+/// One `ladybug emu` run, composed, and the parts other runs share (PLAN.md M32 ST-12).
+pub const emu_run = @import("frontend/emu_run.zig");
 /// The calling conventions the fuzzer needs (PLAN.md M28 FZ-3..5).
 pub const fuzz_abi = @import("fuzz/fuzz_abi.zig");
 /// CMSIS-SVD (PLAN.md M27 AG-2).
@@ -108,6 +110,7 @@ test {
     _ = debugger;
     _ = cli;
     _ = agent_json;
+    _ = emu_run;
     _ = svd;
     _ = scaffold;
     _ = modellib;

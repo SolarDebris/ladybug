@@ -62,6 +62,11 @@ setup), stdout is still one object:
 {"schema":"ladybug.emu/1","exit_code":3,"error":"cannot load 'fw.elf': FileNotFound"}
 ```
 
+A guest that stops in its reset (a Cortex-M reset vector without the
+Thumb bit is `invalid_state` before the first instruction) has a stop:
+the run's whole object below, `retired` 0, and `--mmio-report`,
+`--coverage` and `--trace-out` are written as at any other stop.
+
 `error` is the text output's last `ladybug:` line (without the prefix),
 else stderr's last line; `null` when the run reached its stop.
 

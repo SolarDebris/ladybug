@@ -10381,6 +10381,16 @@ later "0 failed, 0 skipped" rests on it.
   2 and 3. By reading, `--mmio-report`, `--coverage` and `--trace-out`
   are not finalised on that path either. Fix: one way out of emuRun
   (ST-12).
+  *Done (2026-12-08).* A stop in `s.boot()` is the run's stop: the start
+  point, the round trip and the run are skipped, and everything after
+  the run happens as for any other stop -- the stop line, `--json`'s
+  run object (`retired` 0, `error` null), `--mmio-report`, `--coverage`
+  and the binary trace's stop record (all three were never written;
+  the trace ended without its stop). The text run's output is as it was
+  (one `stop:` line, exit 1) unless one of those options asks for more.
+  Test: agent_check.py `json` (a Cortex-M reset vector without the Thumb
+  bit: the object, the three files, the text run's stop line; failed
+  on cbd19c7). docs/json.md says it.
 - **BUG-7. Smaller.**
   - Ownership handed over before the last fallible step, on OOM only
     (read): tbcache.zig:549 (`cache.put`, then a resize fails: the
@@ -10434,6 +10444,14 @@ later "0 failed, 0 skipped" rests on it.
   - `--console-input`, `--state-dump`, `--no-defer` and `--teleport`
     are parsed (cli.zig) and appear in no usage text or doc; main.zig:16
     still calls ladybug "a hypervisor".
+    *Done (2026-12-08), with ST-13.* `--state-dump` and `--no-defer` have
+    usage lines; `--console-input` (fuzz's) was in `fuzz --help` already
+    and is now in docs/cli.md with every other option; `--teleport` is
+    not an option -- cli.zig's tests use it as the unknown one, and it is
+    refused. The first line says "a firmware emulator (and an x86 KVM
+    hypervisor)", and `--jit-cache`'s line says "at most 2047". ST-13's
+    tests keep the class closed: an option parsed and missing from the
+    help or docs/*.md fails `zig build test`.
 
 Looked at and found sound, so the next audit starts elsewhere: snapfile
 parsing; the optimiser's folds against `evalScalar`; the JIT's inline ops
@@ -10612,11 +10630,64 @@ next changed.
   fuzz_cli.zig:83 and triage.zig (953, 1519) again. One composition in
   src/frontend/ with one exit path (BUG-6), which is also ST-1's "main's
   dispatch" left undone.
+  *Done (2026-12-08).* `src/frontend/emu_run.zig` (`ladybug.emu_run`):
+  `command` (parse, `--json`'s wrapper), `run`, and `Run` -- every part
+  emuRun built is a field (set up in `setup`, in the old order), the
+  run's three ways (plain, debugger, GDB stub) are `go`, and `finish` is
+  the one way out of a stop; `deinit` takes down what `setup` got to,
+  in the old defers' order. The `hle_live` global is gone (the run holds
+  it). main.zig keeps the dispatch and the KVM commands (`run`, `info`,
+  `snapshot`, `kvmcheck`) and calls `emu_run.command`; 820 lines left it.
+  Shared with the other runs: `readSnapshot` and `startPcKnown` (fuzz_cli,
+  the same messages), `addMarkers` (fuzz_cli), `coverageModules` and
+  `coverageHook` (capi's `lb_coverage`: it had its own copy of both), and
+  `loadSvd` (capi's `lb_report_enable`, the same messages). capi.zig
+  regions changed: `lb_coverage`, `lb_report_enable`, its two coverage
+  callbacks removed, one import. Not shared, and why: triage.zig's
+  session (953) is a static lift with every output discarded and no run
+  (the 1519 one is a test); fuzz_cli's sanitizer setup keeps its own
+  `Extras` (it shares the calling convention with `--cmplog`); the C
+  API's run (`lb_run` and its hooks) is a driven session, not a
+  composition to share. The rest of "main's dispatch" (disas, trace,
+  snapshot, info, kvmcheck, run) stays in main.zig: each is one function
+  over the library and moving them is renames only, left for ST-14 (the
+  KVM ones go to src/kvm/ there). No behaviour change: text and JSON
+  byte for byte, every trace against cbd19c7's reference. Gate (Debug
+  against cbd19c7's ReleaseFast, -j 4): corpus 123/123; trace,
+  trace-opt1, trace-defer, snapshot, snapfile, reader, render, revcheck
+  122 of 122; tracejoin 124, jit 246; determinism, instr, replay,
+  memwatch, gdbstub 11, formats, hazard, run-c, run-lua, fuzz 17,
+  fuzz-boot 3, fuzz-bugs 16, agent 17, mcp 28, hle 19, identify 34,
+  triage 17, analysis 23, fork 15, python 148, arch every suite: 0
+  failed, 0 skipped.
 - **ST-13. Options from a table.** cli.zig's parseEmu, parseFuzz,
   parseDisas and parseRun are if-chains (94 string compares), the usage
   a 250-line literal in main.zig; nothing ties them or the docs
   together (BUG-7's four options). A table per subcommand that gives
   the parser, the help (text unchanged) and a docs check.
+  *Done (2026-12-08).* cli.zig: `emu_table`, `fuzz_table`,
+  `disas_table`, `run_table`, each row an option's spellings, whether it
+  takes a value, its setter (most from `Set`: a switch, a string, a
+  number, a list) and its usage lines; `take` is the parser's one loop,
+  `helpText` the help. `parseEmu`/`parseFuzz`/`parseDisas`/`parseRun`
+  keep their positional and cross-option rules (and `run`'s `-` as an
+  image), so every error and diagnostic is the one it was. `disas
+  --arch`'s words are a table too. main.zig's usage is its command list
+  plus `cli.options_usage`; `fuzz --help` is `cli.fuzz_usage`. Both
+  texts are byte for byte the old ones (diffed against cbd19c7's
+  binary) but for BUG-7's lines (below) and `disas --json`, which the
+  help never listed. Tests in cli.zig: every name a table parses is in
+  its help, and in docs/*.md (read at test time; the new docs/cli.md is
+  the page that lists them all, with where each is said in full); the
+  tables parse as the chains did (`-d`, `--jit`/`--no-jit`, `--no-defer`,
+  the disas words, `run`'s `-`). The other commands' few options
+  (`trace`, `kvmcheck`, `info`, scaffold's, triage's, ...) are not in
+  tables: their parsers are small and in their own files. Gate (Debug
+  against cbd19c7's ReleaseFast, -j 4): corpus 123/123; trace,
+  trace-defer, snapshot, render, revcheck 123 of 123; tracejoin 124, jit
+  246; instr, replay, gdbstub 11, formats, fuzz 17, fuzz-boot 3,
+  fuzz-bugs 16, agent 17, mcp 28, hle 19, analysis 23, fork 15, python
+  148, a64-disas, x86-disas: 0 failed, 0 skipped.
 - **ST-14. The KVM half under its own name.** core/{machine, snapshot,
   devices, mem}.zig, core/devices/, arch/x86_64.zig and
   frontend/debugger.zig (about 4k lines) are M1-M4's hypervisor behind
