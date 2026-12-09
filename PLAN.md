@@ -7019,6 +7019,66 @@ next changed.
   written; `--t-scale` for a recorder's own time unit; the interrupt
   number off the M profile. Judged by model_check.py on the existing
   recordings: lines of replay left in each draft, before and after.
+  *Done (2026-12-09).* python/ladybug/modelgen.py infers, per window and
+  beyond RE-2's per-register rules, each kept only when the draft then
+  replays fewer recorded values and still answers every recorded read
+  (`infer(..., beyond=False)` is RE-2's draft, the "before" below):
+  a *countdown* a write loads (an 8-bit field; one to three event keys
+  that occur exactly that many times between loads; the event leaving it
+  at zero keyed `KEY/0`, split by the rest of the loading value) -- the
+  G474 I2C1's NBYTES with r:0x24/w:0x28, its ISR now `status` with no bit
+  replayed, a transfer of a length never recorded answered right; a
+  *timer* the registers *capture* (reads after a write giving
+  `((t - base) // period) & mask` exactly; started by the write its base
+  falls on) -- the nRF TIMER's CAPTURE[2] into CC[2]; a *compare*
+  interrupt (raised when the timer reaches the value last written or
+  captured in one of `regs`; the timer from captures or fitted to the
+  entries; taken only if, run over the recording, it gives every entry
+  and lowers no raise before its entry, else RE-2's per-occurrence
+  delays), tried only where no one delay is a rule; *event flags* the
+  compare sets (EVENTS_COMPARE[n]); `--t-scale F` (hwtrace.scale_time,
+  "N/D" exact); off the M profile the *source* a handler claims from
+  the interrupt controller (a read in its range, or written back to the
+  same address before the next exception: a PLIC's claim/complete) keys
+  the interrupt as (exception, source), and behind a PLIC the machine's
+  `irq` is the source; recordings without exception returns (RISC-V) end
+  a handler at the next entry. The Lua runtime (CD, TIMER, captures,
+  flags, compare scheduling) and the Python Sim changed together.
+  Tests: python/tests/test_modelgen.py (`test_countdown_a_write_loads`,
+  `test_counter_sampled_on_a_write`,
+  `test_compare_delay_from_the_value_written` -- with a recording one
+  entry short rejected --, `test_interrupt_source_off_the_m_profile`,
+  `test_t_scale`); model_check.py: replay left before/after per draft,
+  every own-recording draft must give the hand run exactly (new: in
+  every row, not only the gate's), RE-7 assertions for I2C1, both
+  TIMERs and a RISC-V target (`rv-plic`, t_plic.elf on riscv-virt-bare).
+  model_check.py --table (Debug), replay left as recorded values / Lua
+  lines of the draft, every draft run exact on its own recording (47 of
+  47 checks):
+
+  | Target, device | RE-2 | RE-7 | RE-7's kinds |
+  |---|---|---|---|
+  | G474 bus app, I2C1 | 192 / 186 | 80 / 62 | countdown; ISR status; RXDR's bytes and CR2 bit 25 replayed |
+  | G474 bus app, SPI1 | 952 / 911 | 952 / 911 | unchanged (DR data, SR FIFO level) |
+  | G474 bus app / trial, RCC | 5 / 11 | 5 / 11 | unchanged |
+  | MicroPython to `>>> `, TIMER1 | 3 / 9 | 3 / 9 | two capture reads: too few to fit |
+  | MicroPython to `>>> `, RNG | 6 / 12 | 6 / 12 | random bytes |
+  | MicroPython 3M, TIMER0 | 4797 / 2014 | 0 / 0 | timer started by w:0x0; capture+rw, flag; exc 24 compare on CC2/CC3 |
+  | MicroPython 3M, TIMER1 | 8726 / 3875 | 0 / 0 | capture (15,984 reads), flag; exc 25 compare on CC0/CC3 |
+  | RISC-V t_plic, UART0 | 0 / 0 | 0 / 0 | exception 0x8000000b, source 10 -> irq 10 |
+  | every other device of the five targets | 0 / 0 | 0 / 0 | |
+
+  Not done: an SPI FIFO's level (moved by the access size: SPI1's SR
+  stays replayed); a register a write to another resets (CR2 cleared by
+  CR1's PE=0: the bit 25 replay); a level interrupt the core takes late
+  -- `rv-plic` parts at access 342 for the draft and replay.lua alike
+  (t_plic reads the PLIC's pending bit while the hart masks THRE, and a
+  draft times an interrupt by its entries), so its row checks the source
+  and irq and that the draft is no worse than replay.lua, not exactness;
+  the ESP32 interrupt matrix's source and a GIC's (the JSON gives the
+  claimed `source`, `machine_irq` only behind a PLIC); MCP
+  `model_from_log` has no `t_scale` argument yet (python/ladybug/mcp.py
+  not this item's).
 
 **Run for real (RW-1), what was built and only read.** One item, each
 line a finding or a pass:

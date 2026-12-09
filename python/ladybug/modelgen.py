@@ -9,6 +9,10 @@ never change (fixed), a counter, and for each other bit "after this
 event, v0 for K reads, then v1" -- and replays the recording only for
 the bits no rule explains. The interrupt: the exception whose handler
 touches the device, raised after the access that preceded each entry.
+Across registers (PLAN.md M32 RE-7): a countdown a write loads (an I2C
+controller's NBYTES), a free-running timer its registers capture, the
+interrupt when that timer reaches a value written, the event flags it
+sets; off the M profile the interrupt's source from the handler's claim.
 
     ladybug model --from-log i2c1.jsonl -o i2c1_draft.lua -M board.json \\
         --machine-out board-draft.json --check fw.elf --json
@@ -64,15 +68,12 @@ def windows(recs: list[dict], machine: dict | None = None, given=()) -> list[dic
     the M profile the private peripheral bus (0xe0000000 up: the NVIC,
     SysTick, the SCB) is the core's, never a draft's."""
     addrs = sorted({r["addr"] for r in recs if "op" in r})
-    cpu = (machine or {}).get("cpu") or ""
-    if cpu.startswith("cortex-m") or str((machine or {}).get("arch", "")).endswith("m"):
+    if _m_machine(machine):
         addrs = [a for a in addrs if a < 0xE0000000]
-    # A machine-level interrupt controller (the CLINT's mtime) is the
-    # machine file's, not a peripheral.
-    ic = (machine or {}).get("interrupt_controller")
-    if isinstance(ic, dict) and ic.get("base") is not None:
-        lo = hwtrace.num(ic["base"])
-        addrs = [a for a in addrs if not lo <= a < lo + 0x10000]
+    # A machine-level interrupt controller (the CLINT's mtime, a PLIC's
+    # claim) is the machine file's, not a peripheral.
+    ics = ic_ranges(machine)
+    addrs = [a for a in addrs if not any(lo <= a < hi for lo, hi in ics)]
     if given:
         out = []
         for g in given:
@@ -113,9 +114,10 @@ def windows(recs: list[dict], machine: dict | None = None, given=()) -> list[dic
     return sorted(out, key=lambda w: w["base"])
 
 
-def device_events(recs: list[dict], base: int, size: int) -> list[dict]:
+def device_events(recs: list[dict], base: int, size: int, countdown: dict | None = None) -> list[dict]:
     """The window's accesses (offsets) and every exception record, in
-    the recording's order."""
+    the recording's order; with `countdown`, the accesses that leave it
+    at zero keyed apart (`_apply_countdown`)."""
     out = []
     for r in recs:
         if "exc" in r:
@@ -124,7 +126,267 @@ def device_events(recs: list[dict], base: int, size: int) -> list[dict]:
             e = dict(r)
             e["off"] = r["addr"] - base
             out.append(e)
+    if countdown:
+        _apply_countdown(out, countdown)
     return out
+
+
+def _ek(e: dict) -> str:
+    """An access's event key: "w:0x28", or "w:0x28/0" when it leaves the
+    device's countdown at zero."""
+    return e.get("key") or _key(e["op"], e["off"])
+
+
+def _ev(e: dict):
+    """The value an event's rules are split by: the value written, or for
+    a countdown's "/0" event the value that loaded it; None for a read."""
+    if "kval" in e:
+        return e["kval"]
+    return e["value"] if e["op"] == "w" else None
+
+
+# -- a countdown a write loads ----------------------------------------------------------------
+
+
+def _apply_countdown(evs: list[dict], cd: dict) -> None:
+    """A write to `cd["load"]` loads a count from its field (`shift`,
+    `width`); each `dec` event takes one off (not below zero). A `dec`
+    event that leaves it at zero is the event "KEY/0", split by the value
+    that loaded the count: the I2C controller's NBYTES, its TXIS/RXNE
+    while bytes are left and TC or STOPF (by the AUTOEND written) after
+    the last one. The Lua runtime keys its events the same way."""
+    n, load = 0, None
+    fm = (1 << cd["width"]) - 1
+    for e in evs:
+        if "op" not in e:
+            continue
+        e.pop("key", None)
+        e.pop("kval", None)
+        k = _key(e["op"], e["off"])
+        if k == cd["load"]:
+            # Its rules split by the rest of the value: the count is the
+            # countdown's, not a configuration of its own.
+            n, load = (e["value"] >> cd["shift"]) & fm, e["value"] & ~(fm << cd["shift"])
+            e["kval"] = load
+        elif k in cd["dec"]:
+            n = max(0, n - 1)
+            if n == 0:
+                e["key"], e["kval"] = k + "/0", load
+
+
+def _countdown_candidates(evs: list[dict]):
+    """Countdowns the recording is consistent with: a written register's
+    8-bit field n, then between that write and the next to the register,
+    a set of events (one to three keys, no read of a polled register)
+    that happen n times in total -- every time n > 0, at least twice."""
+    acc = [e for e in evs if "op" in e]
+    polled = {a["off"] for a, b in zip(acc, acc[1:]) if a["op"] == b["op"] == "r" and a["off"] == b["off"]}
+    by_off: dict[int, list[int]] = {}
+    for i, e in enumerate(acc):
+        if e["op"] == "w":
+            by_off.setdefault(e["off"], []).append(i)
+    out = []
+    for off, idx in sorted(by_off.items()):
+        if len(idx) < 2:
+            continue
+        # The keys of each interval between writes to `off`.
+        spans = []
+        for j, i in enumerate(idx):
+            end = idx[j + 1] if j + 1 < len(idx) else len(acc)
+            cnt: dict[str, int] = {}
+            for e in acc[i + 1:end]:
+                if e["off"] == off or (e["op"] == "r" and e["off"] in polled):
+                    continue
+                k = _key(e["op"], e["off"])
+                cnt[k] = cnt.get(k, 0) + 1
+            spans.append((acc[i]["value"], cnt, j + 1 == len(idx)))
+        for shift in (0, 8, 16, 24):
+            ns = [((v >> shift) & 0xFF, cnt, last) for v, cnt, last in spans]
+            live = [(n, cnt, last) for n, cnt, last in ns if n > 0]
+            if len(live) < 2 or len({n for n, _, _ in live}) < 2:
+                continue
+            keys = set()
+            for _, cnt, _ in live:
+                keys |= set(cnt)
+            # A key never more often than the count (the recording's last
+            # interval may stop short).
+            keys = sorted(k for k in keys if all(cnt.get(k, 0) <= n for n, cnt, _ in live))
+            found = None
+            for size in (1, 2, 3):
+                for combo in _combos(keys, size):
+                    ok = all(sum(cnt.get(k, 0) for k in combo) == n or
+                             (last and sum(cnt.get(k, 0) for k in combo) < n) for n, cnt, last in live)
+                    if ok:
+                        found = combo
+                        break
+                if found:
+                    break
+            if found:
+                out.append({"load": _key("w", off), "shift": shift, "width": 8, "dec": list(found)})
+    return out
+
+
+# -- a free-running counter: captured, compared ------------------------------------------------
+
+
+def _fit_counter(samples: list[tuple[int, int]], width: int):
+    """Samples (t, value) of a counter `((t - base) // period) & mask`:
+    the narrowest mask (8, 16, 24, 32 bits, up to `width`), an integer
+    period and the range of bases every sample fits exactly, as
+    (period, mask, lo, hi); None when none does. Three distinct values at
+    least; the values are unwrapped in time order (less than a whole span
+    between two samples)."""
+    samples = sorted(set(samples))
+    if len(samples) < 3 or len({v for _, v in samples}) < 3:
+        return None
+    for w in (8, 16, 24, 32):
+        if w > width:
+            break
+        m = (1 << w) - 1
+        if any(v > m for _, v in samples):
+            continue
+        us = [samples[0][1]]
+        for (_, a), (_, b) in zip(samples, samples[1:]):
+            us.append(us[-1] + ((b - a) & m))
+        dt, dv = samples[-1][0] - samples[0][0], us[-1] - us[0]
+        if dv <= 0 or dv > dt:
+            continue
+        p0 = dt / dv
+        for p in sorted({max(1, int(p0) - 1), max(1, int(p0)), int(p0) + 1}):
+            lo = max(t - (u + 1) * p + 1 for (t, _), u in zip(samples, us))
+            hi = min(t - u * p for (t, _), u in zip(samples, us))
+            if lo <= hi:
+                return (p, m, lo, hi)
+    return None
+
+
+def _count(timer: dict, t: int, base: int | None) -> int:
+    if base is None or t is None or t < base:
+        return 0
+    return ((t - base) // timer["period"]) & timer["mask"]
+
+
+class _TimerBase:
+    """The device timer's base as the runtime keeps it: from its start
+    event's time (each occurrence), or the fitted base from the outset."""
+
+    def __init__(self, timer: dict):
+        self.timer = timer
+        self.base = None if timer.get("start") else timer["base"]
+
+    def see(self, e: dict) -> bool:
+        if self.timer.get("start") and e["op"] == "w" and _ek(e) == self.timer["start"]:
+            self.base = e.get("t")
+            return True
+        return False
+
+    def value(self, t) -> int:
+        return _count(self.timer, t, self.base)
+
+
+def _timer_with_start(evs: list[dict], fit, first_t: int) -> list[dict]:
+    """The timers a fit allows: started by a write (the base is its
+    time, the last occurrence before the first sample, in the fit's range
+    modulo the span) -- what carries to another firmware -- else at the
+    fit's base."""
+    p, m, lo, hi = fit
+    span = (m + 1) * p
+    out = []
+    last: dict[str, int] = {}
+    seen: dict[str, int] = {}
+    for e in evs:
+        if "op" not in e or e["op"] != "w":
+            continue
+        seen[_ek(e)] = seen.get(_ek(e), 0) + 1
+        if e.get("t") is not None and e["t"] <= first_t:
+            last[_ek(e)] = e["t"]
+    # The latest first; of writes at one instant, the one written least
+    # (a start task, not a register the firmware keeps writing).
+    for k, t in sorted(last.items(), key=lambda kv: (-kv[1], seen[kv[0]], kv[0])):
+        if (t - lo) % span <= hi - lo:
+            out.append({"period": p, "mask": m, "base": t, "start": k})
+    out.append({"period": p, "mask": m, "base": hi})
+    return out
+
+
+class _FlagState:
+    """An event flag as the runtime keeps it: its bit, and since when the
+    timer reaching the compare value sets it (the later of the flag's
+    last write, the compare value's last change, the timer's start)."""
+
+    def __init__(self):
+        self.bit, self.since = 0, None
+
+    def settle(self, timer: dict, base, cval, now: int) -> None:
+        if not self.bit and cval is not None and base is not None and self.since is not None:
+            x = _next_match(timer, base, [cval], self.since)
+            if x is not None and x <= now:
+                self.bit = 1
+
+
+def _flag_fits(evs: list[dict], off: int, mask: int, cmp: int, timer: dict, caps) -> bool:
+    """Does bit `mask` of `off` read as an event flag -- set when the
+    timer reaches the value in `cmp` (as written or captured), else what
+    was last written to it (the nRF TIMER's EVENTS_COMPARE[n] and
+    CC[n]) -- in every read of the recording?"""
+    caps = caps or {}
+    tb = _TimerBase(timer)
+    fl = _FlagState()
+    cval = None
+    for e in evs:
+        if "op" not in e:
+            continue
+        t = e.get("t")
+        if t is None:
+            return False
+        if e["op"] == "w":
+            k = _ek(e)
+            start = timer.get("start") == k
+            if start or e["off"] == cmp or cmp in caps.get(k, ()):
+                fl.settle(timer, tb.base, cval, t)
+                tb.see(e)
+                if e["off"] == cmp:
+                    cval = e["value"]
+                elif cmp in caps.get(k, ()):
+                    cval = tb.value(t)
+                fl.since = t
+            if e["off"] == off:
+                fl.bit, fl.since = (1 if e["value"] & mask else 0), t
+        elif e["off"] == off:
+            fl.settle(timer, tb.base, cval, t)
+            if fl.bit != (1 if e["value"] & mask else 0):
+                return False
+    return True
+
+
+def _capture_pairs(evs: list[dict]) -> dict[tuple[int, str], list[tuple[int, int, bool]]]:
+    """(register, write key) -> samples (t of the write, value read,
+    whether it is the register's own last write) for each read that
+    follows such a write, to another register, with no write between: a
+    counter a task samples (the nRF TIMER's CAPTURE[n] into CC[n])."""
+    out: dict[tuple[int, str], list] = {}
+    last = None  # (key, t, offset) of the last write in the window
+    wrote: dict[int, int] = {}  # register -> its last value written
+    for e in evs:
+        if "op" not in e:
+            continue
+        if e["op"] == "w":
+            last = (_ek(e), e.get("t"), e["off"])
+            wrote[e["off"]] = e["value"]
+            continue
+        if last is None or last[2] == e["off"] or last[1] is None:
+            continue
+        out.setdefault((e["off"], last[0]), []).append((last[1], e["value"], wrote.get(e["off"]) == e["value"]))
+    return out
+
+
+def _combos(items, k):
+    if k == 0:
+        yield ()
+        return
+    for i, x in enumerate(items):
+        for rest in _combos(items[i + 1:], k - 1):
+            yield (x,) + rest
 
 
 # -- the inference, per register ----------------------------------------------------------
@@ -162,7 +424,7 @@ def _rule_samples(evs: list[dict], off: int):
             out.append((last[0], last[1], k, e["value"]))
             k += 1
             continue
-        last = (_key(e["op"], e["off"]), e["value"] if e["op"] == "w" else None)
+        last = (_ek(e), _ev(e))
         k = 0
     return out
 
@@ -185,8 +447,9 @@ def _fit_rules(samples, bits: int, width: int):
             if fit is not None:
                 table[key] = fit
                 continue
-            # A write, split by the value written.
-            if not key.startswith("w:") or any(val is None for val, _, _ in ss):
+            # A write, split by the value written (a countdown's "/0"
+            # event: by the value that loaded it).
+            if any(val is None for val, _, _ in ss):
                 ok = False
                 break
             byv: dict[int, list] = {}
@@ -275,9 +538,13 @@ def _console(writes: list[dict]) -> bool:
     return text * 4 >= len(writes) * 3
 
 
-def infer_register(evs: list[dict], off: int) -> dict:
+def infer_register(evs: list[dict], off: int, timer: dict | None = None, capture=(), flag_cmps=(),
+                   flag_caps=None) -> dict:
     """The register at `off` from the window's events: its descriptor
-    (what the draft's table holds) and what it is, in words."""
+    (what the draft's table holds) and what it is, in words. `capture`:
+    the events that store the device's `timer` in it, as a write does;
+    `flag_cmps`: the registers whose value the timer reaching may set a
+    bit of it (`flag_caps`: the device's captures, {key: [registers]})."""
     reads = [e for e in evs if "op" in e and e["off"] == off and e["op"] == "r"]
     writes = [e for e in evs if "op" in e and e["off"] == off and e["op"] == "w"]
     size = max(e["size"] for e in reads + writes)
@@ -289,12 +556,20 @@ def infer_register(evs: list[dict], off: int) -> dict:
         if d["kind"] == "console":
             d["console"] = True
         return d
-    # 1. echo: what a read gives back from the last write.
+    capture = set(capture) if timer else set()
+    tb = _TimerBase(timer) if capture else None
+    # 1. echo: what a read gives back from the last write (or capture).
     echo, seen_after_write = m, False
     store = None
     pre: list[int] = []
     for e in evs:
-        if "op" not in e or e["off"] != off:
+        if "op" not in e:
+            continue
+        if tb is not None:
+            tb.see(e)
+        if e["off"] != off:
+            if capture and e["op"] == "w" and _ek(e) in capture:
+                store = tb.value(e.get("t")) & m
             continue
         if e["op"] == "w":
             store = e["value"] & m
@@ -328,7 +603,10 @@ def infer_register(evs: list[dict], off: int) -> dict:
     if not echo & 0xFF and _console(writes):
         d["console"] = True
         parts.append("console")
-    if echo:
+    if capture and echo:
+        d["capture"] = sorted(capture)
+        parts.append("capture")
+    if echo and (writes or not capture):
         parts.append("rw")
     if not varying:
         d["kind"] = "+".join(parts) if parts else "const"
@@ -345,7 +623,21 @@ def infer_register(evs: list[dict], off: int) -> dict:
     if rules:
         d["rules"] = rules
         parts.append("status")
-    # 5. the rest replayed, from each event that changes it.
+    # 5. an event flag the timer sets reaching a compare value.
+    if unexplained and timer and flag_cmps:
+        flags = []
+        for b in range(width):
+            if not unexplained >> b & 1:
+                continue
+            for c in flag_cmps:
+                if c != off and _flag_fits(evs, off, 1 << b, c, timer, flag_caps):
+                    flags.append({"mask": 1 << b, "cmp": c})
+                    unexplained &= ~(1 << b)
+                    break
+        if flags:
+            d["flags"] = flags
+            parts.append("flag")
+    # 6. the rest replayed, from each event that changes it.
     if unexplained:
         d["replay"] = _replay(evs, off, unexplained)
         parts.append("replay")
@@ -375,7 +667,7 @@ def _replay(evs: list[dict], off: int, mask: int) -> dict:
                 changes.add(last)
             prev, last = v, None
         elif not (e["op"] == "r" and e["off"] in polled):
-            last = _key(e["op"], e["off"])
+            last = _ek(e)
     on: dict[str, list[list[int]]] = {"reset": [[]]}
     cur = on["reset"][0]
     order: list[list[int]] = [cur]
@@ -389,7 +681,7 @@ def _replay(evs: list[dict], off: int, mask: int) -> dict:
             else:
                 cur += [v, 1]
             continue
-        k = _key(e["op"], e["off"])
+        k = _ek(e)
         if k in changes:
             cur = []
             on.setdefault(k, []).append(cur)
@@ -420,52 +712,255 @@ def _replay(evs: list[dict], off: int, mask: int) -> dict:
 # -- the interrupt -------------------------------------------------------------------------
 
 
-def irq_owners(recs: list[dict]) -> dict[int, int]:
-    """Exception number -> the address its handler accesses first, most
-    often: the device that raised it starts its handler (its status or
-    event register), while the devices the handler then drives (a display
-    timer writing GPIO) do not."""
+def _ekey(r: dict):
+    """An exception entry's interrupt: (exception number, the source its
+    handler claimed from an interrupt controller, or None)."""
+    return (r["exc"], r.get("src"))
+
+
+def claim_sources(recs: list[dict], ic_ranges=(), skip=False) -> list[dict]:
+    """The recording with each exception entry whose handler starts by
+    claiming an interrupt -- its first access a read, nonzero, from the
+    interrupt controller (`ic_ranges`) or written back to the same
+    address before the next exception (a PLIC's claim and completion) --
+    marked with the value claimed (`src`): off the M profile every
+    device's interrupt is the same exception (RISC-V's machine external
+    interrupt) and the source tells them apart. `skip`: the M profile,
+    whose exception number is the interrupt already."""
+    if skip:
+        return recs
+    out = list(recs)
+    n = len(recs)
+    for i, r in enumerate(recs):
+        if "exc" not in r or r["event"] != "enter":
+            continue
+        j = i + 1
+        while j < n and "op" not in recs[j] and "exc" not in recs[j]:
+            j += 1
+        if j >= n or recs[j].get("op") != "r" or not recs[j]["value"]:
+            continue
+        a, v = recs[j]["addr"], recs[j]["value"]
+        ok = any(lo <= a < hi for lo, hi in ic_ranges)
+        k = j + 1
+        while not ok and k < n and "exc" not in recs[k]:
+            x = recs[k]
+            ok = x.get("op") == "w" and x["addr"] == a and x["value"] == v
+            k += 1
+        if ok:
+            out[i] = dict(r, src=v)
+    return out
+
+
+def _returns(recs) -> bool:
+    return any(r.get("event") == "return" for r in recs if "exc" in r)
+
+
+def irq_owners(recs: list[dict]) -> dict[tuple, int]:
+    """(exception number, claimed source) -> the address its handler
+    accesses first (after the claim), most often: the device that raised
+    it starts its handler (its status or event register), while the
+    devices the handler then drives (a display timer writing GPIO) do
+    not. A recording with no exception returns (RISC-V's) ends a handler
+    at the next entry."""
+    nested = _returns(recs)
     stack: list[list] = []
-    firsts: dict[int, dict[int, int]] = {}
+    firsts: dict[tuple, dict[int, int]] = {}
     for r in recs:
         if "exc" in r:
             if r["event"] == "enter":
-                stack.append([r["exc"], None])
+                if not nested:
+                    stack.clear()
+                stack.append([_ekey(r), None, "src" in r])
             elif stack:
-                n, a = stack.pop()
-                if a is not None:
-                    c = firsts.setdefault(n, {})
-                    c[a] = c.get(a, 0) + 1
+                stack.pop()
             continue
         if "op" in r and stack and stack[-1][1] is None:
+            if stack[-1][2]:
+                stack[-1][2] = False  # the claim itself
+                continue
             stack[-1][1] = r["addr"]
+            c = firsts.setdefault(stack[-1][0], {})
+            c[r["addr"]] = c.get(r["addr"], 0) + 1
     return {n: max(c.items(), key=lambda kv: (kv[1], -kv[0]))[0] for n, c in firsts.items()}
 
 
-def infer_irqs(evs: list[dict], owned=None) -> list[dict]:
-    """The exceptions whose handlers touch the window, each with when the
-    device raises it and what lowers it. `owned`: only these exception
-    numbers (`irq_owners`: the ones whose handlers begin here).
+def _next_match(timer: dict, base, vals, now: int):
+    """When the timer next equals one of `vals` after `now` (a value it
+    equals now: a whole span on), or None. The Lua runtime's `cmp_next`."""
+    if base is None or not vals:
+        return None
+    p, m = timer["period"], timer["mask"]
+    n = (now - base) // p
+    c = n & m
+    best = None
+    for v in vals:
+        d = ((v & m) - c) & m
+        if d == 0:
+            d = m + 1
+        x = base + (n + d) * p
+        if best is None or x < best:
+            best = x
+    return best
+
+
+def _compare_check(evs: list[dict], key, timer: dict, regs, capmap, lower: str) -> bool:
+    """The interrupt raised when the timer reaches the value in any of
+    `regs` (as last written or captured), lowered by `lower`: does it give
+    the recording's entries, each at or after a raise and none missing?
+    The runtime's rule, run over the recording."""
+    tb = _TimerBase(timer)
+    vals: dict[int, int] = {}
+    x = None
+    high = False
+    pending: list[int] = []
+    entries = 0
+
+    def fire_until(t):
+        nonlocal x, high
+        while x is not None and x <= t:
+            if not high:
+                high = True
+                pending.append(x)
+            x = _next_match(timer, tb.base, vals.values(), x)
+
+    for e in evs:
+        t = e.get("t")
+        if t is None:
+            return False
+        fire_until(t)
+        if "exc" in e:
+            if e["event"] == "enter" and _ekey(e) == key:
+                if not pending:
+                    return False
+                pending.pop(0)
+                entries += 1
+            continue
+        k = _ek(e)
+        if high and (lower == "any" or k == lower):
+            # The access that lowers it, before the entry it raised: not
+            # the handler's, so not this rule's interrupt.
+            if pending:
+                return False
+            high = False
+        moved = tb.see(e)
+        if e["op"] == "w":
+            if e["off"] in regs:
+                vals[e["off"]] = e["value"]
+                moved = True
+            for o in capmap.get(k, ()):
+                if o in regs:
+                    vals[o] = tb.value(t)
+                    moved = True
+        if moved:
+            x = _next_match(timer, tb.base, vals.values(), t)
+    return entries > 0 and len(pending) <= 1
+
+
+def _fit_compare(evs: list[dict], key, entries: list[int], timer, capmap, lower):
+    """A compare timer: the interrupt at the instant the device's timer
+    reaches the value written (or captured) into one of its registers.
+    With a timer (from captures) the registers whose value the timer
+    shows at each entry; without one, the timer fitted from the entries
+    and the values written before them. (timer, registers) when the
+    rule gives every recorded entry (`_compare_check`), else None."""
+    if any(t is None for t in entries) or not entries:
+        return None
+    # The registers' values at each entry, as written (or captured).
+    cur: dict[int, int] = {}
+    at: list[dict[int, int]] = []
+    tb = _TimerBase(timer) if timer else None
+    written: dict[int, int] = {}
+    for e in evs:
+        if "exc" in e:
+            if e["event"] == "enter" and _ekey(e) == key:
+                at.append(dict(cur))
+            continue
+        if tb is not None:
+            tb.see(e)
+        if e["op"] == "w":
+            cur[e["off"]] = e["value"]
+            written[e["off"]] = written.get(e["off"], 0) + 1
+            if tb is not None:
+                for o in capmap.get(_ek(e), ()):
+                    cur[o] = tb.value(e.get("t"))
+    if len(at) != len(entries):
+        return None
+    tried = []
+    if timer:
+        tried.append(timer)
+    else:
+        for off, n in sorted(written.items(), key=lambda kv: -kv[1]):
+            if n < 2:
+                continue
+            samples = [(t, a[off]) for t, a in zip(entries, at) if off in a]
+            fit = _fit_counter(samples, 32)
+            if fit:
+                tried += _timer_with_start(evs, fit, entries[0])
+    for tm in tried:
+        tb = _TimerBase(tm)
+        # The base at each entry, as the runtime has it then.
+        bases = []
+        i = 0
+        for e in evs:
+            if "exc" in e:
+                if e["event"] == "enter" and _ekey(e) == key:
+                    bases.append(tb.base)
+                continue
+            tb.see(e)
+        cands = []
+        for t, a, b in zip(entries, at, bases):
+            c = _count(tm, t, b)
+            cands.append({o for o, v in a.items() if (v & tm["mask"]) == c})
+        if any(not c for c in cands):
+            continue
+        regs: set[int] = set()
+        left = list(cands)
+        while left:
+            # The register that explains most entries left; of equals, the
+            # one written least (a compare value is set and kept, an event
+            # register the handler clears is written every time), then the
+            # one nearest those picked (compare registers sit together).
+            pick = max(sorted({o for c in left for o in c}),
+                       key=lambda o: (sum(1 for c in left if o in c), -written.get(o, 0),
+                                      -min((abs(o - r) for r in regs), default=0)))
+            regs.add(pick)
+            left = [c for c in left if pick not in c]
+        if _compare_check(evs, key, tm, regs, capmap, lower):
+            return tm, sorted(regs)
+    return None
+
+
+def infer_irqs(evs: list[dict], owned=None, timer: dict | None = None, capmap=None, compare: bool = True):
+    """The interrupts whose handlers touch the window, each with when the
+    device raises it and what lowers it: ([irq], the timer a compare rule
+    uses). `owned`: only these (exception, source) keys (`irq_owners`:
+    the ones whose handlers begin here).
 
     The trigger of an entry is the window's last access before it (not a
     read of a polled register: how often that happens is the firmware's
     timing); "reset" when there is none. One delay per trigger event is a
     rule ("after"); else entries at a steady interval are "periodic";
-    else the delay is replayed per occurrence of each trigger event (an
-    occurrence that raised nothing: -1)."""
+    else a compare timer, raised when the device's timer reaches a value
+    written (`_fit_compare`), if one gives every entry; else the delay is
+    replayed per occurrence of each trigger event (an occurrence that
+    raised nothing: -1)."""
     if not any("exc" in e for e in evs):
-        return []
+        return [], None
+    capmap = capmap or {}
+    nested = _returns(evs)
     acc = [e for e in evs if "op" in e]
     polled = {a["off"] for a, b in zip(acc, acc[1:]) if a["op"] == b["op"] == "r" and a["off"] == b["off"]}
-    stack: list[int] = []
-    episodes: dict[int, list[dict]] = {}
+    stack: list[tuple] = []
+    episodes: dict[tuple, list[dict]] = {}
     cur: dict[int, dict] = {}
     trigger = None              # (key, occurrence, t)
     count: dict[str, int] = {}  # occurrences of each event so far
     for e in evs:
         if "exc" in e:
-            n = e["exc"]
+            n = _ekey(e)
             if e["event"] == "enter":
+                if not nested:
+                    stack.clear()
                 ep = {"exc": n, "t": e.get("t"), "trigger": trigger, "first": None, "accesses": 0}
                 stack.append(n)
                 cur[len(stack)] = ep
@@ -480,23 +975,28 @@ def infer_irqs(evs: list[dict], owned=None) -> list[dict]:
                 ep["first"] = e
         if e["op"] == "r" and e["off"] in polled:
             continue
-        k = _key(e["op"], e["off"])
+        k = _ek(e)
         trigger = (k, count.get(k, 0), e.get("t"))
         count[k] = count.get(k, 0) + 1
     out = []
-    for n, eps in sorted(episodes.items()):
+    used = None
+    for n, eps in sorted(episodes.items(), key=lambda kv: (kv[0][0], kv[0][1] or 0)):
         mine = [ep for ep in eps if ep["accesses"]]
         if not mine or (owned is not None and n not in owned):
             continue
-        irq: dict = {"exc": n, "entries": len(mine)}
+        irq: dict = {"exc": n[0], "entries": len(mine)}
+        if n[1] is not None:
+            irq["source"] = n[1]
         # Lowered by the access the handler starts with.
-        firsts = {_key(ep["first"]["op"], ep["first"]["off"]) for ep in mine}
+        firsts = {_ek(ep["first"]) for ep in mine}
         irq["lower"] = sorted(firsts) if len(firsts) == 1 else ["any"]
         ts = [ep["t"] for ep in mine]
         if any(t is None for t in ts):
             irq["mode"] = "none"
             out.append(irq)
             continue
+        if len(mine) == len(eps):
+            irq["_key"], irq["_ts"] = n, ts
         delays: dict[str, dict[int, int]] = {}
         for ep in mine:
             k, j, t0 = ep["trigger"] or ("reset", 0, 0)
@@ -532,7 +1032,21 @@ def infer_irqs(evs: list[dict], owned=None) -> list[dict]:
         else:
             irq.update(mode="times", times=ts)
         out.append(irq)
-    return out
+    # Delays no one rule gives (replayed per occurrence, or the recorded
+    # instants): a compare timer, if one gives every entry.
+    for irq in out:
+        n, ts = irq.pop("_key", None), irq.pop("_ts", None)
+        replayed = irq["mode"] == "times" or (irq["mode"] == "after" and
+                                              not all(len(v) == 1 for v in irq["on"].values()))
+        if n is None or not replayed or not compare:
+            continue
+        cmp = _fit_compare(evs, n, ts, used or timer, capmap, irq["lower"][0])
+        if cmp is not None:
+            used = cmp[0]
+            for k in ("on", "precision", "times"):
+                irq.pop(k, None)
+            irq.update(mode="compare", regs=cmp[1])
+    return out, used
 
 
 def _periodic(ts: list[int]):
@@ -544,37 +1058,161 @@ def _periodic(ts: list[int]):
     return iv[len(iv) // 2]
 
 
-def machine_irq(exc: int, cpu: str | None) -> int | None:
-    """The machine file's `irq` for an exception number: on the M profile
-    exception 16 + n is IRQ n; elsewhere unknown (an interrupt controller
-    is between)."""
-    if exc >= 16 and (cpu is None or cpu.startswith("cortex-m")):
+def _m_profile(cpu: str | None) -> bool:
+    return cpu is None or cpu.startswith("cortex-m")
+
+
+def _m_machine(machine: dict | None) -> bool:
+    """A machine file of the M profile (its `cpu` a Cortex-M, or its
+    `arch` armv6m/armv7m/armv8m...)."""
+    arch = str((machine or {}).get("arch", ""))
+    return str((machine or {}).get("cpu") or "").startswith("cortex-m") or (
+        arch.startswith("armv") and arch.endswith("m"))
+
+
+def machine_irq(exc: int, cpu: str | None, source: int | None = None, ic_kind: str | None = None) -> int | None:
+    """The machine file's `irq` for an interrupt: on the M profile
+    exception 16 + n is IRQ n; behind a PLIC (`interrupt_controller`
+    kind "plic") the source the handler claimed; elsewhere unknown (the
+    JSON gives the exception and the source for the user to wire)."""
+    if source is not None and ic_kind == "plic":
+        return source
+    if source is None and exc >= 16 and _m_profile(cpu):
         return exc - 16
     return None
+
+
+def ic_ranges(machine: dict | None) -> list[tuple[int, int]]:
+    """The machine's own interrupt controller and timer: a CLINT's 64 KiB,
+    a PLIC's 64 MiB (QEMU virt's layout) and its CLINT."""
+    ic = (machine or {}).get("interrupt_controller")
+    if not isinstance(ic, dict) or ic.get("base") is None:
+        return []
+    lo = hwtrace.num(ic["base"])
+    if ic.get("kind") == "plic":
+        clint = hwtrace.num(ic.get("clint_base", 0x2000000))
+        return [(lo, lo + 0x4000000), (clint, clint + 0x10000)]
+    return [(lo, lo + 0x10000)]
 
 
 # -- the draft as a whole ------------------------------------------------------------------
 
 
-def infer(recs: list[dict], window: dict, names=None, owners=None) -> dict:
+def _infer_regs(evs, timer=None, capmap=None, flags=False):
+    """Every register of the window; `flags`: with event flags the timer
+    sets (any register written or captured may hold the compare value)."""
+    capmap = capmap or {}
+    by_reg: dict[int, list[str]] = {}
+    for k, offs in capmap.items():
+        for o in offs:
+            by_reg.setdefault(o, []).append(k)
+    offs = sorted({e["off"] for e in evs if "op" in e})
+    cmps = sorted({e["off"] for e in evs if "op" in e and e["op"] == "w"} | set(by_reg)) if flags else ()
+    return [infer_register(evs, o, timer, by_reg.get(o, ()), cmps, capmap) for o in offs]
+
+
+def _timers(evs: list[dict]):
+    """The device timers the recording's captures allow (`_capture_pairs`:
+    the pair with most samples that fits), each with the captures that
+    fit it: [(timer, {write key: [registers]})]."""
+    pairs = _capture_pairs(evs)
+    sizes = {e["off"]: e["size"] for e in evs if "op" in e}
+    for (off, k), samples in sorted(pairs.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        fit = _fit_counter([(t, v) for t, v, _ in samples], 8 * sizes[off])
+        if not fit:
+            continue
+        out = []
+        for tm in _timer_with_start(evs, fit, min(t for t, _, _ in samples)):
+            capmap: dict[str, list[int]] = {}
+            # A capture changes what the register reads: an event after
+            # which it reads only what was written to it is no capture.
+            for (o, kk), ss in sorted(pairs.items()):
+                if (len({v for _, v, _ in ss}) > 1 and not all(own for _, _, own in ss)
+                        and all(_count(tm, t, tm["base"]) == v for t, v, _ in ss)):
+                    capmap.setdefault(kk, []).append(o)
+            # With no capture left the timer may still be a compare's.
+            out.append((tm, capmap))
+        return out
+    return []
+
+
+def infer(recs: list[dict], window: dict, names=None, owners=None, beyond: bool = True) -> dict:
     """One window's draft: its registers and interrupts (`owners`:
-    `irq_owners` of the recording, computed here if not given)."""
-    evs = device_events(recs, window["base"], window["size"])
+    `irq_owners` of the recording, computed here if not given). Beyond
+    the per-register rules: a countdown a write loads, a timer its
+    registers capture, an interrupt at the timer's compare -- each kept
+    only when the draft then replays less of the recording and still
+    answers every read as recorded (`beyond` False: none of them, the
+    draft as PLAN.md M31 RE-2 made it)."""
     if owners is None:
         owners = irq_owners(recs)
-    owned = {n for n, a in owners.items() if window["base"] <= a < window["base"] + window["size"]}
-    offs = sorted({e["off"] for e in evs if "op" in e})
-    regs = [infer_register(evs, o) for o in offs]
+    lo, hi = window["base"], window["base"] + window["size"]
+    owned = {n for n, a in owners.items() if lo <= a < hi}
+
+    def build(cd=None, timer=None, capmap=None):
+        evs = device_events(recs, lo, window["size"], cd)
+        model = dict(window)
+        model["registers"] = _infer_regs(evs, timer, capmap)
+        model["irqs"], used = infer_irqs(evs, owned, timer, capmap, beyond)
+        model["accesses"] = sum(1 for e in evs if "op" in e)
+        tm = used or (timer if any(r.get("capture") for r in model["registers"]) else None)
+        if tm:
+            model["timer"] = tm
+            regs = _infer_regs(evs, tm, capmap if tm is timer else None, flags=True)
+            if any(r.get("flags") for r in regs):
+                model["registers"] = regs
+        if cd:
+            model["countdown"] = cd
+        return model, evs
+
+    best, evs = build()
+    score = replay_left(best)["values"]
+    for cd in _countdown_candidates(evs) if beyond else ():
+        m2, _ = build(cd)
+        s2 = replay_left(m2)["values"]
+        if s2 < score and _exact(m2, recs):
+            best, score = m2, s2
+    cd = best.get("countdown")
+    for tm, capmap in _timers(device_events(recs, lo, window["size"], cd)) if beyond else ():
+        m2, _ = build(cd, tm, capmap)
+        s2 = replay_left(m2)["values"]
+        # A capture says what a counter read also says, and more (the
+        # value held until the next capture): taken at an equal score.
+        if (s2 < score or (s2 == score and "timer" in m2 and "timer" not in best)) and _exact(m2, recs):
+            best, score = m2, s2
+            break
     if names:
-        for r in regs:
+        for r in best["registers"]:
             nm = names(window["base"] + r["offset"])
             if nm:
                 r["name"] = nm
-    model = dict(window)
-    model["registers"] = regs
-    model["irqs"] = infer_irqs(evs, owned)
-    model["accesses"] = sum(1 for e in evs if "op" in e)
-    return model
+    return best
+
+
+def _exact(model: dict, recs: list[dict]) -> bool:
+    a = agreement(model, recs)
+    return a["agree"] == a["reads"]
+
+
+def replay_left(model: dict) -> dict:
+    """What the draft still replays rather than says as a rule: the
+    recorded values in its replay trajectories, delays replayed per
+    occurrence and recorded instants (`values`), and the Lua lines they
+    take (`lines`, as `lua_source` writes them)."""
+    values = lines = 0
+    for r in model["registers"]:
+        rp = r.get("replay")
+        if rp:
+            values += sum(len(t) // 2 for ts in rp["on"].values() for _, t in ts)
+            lines += len(_replay_lua(rp).splitlines())
+    for q in model["irqs"]:
+        if q["mode"] == "after" and not all(len(v) == 1 for v in q["on"].values()):
+            values += sum(len(v) for v in q["on"].values())
+            lines += len(_irq_lua(q))
+        elif q["mode"] == "times":
+            values += len(q["times"])
+            lines += len(_irq_lua(q))
+    return {"values": values, "lines": lines}
 
 
 class Sim:
@@ -593,10 +1231,59 @@ class Sim:
         self.ridx = {o: 0 for o in self.regs}
         self.rpos = {o: [0, 0] for o in self.regs}
         self.occ: dict[int, dict[str, list]] = {o: {} for o in self.regs}
+        # The countdown (its count, the value that loaded it), the timer's
+        # base and the captures by event.
+        self.cd = model.get("countdown")
+        self.cd_n, self.cd_v = 0, None
+        self.timer = model.get("timer")
+        self.tbase = None if not self.timer or self.timer.get("start") else self.timer["base"]
+        self.caps: dict[str, list[int]] = {}
+        for o, r in self.regs.items():
+            for k in r.get("capture", ()):
+                self.caps.setdefault(k, []).append(o)
+        # Event flags: (register, flag, its state); the registers' last
+        # values written or captured (a flag's compare value).
+        self.flags = [(o, f, _FlagState()) for o, r in self.regs.items() for f in r.get("flags", ())]
+        self.cmpv: dict[int, int] = {}
 
-    def _event(self, op, off, value):
+    def key(self, op, off, value):
+        """The event's key, and the value its rules are split by (the
+        countdown's "/0" events: the value that loaded it)."""
         k = _key(op, off)
-        kv = _key(op, off, value) if op == "w" else None
+        cd = self.cd
+        if cd:
+            if k == cd["load"]:
+                fm = (1 << cd["width"]) - 1
+                self.cd_n, self.cd_v = (value >> cd["shift"]) & fm, value & ~(fm << cd["shift"])
+                return k, self.cd_v
+            elif k in cd["dec"]:
+                self.cd_n = max(0, self.cd_n - 1)
+                if self.cd_n == 0:
+                    return k + "/0", self.cd_v
+        return k, (value if op == "w" else None)
+
+    def count(self, t):
+        return _count(self.timer, t, self.tbase)
+
+    def _event(self, op, off, value, t=None):
+        raw = value
+        k, value = self.key(op, off, value)
+        kv = f"{k}={value:#x}" if value is not None else None
+        if op == "w" and self.timer:
+            start = k == self.timer.get("start")
+            capd = self.caps.get(k, ())
+            hit = [(f, fs) for _, f, fs in self.flags if start or f["cmp"] == off or f["cmp"] in capd]
+            for f, fs in hit:
+                fs.settle(self.timer, self.tbase, self.cmpv.get(f["cmp"]), t)
+            if start:
+                self.tbase = t
+            self.cmpv[off] = raw
+            for o in capd:
+                c = self.count(t)
+                self.store[o] = c & _mask(self.regs[o]["size"])
+                self.cmpv[o] = c
+            for _, fs in hit:
+                fs.since = t
         for ro, r in self.regs.items():
             if op == "r" and ro == off:
                 continue
@@ -632,7 +1319,7 @@ class Sim:
     def read(self, off, t=None):
         r = self.regs.get(off) or self.regs.get(off & ~3)
         if r is None:
-            self._event("r", off, None)
+            self._event("r", off, None, t)
             return self.mem.get(off, 0)
         o = r["offset"]
         c = r.get("counter")
@@ -650,20 +1337,27 @@ class Sim:
                 v |= (v0 if self.cnt[o][gi] < kk else v1) & g["mask"]
             if r.get("replay"):
                 v |= self._replayed(o, r) & r["replay"]["mask"]
+            for fo, f, fs in self.flags:
+                if fo == o:
+                    fs.settle(self.timer, self.tbase, self.cmpv.get(f["cmp"]), t)
+                    v |= f["mask"] if fs.bit else 0
         self.nreads[o] += 1
         for gi in range(len(self.cnt[o])):
             self.cnt[o][gi] += 1
-        self._event("r", o, None)
+        self._event("r", o, None, t)
         return v
 
-    def write(self, off, value):
+    def write(self, off, value, t=None):
         r = self.regs.get(off) or self.regs.get(off & ~3)
         if r is None:
             self.mem[off] = value
         else:
             self.store[r["offset"]] = value & _mask(r["size"])
             off = r["offset"]
-        self._event("w", off, value)
+            for fo, f, fs in self.flags:
+                if fo == off:
+                    fs.bit, fs.since = (1 if value & f["mask"] else 0), t
+        self._event("w", off, value, t)
 
 
 def agreement(model: dict, recs: list[dict]) -> dict:
@@ -677,7 +1371,7 @@ def agreement(model: dict, recs: list[dict]) -> dict:
         if "op" not in e:
             continue
         if e["op"] == "w":
-            sim.write(e["off"], e["value"])
+            sim.write(e["off"], e["value"], e.get("t"))
             continue
         v = sim.read(e["off"], e.get("t"))
         a = per.setdefault(e["off"], [0, 0])
@@ -694,15 +1388,124 @@ def agreement(model: dict, recs: list[dict]) -> dict:
 # -- the Lua -------------------------------------------------------------------------------
 
 RUNTIME = r'''
--- The runtime: applies the table above. A read gives
---   (last write & echo) | fixed | each rule mask's v0 or v1 | the replayed bits
+-- The runtime: applies the tables above. A read gives
+--   (last write or capture & echo) | fixed | each rule mask's v0 or v1 | the replayed bits
 -- (or the counter); then every access is an event for the other
 -- registers' rules and replays (a read of a register is not one for its own).
-local function ev_key(op, off) return string.format("%s:0x%x", op, off) end
+local CAPS, CMPREG = {}, {}
+for off, r in pairs(REGS) do
+  for _, k in ipairs(r.capture or {}) do
+    CAPS[k] = CAPS[k] or {}
+    table.insert(CAPS[k], off)
+  end
+end
+for _, q in ipairs(IRQS) do
+  if q.mode == "compare" then for _, off in ipairs(q.regs) do CMPREG[off] = true end end
+end
+local FLAGS = {}
+for off, r in pairs(REGS) do
+  for _, f in ipairs(r.flags or {}) do table.insert(FLAGS, { reg = off, mask = f.mask, cmp = f.cmp }) end
+end
+
+-- The event's key ("w:0x28"; "w:0x28/0" when it leaves the countdown at
+-- zero) and the value its rules are split by.
+local function ev_key(self, op, off, value)
+  local k = string.format("%s:0x%x", op, off)
+  if CD then
+    if k == CD.load then
+      local fm = (1 << CD.width) - 1
+      self.cd_n, self.cd_v = (value >> CD.shift) & fm, value & ~(fm << CD.shift)
+      return k, self.cd_v
+    elseif CD.dec[k] then
+      if self.cd_n > 0 then self.cd_n = self.cd_n - 1 end
+      if self.cd_n == 0 then return k .. "/0", self.cd_v end
+    end
+  end
+  if op == "w" then return k, value end
+  return k, nil
+end
+
+local function count(self, now)
+  if not self.tbase or now < self.tbase then return 0 end
+  return ((now - self.tbase) // TIMER.period) & TIMER.mask
+end
+
+-- When the timer next equals v after `now` (one it equals now: a whole
+-- span on).
+local function match_after(self, v, now)
+  local p, m = TIMER.period, TIMER.mask
+  local n = (now - self.tbase) // p
+  local d = ((v & m) - (n & m)) & m
+  if d == 0 then d = m + 1 end
+  return self.tbase + (n + d) * p
+end
+
+local function cmp_next(self, q, now)
+  if not self.tbase then return nil end
+  local best
+  for _, off in ipairs(q.regs) do
+    local v = self.cmpv[off]
+    if v then
+      local x = match_after(self, v, now)
+      if not best or x < best then best = x end
+    end
+  end
+  return best
+end
+
+-- An event flag: set once the timer has reached its compare value since
+-- the flag was written, the value changed or the timer started.
+local function flag_settle(self, i, fl, now)
+  if self.fbit[i] == 0 and self.tbase and self.fsince[i] then
+    local v = self.cmpv[fl.cmp]
+    if v and match_after(self, v, self.fsince[i]) <= now then self.fbit[i] = 1 end
+  end
+end
+
+local function cmp_arm(self, dev, line, q, now)
+  local x = cmp_next(self, q, now)
+  self.cmp_at[line] = x
+  if x then dev:schedule(line - 1, x) else dev:cancel(line - 1) end
+end
 
 local function event(self, dev, op, off, value)
-  local k = ev_key(op, off)
-  local kv = op == "w" and string.format("%s=0x%x", k, value) or nil
+  local raw = value
+  local k
+  k, value = ev_key(self, op, off, value)
+  local kv = value and string.format("%s=0x%x", k, value) or nil
+  local moved = {}
+  if op == "w" and TIMER then
+    local now = dev:icount()
+    local start = k == TIMER.start
+    local cs = CAPS[k]
+    local hit
+    for i, fl in ipairs(FLAGS) do
+      local h = start or fl.cmp == off
+      if not h and cs then
+        for _, o in ipairs(cs) do h = h or o == fl.cmp end
+      end
+      if h then
+        flag_settle(self, i, fl, now)
+        hit = hit or {}
+        hit[#hit + 1] = i
+      end
+    end
+    if start then
+      self.tbase = now
+      moved.all = true
+    end
+    self.cmpv[off] = raw
+    if CMPREG[off] then moved[off] = true end
+    if cs then
+      for _, o in ipairs(cs) do
+        local c = count(self, now)
+        self.store[o] = c & ((1 << (8 * REGS[o].size)) - 1)
+        self.cmpv[o] = c
+        if CMPREG[o] then moved[o] = true end
+      end
+    end
+    for _, i in ipairs(hit or {}) do self.fsince[i] = now end
+  end
   for roff, r in pairs(REGS) do
     if not (op == "r" and roff == off) then
       if r.rules then
@@ -736,6 +1539,11 @@ local function event(self, dev, op, off, value)
       self.high[line] = false
       dev:irq(line - 1, false)
     end
+    if q.mode == "compare" then
+      local again = moved.all
+      for _, o in ipairs(q.regs) do again = again or moved[o] end
+      if again then cmp_arm(self, dev, line, q, dev:icount()) end
+    end
     local ents = q.mode == "after" and q.on[k]
     if ents then
       local occ = self.iocc[line]
@@ -767,6 +1575,11 @@ local function fresh(self)
   self.store, self.mem, self.nreads, self.state, self.cnt = {}, {}, {}, {}, {}
   self.rkey, self.ridx, self.rpos, self.occ = {}, {}, {}, {}
   self.high, self.next_time, self.iocc = {}, {}, {}
+  self.cd_n, self.cd_v = 0, nil
+  self.tbase = TIMER and not TIMER.start and TIMER.base or nil
+  self.cmpv, self.cmp_at = {}, {}
+  self.fbit, self.fsince = {}, {}
+  for i = 1, #FLAGS do self.fbit[i] = 0 end
   for off, r in pairs(REGS) do
     self.store[off] = r.reset or 0
     self.nreads[off] = 0
@@ -821,6 +1634,12 @@ function draft.read(self, dev, offset, size)
       v = v | ((self.cnt[off][gi] < st[2] and st[1] or st[3]) & g.mask)
     end
     if r.replay then v = v | (replayed(self, off, r.replay) & r.replay.mask) end
+    for i, fl in ipairs(FLAGS) do
+      if fl.reg == off then
+        flag_settle(self, i, fl, dev:icount())
+        if self.fbit[i] ~= 0 then v = v | fl.mask end
+      end
+    end
   end
   self.nreads[off] = self.nreads[off] + 1
   local cnt = self.cnt[off]
@@ -838,6 +1657,12 @@ function draft.write(self, dev, offset, size, value)
     off = REGS[offset] and offset or (offset & ~3)
     self.store[off] = value & ((1 << (8 * r.size)) - 1)
     if r.console then dev:console_write(string.char(value & 0xff)) end
+    for i, fl in ipairs(FLAGS) do
+      if fl.reg == off then
+        self.fbit[i] = (value & fl.mask) ~= 0 and 1 or 0
+        self.fsince[i] = dev:icount()
+      end
+    end
   end
   event(self, dev, "w", off, value)
 end
@@ -854,6 +1679,8 @@ function draft.tick(self, dev, key, now)
     local i = self.next_time[line] + 1
     self.next_time[line] = i
     if q.times[i] then dev:schedule(key, q.times[i]) end
+  elseif q.mode == "compare" then
+    cmp_arm(self, dev, line, q, self.cmp_at[line] or now)
   end
 end
 '''
@@ -886,7 +1713,10 @@ def _say(r: dict) -> list[str]:
         out.append("  written bytes go to the console")
     elif k == "wo":
         out.append("  never read: storage")
-    if r.get("echo"):
+    if r.get("capture"):
+        out.append(f"  {_bits(r['echo'])} hold the timer as {', '.join(r['capture'])} captured it"
+                   + (", or what was last written" if r["writes"] else "") + f" (reset {_hex(r.get('reset', 0))})")
+    elif r.get("echo"):
         out.append(f"  {_bits(r['echo'])} read back what was last written (reset {_hex(r.get('reset', 0))})")
     if r.get("fixed") or (k == "const"):
         out.append(f"  reads hold {_hex(r.get('fixed', 0))} in the bits nothing else drives")
@@ -904,6 +1734,8 @@ def _say(r: dict) -> list[str]:
                 out.append(f"  {_bits(g['mask'])}: after {key}, {_hex(v0)} for {kk} read(s), then {_hex(v1)}")
             else:
                 out.append(f"  {_bits(g['mask'])}: after {key}, {_hex(v1)}")
+    for f in r.get("flags", ()):
+        out.append(f"  {_bits(f['mask'])}: set when the timer reaches +{f['cmp']:#x}'s value, else as last written")
     rp = r.get("replay")
     if rp:
         evs = [k for k in rp["on"] if k != "reset"]
@@ -949,6 +1781,35 @@ def _replay_lua(rp: dict) -> str:
     return "\n".join(out)
 
 
+def _irq_lua(q: dict) -> list[str]:
+    """An interrupt's IRQS entry: one line, or for delays replayed per
+    occurrence and recorded instants a line per eight."""
+    d = {"exc": q["exc"], "mode": q["mode"], "lower": q["lower"][0]}
+    if "source" in q:
+        d["source"] = q["source"]
+    if q["mode"] == "after" and not all(len(v) == 1 for v in q["on"].values()):
+        out = ["  " + _lua_table(d)[:-2] + ", on = {"]
+        for k, v in q["on"].items():
+            key = k if k.isidentifier() else f"[{json.dumps(k)}]"
+            items = [_lua_table(x) for x in v]
+            out.append(f"      {key} = {{")
+            out += ["        " + ", ".join(items[i:i + 8]) + "," for i in range(0, len(items), 8)]
+            out.append("      },")
+        out.append("    } },")
+        return out
+    if q["mode"] == "times":
+        items = [_lua_table(x) for x in q["times"]]
+        return (["  " + _lua_table(d)[:-2] + ", times = {"]
+                + ["      " + ", ".join(items[i:i + 8]) + "," for i in range(0, len(items), 8)] + ["    } },"])
+    if q["mode"] == "after":
+        d["on"] = q["on"]
+    elif q["mode"] == "periodic":
+        d["first"], d["period"] = q["first"], q["period"]
+    elif q["mode"] == "compare":
+        d["regs"] = q["regs"]
+    return ["  " + _lua_table(d) + ","]
+
+
 def lua_source(model: dict, recording: str) -> str:
     name = _lua_ident(model["name"])
     lines = [
@@ -969,9 +1830,31 @@ def lua_source(model: dict, recording: str) -> str:
         "--           that changes them, the trajectory after each occurrence as",
         "--           {occurrences, {value, reads, ...}} (the last value held, the",
         "--           last entry for any further occurrence); \"reset\": before any",
+        "--   capture the events that store the device's TIMER in it, as a write does",
+        "--   flags   bits set when TIMER reaches the value of register `cmp` (as",
+        "--           written or captured), else what was last written to them",
         "",
-        "local REGS = {",
     ]
+    cd = model.get("countdown")
+    if cd:
+        lines += [f"-- A countdown: a write to +{cd['load'][2:]} loads bits {cd['shift']}-"
+                  f"{cd['shift'] + cd['width'] - 1} of the value; each",
+                  f"-- {', '.join(cd['dec'])} takes one off. The one that leaves it at zero is the",
+                  "-- event \"KEY/0\" (\"KEY/0=VAL\": VAL the value that loaded it).",
+                  "local CD = " + _lua_table({"load": cd["load"], "shift": cd["shift"], "width": cd["width"],
+                                              "dec": {k: True for k in cd["dec"]}}), ""]
+    else:
+        lines += ["local CD = nil", ""]
+    tm = model.get("timer")
+    if tm:
+        how = (f"from each {tm['start']} (at {tm['base']} in the recording)" if tm.get("start")
+               else f"from {tm['base']}")
+        lines += [f"-- The device's timer: one tick every {tm['period']} clock units {how},",
+                  f"-- counting modulo {_hex(tm['mask'] + 1)}.",
+                  "local TIMER = " + _lua_table({k: v for k, v in tm.items() if v is not None}), ""]
+    else:
+        lines += ["local TIMER = nil", ""]
+    lines.append("local REGS = {")
     for r in model["registers"]:
         for c in _say(r):
             lines.append("  -- " + c)
@@ -981,6 +1864,10 @@ def lua_source(model: dict, recording: str) -> str:
                 fields.append(f"{k} = {_hex(r[k])}")
         if r.get("console"):
             fields.append("console = true")
+        if r.get("capture"):
+            fields.append("capture = " + _lua_table(r["capture"]))
+        if r.get("flags"):
+            fields.append("flags = " + _lua_table(r["flags"]))
         if r.get("counter"):
             fields.append(f"counter = {_lua_table({k: v for k, v in r['counter'].items()})}")
         if r.get("rules"):
@@ -999,15 +1886,15 @@ def lua_source(model: dict, recording: str) -> str:
     lines.append("-- {occurrences, delay} per occurrence of the event in order, -1 raising")
     lines.append("-- nothing, the last entry for any further one; \"reset\" counts from 0;")
     lines.append("-- \"periodic\": at `first`, then every `period`; \"times\": at the recorded")
-    lines.append("-- instants. Lowered by the `lower` event (the access the handler begins")
-    lines.append("-- with), or any access.")
+    lines.append("-- instants; \"compare\": when TIMER reaches the value in any of `regs` (as")
+    lines.append("-- last written or captured). Lowered by the `lower` event (the access the")
+    lines.append("-- handler begins with), or any access. `source`: the interrupt the handler")
+    lines.append("-- claimed from the interrupt controller.")
     lines.append("local IRQS = {")
     for q in model["irqs"]:
         if q["mode"] == "none":
             continue
-        d = {"exc": q["exc"], "mode": q["mode"], "lower": q["lower"][0]}
         if q["mode"] == "after":
-            d["on"] = q["on"]
             lines.append(f"  -- exception {q['exc']}, {q['entries']} entries in the recording; each trigger "
                          "followed by it / seen: " + ", ".join(f"{k} {a}/{b}" for k, (a, b) in q["precision"].items()))
             if all(len(v) == 1 for v in q["on"].values()):
@@ -1015,12 +1902,13 @@ def lua_source(model: dict, recording: str) -> str:
             else:
                 lines.append("  -- (the delays replayed per occurrence: no one delay fits)")
         elif q["mode"] == "periodic":
-            d["first"], d["period"] = q["first"], q["period"]
             lines.append(f"  -- exception {q['exc']}, {q['entries']} entries at a steady interval")
+        elif q["mode"] == "compare":
+            lines.append(f"  -- exception {q['exc']}, {q['entries']} entries, each when the timer reached "
+                         + " or ".join(f"+{o:#x}" for o in q["regs"]))
         else:
-            d["times"] = q["times"]
             lines.append(f"  -- exception {q['exc']}, {q['entries']} entries with no steady trigger: their instants")
-        lines.append("  " + _lua_table(d) + ",")
+        lines += _irq_lua(q)
     lines.append("}")
     lines.append("")
     lines.append("local draft = {}")
@@ -1042,10 +1930,10 @@ def _load_machine(path: str | None) -> dict | None:
         return json.load(f)
 
 
-def peripheral_entry(model: dict, lua_path: str, cpu: str | None) -> dict:
+def peripheral_entry(model: dict, lua_path: str, cpu: str | None, ic_kind: str | None = None) -> dict:
     p = {"name": model["name"], "plugin": os.path.abspath(lua_path), "model": _lua_ident(model["name"]),
          "base": _hex(model["base"]), "size": _hex(model["size"])}
-    lines = [machine_irq(q["exc"], cpu) for q in model["irqs"] if q["mode"] != "none"]
+    lines = [machine_irq(q["exc"], cpu, q.get("source"), ic_kind) for q in model["irqs"] if q["mode"] != "none"]
     if "machine_irq" in model and len(lines) <= 1:
         p["irq"] = model["machine_irq"]
     elif len(lines) == 1 and lines[0] is not None:
@@ -1084,7 +1972,8 @@ def machine_with(machine_path: str, entries: list[dict], out: str) -> None:
         f.write("\n")
 
 
-def library_entry(lib_dir: str, model: dict, lua_name: str, family: str | None, cpu: str | None) -> None:
+def library_entry(lib_dir: str, model: dict, lua_name: str, family: str | None, cpu: str | None,
+                  ic_kind: str | None = None) -> None:
     """Add (or replace) the draft's entry in DIR/manifest.json, so
     `scaffold --library DIR` can wire it in (docs/model-library.md)."""
     path = os.path.join(lib_dir, "manifest.json")
@@ -1098,7 +1987,7 @@ def library_entry(lib_dir: str, model: dict, lua_name: str, family: str | None, 
     man.setdefault("families", {}).setdefault(fam, {"match": [fam], "description": "drafted from recordings"})
     mid = f"{fam}.{_lua_ident(model['name'])}"
     inst = {"name": model["name"].upper(), "base": _hex(model["base"])}
-    irqs = [machine_irq(q["exc"], cpu) for q in model["irqs"] if q["mode"] != "none"]
+    irqs = [machine_irq(q["exc"], cpu, q.get("source"), ic_kind) for q in model["irqs"] if q["mode"] != "none"]
     if irqs and irqs[0] is not None:
         inst["irq"] = irqs[0]
     kinds = sorted({r["kind"] for r in model["registers"]})
@@ -1174,20 +2063,38 @@ def _window_arg(s: str):
     return (r[0], r[1], name)
 
 
+def prepare(recs: list[dict], machine: dict | None = None, t_scale=None) -> list[dict]:
+    """A loaded recording made ready to infer from: its times in clock
+    units (`t_scale`), and off the M profile each exception entry marked
+    with the source its handler claimed (`claim_sources`). Without a
+    machine a recording with returns and exception numbers under 256 is
+    taken for the M profile's."""
+    if t_scale is not None:
+        recs = hwtrace.scale_time(recs, t_scale)
+    m_profile = _m_machine(machine) or (
+        machine is None and _returns(recs) and all(r["exc"] < 256 for r in recs if "exc" in r))
+    return claim_sources(recs, ic_ranges(machine), skip=m_profile)
+
+
 def draft(recording: str, *, output: str | None = None, machine: str | None = None, window=(),
           name: str | None = None, machine_out: str | None = None, library: str | None = None,
           family: str | None = None, check_image: str | None = None, max_insns: int = 30_000_000,
-          emu_args=(), lb: str | None = None) -> dict:
+          emu_args=(), lb: str | None = None, t_scale=None) -> dict:
     """The whole command: infer, write the Lua (and the machine, the
-    manifest), check. Returns the ladybug.model-draft/1 object."""
+    manifest), check. Returns the ladybug.model-draft/1 object.
+    `t_scale`: clock units per unit of the recording's `t` (a number or
+    "N/D"), for a recorder with its own time unit."""
     header, recs = hwtrace.load(recording, exc=True)
     m = _load_machine(machine)
+    recs = prepare(recs, m, t_scale)
+    cpu = (m or {}).get("cpu")
+    ic = (m or {}).get("interrupt_controller")
+    ic_kind = ic.get("kind") if isinstance(ic, dict) else None
     wins = windows(recs, m, [_window_arg(w) if isinstance(w, str) else w for w in window])
     if not wins:
         raise DraftError(f"{recording}: no register accesses")
     if name and len(wins) == 1:
         wins[0]["name"] = name
-    cpu = (m or {}).get("cpu")
     names = hwtrace.machine_names(os.path.join(machine, "machine.json") if machine and os.path.isdir(machine)
                                   else machine)
     owners = irq_owners(recs)
@@ -1210,8 +2117,8 @@ def draft(recording: str, *, output: str | None = None, machine: str | None = No
             with open(path, "w") as f:
                 f.write(lua_source(md, recording))
             if library:
-                library_entry(library, md, os.path.basename(path), family, cpu)
-        entry = peripheral_entry(md, path or f"{_lua_ident(md['name'])}.lua", cpu)
+                library_entry(library, md, os.path.basename(path), family, cpu, ic_kind)
+        entry = peripheral_entry(md, path or f"{_lua_ident(md['name'])}.lua", cpu, ic_kind)
         entries.append(entry)
         regs = []
         for r in md["registers"]:
@@ -1225,7 +2132,7 @@ def draft(recording: str, *, output: str | None = None, machine: str | None = No
         irqs = []
         for q in md["irqs"]:
             iq = {k: v for k, v in q.items() if k not in ("times",)}
-            mi = machine_irq(q["exc"], cpu)
+            mi = machine_irq(q["exc"], cpu, q.get("source"), ic_kind)
             if mi is not None:
                 iq["machine_irq"] = mi
             if "times" in q:
@@ -1236,7 +2143,11 @@ def draft(recording: str, *, output: str | None = None, machine: str | None = No
               "kinds": {k: sum(1 for r in md["registers"] if r["kind"] == k)
                         for k in sorted({r["kind"] for r in md["registers"]})},
               "replayed_registers": sum(1 for r in md["registers"] if r.get("replay")),
-              "agreement": agreement(md, recs), "peripheral": entry}
+              "replay_left": replay_left(md), "agreement": agreement(md, recs), "peripheral": entry}
+        if md.get("countdown"):
+            mo["countdown"] = md["countdown"]
+        if md.get("timer"):
+            mo["timer"] = md["timer"]
         obj["models"].append(mo)
     if machine_out:
         if not machine:
@@ -1262,6 +2173,17 @@ def summary(obj: dict) -> str:
                    f"({', '.join(f'{k} {v}' for k, v in m['kinds'].items())}), "
                    f"{m['replayed_registers']} with bits replayed; the recording's {a['reads']} reads, "
                    f"{a['agree']} answered as recorded" + (f" -> {m['lua']}" if m["lua"] else ""))
+        if m.get("countdown"):
+            cd = m["countdown"]
+            out.append(f"  a countdown: {cd['load']} loads bits {cd['shift']}-{cd['shift'] + cd['width'] - 1}, "
+                       f"{', '.join(cd['dec'])} count it down")
+        if m.get("timer"):
+            tm = m["timer"]
+            out.append(f"  a timer: a tick every {tm['period']} clock units, modulo {_hex(tm['mask'] + 1)}"
+                       + (f", started by {tm['start']}" if tm.get("start") else ""))
+        rl = m["replay_left"]
+        if rl["values"]:
+            out.append(f"  replayed: {rl['values']} recorded values ({rl['lines']} lines of the draft)")
         for r in m["registers"]:
             out.append(f"  +{r['offset']}{' ' + r['name'] if r.get('name') else ''}: {r['kind']}")
         for q in m["irqs"]:
@@ -1269,9 +2191,11 @@ def summary(obj: dict) -> str:
                        f"{k} (+{v[0][1]})" if len(v) == 1 else f"{k} ({len(v)} delays replayed)"
                        for k, v in q["on"].items()),
                    "periodic": lambda q: f"every {q['period']} from {q['first']}",
+                   "compare": lambda q: "when the timer reaches " + " or ".join(f"+{o:#x}" for o in q["regs"]),
                    "times": lambda q: f"at {q['times']} recorded instants",
                    "none": lambda q: "no clock: when unknown"}[q["mode"]](q)
-            out.append(f"  interrupt: exception {q['exc']}" + (f" (irq {q['machine_irq']})" if "machine_irq" in q
+            out.append(f"  interrupt: exception {q['exc']}" + (f" source {q['source']}" if "source" in q else "")
+                       + (f" (irq {q['machine_irq']})" if "machine_irq" in q
                                                                  else "") + f", {how}; lowered by {q['lower'][0]}")
     if obj.get("machine"):
         out.append(f"machine with the draft: {obj['machine']}")
@@ -1303,6 +2227,9 @@ def main(argv=None) -> int:
     ap.add_argument("--family", help="--library: the family id the entry is for")
     ap.add_argument("--check", metavar="IMAGE", help="run IMAGE on --machine-out against the recording")
     ap.add_argument("--max-insns", type=int, default=30_000_000)
+    ap.add_argument("--t-scale", metavar="F",
+                    help="clock units per unit of the recording's t (a number or N/D): a recorder's own time "
+                         "unit (a trace probe's cycles, a logic analyser's ns) to the machine clock")
     ap.add_argument("--emu-args", default="", help="more `ladybug emu` options for --check (one string)")
     ap.add_argument("--json", action="store_true", help="print ladybug.model-draft/1")
     try:
@@ -1313,7 +2240,7 @@ def main(argv=None) -> int:
     try:
         obj = draft(a.log, output=a.output, machine=a.machine, window=a.window, name=a.name,
                     machine_out=a.machine_out, library=a.library, family=a.family, check_image=a.check,
-                    max_insns=a.max_insns, emu_args=shlex.split(a.emu_args))
+                    max_insns=a.max_insns, emu_args=shlex.split(a.emu_args), t_scale=a.t_scale)
     except (DraftError, hwtrace.TraceError, OSError, ValueError, KeyError) as e:
         if a.json:
             print(json.dumps({"schema": SCHEMA, "exit_code": 3, "error": str(e)}))

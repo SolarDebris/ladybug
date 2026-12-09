@@ -15,10 +15,17 @@ answered must be the simulator's. Across firmware: the G474 bus
 application's drafts on the AG-7 trial firmware and back (the same part,
 other code): rules carry over, a replay does not.
 
+PLAN.md M32 RE-7: what each draft still replays (recorded values, and the
+draft's Lua lines that hold them), as RE-2 drafted it (`infer(...,
+beyond=False)`) and now -- the I2C NBYTES countdown, the nRF TIMERs'
+captures, compare interrupts and event flags -- each draft still giving
+the hand run exactly; and a RISC-V recording, the interrupt's source the
+PLIC claim.
+
     model_check.py --ladybug zig-out/bin/ladybug            # the gate's subset
     model_check.py --ladybug ... --table                     # every device: PLAN's table
 
-Exit 0 all passed, 1 a failure, 2 an image missing (firmware/build_io.sh,
+Exit 0 all passed, 1 a failure, 77 an image missing (firmware/build_io.sh,
 firmware/build_agent_trial.sh).
 """
 
@@ -77,7 +84,17 @@ TARGETS = {
     # ticker and the display), the budget the measure.
     "upy-run": dict(machine=os.path.join(HERE, "machines", "nrf51-microbit-lua.json"),
                     image=os.path.join(IMG, "cortex-m", "micropython-microbit.elf"), budget=3_000_000,
-                    end=None, devices=["timer0", "timer1", "rtc1"], gate=["timer1"]),
+                    end=None, devices=["timer0", "timer1", "rtc1"], gate=["timer0", "timer1"]),
+    # Off the M profile (PLAN.md M32 RE-7): RISC-V virt's 16550 behind the
+    # PLIC, its THRE interrupt the machine external interrupt, the source
+    # the handler claims (10) the machine file's irq. Not exact (`inexact`):
+    # the THRE line is high from IER's write while the hart has the
+    # interrupt masked, and a draft times an interrupt by its entries --
+    # draft and replay.lua part where the firmware reads the PLIC's pending
+    # bit.
+    "rv-plic": dict(machine=os.path.join(ROOT, "machines", "riscv-virt-bare.json"),
+                    image=os.path.join(HERE, "riscv", "build", "t_plic.elf"), budget=200_000,
+                    end="DONE", devices=["uart0"], gate=["uart0"], inexact=True),
 }
 # Drafts carried to another firmware on the same part: (from, to, devices).
 CROSS = [("g474-bus", "g474-trial", ["rcc", "lpuart1"]), ("g474-trial", "g474-bus", ["rcc", "lpuart1"])]
@@ -127,7 +144,8 @@ class Target:
 
     def record(self):
         self.hand = self.run(self.machine, self.rec)
-        _, self.recs = hwtrace.load(self.rec, exc=True)
+        _, recs = hwtrace.load(self.rec, exc=True)
+        self.recs = modelgen.prepare(recs, self.mdesc)
         return self.hand
 
     def window(self, dev):
@@ -194,7 +212,7 @@ def sim_agrees(model_obj: dict, recs_all, log_recs, window) -> tuple[int, int, o
             continue
         off = r["addr"] - b
         if r["op"] == "w":
-            sim.write(off, r["value"])
+            sim.write(off, r["value"], r.get("t"))
             continue
         v = sim.read(off, r.get("t"))
         n += 1
@@ -203,6 +221,10 @@ def sim_agrees(model_obj: dict, recs_all, log_recs, window) -> tuple[int, int, o
         elif first is None:
             first = (n, hex(off), hex(v), hex(r["value"]))
     return n, agree, first
+
+
+def left(rl):
+    return f"{rl['values']} values/{rl['lines']} lines"
 
 
 def fmt(m):
@@ -228,13 +250,18 @@ def run_target(lb, name, tmp, devices, table_rows):
         dm = measure(t, mo, [w], t.recs, hc)
         n, agree, first = sim_agrees(md, t.recs, dm["log"], w)
         rm = measure(t, t.replay([dev]), [w], t.recs, hc)
+        md["before"] = modelgen.replay_left(modelgen.infer(t.recs, {"name": dev, "base": w[0], "size": w[1]},
+                                                           beyond=False))
         kinds = ", ".join(f"{k} {v}" for k, v in md["kinds"].items())
         irq = "; ".join(f"exc {q['exc']} {q['mode']}" for q in md["irqs"]) or "none"
         hand_ok = dm["retired"] == hand["retired"] and dm["console"] == len(hc) and not dm["first"]
-        check(n == agree and dm["exit"] == 0,
+        # On its own recording a draft gives the hand run exactly (RE-7:
+        # recognising more must not cost that), but where `inexact` says why.
+        check(n == agree and dm["exit"] == 0 and (hand_ok or spec.get("inexact")),
               f"{name}/{dev}: draft ({len(md['registers'])} registers: {kinds}; interrupt {irq}): {fmt(dm)}; "
               f"the Lua answered {agree} of {n} reads as the simulator"
               + (f" (first difference {first})" if first else "") + f" | replay: {fmt(rm)}"
+              + f" | replay left {left(md['before'])} -> {left(md['replay_left'])}"
               + ("" if hand_ok else " [draft differs from the hand run]"))
         table_rows.append((name, dev, hand, rm, dm, md))
         out[dev] = (dm, rm, md)
@@ -319,7 +346,8 @@ def main():
     missing = [f for f in need if not os.path.exists(f)]
     if missing:
         return proc.skip("SKIP: missing " + ", ".join(os.path.relpath(f, ROOT) for f in missing)
-                         + " (firmware/build_io.sh, firmware/build_agent_trial.sh, firmware/fetch.sh)")
+                         + " (firmware/build_io.sh, firmware/build_agent_trial.sh, firmware/fetch.sh, "
+                           "make -C tests/firmware/riscv)")
     tmp = a.keep or tempfile.mkdtemp(prefix="model-check-")
     os.makedirs(tmp, exist_ok=True)
     rows: list = []
@@ -356,6 +384,33 @@ def main():
             check(dm["console"] == len(hand["console"]) and any(r["kind"] == "console" for r in md["registers"]),
                   f"g474-bus/lpuart1: the draft's TDR is a console ({dm['console']} bytes as the hand run); "
                   f"replay.lua prints {rm['console']}")
+        # Beyond replay (PLAN.md M32 RE-7): the I2C controller's NBYTES
+        # countdown derives its ISR; the nRF TIMERs' captures, compare
+        # interrupts and event flags leave nothing replayed; RISC-V's
+        # interrupt source is the PLIC claim. Each run as recorded.
+        if "g474-bus" in res:
+            dm, rm, md = res["g474-bus"]["i2c1"]
+            isr = next(r for r in md["registers"] if r["offset"] == "0x18")
+            check(md.get("countdown", {}).get("load") == "w:0x4" and "replay" not in isr["kind"]
+                  and md["replay_left"]["values"] < md["before"]["values"] and not dm["first"],
+                  f"g474-bus/i2c1: NBYTES a countdown ({md.get('countdown')}), the ISR {isr['kind']}; "
+                  f"replay left {left(md['before'])} -> {left(md['replay_left'])}")
+        if "upy-run" in res:
+            for dev in ("timer0", "timer1"):
+                dm, rm, md = res["upy-run"][dev]
+                check(md.get("timer") and [q["mode"] for q in md["irqs"]] == ["compare"]
+                      and md["replay_left"]["values"] == 0 and not dm["first"],
+                      f"upy-run/{dev}: a timer ({md.get('timer')}), the interrupt at its compare, "
+                      f"{', '.join(r['kind'] for r in md['registers'] if r['kind'] not in ('wo', 'const'))}; "
+                      f"replay left {left(md['before'])} -> {left(md['replay_left'])}; "
+                      f"{dm['matched']} of {dm['events']} accesses")
+        if "rv-plic" in res:
+            dm, rm, md = res["rv-plic"]["uart0"]
+            q = md["irqs"][0] if md["irqs"] else {}
+            check(q.get("source") == 10 and md["peripheral"].get("irq") == 10
+                  and dm["matched"] >= rm["matched"] and dm["console"] >= rm["console"],
+                  f"rv-plic/uart0: exception {q.get('exc'):#x} claimed as source {q.get('source')}, the machine's "
+                  f"irq {md['peripheral'].get('irq')}: {fmt(dm)} (replay.lua: {fmt(rm)})")
         # The interrupt: TIMER1's drafted from the recording's exception
         # records keeps MicroPython's ticker going; replay.lua has none.
         if "upy-run" in res:
@@ -365,7 +420,8 @@ def main():
                   f"upy-run/timer1: the draft raises exception 25 (IRQ 9) as recorded: {dm['matched']} of "
                   f"{dm['events']} accesses in {dm['retired']} insns; replay.lua stops at {rm['first']}"
                   + (f" (replay run: exit {rm['exit']}: {rm['plugin_error']})" if rm["exit"] else ""))
-        for n in names if a.table else [x for x in ("g474-bus", "fe310", "upy-run") if x in names]:
+        for n in [x for x in names if not TARGETS[x].get("inexact")] if a.table else \
+                [x for x in ("g474-bus", "fe310", "upy-run") if x in names]:
             t_all(lb, n, tmp, rows)
         if "g474-trial" in names:
             t_library(lb, tmp)
@@ -387,6 +443,15 @@ def main():
                 if md["irqs"]:
                     kinds += "; " + ", ".join(f"exc {q['exc']} {q['mode']}" for q in md["irqs"])
             print(f"| {name} | {dev} | {h} | {fmt(rm) if rm else '-'} | {fmt(dm)}{kinds} |")
+        print()
+        print("| Target | Device | replay left, RE-2 (values/lines) | RE-7 | draft's kinds |")
+        print("|---|---|---|---|---|")
+        for name, dev, hand, rm, dm, md in rows:
+            if md and "before" in md:
+                ks = ", ".join(f"{k} {v}" for k, v in md["kinds"].items())
+                if md["irqs"]:
+                    ks += "; " + ", ".join(f"exc {q['exc']} {q['mode']}" for q in md["irqs"])
+                print(f"| {name} | {dev} | {left(md['before'])} | {left(md['replay_left'])} | {ks} |")
     for ok, line in results:
         print(("PASS " if ok else "FAIL ") + line)
     failed = sum(1 for ok, _ in results if not ok)
