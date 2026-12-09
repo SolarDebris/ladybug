@@ -799,7 +799,6 @@ fn compressed(comptime xlen: u8, ext: Ext, w: *Writer, h: u32) Error!bool {
     return true;
 }
 
-
 // -- the gc harts' extensions (PLAN.md M24) -------------------------------
 
 const rm_names = [8][]const u8{ "rne", "rtz", "rdn", "rup", "rmm", "", "", "dyn" };

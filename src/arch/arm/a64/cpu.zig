@@ -3544,7 +3544,6 @@ pub const Cpu = struct {
         for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
         break :blk t ++ aa32_helper_table;
     };
-
 };
 
 // -- tests -----------------------------------------------------------------------

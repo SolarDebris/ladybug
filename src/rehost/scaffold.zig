@@ -127,9 +127,9 @@ pub const Region = struct { base: u64, size: u64 };
 /// The ARM M-profile architecture for a core name (docs/machine-file.md).
 pub fn mArchOf(cpu: []const u8) ?[]const u8 {
     const t = [_][2][]const u8{
-        .{ "cortex-m0", "armv6m" },       .{ "cortex-m0+", "armv6m" },      .{ "cortex-m0plus", "armv6m" },
-        .{ "cortex-m1", "armv6m" },       .{ "cortex-m3", "armv7m" },       .{ "cortex-m4", "armv7m" },
-        .{ "cortex-m7", "armv7m" },       .{ "cortex-m23", "armv8m.base" }, .{ "cortex-m33", "armv8m.main" },
+        .{ "cortex-m0", "armv6m" },         .{ "cortex-m0+", "armv6m" },      .{ "cortex-m0plus", "armv6m" },
+        .{ "cortex-m1", "armv6m" },         .{ "cortex-m3", "armv7m" },       .{ "cortex-m4", "armv7m" },
+        .{ "cortex-m7", "armv7m" },         .{ "cortex-m23", "armv8m.base" }, .{ "cortex-m33", "armv8m.main" },
         .{ "cortex-m55", "armv8.1m.main" },
     };
     for (t) |e| if (std.mem.eql(u8, cpu, e[0])) return e[1];

@@ -147,7 +147,7 @@ fn decode(w: *Writer, x: u32, pc: u32) Error!bool {
         32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 46, 48, 56 => {
             const names = [_][]const u8{
                 "lb", "lh", "lwl", "lw", "lbu", "lhu", "lwr", "", "sb", "sh", "swl", "sw", "", "", "swr", "",
-                "ll", "", "", "",  "",    "",    "",   "", "sc",
+                "ll", "",   "",    "",   "",    "",    "",    "", "sc",
             };
             try w.print("{s} ", .{names[(x >> 26) - 32]});
             try reg(w, rt);

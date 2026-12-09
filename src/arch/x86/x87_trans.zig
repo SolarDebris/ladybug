@@ -659,7 +659,7 @@ const log2_e_sig: u128 = 0xb8aa3b295c17f0bb_be87fed0691d3e89;
 const fyl2x_coeff_0 = mk(0x4000, 0xb8aa3b295c17f0bc);
 const fyl2x_coeff_0_low = mk(0xbfbf, 0x834972fe2d7bab1b);
 const fyl2x_coeff = [_]u80{
-    fyl2x_coeff_0,              mk(0x3ffe, 0xf6384ee1d01febb8), mk(0x3ffe, 0x93bb62877cdfa2e3),
+    fyl2x_coeff_0,                  mk(0x3ffe, 0xf6384ee1d01febb8), mk(0x3ffe, 0x93bb62877cdfa2e3),
     mk(0x3ffd, 0xd30bb153d808f269), mk(0x3ffd, 0xa42589eaf451499e), mk(0x3ffd, 0x864d42c0f8f17517),
     mk(0x3ffc, 0xe3476578adf26272), mk(0x3ffc, 0xc506c5f874e6d80f), mk(0x3ffc, 0xac5cf50cc57d6372),
     mk(0x3ffc, 0xb1ed0066d971a103),

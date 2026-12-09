@@ -456,138 +456,138 @@ pub fn deviceMap(gpa: Allocator, s: *session_mod.Session, regs: Regs, img: Image
     var pass: u32 = 0;
     const pass_blocks = opts.max_blocks;
     while (pass < opts.passes) : (pass += 1) {
-    next_states.clearRetainingCapacity();
-    ram_next.clearRetainingCapacity();
-    const pass_start = m.blocks;
-    var fi: usize = 0;
-    while (fi < m.funcs.items.len) : (fi += 1) {
-        if (m.blocks - pass_start >= pass_blocks) {
-            m.truncated = true;
-            break;
-        }
-        const entry = m.funcs.items[fi].addr;
-        const src = m.funcs.items[fi].source;
-        const by_args = src == .call or src == .symbol or src == .identify;
-        const one = Ctxs{ .n = 1, .s = .{unknown} ++ @as([MAX_CTX - 1]State, undefined) };
-        const ctxs = if (by_args) entry_states.get(entry) orelse one else one;
-        var visits: u32 = 0;
-        var ret: ?u64 = null;
-        var ret_conflict = false;
-        var ret_seen = false;
-        for (ctxs.s[0..ctxs.n]) |cs| {
-        states.clearRetainingCapacity();
-        work.clearRetainingCapacity();
-        try states.put(gpa, entry, cs);
-        try work.append(gpa, entry);
-        while (work.pop()) |pc| {
-            if (visits >= opts.per_func or m.blocks - pass_start >= pass_blocks) {
+        next_states.clearRetainingCapacity();
+        ram_next.clearRetainingCapacity();
+        const pass_start = m.blocks;
+        var fi: usize = 0;
+        while (fi < m.funcs.items.len) : (fi += 1) {
+            if (m.blocks - pass_start >= pass_blocks) {
                 m.truncated = true;
                 break;
             }
-            visits += 1;
-            m.blocks += 1;
-            const in = states.get(pc).?;
-            var block = ir.Block.init(gpa);
-            defer block.deinit();
-            s.liftAt(pc, opts.insns_per_block, &block) catch {
-                m.lift_failures += 1;
+            const entry = m.funcs.items[fi].addr;
+            const src = m.funcs.items[fi].source;
+            const by_args = src == .call or src == .symbol or src == .identify;
+            const one = Ctxs{ .n = 1, .s = .{unknown} ++ @as([MAX_CTX - 1]State, undefined) };
+            const ctxs = if (by_args) entry_states.get(entry) orelse one else one;
+            var visits: u32 = 0;
+            var ret: ?u64 = null;
+            var ret_conflict = false;
+            var ret_seen = false;
+            for (ctxs.s[0..ctxs.n]) |cs| {
+                states.clearRetainingCapacity();
+                work.clearRetainingCapacity();
+                try states.put(gpa, entry, cs);
+                try work.append(gpa, entry);
+                while (work.pop()) |pc| {
+                    if (visits >= opts.per_func or m.blocks - pass_start >= pass_blocks) {
+                        m.truncated = true;
+                        break;
+                    }
+                    visits += 1;
+                    m.blocks += 1;
+                    const in = states.get(pc).?;
+                    var block = ir.Block.init(gpa);
+                    defer block.deinit();
+                    s.liftAt(pc, opts.insns_per_block, &block) catch {
+                        m.lift_failures += 1;
+                        continue;
+                    };
+                    exits.clearRetainingCapacity();
+                    acc.clearRetainingCapacity();
+                    ptrs.clearRetainingCapacity();
+                    stores.clearRetainingCapacity();
+                    walkBlock(gpa, &block, &in, regs, img_p, layout, entry, &acc, &exits, &ptrs, &stores) catch |e| switch (e) {
+                        error.OutOfMemory => return e,
+                    };
+                    for (stores.items) |x| {
+                        const g = try ram_next.getOrPut(gpa, x.addr);
+                        if (!g.found_existing) {
+                            g.value_ptr.* = .{ .size = x.size, .value = x.value orelse 0, .conflict = x.value == null };
+                        } else if (g.value_ptr.size != x.size or x.value == null or g.value_ptr.value != x.value.?) g.value_ptr.conflict = true;
+                    }
+                    for (ptrs.items) |at| if (!index.contains(at)) {
+                        try index.put(a, at, @intCast(m.funcs.items.len));
+                        try m.funcs.append(a, .{ .addr = at, .name = "", .source = .pointer });
+                    };
+                    for (acc.items) |x| {
+                        const g = try seen_acc.getOrPut(gpa, .{ entry, x.pc, x.addr | (@as(u64, @intFromBool(x.write)) << 63) });
+                        if (!g.found_existing) try m.accesses.append(a, x);
+                    }
+                    for (exits.items) |e| {
+                        var next: ?u64 = e.pc;
+                        var st = e.state;
+                        if (e.call) {
+                            m.funcs.items[fi].calls += 1;
+                            if (e.pc) |t| {
+                                const at = t & if (regs.thumb) ~@as(u64, 1) else ~@as(u64, 0);
+                                if (!index.contains(at) and img.mem.contains(at)) {
+                                    try index.put(a, at, @intCast(m.funcs.items.len));
+                                    try m.funcs.append(a, .{ .addr = at, .name = "", .source = .call });
+                                }
+                                var args = unknown;
+                                for (regs.args) |k| args[k] = st[k];
+                                const g = try next_states.getOrPut(gpa, at);
+                                if (!g.found_existing) g.value_ptr.* = .{};
+                                g.value_ptr.add(&args);
+                            }
+                            // Back at the return, with what a call preserves.
+                            next = block.pc_end;
+                            var kept = unknown;
+                            for (regs.saved) |k| kept[k] = st[k];
+                            st = kept;
+                        } else if (e.pc) |t| {
+                            const at = t & if (regs.thumb) ~@as(u64, 1) else ~@as(u64, 0);
+                            // A jump to another function: a tail call.
+                            if (at != entry and index.contains(at)) next = null;
+                        } else {
+                            // A return, or a jump through a register.
+                            ret_seen = true;
+                            if (st[regs.ret]) |v| {
+                                if (ret != null and ret.? != v) ret_conflict = true;
+                                ret = v;
+                            } else ret_conflict = true;
+                        }
+                        const n = next orelse continue;
+                        const at = n & if (regs.thumb) ~@as(u64, 1) else ~@as(u64, 0);
+                        if (!img.mem.contains(at)) continue;
+                        st[regs.pc] = null;
+                        const g = try states.getOrPut(gpa, at);
+                        if (!g.found_existing) {
+                            g.value_ptr.* = st;
+                            try work.append(gpa, at);
+                        } else if (meet(g.value_ptr, &st)) try work.append(gpa, at);
+                    }
+                }
+            }
+            m.funcs.items[fi].blocks = visits;
+            if (ret_seen and !ret_conflict and ret != null) {
+                m.funcs.items[fi].ret = ret;
+                m.funcs.items[fi].ret_known = true;
+            }
+        }
+        // Did any function's arguments, or any RAM word, become known?
+        var changed = false;
+        var rit = ram_next.iterator();
+        while (rit.next()) |kv| {
+            const old = ram_now.get(kv.key_ptr.*) orelse {
+                if (!kv.value_ptr.conflict) changed = true;
                 continue;
             };
-            exits.clearRetainingCapacity();
-            acc.clearRetainingCapacity();
-            ptrs.clearRetainingCapacity();
-            stores.clearRetainingCapacity();
-            walkBlock(gpa, &block, &in, regs, img_p, layout, entry, &acc, &exits, &ptrs, &stores) catch |e| switch (e) {
-                error.OutOfMemory => return e,
+            if (old.conflict != kv.value_ptr.conflict or old.value != kv.value_ptr.value) changed = true;
+        }
+        std.mem.swap(std.AutoHashMapUnmanaged(u64, RamVal), &ram_now, &ram_next);
+        var it = next_states.iterator();
+        while (it.next()) |kv| {
+            const old = entry_states.get(kv.key_ptr.*) orelse {
+                changed = true;
+                continue;
             };
-            for (stores.items) |x| {
-                const g = try ram_next.getOrPut(gpa, x.addr);
-                if (!g.found_existing) {
-                    g.value_ptr.* = .{ .size = x.size, .value = x.value orelse 0, .conflict = x.value == null };
-                } else if (g.value_ptr.size != x.size or x.value == null or g.value_ptr.value != x.value.?) g.value_ptr.conflict = true;
-            }
-            for (ptrs.items) |at| if (!index.contains(at)) {
-                try index.put(a, at, @intCast(m.funcs.items.len));
-                try m.funcs.append(a, .{ .addr = at, .name = "", .source = .pointer });
-            };
-            for (acc.items) |x| {
-                const g = try seen_acc.getOrPut(gpa, .{ entry, x.pc, x.addr | (@as(u64, @intFromBool(x.write)) << 63) });
-                if (!g.found_existing) try m.accesses.append(a, x);
-            }
-            for (exits.items) |e| {
-                var next: ?u64 = e.pc;
-                var st = e.state;
-                if (e.call) {
-                    m.funcs.items[fi].calls += 1;
-                    if (e.pc) |t| {
-                        const at = t & if (regs.thumb) ~@as(u64, 1) else ~@as(u64, 0);
-                        if (!index.contains(at) and img.mem.contains(at)) {
-                            try index.put(a, at, @intCast(m.funcs.items.len));
-                            try m.funcs.append(a, .{ .addr = at, .name = "", .source = .call });
-                        }
-                        var args = unknown;
-                        for (regs.args) |k| args[k] = st[k];
-                        const g = try next_states.getOrPut(gpa, at);
-                        if (!g.found_existing) g.value_ptr.* = .{};
-                        g.value_ptr.add(&args);
-                    }
-                    // Back at the return, with what a call preserves.
-                    next = block.pc_end;
-                    var kept = unknown;
-                    for (regs.saved) |k| kept[k] = st[k];
-                    st = kept;
-                } else if (e.pc) |t| {
-                    const at = t & if (regs.thumb) ~@as(u64, 1) else ~@as(u64, 0);
-                    // A jump to another function: a tail call.
-                    if (at != entry and index.contains(at)) next = null;
-                } else {
-                    // A return, or a jump through a register.
-                    ret_seen = true;
-                    if (st[regs.ret]) |v| {
-                        if (ret != null and ret.? != v) ret_conflict = true;
-                        ret = v;
-                    } else ret_conflict = true;
-                }
-                const n = next orelse continue;
-                const at = n & if (regs.thumb) ~@as(u64, 1) else ~@as(u64, 0);
-                if (!img.mem.contains(at)) continue;
-                st[regs.pc] = null;
-                const g = try states.getOrPut(gpa, at);
-                if (!g.found_existing) {
-                    g.value_ptr.* = st;
-                    try work.append(gpa, at);
-                } else if (meet(g.value_ptr, &st)) try work.append(gpa, at);
-            }
+            if (!old.eql(kv.value_ptr)) changed = true;
         }
-        }
-        m.funcs.items[fi].blocks = visits;
-        if (ret_seen and !ret_conflict and ret != null) {
-            m.funcs.items[fi].ret = ret;
-            m.funcs.items[fi].ret_known = true;
-        }
-    }
-    // Did any function's arguments, or any RAM word, become known?
-    var changed = false;
-    var rit = ram_next.iterator();
-    while (rit.next()) |kv| {
-        const old = ram_now.get(kv.key_ptr.*) orelse {
-            if (!kv.value_ptr.conflict) changed = true;
-            continue;
-        };
-        if (old.conflict != kv.value_ptr.conflict or old.value != kv.value_ptr.value) changed = true;
-    }
-    std.mem.swap(std.AutoHashMapUnmanaged(u64, RamVal), &ram_now, &ram_next);
-    var it = next_states.iterator();
-    while (it.next()) |kv| {
-        const old = entry_states.get(kv.key_ptr.*) orelse {
-            changed = true;
-            continue;
-        };
-        if (!old.eql(kv.value_ptr)) changed = true;
-    }
-    m.passes = pass + 1;
-    if (!changed) break;
-    std.mem.swap(std.AutoHashMapUnmanaged(u64, Ctxs), &entry_states, &next_states);
+        m.passes = pass + 1;
+        if (!changed) break;
+        std.mem.swap(std.AutoHashMapUnmanaged(u64, Ctxs), &entry_states, &next_states);
     }
     return m;
 }

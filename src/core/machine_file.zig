@@ -463,14 +463,14 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
     // Reject an unknown top-level key rather than ignoring it: a typo like
     // "unmaped" would otherwise silently leave the default in place.
     const known = [_][]const u8{
-        "name",                 "description",  "arch",         "cpu",            "memory",
-        "flash",                "vector_table", "peripherals",  "injections",     "unmapped",
-        "semihosting",          "bitband",      "nvic_irqs",    "nvic_prio_bits", "interrupts",
-        "systick",              "fpu",          "idau",         "idau_nsc",       "vector_table_ns",
-        "interrupt_controller", "boot",         "high_vectors", "dtb",            "psci",
-        "bios",                 "test_device",  "timebase",     "cmdline",        "rngseed",
-        "entry_state",          "exception_levels", "cpus",     "initrd",
-        "hle",                  "schedule",
+        "name",                 "description",      "arch",         "cpu",            "memory",
+        "flash",                "vector_table",     "peripherals",  "injections",     "unmapped",
+        "semihosting",          "bitband",          "nvic_irqs",    "nvic_prio_bits", "interrupts",
+        "systick",              "fpu",              "idau",         "idau_nsc",       "vector_table_ns",
+        "interrupt_controller", "boot",             "high_vectors", "dtb",            "psci",
+        "bios",                 "test_device",      "timebase",     "cmdline",        "rngseed",
+        "entry_state",          "exception_levels", "cpus",         "initrd",         "hle",
+        "schedule",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {

@@ -656,18 +656,18 @@ pub const Script = struct {
         const self = ctxOf(Script, L);
         const libs = [_]struct { [*:0]const u8, c.lua_CFunction, []const []const u8 }{
             .{ "_G", c.luaopen_base, &.{
-                "_G",       "_VERSION", "assert", "error",  "getmetatable", "ipairs", "next",   "pairs",
-                "rawequal", "rawlen",   "rawget", "rawset", "select",       "setmetatable", "tonumber",
-                "tostring", "type",     "string", "table",  "math",         "utf8",
+                "_G",       "_VERSION", "assert", "error",  "getmetatable", "ipairs",       "next",     "pairs",
+                "rawequal", "rawlen",   "rawget", "rawset", "select",       "setmetatable", "tonumber", "tostring",
+                "type",     "string",   "table",  "math",   "utf8",
             } },
             .{ "string", c.luaopen_string, &.{
-                "byte",  "char", "find",    "format",  "gmatch", "gsub", "len",    "lower",
-                "match", "rep",  "reverse", "sub",     "upper",  "pack", "packsize", "unpack",
+                "byte",  "char", "find",    "format", "gmatch", "gsub", "len",      "lower",
+                "match", "rep",  "reverse", "sub",    "upper",  "pack", "packsize", "unpack",
             } },
             .{ "table", c.luaopen_table, &.{ "concat", "insert", "move", "pack", "remove", "sort", "unpack" } },
             .{ "math", c.luaopen_math, &.{
-                "abs",  "acos", "asin", "atan",   "ceil",       "cos",  "deg",  "exp",  "tointeger", "floor",
-                "fmod", "ult",  "log",  "max",    "min",        "modf", "rad",  "sin",  "sqrt",      "tan",
+                "abs",  "acos", "asin", "atan",       "ceil",       "cos",    "deg",        "exp", "tointeger", "floor",
+                "fmod", "ult",  "log",  "max",        "min",        "modf",   "rad",        "sin", "sqrt",      "tan",
                 "type", "pi",   "huge", "maxinteger", "mininteger", "random", "randomseed",
             } },
             .{ "utf8", c.luaopen_utf8, &.{ "char", "charpattern", "codepoint", "codes", "len", "offset" } },

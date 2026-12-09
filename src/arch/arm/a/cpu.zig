@@ -2142,7 +2142,6 @@ pub const Cpu = struct {
         }
         return 0;
     }
-
 };
 
 test "two cores on qemu-rr: an Inner Shareable TLBI reaches the other core's TLB and kicks no core" {

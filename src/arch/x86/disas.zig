@@ -504,7 +504,7 @@ test "a few lines as capstone prints them" {
         .{ .m = .m32, .code = &.{ 0x66, 0xff, 0x18 }, .s = "lcall [eax]" },
         .{ .m = .m32, .code = &.{ 0xea, 0, 0, 0, 0, 0x10, 0 }, .s = "ljmp 0x10:0" },
         .{ .m = .m16, .code = &.{ 0xe9, 0x00, 0x80 }, .s = "jmp 0xffff9003" },
-        .{ .m = .m16, .code = &.{ 0x98 }, .s = "cwde" },
+        .{ .m = .m16, .code = &.{0x98}, .s = "cwde" },
     };
     for (cases) |c| {
         var w: Writer = .fixed(&buf);

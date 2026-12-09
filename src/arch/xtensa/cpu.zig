@@ -1397,7 +1397,6 @@ pub fn Core(comptime cfg: Config) type {
                 return r;
             }
 
-
             fn hTie(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
                 if (!cfg.tie) unreachable;
                 const self = from(ctx);

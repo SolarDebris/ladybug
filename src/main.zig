@@ -79,7 +79,7 @@ const usage =
     \\  -h, --help      show this message
     \\  -V, --version   show the version
     \\
-    ++ "\n" ++ cli.options_usage ++
+++ "\n" ++ cli.options_usage ++
     \\
     \\A flat image is loaded at 0x7c00 in real mode, 1 MiB otherwise; an ELF
     \\image goes to the physical addresses in its program headers.
@@ -266,7 +266,6 @@ fn disasTo(
     out: *Io.Writer,
     err: *Io.Writer,
 ) !u8 {
-
     const elf_arch: loader.ElfArch = switch (opts.arch) {
         .armv8a => .aarch64,
         .mips32r2 => .mips,

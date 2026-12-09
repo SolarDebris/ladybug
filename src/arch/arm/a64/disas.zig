@@ -1536,18 +1536,22 @@ fn twoMisc(w: *Writer, x: u32, scalar: bool) Error!bool {
     const Op = struct { m: []const u8, sizes: u4, zero: bool = false, narrow: bool = false, long: bool = false };
     const table = [2][20]?Op{
         .{
-            .{ .m = "rev64", .sizes = 0b0111 },  .{ .m = "rev16", .sizes = 0b0001 }, .{ .m = "saddlp", .sizes = 0b0111, .long = true },
-            .{ .m = "suqadd", .sizes = 0b1111 }, .{ .m = "cls", .sizes = 0b0111 },   .{ .m = "cnt", .sizes = 0b0001 },
-            .{ .m = "sadalp", .sizes = 0b0111, .long = true }, .{ .m = "sqabs", .sizes = 0b1111 }, .{ .m = "cmgt", .sizes = 0b1111, .zero = true },
-            .{ .m = "cmeq", .sizes = 0b1111, .zero = true }, .{ .m = "cmlt", .sizes = 0b1111, .zero = true }, .{ .m = "abs", .sizes = 0b1111 },
-            null, null, null, null, null, null, .{ .m = "xtn", .sizes = 0b0111, .narrow = true }, null,
+            .{ .m = "rev64", .sizes = 0b0111 },                .{ .m = "rev16", .sizes = 0b0001 },              .{ .m = "saddlp", .sizes = 0b0111, .long = true },
+            .{ .m = "suqadd", .sizes = 0b1111 },               .{ .m = "cls", .sizes = 0b0111 },                .{ .m = "cnt", .sizes = 0b0001 },
+            .{ .m = "sadalp", .sizes = 0b0111, .long = true }, .{ .m = "sqabs", .sizes = 0b1111 },              .{ .m = "cmgt", .sizes = 0b1111, .zero = true },
+            .{ .m = "cmeq", .sizes = 0b1111, .zero = true },   .{ .m = "cmlt", .sizes = 0b1111, .zero = true }, .{ .m = "abs", .sizes = 0b1111 },
+            null,                                              null,                                            null,
+            null,                                              null,                                            null,
+            .{ .m = "xtn", .sizes = 0b0111, .narrow = true },  null,
         },
         .{
-            .{ .m = "rev32", .sizes = 0b0011 }, null, .{ .m = "uaddlp", .sizes = 0b0111, .long = true },
-            .{ .m = "usqadd", .sizes = 0b1111 }, .{ .m = "clz", .sizes = 0b0111 }, .{ .m = "mvn", .sizes = 0b0011 },
-            .{ .m = "uadalp", .sizes = 0b0111, .long = true }, .{ .m = "sqneg", .sizes = 0b1111 }, .{ .m = "cmge", .sizes = 0b1111, .zero = true },
-            .{ .m = "cmle", .sizes = 0b1111, .zero = true }, null, .{ .m = "neg", .sizes = 0b1111 },
-            null, null, null, null, null, null, .{ .m = "sqxtun", .sizes = 0b0111, .narrow = true }, .{ .m = "shll", .sizes = 0b0111 },
+            .{ .m = "rev32", .sizes = 0b0011 },                  null,                               .{ .m = "uaddlp", .sizes = 0b0111, .long = true },
+            .{ .m = "usqadd", .sizes = 0b1111 },                 .{ .m = "clz", .sizes = 0b0111 },   .{ .m = "mvn", .sizes = 0b0011 },
+            .{ .m = "uadalp", .sizes = 0b0111, .long = true },   .{ .m = "sqneg", .sizes = 0b1111 }, .{ .m = "cmge", .sizes = 0b1111, .zero = true },
+            .{ .m = "cmle", .sizes = 0b1111, .zero = true },     null,                               .{ .m = "neg", .sizes = 0b1111 },
+            null,                                                null,                               null,
+            null,                                                null,                               null,
+            .{ .m = "sqxtun", .sizes = 0b0111, .narrow = true }, .{ .m = "shll", .sizes = 0b0111 },
         },
     };
     var op: Op = if (opc < 20) (table[u][opc] orelse return false) else if (opc == 0b10100)

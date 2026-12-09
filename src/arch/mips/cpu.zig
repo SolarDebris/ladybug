@@ -240,28 +240,30 @@ pub const Cpu = struct {
 
     /// The copies between `Cpu` and `Core` (src/emu/snapcopy.zig), and
     /// every field that is not snapshot state, with why.
-    pub const snap = emu.snapcopy.Copy(Cpu, Core, .{ .not_state = &.{
-        // Configuration and wiring, the same before and after.
-        "space",
-        "cfg",
-        "clock_hook",
-        "trace_events",
-        // Always true (the lifter marks misaligned accesses).
-        "unalign_trap",
-        // An engine poll: `afterRestore` sets it.
-        "remap",
-        // Raised by a helper and consumed before the next block: the
-        // fault a translation failed with, the stop, the redirect, an
-        // exception's timing.
-        "mmu_fault",
-        "stop",
-        "redirect",
-        "exc_timed",
-        // The clock after an ERET, which the next `beforeBlock` reads
-        // and forgets -- before a budget stop at that boundary (the test
-        // "snapshot: eret_clock ..."; PLAN.md M32 ST-9).
-        "eret_clock",
-    } });
+    pub const snap = emu.snapcopy.Copy(Cpu, Core, .{
+        .not_state = &.{
+            // Configuration and wiring, the same before and after.
+            "space",
+            "cfg",
+            "clock_hook",
+            "trace_events",
+            // Always true (the lifter marks misaligned accesses).
+            "unalign_trap",
+            // An engine poll: `afterRestore` sets it.
+            "remap",
+            // Raised by a helper and consumed before the next block: the
+            // fault a translation failed with, the stop, the redirect, an
+            // exception's timing.
+            "mmu_fault",
+            "stop",
+            "redirect",
+            "exc_timed",
+            // The clock after an ERET, which the next `beforeBlock` reads
+            // and forgets -- before a budget stop at that boundary (the test
+            // "snapshot: eret_clock ..."; PLAN.md M32 ST-9).
+            "eret_clock",
+        },
+    });
 
     // The contract functions every core writes the same way, and the
     // helpers' shared ones (src/emu/cpumixin.zig, PLAN.md M32 ST-15).
@@ -1064,7 +1066,6 @@ pub const Cpu = struct {
         for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
         break :blk t;
     };
-
 };
 
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
@@ -1097,4 +1098,3 @@ test "snapshot: eret_clock is forgotten by the boundary after the ERET, before a
     try testing.expectEqual(Exc.int, (cpu.cp0.cause >> 2) & 0x1f);
     try testing.expectEqual(std.math.maxInt(u64), cpu.eret_clock);
 }
-

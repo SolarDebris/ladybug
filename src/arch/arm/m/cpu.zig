@@ -389,28 +389,30 @@ pub const Cpu = struct {
 
     /// The copies between `Cpu` and `Core` (src/emu/snapcopy.zig), and
     /// every field that is not snapshot state, with why.
-    pub const snap = emu.snapcopy.Copy(Cpu, Core, .{ .not_state = &.{
-        // Configuration and wiring, the same before and after.
-        "space",
-        "cfg",
-        "trace_events",
-        "clock_hook",
-        // `cfg.irq_trigger`, copied at create.
-        "trigger",
-        // Raised by a helper and read by the engine before the next block.
-        "redirect",
-        // CCR.UNALIGN_TRP, re-derived by `afterRestore` (`syncUnalign`).
-        "unalign_trap",
-        // An engine poll: `afterRestore` sets it (the SAU may differ).
-        "tb_flush",
-        // Set only inside one access (`as_secure`) or one exception
-        // entry's stacking (`derived`).
-        "as_secure",
-        "derived",
-        // An interrupt may have become takeable mid-block: cleared, the
-        // restored core looks at its next boundary anyway.
-        "exit_request",
-    } });
+    pub const snap = emu.snapcopy.Copy(Cpu, Core, .{
+        .not_state = &.{
+            // Configuration and wiring, the same before and after.
+            "space",
+            "cfg",
+            "trace_events",
+            "clock_hook",
+            // `cfg.irq_trigger`, copied at create.
+            "trigger",
+            // Raised by a helper and read by the engine before the next block.
+            "redirect",
+            // CCR.UNALIGN_TRP, re-derived by `afterRestore` (`syncUnalign`).
+            "unalign_trap",
+            // An engine poll: `afterRestore` sets it (the SAU may differ).
+            "tb_flush",
+            // Set only inside one access (`as_secure`) or one exception
+            // entry's stacking (`derived`).
+            "as_secure",
+            "derived",
+            // An interrupt may have become takeable mid-block: cleared, the
+            // restored core looks at its next boundary anyway.
+            "exit_request",
+        },
+    });
 
     // The contract functions every core writes the same way, and the
     // helpers' shared ones (src/emu/cpumixin.zig, PLAN.md M32 ST-15).

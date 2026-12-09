@@ -662,14 +662,18 @@ pub const emu_table = [_]Row(EmuOptions){
     .{ .names = &.{"--profile"}, .set = E.on("profile"), .help =
     \\      --profile          report where the instructions went, by function
     },
-    .{ .names = &.{"--max-insns"}, .value = true, .set = struct {
-        fn s(o: *EmuOptions, v: []const u8) ParseError!void {
-            // Zero means no limit, matching --max-exits on the KVM side.
-            const n = try parseAddr(v);
-            o.max_insns = if (n == 0) null else n;
-        }
-    }.s, .help =
-    \\      --max-insns N      stop after N instructions
+    .{
+        .names = &.{"--max-insns"},
+        .value = true,
+        .set = struct {
+            fn s(o: *EmuOptions, v: []const u8) ParseError!void {
+                // Zero means no limit, matching --max-exits on the KVM side.
+                const n = try parseAddr(v);
+                o.max_insns = if (n == 0) null else n;
+            }
+        }.s,
+        .help =
+        \\      --max-insns N      stop after N instructions
     },
     .{ .names = &.{"-d"}, .value = true, .set = struct {
         fn s(o: *EmuOptions, v: []const u8) ParseError!void {
@@ -1228,22 +1232,22 @@ pub const DisasOptions = struct {
 /// `disas --arch`'s words: the profile names, and the names people actually
 /// type for them.
 const disas_arch_names = [_]struct { []const u8, DisasArch }{
-    .{ "armv7m", .armv7m },            .{ "thumb", .armv7m },             .{ "cortex-m", .armv7m },
-    .{ "armv7em", .armv7em },          .{ "cortex-m4", .armv7em },        .{ "cortex-m7", .armv7em },
-    .{ "armv6m", .armv6m },            .{ "cortex-m0", .armv6m },         .{ "armv8m.base", .armv8m_base },
-    .{ "cortex-m23", .armv8m_base },   .{ "armv8m.main", .armv8m_main },  .{ "cortex-m33", .armv8m_main },
-    .{ "armv8.1m.main", .armv81m_main }, .{ "cortex-m55", .armv81m_main }, .{ "armv8a", .armv8a },
-    .{ "aarch64", .armv8a },           .{ "a64", .armv8a },               .{ "cortex-a53", .armv8a },
-    .{ "cortex-a57", .armv8a },        .{ "mips32r2", .mips32r2 },        .{ "mips", .mips32r2 },
-    .{ "mips32", .mips32r2 },          .{ "mips32r2el", .mips32r2el },    .{ "mipsel", .mips32r2el },
-    .{ "rv32imac", .rv32imac },        .{ "riscv32", .rv32imac },         .{ "rv32", .rv32imac },
-    .{ "rv64imac", .rv64imac },        .{ "riscv64", .rv64imac },         .{ "rv64", .rv64imac },
-    .{ "rv32gc", .rv32gc },            .{ "rv64gc", .rv64gc },            .{ "xtensa-dc233c", .xtensa_dc233c },
-    .{ "xtensa", .xtensa_dc233c },     .{ "dc233c", .xtensa_dc233c },     .{ "xtensa-lx106", .xtensa_lx106 },
-    .{ "lx106", .xtensa_lx106 },       .{ "xtensa-esp32s3", .xtensa_esp32s3 }, .{ "esp32s3", .xtensa_esp32s3 },
-    .{ "xtensa-esp32", .xtensa_esp32 }, .{ "esp32", .xtensa_esp32 },      .{ "x86-16", .x86_16 },
-    .{ "i8086", .x86_16 },             .{ "x86-32", .x86_32 },            .{ "i386", .x86_32 },
-    .{ "x86", .x86_32 },               .{ "x86-64", .x86_64 },            .{ "x86_64", .x86_64 },
+    .{ "armv7m", .armv7m },              .{ "thumb", .armv7m },                  .{ "cortex-m", .armv7m },
+    .{ "armv7em", .armv7em },            .{ "cortex-m4", .armv7em },             .{ "cortex-m7", .armv7em },
+    .{ "armv6m", .armv6m },              .{ "cortex-m0", .armv6m },              .{ "armv8m.base", .armv8m_base },
+    .{ "cortex-m23", .armv8m_base },     .{ "armv8m.main", .armv8m_main },       .{ "cortex-m33", .armv8m_main },
+    .{ "armv8.1m.main", .armv81m_main }, .{ "cortex-m55", .armv81m_main },       .{ "armv8a", .armv8a },
+    .{ "aarch64", .armv8a },             .{ "a64", .armv8a },                    .{ "cortex-a53", .armv8a },
+    .{ "cortex-a57", .armv8a },          .{ "mips32r2", .mips32r2 },             .{ "mips", .mips32r2 },
+    .{ "mips32", .mips32r2 },            .{ "mips32r2el", .mips32r2el },         .{ "mipsel", .mips32r2el },
+    .{ "rv32imac", .rv32imac },          .{ "riscv32", .rv32imac },              .{ "rv32", .rv32imac },
+    .{ "rv64imac", .rv64imac },          .{ "riscv64", .rv64imac },              .{ "rv64", .rv64imac },
+    .{ "rv32gc", .rv32gc },              .{ "rv64gc", .rv64gc },                 .{ "xtensa-dc233c", .xtensa_dc233c },
+    .{ "xtensa", .xtensa_dc233c },       .{ "dc233c", .xtensa_dc233c },          .{ "xtensa-lx106", .xtensa_lx106 },
+    .{ "lx106", .xtensa_lx106 },         .{ "xtensa-esp32s3", .xtensa_esp32s3 }, .{ "esp32s3", .xtensa_esp32s3 },
+    .{ "xtensa-esp32", .xtensa_esp32 },  .{ "esp32", .xtensa_esp32 },            .{ "x86-16", .x86_16 },
+    .{ "i8086", .x86_16 },               .{ "x86-32", .x86_32 },                 .{ "i386", .x86_32 },
+    .{ "x86", .x86_32 },                 .{ "x86-64", .x86_64 },                 .{ "x86_64", .x86_64 },
     .{ "amd64", .x86_64 },
 };
 

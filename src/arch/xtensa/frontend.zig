@@ -66,7 +66,7 @@ pub fn For(comptime cfg: Config) type {
             // sight of the guest (lx106's board has nothing there).
             const entry: u32 = @truncate(b.s.image.entry);
             var stub = [_]u8{
-                0x06, 0x02, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x06, 0x02, 0x00, 0x00, 0,    0,    0,    0,    0,    0, 0, 0,
                 0x01, 0xfe, 0xff, 0x21, 0xfe, 0xff, 0xa0, 0x00, 0x00,
             };
             std.mem.writeInt(u32, stub[4..8], entry, .little);

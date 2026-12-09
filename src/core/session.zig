@@ -2229,7 +2229,6 @@ pub const Session = struct {
         }
     }
 
-
     pub const StartError = error{StartUnreached} || RunError;
 
     /// Run from the current state until a start point is reached, without

@@ -272,8 +272,8 @@ const TestCpu = struct {
 
     pub const Core = struct { last_retired: u64 };
     pub const snap = @import("snapcopy.zig").Copy(@This(), Core, .{ .not_state = &.{
-        "state",      "stop",         "redirect", "tb_flush", "remap",    "yielded",    "exc_timed", "unalign_trap",
-        "exit_request", "monitor",    "clock_hook", "sleeping", "sleep_pc", "pending_on", "cfg",
+        "state",        "stop",    "redirect",   "tb_flush", "remap",    "yielded",    "exc_timed", "unalign_trap",
+        "exit_request", "monitor", "clock_hook", "sleeping", "sleep_pc", "pending_on", "cfg",
     } });
     pub fn afterRestore(self: *@This(), _: *const Core) void {
         self.stop = null;

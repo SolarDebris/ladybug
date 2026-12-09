@@ -298,10 +298,10 @@ pub const Device = struct {
     pub fn ladybugCpu(self: *const Device) ?[]const u8 {
         const c = self.cpu orelse return null;
         const table = [_][2][]const u8{
-            .{ "CM0", "cortex-m0" },     .{ "CM0PLUS", "cortex-m0+" }, .{ "CM0+", "cortex-m0+" },
-            .{ "CM1", "cortex-m1" },     .{ "CM3", "cortex-m3" },      .{ "CM4", "cortex-m4" },
-            .{ "CM7", "cortex-m7" },     .{ "CM23", "cortex-m23" },    .{ "CM33", "cortex-m33" },
-            .{ "CM55", "cortex-m55" },   .{ "SC000", "cortex-m0" },    .{ "SC300", "cortex-m3" },
+            .{ "CM0", "cortex-m0" },   .{ "CM0PLUS", "cortex-m0+" }, .{ "CM0+", "cortex-m0+" },
+            .{ "CM1", "cortex-m1" },   .{ "CM3", "cortex-m3" },      .{ "CM4", "cortex-m4" },
+            .{ "CM7", "cortex-m7" },   .{ "CM23", "cortex-m23" },    .{ "CM33", "cortex-m33" },
+            .{ "CM55", "cortex-m55" }, .{ "SC000", "cortex-m0" },    .{ "SC300", "cortex-m3" },
         };
         for (table) |t| if (std.ascii.eqlIgnoreCase(c.name, t[0])) return t[1];
         return null;

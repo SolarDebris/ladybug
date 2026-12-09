@@ -1213,7 +1213,7 @@ fn extract(c: *Ctx, x: u32) Error!void {
     const bytes: u32 = if (q) 16 else 8;
     var res: u128 = 0;
     for (0..bytes) |k| {
-        const i: u32 = @intCast(k) ;
+        const i: u32 = @intCast(k);
         const j = i + imm4;
         put(&res, i, 8, if (j < bytes) elem(n, j, 8) else elem(m, j - bytes, 8));
     }

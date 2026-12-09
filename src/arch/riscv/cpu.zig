@@ -459,43 +459,45 @@ pub fn Hart(comptime xlen: u8) type {
 
             /// The copies between `Cpu` and `Core` (src/emu/snapcopy.zig),
             /// and every field that is not snapshot state, with why.
-            pub const snap = emu.snapcopy.Copy(Cpu, Core, .{ .not_state = &.{
-                // Configuration and wiring, the same before and after.
-                "space",
-                "cfg",
-                "clock_hook",
-                "trace_events",
-                "peers",
-                "self_ptr",
-                // Misalignment faults only where an access asks: always
-                // clear.
-                "unalign_trap",
-                // An engine poll: `afterRestore` sets it.
-                "remap",
-                // A cache of pmpcfg and pmpaddr, re-derived by
-                // `afterRestore` (`pmpSync`).
-                "pmp_on",
-                "pmp_n",
-                // A model of QEMU's softmmu TLB, flushed by
-                // `afterRestore` as QEMU's loadvm flushes the TLB.
-                "qtlb",
-                // Raised by a helper or a walk and consumed before the
-                // next block: the stop, the redirect, an exception's
-                // timing, the fault a translation failed with and its
-                // H-extension inputs, the last walk's permissions, the
-                // CSR write under way's mask, a WFI's uncounted tail.
-                "stop",
-                "redirect",
-                "exc_timed",
-                "mmu_fault",
-                "hfault",
-                "walk_prot",
-                "csr_wmask",
-                "extra_ticks",
-                // A WFI's end of turn with several harts, taken by the
-                // engine at the end of the WFI's block.
-                "yielded",
-            } });
+            pub const snap = emu.snapcopy.Copy(Cpu, Core, .{
+                .not_state = &.{
+                    // Configuration and wiring, the same before and after.
+                    "space",
+                    "cfg",
+                    "clock_hook",
+                    "trace_events",
+                    "peers",
+                    "self_ptr",
+                    // Misalignment faults only where an access asks: always
+                    // clear.
+                    "unalign_trap",
+                    // An engine poll: `afterRestore` sets it.
+                    "remap",
+                    // A cache of pmpcfg and pmpaddr, re-derived by
+                    // `afterRestore` (`pmpSync`).
+                    "pmp_on",
+                    "pmp_n",
+                    // A model of QEMU's softmmu TLB, flushed by
+                    // `afterRestore` as QEMU's loadvm flushes the TLB.
+                    "qtlb",
+                    // Raised by a helper or a walk and consumed before the
+                    // next block: the stop, the redirect, an exception's
+                    // timing, the fault a translation failed with and its
+                    // H-extension inputs, the last walk's permissions, the
+                    // CSR write under way's mask, a WFI's uncounted tail.
+                    "stop",
+                    "redirect",
+                    "exc_timed",
+                    "mmu_fault",
+                    "hfault",
+                    "walk_prot",
+                    "csr_wmask",
+                    "extra_ticks",
+                    // A WFI's end of turn with several harts, taken by the
+                    // engine at the end of the WFI's block.
+                    "yielded",
+                },
+            });
 
             // The contract functions every core writes the same way, and the
             // helpers' shared ones (src/emu/cpumixin.zig, PLAN.md M32 ST-15).
@@ -3415,7 +3417,6 @@ fn fclass(comptime F: type, x: F.Bits) u64 {
 pub const Rv32 = Hart(32);
 /// RV64's.
 pub const Rv64 = Hart(64);
-
 
 test "an H hart: CSR access from V, the swap, a VS interrupt, the transformed instruction (PLAN.md M24 RVF-4)" {
     const testing = std.testing;
