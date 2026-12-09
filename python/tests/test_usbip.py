@@ -110,3 +110,45 @@ def test_records_round_trip():
     assert r[3] == {"kind": "out", "ep": 1, "data": b"abc"} and r[4] == {"kind": "in", "ep": 1, "len": 64}
     # A truncated record ends the list.
     assert len(U.parse_records(rec[:5])) == 0
+
+
+def test_a_chatty_emulator_does_not_block_the_session(tmp_path, monkeypatch):
+    """PLAN.md M32 BUG-4: `session` sends the emulator's stdout and stderr
+    to files, not pipes nobody reads while the USB/IP client talks to it.
+    The stand-in emulator writes 1 MiB to stderr (an "unmapped": "log"
+    run's worth) before it would serve; through a pipe it stops at 64 KiB
+    and the client times out."""
+    import json
+    import sys
+    import time
+
+    marker = tmp_path / "served"
+    fake = tmp_path / "fake-ladybug"
+    fake.write_text(f"#!{sys.executable}\n"
+                    "import sys\n"
+                    "sys.stderr.write('x' * (1 << 20)); sys.stderr.flush()\n"
+                    f"open({str(marker)!r}, 'w').close()\n"
+                    "print('{\"usb\": {\"ok\": true}, \"stop\": {\"text\": \"detached\"}}')\n")
+    fake.chmod(0o755)
+    machine = tmp_path / "m.json"
+    machine.write_text(json.dumps({"peripherals": [{"name": "otg", "plugin": "stm32_otg.lua"}]}))
+
+    class FakeClient:
+        def __init__(self, addr, timeout):
+            pass
+
+        def devlist(self):
+            end = time.time() + 10
+            while not marker.exists():
+                if time.time() > end:
+                    raise U.UsbipError("the emulator never got past its output")
+                time.sleep(0.02)
+            raise U.UsbipError("no device exported (as expected)")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(U, "Client", FakeClient)
+    res = U.session(str(fake), "image.elf", str(machine), timeout=20, workdir=str(tmp_path))
+    assert "as expected" in res["error"], res
+    assert res["usb"] == {"ok": True} and res["stop"] == "detached"

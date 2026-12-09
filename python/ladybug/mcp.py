@@ -121,6 +121,68 @@ def _tool(name, title, description, props=None, required=(), read_only=False, de
     }
 
 
+def _json_type(v) -> str:
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "boolean"
+    if isinstance(v, int):
+        return "integer"
+    if isinstance(v, float):
+        return "number"
+    if isinstance(v, str):
+        return "string"
+    if isinstance(v, list):
+        return "array"
+    if isinstance(v, dict):
+        return "object"
+    return type(v).__name__
+
+
+def _type_ok(want, v) -> bool:
+    got = _json_type(v)
+    if want == "number":
+        return got in ("integer", "number")
+    return got == want
+
+
+def check_args(schema: dict, v, where: str = "") -> str | None:
+    """`v` against the part of JSON Schema the tools' inputSchemas use
+    (type, enum, properties, required, additionalProperties, items): the
+    first problem, or None. Bounds (minimum, ...) are left to the tools,
+    whose messages say more (PLAN.md M32 BUG-4)."""
+    what = where or "arguments"
+    want = schema.get("type")
+    if want and not _type_ok(want, v):
+        return f"{what}: expected {want}, got {_json_type(v)}"
+    if "enum" in schema and v not in schema["enum"]:
+        return f"{what}: {v!r} is not one of {', '.join(map(str, schema['enum']))}"
+    if isinstance(v, dict):
+        props = schema.get("properties") or {}
+        for k in schema.get("required") or ():
+            if k not in v:
+                return f"{(where + '.') if where else ''}{k} is required"
+        extra = schema.get("additionalProperties", True)
+        for k, x in v.items():
+            sub = f"{where}.{k}" if where else k
+            if k in props:
+                p = check_args(props[k], x, sub)
+            elif extra is False:
+                p = f"{sub}: no such argument (have: {', '.join(props)})"
+            elif isinstance(extra, dict):
+                p = check_args(extra, x, sub)
+            else:
+                p = None
+            if p:
+                return p
+    if isinstance(v, list) and isinstance(schema.get("items"), dict):
+        for i, x in enumerate(v):
+            p = check_args(schema["items"], x, f"{what}[{i}]")
+            if p:
+                return p
+    return None
+
+
 TOOLS = [
     _tool("open", "Open a machine",
           "Open a machine: a machine file (or a scaffold directory holding machine.json) and a firmware image. "
@@ -529,6 +591,55 @@ class Session:
             raise
         self.m = m
 
+    @staticmethod
+    def _names_native_plugin(args) -> bool:
+        """Whether `args` load a shared-object plugin, from the plugin list
+        or the machine's peripherals."""
+        native = (".so", ".dylib", ".dll")
+        if any(str(p).endswith(native) for p in args.get("plugins") or ()):
+            return True
+        try:
+            if args.get("machine_json") is not None:
+                mach = json.loads(args["machine_json"])
+            elif args.get("machine"):
+                with open(args["machine"]) as f:
+                    mach = json.load(f)
+            else:
+                return False
+            return any(isinstance(p, dict) and str(p.get("plugin", "")).endswith(native)
+                       for p in mach.get("peripherals") or ())
+        except (OSError, ValueError, AttributeError, TypeError):
+            return False
+
+    def _replace(self, args: dict, *, fresh: bool):
+        """Build a machine from `args` and put it in place of the open one,
+        which is closed only once the new one stands: a file that does not
+        load leaves the session as it was (PLAN.md M32 BUG-4). `fresh`
+        drops the breakpoints, watchpoints and timeline (open); otherwise
+        they carry over (reload). A shared-object plugin is the exception:
+        dlopen hands back the copy already loaded, so an edited .so is read
+        anew only once the old machine has let it go -- with one in play
+        the old machine is closed first, and a failure leaves none open
+        (`self.m` None)."""
+        old_m = self.m
+        saved = (self.args, self.breaks, self.watches, self.timeline_every)
+        self.args = args
+        if fresh:
+            self.breaks, self.watches, self.timeline_every = {}, {}, None
+        if old_m is not None and self._names_native_plugin(args):
+            self.m = None
+            old_m.close()
+            old_m = None
+        try:
+            self._build()
+        except BaseException:
+            # _build rebinds self.watches; the saved dict is the old one's.
+            self.args, self.breaks, self.watches, self.timeline_every = saved
+            self.m = old_m
+            raise
+        if old_m is not None:
+            old_m.close()
+
     def info(self) -> dict:
         m = self.live()
         j = m.stop_json()
@@ -618,22 +729,18 @@ class Session:
             machine = os.path.join(out, "machine.json")
         if machine and not os.path.exists(machine):
             raise ToolError(f"no machine file {machine!r}")
-        if self.m is not None:
-            self.m.close()
-            self.m = None
-        self.args = {"image": image, "machine": machine, "machine_json": mjson,
-                     "plugins": list(a.get("plugins") or []), "plugin_dirs": list(a.get("plugin_dirs") or []),
-                     "svd": a.get("svd"), "report": a.get("report", True), "console_in": a.get("console_in")}
+        args = {"image": image, "machine": machine, "machine_json": mjson,
+                "plugins": list(a.get("plugins") or []), "plugin_dirs": list(a.get("plugin_dirs") or []),
+                "svd": a.get("svd"), "report": a.get("report", True), "console_in": a.get("console_in")}
+        # The new machine is built before the open one is closed: one that
+        # does not load leaves the session as it was (PLAN.md M32 BUG-4).
+        self._replace(args, fresh=True)
         self.console.clear()
         self.console_base = self.console_read = 0
         self.log.clear()
         self.log_total = 0
         self.snaps.clear()
-        self.breaks.clear()
-        self.watches.clear()
         self.generation = 0
-        self.timeline_every = None
-        self._build()
         r = self.info()
         if scaffold is not None:
             r["scaffold"] = scaffold
@@ -946,32 +1053,39 @@ class Session:
         # from reset (there is no state to carry over).
         keep = a.get("keep_state", True) and m is not None
         here = None
-        if keep:
+        if m is not None:
+            # Saved before anything moves the machine (_persist_memory goes
+            # to each in-memory snapshot): for the new machine, and to put
+            # the old one back if the new one does not load.
             self.snap_seq += 1
             here = os.path.join(self.dir, f"reload-{self.snap_seq}.lbs")
             m.save(here)
-        if m is not None:
             self._persist_memory()
         reloaded = [p for p in [self.args.get("machine")] + list(self.args.get("plugins") or []) if p]
+        args = dict(self.args)
         if a.get("plugins") is not None:
-            self.args["plugins"] = list(a["plugins"])
-        old_breaks = dict(self.breaks)
-        if m is not None:
-            m.close()
-        self.m = None
-        self.generation += 1
+            args["plugins"] = list(a["plugins"])
         try:
-            self._build()
-        except ToolError as e:
-            self.breaks = old_breaks
-            raise ToolError(f"{e}. The machine is closed: fix the file and `reload` again, or `open`") from None
-        note = None
-        if keep:
             try:
-                self.m.load(here, force=True)
-            except self.lb.LadybugError as e:
-                note = f"the state from before could not be put back ({e}): the machine is at reset"
-            finally:
+                self._replace(args, fresh=False)
+            except ToolError as e:
+                if self.m is None:
+                    raise ToolError(f"{e}. The machine is closed: fix the file and `reload` again, "
+                                    "or `open`") from None
+                try:
+                    self.m.load(here, force=True)
+                except self.lb.LadybugError:
+                    pass
+                raise ToolError(f"{e}. The machine is as it was: fix the file and `reload` again") from None
+            self.generation += 1
+            note = None
+            if keep:
+                try:
+                    self.m.load(here, force=True)
+                except self.lb.LadybugError as e:
+                    note = f"the state from before could not be put back ({e}): the machine is at reset"
+        finally:
+            if here and os.path.exists(here):
                 os.unlink(here)
         r = self.info()
         r["reloaded"] = reloaded
@@ -1029,12 +1143,15 @@ class Session:
         try:
             r = self.t_reload({"keep_state": a.get("keep_state", True)})
         except ToolError as e:
-            # Put the machine back as it was, and say why.
+            # The reload built before it closed, so the machine is as it
+            # was; only with a shared-object plugin (closed first) is there
+            # none, and then it is built again from the files before.
             self.args = old
-            try:
-                self.t_reload({"keep_state": False})
-            except ToolError:
-                pass
+            if self.m is None:
+                try:
+                    self.t_reload({"keep_state": False})
+                except ToolError:
+                    pass
             raise ToolError(f"hle: {e}") from None
         r["hle"] = mach["hle"]
         r["machine_file"] = path
@@ -1585,31 +1702,63 @@ class Remote:
         self.rf = os.fdopen(rfd, "rb")
         self.wf = os.fdopen(wfd, "wb", buffering=0)
         self.alive = True
+        self.seq = 0
 
-    def send(self, tool, args):
+    def _gone(self):
+        """The child died (its pipe closed or broke): wait for it, so it
+        is not left a zombie, and let its pipes go."""
+        self.alive = False
+        for f in (self.wf, self.rf):
+            try:
+                f.close()
+            except OSError:
+                pass
+        try:
+            done, _ = os.waitpid(self.pid, os.WNOHANG)
+            if done == 0:
+                os.kill(self.pid, 9)
+                os.waitpid(self.pid, 0)
+        except (ChildProcessError, ProcessLookupError):
+            pass
+        return ToolError(f"fork {self.name!r} (pid {self.pid}) is gone")
+
+    def send(self, tool, args) -> int:
+        """Send a call; its id, which `recv` matches the reply against."""
         if not self.alive:
             raise ToolError(f"fork {self.name!r} is closed")
+        self.seq += 1
         try:
-            self.wf.write((json.dumps({"tool": tool, "args": args}) + "\n").encode())
+            self.wf.write((json.dumps({"id": self.seq, "tool": tool, "args": args}) + "\n").encode())
         except OSError:
-            self.alive = False
-            raise ToolError(f"fork {self.name!r} (pid {self.pid}) is gone") from None
+            raise self._gone() from None
+        return self.seq
 
-    def recv(self):
-        line = self.rf.readline()
-        if not line:
-            self.alive = False
-            raise ToolError(f"fork {self.name!r} (pid {self.pid}) is gone")
-        r = json.loads(line)
-        if "error" in r:
-            raise ToolError(r["error"])
-        return r["ok"]
+    def recv(self, id_: int | None = None):
+        """The reply to call `id_` (default: the last sent). A reply to an
+        earlier call nobody read (a compare cut short) is skipped, so it
+        can never be taken for this one's (PLAN.md M32 BUG-4)."""
+        if not self.alive:
+            raise ToolError(f"fork {self.name!r} is closed")
+        want = self.seq if id_ is None else id_
+        while True:
+            try:
+                line = self.rf.readline()
+            except (OSError, ValueError):
+                line = b""
+            if not line:
+                raise self._gone()
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("id") != want:
+                continue
+            if "error" in r:
+                raise ToolError(r["error"])
+            return r["ok"]
 
     def call(self, tool, args):
-        if not self.alive:
-            raise ToolError(f"fork {self.name!r} is closed")
-        self.send(tool, args)
-        return self.recv()
+        return self.recv(self.send(tool, args))
 
     def close(self):
         if not self.alive:
@@ -1656,7 +1805,12 @@ def _child_serve(sess, rfd, wfd):
             resp = {"error": str(e)}
         except Exception as e:  # noqa: BLE001
             resp = {"error": f"{type(e).__name__}: {e}"}
-        out.write((json.dumps(resp) + "\n").encode())
+        resp["id"] = msg.get("id")
+        try:
+            text = json.dumps(resp)
+        except Exception as e:  # noqa: BLE001 - a result json refuses
+            text = json.dumps({"id": msg.get("id"), "error": f"{type(e).__name__}: {e}"})
+        out.write((text + "\n").encode())
     try:
         if sess.m is not None:
             sess.m.close()
@@ -1692,10 +1846,12 @@ def _setup(sess, cand: dict) -> dict:
 def _export(sess) -> dict:
     """Everything a parent needs to take the fork over in-process."""
     m = sess.live()
-    sess._persist_memory()
+    # The state first: _persist_memory moves the machine (a goto to each
+    # in-memory snapshot), and the fork is to be kept where it is.
     sess.snap_seq += 1
     state = os.path.join(sess.dir, f"export-{sess.snap_seq}.lbs")
     m.save(state)
+    sess._persist_memory()
     return {"args": sess.args, "snaps": sess.snaps, "snap_seq": sess.snap_seq,
             "breaks": [int(pc) for pc in sess.breaks], "watches": list(sess.watches.values()),
             "generation": sess.generation, "timeline_every": sess.timeline_every, "state": state,
@@ -1893,27 +2049,30 @@ class Hub:
         results = {}
         # Every fork's run first, so they go in parallel; the in-process
         # machines meanwhile.
-        sent = []
-        for n in names:
-            m = self.machines[n]
-            if isinstance(m, Remote):
+        # Every reply is read whatever happens in between (and each carries
+        # its call's id besides): an unread one would answer a later call.
+        sent = {}
+        try:
+            for n in names:
+                m = self.machines[n]
+                if isinstance(m, Remote):
+                    try:
+                        sent[n] = m.send("run", run)
+                    except ToolError as e:
+                        results[n] = {"__error": str(e)}
+            for n in names:
+                m = self.machines[n]
+                if isinstance(m, Session):
+                    try:
+                        results[n] = m.call("run", run)
+                    except Exception as e:  # noqa: BLE001 - this machine's row, not the compare
+                        results[n] = {"__error": str(e) if isinstance(e, ToolError) else f"{type(e).__name__}: {e}"}
+        finally:
+            for n, id_ in sent.items():
                 try:
-                    m.send("run", run)
-                    sent.append(n)
+                    results[n] = self.machines[n].recv(id_)
                 except ToolError as e:
                     results[n] = {"__error": str(e)}
-        for n in names:
-            m = self.machines[n]
-            if isinstance(m, Session):
-                try:
-                    results[n] = m.call("run", run)
-                except ToolError as e:
-                    results[n] = {"__error": str(e)}
-        for n in sent:
-            try:
-                results[n] = self.machines[n].recv()
-            except ToolError as e:
-                results[n] = {"__error": str(e)}
         rows = []
         for n in names:
             r = results[n]
@@ -1987,6 +2146,7 @@ _PROTO_FD = [None]
 # Every tool takes `machine`; the hub's own tools join the list.
 TOOLS = _with_machine_arg(TOOLS + HUB_TOOLS)
 TOOL_NAMES = {t["name"] for t in TOOLS}
+TOOL_SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
 
 
 # -- the protocol --------------------------------------------------------------
@@ -2036,11 +2196,29 @@ class Server:
             return None  # notifications: initialized, cancelled, ...
         try:
             result = self.dispatch(method, params, modern)
+            if modern:
+                result = {"resultType": "complete", **result}
+            reply = {"jsonrpc": "2.0", "id": id_, "result": result}
+            # Encoded here, so a result json.dumps refuses (or one nested
+            # past the recursion limit) is this request's error, not the
+            # end of the stream.
+            json.dumps(reply, separators=(",", ":"))
+            return reply
         except _RpcError as e:
             return self.error(id_, e.code, e.message, e.data)
-        if modern:
-            result = {"resultType": "complete", **result}
-        return {"jsonrpc": "2.0", "id": id_, "result": result}
+        except Exception as e:  # noqa: BLE001 - one request, never the server
+            return self.internal_error(id_, method, e)
+
+    def internal_error(self, id_, method, e):
+        """-32603 for the request, and one JSON line on stderr saying what
+        broke (PLAN.md M32 BUG-4): the server goes on."""
+        try:
+            log = {"event": "internal_error", "method": method, "id": id_, "error": type(e).__name__,
+                   "message": str(e)[:500], "traceback": traceback.format_exc(limit=6)}
+            print(json.dumps(log, default=repr), file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        return self.error(id_, -32603, f"Internal error: {type(e).__name__}: {str(e)[:200]}")
 
     def dispatch(self, method, params, modern):
         if method == "initialize":
@@ -2059,11 +2237,18 @@ class Server:
             return {"tools": TOOLS}
         if method == "tools/call":
             name = params.get("name")
+            if not isinstance(name, str):
+                raise _RpcError(-32602, f"name must be a string, not {_json_type(name)}")
             if name not in TOOL_NAMES:
                 raise _RpcError(-32602, f"Unknown tool: {name}")
-            args = params.get("arguments") or {}
+            args = params.get("arguments")
+            if args is None:
+                args = {}
             if not isinstance(args, dict):
                 raise _RpcError(-32602, "arguments must be an object")
+            problem = check_args(TOOL_SCHEMAS[name], args)
+            if problem:
+                raise _RpcError(-32602, f"Invalid arguments for {name}: {problem}")
             return self.call_tool(name, args)
         if method in ("resources/list", "prompts/list"):
             return {method.split("/")[0]: []}
@@ -2087,8 +2272,9 @@ class Server:
                 continue
             try:
                 msg = json.loads(line)
-            except ValueError as e:
-                self.send(self.error(None, -32700, f"Parse error: {e}"))
+            except (ValueError, RecursionError) as e:
+                # RecursionError: a line nested deeper than json follows.
+                self.send(self.error(None, -32700, f"Parse error: {type(e).__name__}: {str(e)[:200]}"))
                 continue
             if isinstance(msg, list):  # a batch (2025-03-26)
                 replies = [r for r in (self.handle(x) for x in msg) if r is not None]

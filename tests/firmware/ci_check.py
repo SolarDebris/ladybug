@@ -20,7 +20,11 @@ diverges) and a diff of the RISC-V suite's t_hello against QEMU (passes).
   post    against a local HTTP server standing in for the GitHub REST API:
           the comment created with the token, then edited (one comment) on
           the second run -- which goes through tools/action/action.yml's
-          own shell steps (with fail-on-check false: the step passes)
+          own shell steps (with fail-on-check false: the step passes); a
+          person's comment quoting the marker is left alone
+  fork    the same server refusing writes (403), as for a pull request
+          from a fork: every check passes, exit 0, a warning, the step
+          summary saying why
   same    the base build as both: every check passes, bdiff the same, exit 0
   errors  a bad checks file (exit 2); a base ref that does not exist (exit
           3, and still a summary saying why)
@@ -205,9 +209,13 @@ def pr_case(lb, wd, repo):
 
 
 class FakeGitHub(http.server.BaseHTTPRequestHandler):
+    """GitHub's REST API as an Actions token sees it: GET /user refused,
+    comments written by github-actions[bot]; `read_only` refuses writes
+    as a fork pull request's token is refused (403)."""
     comments: list = []
     auth: set = set()
     calls: list = []
+    read_only = False
 
     def log_message(self, *a):
         pass
@@ -228,14 +236,18 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
         FakeGitHub.calls.append(("GET", self.path))
         if self.path.startswith("/repos/octo/fw/issues/7/comments"):
             return self._reply(200, FakeGitHub.comments)
+        if self.path == "/user":
+            return self._reply(403, {"message": "Resource not accessible by integration"})
         self._reply(404, {})
 
     def do_POST(self):
         FakeGitHub.auth.add(self.headers.get("Authorization"))
         FakeGitHub.calls.append(("POST", self.path))
+        if FakeGitHub.read_only:
+            return self._reply(403, {"message": "Resource not accessible by integration"})
         if self.path == "/repos/octo/fw/issues/7/comments":
             c = {"id": 100 + len(FakeGitHub.comments), "body": self._body()["body"],
-                 "html_url": "https://example.invalid/c"}
+                 "html_url": "https://example.invalid/c", "user": {"login": "github-actions[bot]", "type": "Bot"}}
             FakeGitHub.comments.append(c)
             return self._reply(201, c)
         self._reply(404, {})
@@ -243,6 +255,8 @@ class FakeGitHub(http.server.BaseHTTPRequestHandler):
     def do_PATCH(self):
         FakeGitHub.auth.add(self.headers.get("Authorization"))
         FakeGitHub.calls.append(("PATCH", self.path))
+        if FakeGitHub.read_only:
+            return self._reply(403, {"message": "Resource not accessible by integration"})
         for c in FakeGitHub.comments:
             if self.path == f"/repos/octo/fw/issues/comments/{c['id']}":
                 c["body"] = self._body()["body"]
@@ -254,8 +268,11 @@ def post_case(lb, wd, repo, base_img):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        # Someone else's comment first: ladybug's is found by its marker.
-        FakeGitHub.comments.append({"id": 1, "body": "LGTM"})
+        # Someone else's comments first: ladybug's is found by its marker
+        # and its author, so a person quoting the marker is not edited.
+        FakeGitHub.comments.append({"id": 1, "body": "LGTM", "user": {"login": "someone", "type": "User"}})
+        FakeGitHub.comments.append({"id": 2, "body": "why does <!-- ladybug-ci --> say so?",
+                                    "user": {"login": "someone", "type": "User"}})
         env = gh_env(wd, f"http://127.0.0.1:{srv.server_address[1]}")
         args = ["--config", "ladybug-ci.json", "--base", base_img, "--comment", "--no-step-summary"]
         rc1, _, se1 = ci(lb, args + ["--out", os.path.join(wd, "o-post1")], env, repo)
@@ -280,16 +297,43 @@ def post_case(lb, wd, repo, base_img):
         r2 = load(os.path.join(wd, "o-post2", "result.json")).get("comment") or {}
     finally:
         srv.shutdown()
-    ours = [c for c in FakeGitHub.comments if "<!-- ladybug-ci -->" in c["body"]]
+    ours = [c for c in FakeGitHub.comments if "<!-- ladybug-ci -->" in c["body"] and c["user"]["type"] == "Bot"]
+    quoted = next(c for c in FakeGitHub.comments if c["id"] == 2)
     # fail-on-check false: the Action's step passes although a check failed.
     check(rc1 == 1 and r1.get("action") == "created" and rc2 == 0 and r2.get("action") == "edited"
-          and r2.get("id") == r1.get("id") and len(ours) == 1 and len(FakeGitHub.comments) == 2,
+          and r2.get("id") == r1.get("id") and len(ours) == 1 and len(FakeGitHub.comments) == 3
+          and quoted["body"] == "why does <!-- ladybug-ci --> say so?",
           f"post: first run {r1.get('action')} comment {r1.get('id')}, second {r2.get('action')} {r2.get('id')}; "
           f"{len(ours)} ladybug comment(s) on the PR" + (f"; stderr {se1[-200:]!r} {se2[-200:]!r}" if not ours else ""))
     md = open(os.path.join(wd, "o-post2", "summary.md")).read() if ours else ""
     check(ours and ours[0]["body"] == md and FakeGitHub.auth == {"Bearer t0ken"}
           and ("PATCH", f"/repos/octo/fw/issues/comments/{ours[0]['id']}") in FakeGitHub.calls,
           f"post: the comment is the summary, sent with the token; calls {[c[0] for c in FakeGitHub.calls]}")
+
+
+def fork_case(lb, wd, repo, base_img):
+    """PLAN.md M32 BUG-7: a pull request from a fork, whose token may not
+    write: every check passes, the comment is refused (403) -- exit 0, a
+    warning, and the step summary says why."""
+    FakeGitHub.comments, FakeGitHub.calls, FakeGitHub.read_only = [], [], True
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        env = gh_env(wd, f"http://127.0.0.1:{srv.server_address[1]}")
+        env["GITHUB_STEP_SUMMARY"] = os.path.join(wd, "fork-step.md")
+        out = os.path.join(wd, "o-fork")
+        rc, so, se = ci(lb, ["--config", "ladybug-ci.json", "--image", base_img, "--base", base_img, "--comment",
+                             "--out", out], env, repo)
+    finally:
+        srv.shutdown()
+        FakeGitHub.read_only = False
+    res = load(os.path.join(out, "result.json"))
+    cm = res.get("comment") or {}
+    step = open(env["GITHUB_STEP_SUMMARY"]).read() if os.path.exists(env["GITHUB_STEP_SUMMARY"]) else ""
+    check(rc == 0 and res.get("passed") is True and cm.get("posted") is False and cm.get("refused") == 403
+          and "fork" in se and "could not be posted" in step and "<!-- ladybug-ci -->" in step
+          and ("POST", "/repos/octo/fw/issues/7/comments") in FakeGitHub.calls,
+          f"fork: a read-only token's refused comment: exit {rc}, comment {cm}, warning {se.strip()[-160:]!r}")
 
 
 def same_case(lb, wd, repo, base_img):
@@ -336,6 +380,7 @@ def main() -> int:
         repo = make_repo(lb, wd)
         base_img = pr_case(lb, wd, repo)
         post_case(lb, wd, repo, base_img)
+        fork_case(lb, wd, repo, base_img)
         same_case(lb, wd, repo, base_img)
         errors_case(lb, wd, repo)
     finally:

@@ -57,12 +57,15 @@ plat_tag() {  # the wheel platform tags this host can install
     esac
 }
 
+# Both print nothing when there is nothing, and succeed: their callers say
+# so, which a failing $(...) assignment under set -e never let them do.
 pick_wheel() {  # a wheel for this host in $1 (a file or a directory)
-    if [[ -f "$1" ]]; then echo "$1"; return; fi
+    if [[ -f "$1" ]]; then echo "$1"; return 0; fi
     local t f
     for t in $(plat_tag); do
-        for f in "$1"/ladybug-*-py3-none-"$t".whl; do [[ -f "$f" ]] && { echo "$f"; return; }; done
+        for f in "$1"/ladybug-*-py3-none-"$t".whl; do [[ -f "$f" ]] && { echo "$f"; return 0; }; done
     done
+    return 0
 }
 
 pick_tarball() {
@@ -70,7 +73,8 @@ pick_tarball() {
     [[ "$os" == darwin ]] && os=macos && [[ "$m" == aarch64 ]] && m=arm64
     [[ "$os" == linux && "$m" == arm64 ]] && m=aarch64
     local f
-    for f in "$1"/ladybug-*-"$os-$m".tar.gz; do [[ -f "$f" ]] && { echo "$f"; return; }; done
+    for f in "$1"/ladybug-*-"$os-$m".tar.gz; do [[ -f "$f" ]] && { echo "$f"; return 0; }; done
+    return 0
 }
 
 LB=() MACHINES="" HELLO="" PY=python3

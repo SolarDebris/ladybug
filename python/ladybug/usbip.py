@@ -368,7 +368,12 @@ def session(lb: str, image: str, machine: str, *, peripheral: str | None = None,
     cmd = [lb, "emu", "-M", mpath, image, "--max-insns", str(max_insns), "--json"]
     for p in plugins:
         cmd += ["--plugin", p]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    # Files, not pipes: nobody reads a pipe while the client talks to the
+    # device, and an emulator past 64 KiB of output ("unmapped": "log")
+    # would block on it, its USB/IP server with it (PLAN.md M32 BUG-4).
+    out_path, err_path = os.path.join(tmp, "emu.json"), os.path.join(tmp, "emu.stderr")
+    with open(out_path, "wb") as fo, open(err_path, "wb") as fe:
+        proc = subprocess.Popen(cmd, stdout=fo, stderr=fe, stdin=subprocess.DEVNULL)
     c = Client(addr, timeout)
     res: dict = {"peripheral": want[0].get("name")}
     try:
@@ -384,10 +389,15 @@ def session(lb: str, image: str, machine: str, *, peripheral: str | None = None,
     finally:
         c.close()
     try:
-        out, err = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
-        out, err = proc.communicate()
+        proc.wait()
+    with open(out_path, "rb") as f:
+        out = f.read()
+    with open(err_path, "rb") as f:
+        f.seek(max(0, os.path.getsize(err_path) - 4096))
+        err = f.read()
     try:
         j = json.loads(out.decode("utf-8", "replace"))
     except ValueError:

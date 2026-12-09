@@ -409,3 +409,145 @@ def test_bdiff_two_versions(server, tmp_path):
     assert d["device"]["first"]["a"]["symbol"].startswith("uart_putc")
     _, msg = call(server, "bdiff", new=str(tmp_path / "missing.elf"))
     assert "no image" in msg
+
+
+# -- M32 BUG-4: nothing a client sends ends the session -------------------------
+
+
+def test_a_malformed_call_is_a_protocol_error_not_an_exit(server):
+    """A `name` that is a list (unhashable: a TypeError before), arguments
+    the tool's inputSchema refuses, a line nested past the recursion limit,
+    a result json.dumps refuses, an exception anywhere in dispatch: each is
+    a JSON-RPC error carrying the request's id, and the server goes on."""
+    r = rpc(server, "tools/call", {"name": ["run"]}, id_=11)
+    assert r["id"] == 11 and r["error"]["code"] == -32602
+    r = rpc(server, "tools/call", {"name": "open", "arguments": {}}, id_=12)
+    assert r["error"]["code"] == -32602 and "image" in r["error"]["message"]
+    r = rpc(server, "tools/call", {"name": "run", "arguments": {"max_insns": [1]}}, id_=13)
+    assert r["error"]["code"] == -32602 and "max_insns" in r["error"]["message"]
+    r = rpc(server, "tools/call", {"name": "run", "arguments": {"no_such": 1}}, id_=14)
+    assert r["error"]["code"] == -32602 and "no_such" in r["error"]["message"]
+    r = rpc(server, "tools/call", {"name": "breakpoint", "arguments": {"action": "jump"}}, id_=15)
+    assert r["error"]["code"] == -32602 and "action" in r["error"]["message"]
+
+    # A result json.dumps refuses, and an exception outside any tool.
+    orig_call = server.s.call
+    server.s.call = lambda name, args: {"x": {1, 2}}
+    try:
+        r = rpc(server, "tools/call", {"name": "status"}, id_=16)
+    finally:
+        server.s.call = orig_call
+    assert r["id"] == 16 and r["error"]["code"] == -32603
+    orig = server.dispatch
+
+    def boom(*a):
+        raise KeyError("boom")
+
+    server.dispatch = boom
+    try:
+        r = rpc(server, "ping", id_=17)
+    finally:
+        server.dispatch = orig
+    assert r["id"] == 17 and r["error"]["code"] == -32603
+
+    out = io.BytesIO()
+    server.out = out
+    deep = b"[" * 200000 + b"]" * 200000
+    nested = (b'{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"open","arguments":'
+              b'{"image":"x","machine_json":' + b'{"a":' * 50000 + b"1" + b"}" * 50000 + b"}}}")
+    server.serve([deep + b"\n", nested + b"\n", b'{"jsonrpc":"2.0","id":19,"method":"ping"}\n'])
+    lines = [json.loads(x) for x in out.getvalue().splitlines()]
+    assert lines[0]["error"]["code"] == -32700
+    # Parsed or not (the decoder's depth limit varies), an answer.
+    assert "error" in lines[1] or lines[1]["result"]["isError"]
+    assert lines[-1] == {"jsonrpc": "2.0", "id": 19, "result": {}}
+
+
+def test_open_that_fails_keeps_the_open_machine(server, tmp_path):
+    """`open` builds the new machine before closing the old one: a machine
+    file that does not parse costs nothing."""
+    ok(server, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    ok(server, "run", max_insns=20)
+    ok(server, "snapshot", action="save", name="at20")
+    ok(server, "breakpoint", action="add", address="uart_putc")
+    bad = tmp_path / "bad.json"
+    bad.write_text("{ not json")
+    _, err = call(server, "open", machine=str(bad), image=IMAGE)
+    assert err and "cannot open the machine" in err
+    st = ok(server, "status")
+    assert st["retired"] == 20 and st["machine"] == MACHINE
+    assert [s["name"] for s in st["snapshots"]] == ["at20"] and len(st["breakpoints"]) == 1
+    r = ok(server, "run", max_insns=100000)
+    assert r["stop"]["kind"] == "pc_breakpoint"
+
+
+def test_reload_and_hle_that_fail_keep_the_machine(server, tmp_path):
+    """`reload` and `hle` build before they close: a model that does not
+    load leaves the machine as it was, state and all."""
+    ok(server, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    ok(server, "run", max_insns=30)
+    _, err = call(server, "reload", plugins=[str(tmp_path / "missing.lua")])
+    assert err
+    st = ok(server, "status")
+    assert st["retired"] == 30 and st["plugins"] == [] and st["reloads"] == 0
+    broken = tmp_path / "broken.lua"
+    broken.write_text("this is not lua")
+    _, err = call(server, "hle", library=str(broken))
+    assert err and err.startswith("hle:")
+    st = ok(server, "status")
+    assert st["retired"] == 30 and st["machine"] == MACHINE
+    assert ok(server, "run", max_insns=100000)["console"] == "hello\n"
+
+
+# -- M32 BUG-4: forks ------------------------------------------------------------
+
+
+def test_keep_takes_the_fork_where_it_ran(hub):
+    """`keep` saves the fork's state before writing out its in-memory
+    snapshots (each a goto): a fork run on to 35 is kept at 35, not at its
+    snapshot's 20."""
+    if not hasattr(os, "fork"):
+        pytest.skip("no os.fork")
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    ok(hub, "run", max_insns=20)
+    ok(hub, "snapshot", action="save", name="early")
+    ok(hub, "fork", names=["a"])
+    assert ok(hub, "run", target="a", max_insns=15)["retired"] == 35
+    k = ok(hub, "keep", target="a")
+    assert k["retired"] == 35
+    assert ok(hub, "status")["retired"] == 35
+    assert ok(hub, "snapshot", action="restore", name="early")["retired"] == 20
+
+
+def test_compare_that_fails_leaves_no_reply_behind(hub):
+    """A compare whose in-process run raises something other than a tool
+    error must not leave the forks' replies in their pipes: each later
+    call to a fork gets its own answer."""
+    if not hasattr(os, "fork"):
+        pytest.skip("no os.fork")
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    ok(hub, "run", max_insns=20)
+    ok(hub, "fork", names=["a", "b"])
+    call(hub, "compare", run={"max_insns": 1000, "console_in": "€"})
+    for t in ("a", "b"):
+        st = ok(hub, "status", target=t)
+        assert st["schema"] == "ladybug.session/1" and st["retired"] == 20, st
+        assert ok(hub, "run", target=t, max_insns=5)["retired"] == 25
+
+
+def test_a_dead_fork_is_reaped(hub):
+    """A fork that died is waited for (no zombie) and says so."""
+    import signal
+
+    if not hasattr(os, "fork"):
+        pytest.skip("no os.fork")
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    f = ok(hub, "fork", names=["a"])
+    pid = f["forks"][0]["pid"]
+    os.kill(pid, signal.SIGKILL)
+    _, err = call(hub, "status", target="a")
+    assert err and "gone" in err
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+    _, err = call(hub, "status", target="a")
+    assert err
