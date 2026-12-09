@@ -3084,6 +3084,37 @@ test "nrf UART: console input wakes a core waiting in WFI for RXDRDY" {
     try testing.expectEqual('q', try ts.load(0x4000_2518)); // RXD
 }
 
+test "sp804 as QEMU's arm_timer.c: one-shot keeps EN, CONTROL stored whole, prescale 3 is 1" {
+    // PLAN.md M32 BUG-5, diffed against QEMU 11.1.1's hw/timer/arm_timer.c.
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "t", "plugin": "sp804", "model": "sp804", "base": "0x101e2000", "size": "0x1000", "irq": 4 } ] }
+    , &.{shippedPlugin("sp804.lua")});
+    defer ts.deinit();
+    // One-shot, 32-bit, IE: expires at 10, stops at zero, EN stays set.
+    try ts.store(0x101e_2000, 10);
+    try ts.store(0x101e_2008, 0xa3);
+    ts.clock = 20;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(0x101e_2010)); // RIS
+    try testing.expectEqual(0, try ts.load(0x101e_2004)); // VALUE
+    try testing.expectEqual(0xa3, try ts.load(0x101e_2008)); // CONTROL.EN kept
+    ts.clock = 40;
+    try testing.expectEqual(0, try ts.load(0x101e_2004));
+    // A CONTROL write restarts it from LOAD.
+    try ts.store(0x101e_200c, 1);
+    try ts.store(0x101e_2000, 10);
+    try ts.store(0x101e_2008, 0xa3);
+    ts.clock = 45;
+    try testing.expectEqual(5, try ts.load(0x101e_2004));
+    // Timer 2: prescale field 3 divides by 1; reserved bit 4 reads back.
+    try ts.store(0x101e_2020, 100);
+    try ts.store(0x101e_2028, 0xde);
+    ts.clock = 55;
+    try testing.expectEqual(90, try ts.load(0x101e_2024));
+    try testing.expectEqual(0xde, try ts.load(0x101e_2028));
+}
+
 test "cmsdk_uart rx console with no console input has no poll timer" {
     const ts = try TestSys.init(
         \\{ "arch": "armv7m", "memory": [],

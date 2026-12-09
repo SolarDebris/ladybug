@@ -4,8 +4,11 @@
 -- Two timers per instance, at 0x00 and 0x20:
 --   +0x00 LOAD  +0x04 VALUE  +0x08 CONTROL  +0x0c INTCLR  +0x10 RIS
 --   +0x14 MIS   +0x18 BGLOAD
--- CONTROL: bit 0 one-shot, 1 32-bit, 3:2 prescale (1, 16, 256), 5
--- interrupt enable, 6 periodic, 7 enable. 0xfe0.. the PrimeCell IDs.
+-- CONTROL: bit 0 one-shot, 1 32-bit, 3:2 prescale (1, 16, 256, and 3 is
+-- 1 as in QEMU's arm_timer.c), 5 interrupt enable, 6 periodic, 7 enable;
+-- stored whole, as QEMU does. 0xfe0.. the PrimeCell IDs. A one-shot
+-- expiry stops the count at zero with CONTROL.EN still set (QEMU's ptimer
+-- stops; the register is not touched); a CONTROL write restarts it.
 --
 -- The count decrements once per `ipt` instructions (args.ipt, default 1:
 -- one tick per instruction). The two timers share interrupt line 0, as the
@@ -23,15 +26,18 @@ for i, v in ipairs(ids) do sp804.static[0xfe0 + (i - 1) * 4] = v end
 
 local function new_timer()
   -- `base`: the icount the count was `from` at; `from` the value then.
-  return { load = 0, ctrl = 0x20, from = 0xffffffff, base = 0, ris = 0 }
+  -- `stopped`: a one-shot that expired (EN stays set, the count does not).
+  return { load = 0, ctrl = 0x20, from = 0xffffffff, base = 0, ris = 0, stopped = false }
 end
 
+local PRESCALE = { [0] = 1, 16, 256, 1 }
 local function mask(t) return (t.ctrl & 2) ~= 0 and 0xffffffff or 0xffff end
 local function period(self, t)
-  local pre = ({ [0] = 1, 16, 256, 256 })[(t.ctrl >> 2) & 3]
+  local pre = PRESCALE[(t.ctrl >> 2) & 3]
   return self.ipt * pre
 end
-local function enabled(t) return (t.ctrl & 0x80) ~= 0 end
+-- Counting: enabled, and not a one-shot that has expired.
+local function enabled(t) return (t.ctrl & 0x80) ~= 0 and not t.stopped end
 
 -- The counter now, and whether it wrapped (expired) since `base`.
 local function value(self, t, dev)
@@ -51,7 +57,7 @@ local function update(self, t, dev)
   if ticks <= t.from then return end
   t.ris = 1
   if (t.ctrl & 1) ~= 0 then
-    t.from = 0; t.ctrl = t.ctrl & ~0x80
+    t.from = 0; t.stopped = true
     return
   end
   local reload = (t.ctrl & 0x40) ~= 0 and t.load or mask(t)
@@ -120,7 +126,8 @@ function sp804.write(self, dev, offset, size, v)
   elseif r == 0x08 then
     local cur = value(self, t, dev)
     local was = enabled(t)
-    t.ctrl = v & 0xef
+    t.ctrl = v & 0xffffffff
+    t.stopped = false
     t.from = cur & mask(t); t.base = now
     if not was and enabled(t) and t.from == 0 then t.from = t.load & mask(t) end
   elseif r == 0x0c then
