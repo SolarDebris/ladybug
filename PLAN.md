@@ -7032,6 +7032,50 @@ next changed.
     M-profile snapshot file of an older build is refused. One core's
     lifting is unchanged (WFE and SEV stay NOPs there): trace 123 of
     123 identical against 820b482.
+  - *DMA, PIO, USB (2026-12-09).* The DMA's twelve channels (aliases,
+    chaining, rings, IRQ_QUIET, the sniffer) move data at once between
+    memory and rp2040.lua's own devices; the PIO's state machines run
+    their programs, caught up to the clock on an access and by a timer
+    while one is not stalled; USBCTRL (rp2040_usb.lua) is a device
+    controller on the USB port, as nrf_usbd.lua is. Checked by
+    pico-examples' hello_dma, dma/control_blocks, dma/sniff_crc,
+    pio/addition, pio/spi/spi_loopback and usb/device/dev_lowlevel (the
+    last enumerated over USB/IP and echoing through its bulk endpoints),
+    pinned in firmware/build_library.sh. USBCTRL polls its port only
+    once the firmware connects, so it has no `idle_cost`: the bench's
+    FreeRTOS image ran 1e9 instructions in 15.03 s with it wired and
+    14.94 s without (three runs each, ReleaseFast). The family's map
+    lost its `usb_dpram` RAM region, which the model now is.
+  - *Left:* the DMA reaches only rp2040.lua's devices (a device of
+    another script, the USB DPRAM among them, reads 0); the PIO's pins
+    are the PIO's own (no GPIO function select, pads, other drivers);
+    USBCTRL has no double buffering, so TinyUSB's dcd_rp2040 (which the
+    SDK's stdio_usb uses) is unchecked -- it needs TinyUSB pinned, the
+    SDK tarball has no submodules.
+  - *Left: the nRF part.* The PPI to twim/spim/usbd and to a stub, and
+    channels 20-31, are not done. The design: twim/spim are nrf.lua's
+    bus models, outside the PPI only because they are not in DEVS and
+    their bus_fire does not call ppi_event; usbd is another script
+    (nrf_usbd.lua), reachable in one Lua state if nrf.lua exports it
+    through `require "nrf_usbd"` with an event hook (the manifest then
+    names nrf.lua); a stub is another script with no way in -- a task
+    to it needs a host write through the address space (a
+    `dev:bus_write`, which the DMA above wants as well), and a stub
+    raises no events of its own. Channels 20-31 are fixed EEP/TEP pairs
+    (the nRF52840 PS's table: TIMER0 COMPARE and RTC0 COMPARE[0] to
+    RADIO TXEN/RXEN/DISABLE and TIMER0 CLEAR/START, RADIO's events to
+    AAR, CCM and TIMER0 CAPTURE), mostly naming the RADIO, which is a
+    stub. No pinned SDK example exercising these was found: Zephyr's
+    drivers use the PPI for the UARTE (done) and nRF52832 errata only;
+    the check would be a Zephyr test or nrfx sample built by a new
+    firmware/build_*.sh.
+  - *Done (2026-12-09), the RP2040 part:* core 1, XIP/SSI with boot2,
+    DMA, PIO and the USB device, one commit each, each checked by a
+    pinned pico-examples image to its console in library_check.py (nine
+    examples; the gate's `library` check). Two M-profile cores in the
+    engine (`cpus` on arm-m), `dev:core()` for Lua models, and the
+    family's `"machine"` keys in the manifest came with core 1. The nRF
+    part is left, as above.
 - **RE-7. `ladybug model` beyond replay.** RE-2's draft replays what it
   cannot explain. Recognise, from a recording alone: a countdown a
   write loads (the I2C NBYTES, its TXIS/TC/STOPF then derived, not
