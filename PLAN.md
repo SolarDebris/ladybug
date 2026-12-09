@@ -10129,6 +10129,37 @@ later "0 failed, 0 skipped" rests on it.
   inputSchema; ids on the fork pipe; build before close in open, reload
   and hle; save before any helper that moves the machine. The mcp check
   gains a case each.
+  *Done (2026-12-08).* `Hook.remove` calls lb_hook_remove first and
+  changes Python state only after it succeeds; the machine keeps every
+  hook trampoline in `_trampolines` until lb_close (a refused remove from
+  inside the hook raises `Reentrant` and the hook stays listed and
+  called). mcp.py: `Server.handle` turns any exception into -32603 with
+  the request's id and a JSON `internal_error` line on stderr, and
+  encodes the reply there, so a result json.dumps refuses is that
+  request's error; `tools/call` checks `name` is a string and the
+  arguments against the tool's inputSchema (`check_args`: type, enum,
+  required, additionalProperties, items; bounds stay the tools' own
+  messages) with -32602; a line nested past the parser's depth
+  (RecursionError) is -32700. `_export` saves before `_persist_memory`.
+  Fork pipe calls carry an id the child echoes and `recv` skips replies
+  to other ids; `h_compare` reads every fork's reply in a `finally` and
+  records a non-ToolError from an in-process run as that row's error; a
+  fork found dead is reaped (waitpid, SIGKILL if it lingers). open,
+  reload and hle go through `Session._replace`, which builds the new
+  machine before closing the old; a failed reload puts the old one back
+  where it was (`hle` no longer reloads at reset after a failure). Not
+  done: with a shared-object plugin the old machine is still closed
+  first -- dlopen hands back the loaded copy, so an edited .so would not
+  be read anew (docs/mcp.md says so). usbip.session writes the
+  emulator's stdout/stderr to files in its work directory. Tests: python
+  tests `test_a_hook_that_removes_itself_keeps_firing_safely`, six in
+  test_mcp.py (malformed calls, open/reload/hle that fail, keep after a
+  run, a compare cut short, a dead fork), `test_a_chatty_emulator_does_
+  not_block_the_session` (a stand-in emulator writing 1 MiB to stderr);
+  mcp_check's `robust` section runs each audit scenario on the server
+  process. Found on the way: `run`'s and `console`'s `console_in`/`input`
+  encode as latin-1 and a character outside it is a Python error, not a
+  tool error saying so (now reported, not fatal).
 - **BUG-5. The Lua sandbox, the models, the sanitizer.**
   - lua_plugin.zig:631 opens the stock table library: `table.move({},
     1, 1<<40, 2)` loops in C with no VM instruction and no allocation,
@@ -10188,8 +10219,25 @@ later "0 failed, 0 skipped" rests on it.
     the comment's POST is refused, exit 3 with every check passing; the
     comment it edits is any that holds the marker, whoever wrote it.
     *Not verified* -- RW-1's run of the Action on GitHub settles it.
+    *Done (2026-12-08).* `ci.comment` (out of `finish`): an HTTP 403 on
+    the comment is a warning on stderr, a line in the step summary and
+    `comment.refused: 403` in result.json, and the exit code stays the
+    checks'; any other failure is still exit 3. The comment edited must
+    carry the marker and be the token's user's (`GET /user`) or, when
+    the API will not say (an Actions token), a Bot's. docs/ci.md says how
+    fork pull requests behave (and `pull_request_target`'s catch).
+    Tests: test_ci.py (author choice, 403 against a network error) and
+    ci_check's `post` (a person's comment quoting the marker left alone,
+    the fake API refusing GET /user as GitHub does) and new `fork` case
+    (writes refused: exit 0). Still unverified against GitHub itself:
+    that is RW-1.
   - tools/setup.sh:90, 102: under `set -e` the "no wheel or tarball for
     this host" messages never print.
+    *Done (2026-12-08).* `pick_wheel` and `pick_tarball` return 0 when
+    they find nothing (their last `[[ -f ]] && ...` made the `$(...)`
+    assignment fail and `set -e` exit first). Test:
+    python/tests/test_setup_sh.py (an empty directory, a missing wheel, a
+    missing tarball: exit 1 with the message).
   - `--console-input`, `--state-dump`, `--no-defer` and `--teleport`
     are parsed (cli.zig) and appear in no usage text or doc; main.zig:16
     still calls ladybug "a hypervisor".

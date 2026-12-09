@@ -98,12 +98,28 @@ set the summary is appended to it, and `$GITHUB_OUTPUT` gets `result`,
 Enterprise) -- with `$GITHUB_TOKEN`, through the REST API (no `gh`
 needed). There is one ladybug comment per pull request: it carries a
 marker (`<!-- ladybug-ci -->`), and a later run edits it instead of adding
-another. Not on a pull request, `--comment` does nothing.
+another. The comment edited is one the token wrote: the marker, and as
+author the token's user (`GET /user`), or -- for the Actions token, which
+may not ask -- a bot (`github-actions[bot]`); a person's comment quoting
+the marker is left alone. Not on a pull request, `--comment` does nothing.
+
+**Pull requests from forks.** GitHub gives a `pull_request` workflow run
+from a fork a read-only `GITHUB_TOKEN`, whatever `permissions:` asks for,
+so the comment is refused (HTTP 403). That is not a failure: `ladybug ci`
+prints a warning on stderr, adds a line saying why to the step summary
+(where the whole summary already is), records `comment.refused: 403` in
+result.json, and exits with the checks' status. Every other way the
+comment can fail (no token, the network, another HTTP error) is exit 3.
+To get the comment on fork pull requests, run the workflow on
+`pull_request_target` -- which runs with the base repository's token and
+so must not build or run the fork's code with it -- or post the
+summary from a separate `workflow_run` job.
 
 Exit status: 0 every check passed; 1 a check failed (or bdiff diverged
 with `bdiff.fail`); 2 a bad command line or checks file; 3 a build, the
-worktree, a tool or the comment could not be done -- a broken base build
-still gets a summary and a comment saying so.
+worktree, a tool or the comment could not be done (except a comment the
+token may not post, above) -- a broken base build still gets a summary
+and a comment saying so.
 
 ### What the summary looks like
 

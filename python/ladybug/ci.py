@@ -603,26 +603,48 @@ def _api(method: str, url: str, token: str, body: dict | None = None):
     return json.loads(text) if text else None
 
 
+def _token_user(base: str, token: str) -> str | None:
+    """The login the token acts as, or None when the API will not say (an
+    Actions GITHUB_TOKEN is refused GET /user)."""
+    try:
+        return (_api("GET", f"{base}/user", token) or {}).get("login")
+    except (urllib.error.URLError, OSError, ValueError, AttributeError):
+        return None
+
+
+def _ours(c: dict, me: str | None) -> bool:
+    """A comment ladybug wrote before: the marker, and written by the
+    token's user -- or, when that is not known, by a bot (the Actions
+    token's github-actions[bot]). Anyone can paste the marker (PLAN.md M32
+    BUG-7)."""
+    if MARKER not in (c.get("body") or ""):
+        return False
+    user = c.get("user") or {}
+    return user.get("login") == me if me else user.get("type") == "Bot"
+
+
 def post_comment(body: str, *, repo: str, pr: int, token: str, api: str, dry_run: bool, outdir: str) -> dict:
     """Create ladybug's comment on the PR, or edit the one it left before
-    (found by MARKER among the first 100 comments ... and on, page by page)."""
+    (found by MARKER and its author, `_ours`, among the first 100 comments
+    ... and on, page by page)."""
     # GitHub refuses a comment over 65536 characters.
     if len(body) > COMMENT_MAX:
         body = body[:COMMENT_MAX - 200] + "\n\n(cut: the whole summary is summary.md in the job's output)\n"
     base = api.rstrip("/")
     listing =f"{base}/repos/{repo}/issues/{pr}/comments"
     if dry_run:
-        plan = {"dry_run": True, "find": f"GET {listing}?per_page=100 (a comment holding {MARKER!r})",
+        plan = {"dry_run": True, "find": f"GET {listing}?per_page=100 (a comment holding {MARKER!r} by the token's user, or by a bot)",
                 "then": [{"method": "PATCH", "url": f"{base}/repos/{repo}/issues/comments/ID"},
                          {"method": "POST", "url": listing}], "body": body}
         with open(os.path.join(outdir, "comment.json"), "w") as f:
             json.dump(plan, f, indent=1)
         return {"posted": False, "dry_run": True, "url": listing}
+    me = _token_user(base, token)
     existing = None
     page = 1
     while existing is None:
         rows = _api("GET", f"{listing}?per_page=100&page={page}", token) or []
-        existing = next((c for c in rows if MARKER in (c.get("body") or "")), None)
+        existing = next((c for c in rows if _ours(c, me)), None)
         if len(rows) < 100:
             break
         page += 1
@@ -719,6 +741,46 @@ def load_config_defaults() -> dict:
             "fail": False, "timeout": 900}
 
 
+def comment(args, md: str, res: dict, outdir: str) -> None:
+    """--comment: the summary on the pull request, the outcome in
+    res["comment"]. A write the API refuses (403: a pull request from a
+    fork runs with a read-only token) is a warning and a note in the step
+    summary, and leaves the exit code alone; anything else that stops the
+    comment is exit 3."""
+    pr = pr_number(args.pr)
+    repo = args.repo or os.environ.get("GITHUB_REPOSITORY")
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    if not pr or not repo:
+        res["comment"] = {"posted": False, "why": "not a pull request (no --pr, no pull_request event)"
+                          if not pr else "no repository (--repo or $GITHUB_REPOSITORY)"}
+        return
+    if not token and not args.dry_run:
+        res["comment"] = {"posted": False, "why": "no $GITHUB_TOKEN"}
+        res["exit_code"] = max(res["exit_code"], 3)
+        return
+    try:
+        res["comment"] = post_comment(md, repo=repo, pr=pr, token=token or "", api=api,
+                                      dry_run=args.dry_run, outdir=outdir)
+    except urllib.error.HTTPError as e:
+        if e.code != 403:
+            res["comment"] = {"posted": False, "why": f"HTTP {e.code}: {e.reason}"}
+            res["exit_code"] = max(res["exit_code"], 3)
+            return
+        why = (f"the token may not comment on pull request #{pr} (HTTP 403: {e.reason}); a pull request "
+               "from a fork runs with a read-only token")
+        res["comment"] = {"posted": False, "refused": 403, "why": why}
+        print(f"ladybug ci: warning: {why}. The summary is in the job's step summary and summary.md.",
+              file=sys.stderr)
+        step = os.environ.get("GITHUB_STEP_SUMMARY")
+        if step and not args.no_step_summary:
+            with open(step, "a") as f:
+                f.write(f"\n> The pull request comment could not be posted: {why}.\n")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        res["comment"] = {"posted": False, "why": f"{type(e).__name__}: {e}"}
+        res["exit_code"] = max(res["exit_code"], 3)
+
+
 def finish(args, res: dict, t0: float, outdir: str) -> tuple[int, dict]:
     res["seconds"] = round(time.monotonic() - t0, 1)
     md = shorten(markdown(res), res)
@@ -729,23 +791,7 @@ def finish(args, res: dict, t0: float, outdir: str) -> tuple[int, dict]:
         with open(step, "a") as f:
             f.write(md)
     if args.comment:
-        pr = pr_number(args.pr)
-        repo = args.repo or os.environ.get("GITHUB_REPOSITORY")
-        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-        api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-        if not pr or not repo:
-            res["comment"] = {"posted": False, "why": "not a pull request (no --pr, no pull_request event)"
-                              if not pr else "no repository (--repo or $GITHUB_REPOSITORY)"}
-        elif not token and not args.dry_run:
-            res["comment"] = {"posted": False, "why": "no $GITHUB_TOKEN"}
-            res["exit_code"] = max(res["exit_code"], 3)
-        else:
-            try:
-                res["comment"] = post_comment(md, repo=repo, pr=pr, token=token or "", api=api,
-                                              dry_run=args.dry_run, outdir=outdir)
-            except (urllib.error.URLError, OSError, ValueError) as e:
-                res["comment"] = {"posted": False, "why": f"{type(e).__name__}: {e}"}
-                res["exit_code"] = max(res["exit_code"], 3)
+        comment(args, md, res, outdir)
     with open(os.path.join(outdir, "result.json"), "w") as f:
         json.dump(res, f, indent=1)
     gout = os.environ.get("GITHUB_OUTPUT")
