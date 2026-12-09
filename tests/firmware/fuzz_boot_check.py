@@ -37,7 +37,7 @@ prompt. Each campaign's executions per second are printed.
 esp32c3-cmplog (PLAN.md M28 FZ-3) is the ESP-IDF campaign again from an
 all-zero packet with --cmplog, checked the same way.
 
-Skipped (exit 2) when neither target's images are present; a target
+Skipped (exit 77) when neither target's images are present; a target
 without its images is skipped by itself.
 """
 from __future__ import annotations
@@ -197,7 +197,7 @@ def main():
         if n not in present:
             print(f"fuzz_boot_check: {n}: skipped (no images: firmware/build_riscv32.sh, build_esp32c3.sh fuzz)")
     if not present:
-        return 2
+        return 77
     if "linux" in present:
         r = sh(["make", "-s", "-C", ARCH, "build/fz-linux-rv32.cpio"])
         if r.returncode != 0:

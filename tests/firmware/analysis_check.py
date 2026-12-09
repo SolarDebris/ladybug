@@ -175,11 +175,11 @@ def main():
     lb = os.path.abspath(a.ladybug)
     if not os.path.exists(CNC):
         print(f"analysis: skipped (no {os.path.relpath(CNC, ROOT)}: firmware/fetch.sh)")
-        return 2
+        return 77
     h = subprocess.run([lb, "emu", "--help"], capture_output=True, text=True)
     if "--dataflow" not in h.stdout + h.stderr:
         print("analysis: this ladybug has no --dataflow (before PLAN.md M28 AN-1): skipped")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-analysis-")
     os.makedirs(tmp, exist_ok=True)
     cli = flow_cli(lb, tmp)

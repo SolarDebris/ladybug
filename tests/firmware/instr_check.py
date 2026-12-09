@@ -204,7 +204,7 @@ def main(argv=None) -> int:
     lb = os.path.abspath(a.ladybug)
     if not os.path.exists(CNC):
         print(f"instr_check: {CNC} is missing (firmware/fetch.sh)")
-        return 2
+        return 77
     want = a.only.split(",") if a.only else None
     tmp = tempfile.mkdtemp(prefix="lb-instr-")
     s = syms(CNC)
@@ -361,11 +361,11 @@ def main(argv=None) -> int:
     except Unknown as e:
         print(f"this ladybug has no Lua instrumentation yet: {e}")
         # A skip must not swallow what was already found: the gate reads
-        # exit 2 as "this build has not got the feature".
+        # exit 77 as "this build has not got the feature".
         if bad:
             print(f"... but {bad} problem(s) were already found above")
             return 1
-        return 2
+        return 77
     finally:
         if a.keep:
             print(f"kept: {tmp}")

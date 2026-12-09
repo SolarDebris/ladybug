@@ -149,16 +149,16 @@ def main():
     lb = os.path.abspath(a.ladybug)
     if "--max-blocks" not in run([lb, "triage", "--help"]).stdout:
         print("ghidra: this ladybug has no triage (before PLAN.md M28): skipped")
-        return 2
+        return 77
     missing = [p for p in (PLC, UPY) if not os.path.exists(p)]
     if missing:
         print(f"ghidra: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 2
+        return 77
     try:
         import elftools  # noqa: F401
     except ImportError:
         print("ghidra: skipped (no pyelftools)")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-ghidra-")
     os.makedirs(tmp, exist_ok=True)
     try:

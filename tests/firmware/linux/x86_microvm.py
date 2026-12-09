@@ -170,7 +170,7 @@ def main(argv=None) -> int:
     if a.record:
         if not os.path.exists(image()):
             print(f"x86_microvm: no {image()} (firmware/build_x86_64.sh)")
-            return 2
+            return 77
         return record(a.record, a.timeout, a.ladybug, a.machine)
     if a.check:
         missing = check(open(a.check, encoding="latin-1").read())

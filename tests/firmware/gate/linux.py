@@ -19,6 +19,12 @@ snapshotted boots, SeaBIOS (PLAN.md M31 ST-6).
                  QEMU 11's -icount one (-seed 1) line for line, every
                  timestamp (PLAN.md M30 EX-4; the ReleaseFast build;
                  skipped without the image)
+  a64-smp-console, a64-smp-gicv3-console
+                 linux/armsr_armv8.py --smp 2: armsr armv8 on two A57s (GICv2,
+                 GICv3) to the shell, the console to the first console input
+                 QEMU 11's -icount one (-seed 1) line for line, every
+                 timestamp (PLAN.md M31 EX-6; the fast build; skipped
+                 without the image)
   *-kernel       mips/kernel_check.py: the Malta kernels (both byte orders),
                  the RISC-V32, RISC-V64, RV64GC (M24) and RV64 H (RVF-4) ones, the x86-64 one (from
                  reset, through qboot), the Xtensa lx60 one and the AArch64
@@ -93,9 +99,9 @@ CHECKS = [
                                    f"{REPO}/firmware/images/linux/riscv64h/Image"],
       mem=1, est=230),
     # ... and that image's whole boot -- KVM, the nested guest under lkvm, the
-    # shell -- its console QEMU's byte for byte (on the reference build: ~2.5G
+    # shell -- its console QEMU's byte for byte (on the fast build: ~2.5G
     # instructions).
-    C("riscv64h-kvm", [f"{HERE}/linux/riscv_virt.py", "--h", "--timeout", "900", "--ladybug", "{ref}",
+    C("riscv64h-kvm", [f"{HERE}/linux/riscv_virt.py", "--h", "--timeout", "900", "--ladybug", "{fast}",
                        "--record", "{scratch}/riscv64h.console",
                        "--compare", f"{HERE}/linux/expected/riscv64h-virt.qemu.console"], mem=1, est=60),
     # The x86-64 kernel on microvm under qboot, from reset (PLAN.md M14,
@@ -132,7 +138,7 @@ CHECKS = [
     # ... and the RV32 one's whole boot to the shell, its console QEMU's
     # byte for byte, every timestamp (PLAN.md M30 EX-4: the schedule is
     # QEMU -icount's turn for turn to the first console input).
-    C("rv32-smp-console", [f"{HERE}/linux/riscv_virt.py", "--smp", "2", "--ladybug", "{ref}",
+    C("rv32-smp-console", [f"{HERE}/linux/riscv_virt.py", "--smp", "2", "--ladybug", "{fast}",
                            "--machine", f"{REPO}/machines/riscv-virt-linux-smp2.json",
                            "--record", "{scratch}/rv32-smp2.console",
                            "--compare", f"{HERE}/linux/expected/riscv-virt-smp2.qemu.console"], mem=1, est=30),
@@ -151,10 +157,22 @@ CHECKS = [
       mem=1, est=230),
     # ... and its boot to the shell, the console to the first input QEMU
     # -icount's line for line, every timestamp (PLAN.md M30 EX-4).
-    C("a32-smp-console", [f"{HERE}/linux/armsr_armv7.py", "--smp", "2", "--ladybug", "{ref}",
+    C("a32-smp-console", [f"{HERE}/linux/armsr_armv7.py", "--smp", "2", "--ladybug", "{fast}",
                           "--record", "{scratch}/armv7-smp2.console", "--timeout", "1200",
                           "--compare", f"{HERE}/linux/expected/armsr-armv7-smp2.qemu.console"],
       mem=1, est=190),
+    # armsr armv8 on two A57s, GICv2 and GICv3: the console to the first
+    # console input QEMU 11's -icount one (-seed 1), every timestamp
+    # (PLAN.md M31 EX-6, run by hand until M32 BUG-1 gave the gate {fast}).
+    C("a64-smp-console", [f"{HERE}/linux/armsr_armv8.py", "--smp", "2", "--ladybug", "{fast}",
+                          "--record", "{scratch}/armv8-smp2.console", "--timeout", "1200",
+                          "--compare", f"{HERE}/linux/expected/armsr-armv8-smp2.qemu.console"],
+      mem=1, est=200),
+    C("a64-smp-gicv3-console", [f"{HERE}/linux/armsr_armv8.py", "--smp", "2", "--gic", "3",
+                                "--ladybug", "{fast}", "--record", "{scratch}/armv8-gicv3-smp2.console",
+                                "--timeout", "1200", "--compare",
+                                f"{HERE}/linux/expected/armsr-armv8-gicv3-smp2.qemu.console"],
+      mem=1, est=200),
     # ... and on the GICv3, a redistributor per core (PLAN.md M25 MC-1).
     C("a64-smp-gicv3-kernel", KERNEL + [f"{HERE}/linux/expected/armsr-armv8-gicv3-smp2.kernel.sha1",
                                         "--machine", f"{REPO}/machines/virt-a57-gicv3-linux-smp2.json",
@@ -167,16 +185,16 @@ CHECKS = [
     # A 32-bit process under an arm64 Linux with COMPAT (PLAN.md M25 EL-2):
     # its console and its AArch32 instructions against QEMU's; skipped
     # without firmware/build_arm64.sh's image.
-    C("a64-aa32-linux", [f"{HERE}/linux/arm64_aa32.py", "--ladybug", "{ref}", "--work", "{scratch}/aa32"],
+    C("a64-aa32-linux", [f"{HERE}/linux/arm64_aa32.py", "--ladybug", "{fast}", "--work", "{scratch}/aa32"],
       mem=1, est=120),
     # ... and KVM in it (PLAN.md M25 EL-1): at EL2 it runs a nested Linux
     # to its first console line, the console QEMU's; skipped without
     # firmware/build_arm64.sh's kvm/Image.
-    C("a64-kvm-linux", [f"{HERE}/linux/arm64_kvm.py", "--ladybug", "{ref}", "--work", "{scratch}/kvm"],
+    C("a64-kvm-linux", [f"{HERE}/linux/arm64_kvm.py", "--ladybug", "{fast}", "--work", "{scratch}/kvm"],
       mem=1.5, est=90),
     # ... and on the GICv3 (PLAN.md M29 CV-1): KVM over ICH/ICV, the
     # host's ITS and LPIs.
-    C("a64-kvm-gicv3-linux", [f"{HERE}/linux/arm64_kvm.py", "--ladybug", "{ref}", "--gic", "3",
+    C("a64-kvm-gicv3-linux", [f"{HERE}/linux/arm64_kvm.py", "--ladybug", "{fast}", "--gic", "3",
                               "--work", "{scratch}/kvm3"], mem=1.5, est=60),
     # A Linux boot snapshotted mid-way and restored ends in the straight
     # run's snapfile and console, byte for byte, and two straight runs agree

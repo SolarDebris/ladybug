@@ -121,10 +121,10 @@ def main():
     lb = os.path.abspath(a.ladybug)
     if not all(os.path.exists(p) for p in (APP, SVD)):
         print("fork: skipped (no firmware/images/agent-trial: firmware/build_agent_trial.sh)")
-        return 2
+        return 77
     if not hasattr(os, "fork"):
         print("fork: skipped (no os.fork here)")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-fork-")
     os.makedirs(tmp, exist_ok=True)
     errlog = open(os.path.join(tmp, "server.stderr"), "wb")
@@ -135,7 +135,7 @@ def main():
         if "fork" not in names:
             print("fork: this ladybug's MCP server has no `fork` (before PLAN.md M28 AG-8): skipped")
             c.close()
-            return 2
+            return 77
         session(c, tmp)
     except (TimeoutError, EOFError, ValueError, TypeError, KeyError) as e:
         check(False, f"the session broke: {type(e).__name__}: {e}")

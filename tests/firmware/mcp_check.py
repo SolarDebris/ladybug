@@ -299,16 +299,16 @@ def main():
     r = subprocess.run([lb, "help"], capture_output=True, text=True)
     if " mcp " not in r.stdout:
         print("mcp: this ladybug has no `mcp` (before PLAN.md M27 AG-4): skipped")
-        return 2
+        return 77
     if not os.path.exists(HEAP_CM):
         subprocess.run(["make", "-s", "-C", os.path.join(HERE, "fuzz", "arch"), "XT=0"], capture_output=True)
     missing = [p for p in (PLC, UPY, RV_ALU, HEAP_CM) if not os.path.exists(p)]
     if missing:
         print(f"mcp: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 2
+        return 77
     if not shutil.which("qemu-system-riscv32"):
         print("mcp: skipped (no qemu-system-riscv32 for the diff against QEMU)")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-mcp-")
     os.makedirs(tmp, exist_ok=True)
     errlog = open(os.path.join(tmp, "server.stderr"), "wb")

@@ -39,7 +39,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not os.path.exists(IMAGE) or not shutil.which("qemu-system-aarch64"):
         print(f"boot_stub_check: no {os.path.relpath(IMAGE, REPO)} or no qemu-system-aarch64")
-        return 2
+        return 77
     work = a.work or tempfile.mkdtemp(prefix="lb-stub-")
     os.makedirs(work, exist_ok=True)
     dtb = os.path.join(work, "passed.dtb")

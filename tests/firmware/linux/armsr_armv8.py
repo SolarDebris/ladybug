@@ -245,6 +245,9 @@ def main(argv=None) -> int:
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print(f"wrote {a.dtb}")
     if a.record:
+        if not os.path.exists(IMAGE):
+            print(f"armsr_armv8: no {IMAGE} (firmware/fetch.sh --linux)")
+            return 77   # skipped (percommit.py)
         rc = record(a.record, a.timeout, a.ladybug, a.machine)
         if a.compare:
             from armsr_armv7 import compare

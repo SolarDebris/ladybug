@@ -295,7 +295,7 @@ def main(argv=None) -> int:
     if a.record:
         if not os.path.exists(image()):
             print(f"riscv_virt: no {image()} (firmware/build_riscv{XLEN}{'h' if a.h else 'gc' if a.gc else ''}.sh)")
-            return 2
+            return 77
         rc = record(a.record, a.timeout, a.ladybug, a.machine)
         if rc == 0 and a.compare:
             got = open(a.record, encoding="latin-1").read()

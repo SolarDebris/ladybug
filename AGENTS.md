@@ -89,11 +89,17 @@ does, `--quick` is the per-commit tier, the full run is for a milestone or
 a merge.
 
 ```sh
-python3 tests/firmware/percommit.py --out G --ladybug DEBUG/bin/ladybug --ref-ladybug RELEASE/bin/ladybug
+python3 tests/firmware/percommit.py --out G --ladybug DEBUG/bin/ladybug \
+    --fast-ladybug FAST/bin/ladybug --ref-ladybug RELEASE/bin/ladybug
 ```
 
-Done means 0 failed **and 0 skipped**: a skip is a missing prerequisite,
-not a pass. A fresh checkout or worktree needs, before its first run:
+DEBUG and FAST are this code built Debug and ReleaseFast (the slow boot
+checks run FAST); RELEASE is the reference, a ReleaseFast build of the
+commit before (for a change of behaviour, of this one). Done means 0
+failed **and 0 skipped**: a skip is a missing prerequisite, not a pass,
+and the gate exits 1 on either. A check skips only by exiting 77 after
+saying why; any other nonzero exit is a failure. A fresh checkout or
+worktree needs, before its first run:
 
 - `firmware/images/` populated (in a worktree, a symlink to the main
   checkout's; `firmware/build_*.sh` and `fetch.sh` make it, the

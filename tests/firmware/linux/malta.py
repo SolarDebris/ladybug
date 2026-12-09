@@ -185,7 +185,7 @@ def main(argv=None) -> int:
     if a.record:
         if not os.path.exists(image(b)):
             print(f"malta: no {image(b)} (firmware/fetch.sh --linux)")
-            return 2
+            return 77
         return record(b, a.record, a.timeout, a.ladybug, a.machine)
     if a.check:
         missing = check(b, open(a.check, encoding="latin-1").read())

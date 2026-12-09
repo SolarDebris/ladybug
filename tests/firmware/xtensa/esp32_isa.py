@@ -63,11 +63,11 @@ def main(argv=None):
     tests = [a.only] if a.only else c["tests"]
     if not (os.path.exists(QEMU) and os.path.exists(flash)):
         print(f"esp32_isa: no fork or images (firmware/build_{a.core}.sh)")
-        return 2
+        return 77
     if subprocess.run(["make", "-s", "-C", src], stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL).returncode != 0:
         print("esp32_isa: cannot build the tests (firmware/build_esp32.sh's toolchain)")
-        return 2
+        return 77
     work = a.keep or tempfile.mkdtemp(prefix="lb-esp32-isa-")
     os.makedirs(work, exist_ok=True)
     bad = 0

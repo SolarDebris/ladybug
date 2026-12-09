@@ -245,11 +245,11 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not os.path.exists(IMAGE):
         print(f"skipped: no {IMAGE} (firmware/build_arm64.sh)")
-        return 2
+        return 77
     for tool in ("clang", "ld.lld", "llvm-readelf", A.QEMU[0]):
         if not shutil.which(tool):
             print(f"skipped: no {tool}")
-            return 2
+            return 77
     work = a.work or tempfile.mkdtemp(prefix="lb-aa32-")
     os.makedirs(work, exist_ok=True)
     binary, lo, hi = build(work)

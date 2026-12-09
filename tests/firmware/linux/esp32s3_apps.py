@@ -77,7 +77,7 @@ def main(argv=None):
     mark = app["mark"]
     if not (os.path.exists(flash) and os.path.exists(ROM)):
         print(f"esp32s3_apps {a.app}: no images (firmware/build_esp32s3.sh apps)")
-        return 2
+        return 77
     if a.ladybug:
         machine = os.path.join(REPO, "machines", app["machine"])
         p = subprocess.run([a.ladybug, "emu", "--machine", machine, "--max-insns",

@@ -1002,13 +1002,13 @@ def main():
     if missing:
         print("SKIP: missing " + ", ".join(os.path.relpath(f, ROOT) for f in missing)
               + " (firmware/build_io.sh)")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="io-check-")
     os.makedirs(tmp, exist_ok=True)
     for p in parts:
         if p not in PARTS:
             print(f"unknown part {p} (have {', '.join(PARTS)})")
-            return 2
+            return 1
         try:
             PARTS[p][0](lb, tmp)
         except Exception as e:  # noqa: BLE001 - a crash is a failed check

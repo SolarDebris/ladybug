@@ -123,7 +123,7 @@ def main(argv=None):
         print(f"{s:<14} skipped (no image)")
     if not todo:
         print("snapshot_boot_check: no images (firmware/fetch.sh --linux, build_riscv32.sh, build_tfa.sh)")
-        return 2
+        return 77
     root = tempfile.mkdtemp(prefix="snapboot-")
     failed = 0
     try:

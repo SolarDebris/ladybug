@@ -315,7 +315,7 @@ def main(argv=None) -> int:
     for n in names:
         if n not in TARGETS:
             print(f"replay_check: no target {n!r} (have {', '.join(TARGETS)})")
-            return 2
+            return 1
     lb = os.path.abspath(a.ladybug)
     tmp = tempfile.mkdtemp(prefix="replay_check.")
     bad = []

@@ -232,7 +232,7 @@ def main() -> int:
     prefix = os.path.dirname(os.path.dirname(os.path.abspath(a.ladybug)))
     if not os.path.exists(os.path.join(prefix, "lib", "libladybug.so")):
         print(f"skipped: {prefix} is not an installed prefix with lib/libladybug.so")
-        return 2
+        return 77
     wd = a.keep or tempfile.mkdtemp(prefix="package-check-")
     os.makedirs(wd, exist_ok=True)
     try:
@@ -240,7 +240,7 @@ def main() -> int:
         if r:
             packdir, whl = r
             if wheel_case(whl, wd) == "skip":
-                return 2
+                return 77
             setup_case(packdir, wd)
         if not a.no_cross:
             cross_case(wd)

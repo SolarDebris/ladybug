@@ -85,7 +85,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not (os.path.exists(FLASH) and os.path.exists(ROM)):
         print("esp32s3_hello: no images (firmware/build_esp32s3.sh)")
-        return 2
+        return 77
     if a.ladybug:
         out, err = run_ladybug(a.ladybug, a.max_insns)
     else:

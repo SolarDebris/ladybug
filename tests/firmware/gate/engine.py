@@ -163,12 +163,13 @@ def run_summary(out, rc):
 def determinism_summary(out, rc):
     lines = _lines(out)
     n, bad = sum("deterministic" in l for l in lines), sum("NONDET" in l for l in lines)
-    return f"{n} deterministic, {bad} not", rc == 0 and not bad
+    return f"{n} deterministic, {bad} not", rc == 0 and not bad and n > 0
 
 
 def snapshot_summary(out, rc):
     keep = [l for l in _lines(out) if re.match(r"^(runs|refuse|diff):", l)]
-    return " ".join(keep), rc == 0
+    m = re.search(r"^runs: (\d+) restore exactly", out, re.M)
+    return " ".join(keep), rc == 0 and bool(m) and int(m.group(1)) > 0
 
 
 def unit_summary(out, rc):

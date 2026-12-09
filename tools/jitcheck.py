@@ -62,7 +62,7 @@ def main(argv=None) -> int:
             off = one(lb, r, flags + ["--no-jit"], a.timeout)
             if on is None or off is None:
                 print("this build has no --no-jit")
-                return 2
+                return 77  # skipped (percommit.py)
             if on == off:
                 same += 1
                 continue

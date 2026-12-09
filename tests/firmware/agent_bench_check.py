@@ -101,7 +101,7 @@ def main():
                if not os.path.exists(os.path.join(ROOT, p))]
     if missing:
         print(f"agent_bench: skipped (no {', '.join(missing)}: firmware/fetch.sh, build_agent_trial.sh, build_agent_bench.sh)")
-        return 2
+        return 77
     bad = S.validate(tasks)
     check(not bad, f"tasks: {len(tasks)} tasks, valid{': ' + '; '.join(bad) if bad else ''}")
     refs = [t["reference"] for t in tasks.values() if not os.path.exists(os.path.join(ROOT, t["reference"]))]

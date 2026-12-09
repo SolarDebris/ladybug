@@ -226,11 +226,11 @@ def main():
     r = subprocess.run([lb, "scaffold", "--help"], capture_output=True, text=True)
     if "--report" not in r.stdout:
         print("agent: this ladybug has no scaffold (before PLAN.md M27): skipped")
-        return 2
+        return 77
     missing = [p for p in (PLC, UPY, C3, C3_ROM) if not os.path.exists(p)]
     if missing:
         print(f"agent: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-agent-")
     os.makedirs(tmp, exist_ok=True)
     try:

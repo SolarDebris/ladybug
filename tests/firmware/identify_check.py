@@ -153,18 +153,18 @@ def main():
     r = subprocess.run([lb, "identify", "--help"], capture_output=True, text=True)
     if "--min-bytes" not in r.stdout:
         print("identify: this ladybug has no identify (before PLAN.md M28): skipped")
-        return 2
+        return 77
     try:
         import elftools  # noqa: F401
     except ImportError:
         print("identify: skipped (no pyelftools for the truth)")
-        return 2
+        return 77
     present = [x for x in IMAGES if os.path.exists(x[1])]
     if len(present) < len(IMAGES) or not os.path.exists(UPY):
         missing = [os.path.relpath(x[1], ROOT) for x in IMAGES if not os.path.exists(x[1])]
         print(f"identify: skipped (no {', '.join(missing[:3]) or os.path.relpath(UPY, ROOT)}"
               f"{' ...' if len(missing) > 3 else ''})")
-        return 2
+        return 77
     names = db_names()
     rows = {}
     for name, path, pmin, rmin in IMAGES:

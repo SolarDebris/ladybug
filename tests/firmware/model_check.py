@@ -321,7 +321,7 @@ def main():
     if missing:
         print("SKIP: missing " + ", ".join(os.path.relpath(f, ROOT) for f in missing)
               + " (firmware/build_io.sh, firmware/build_agent_trial.sh, firmware/fetch.sh)")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="model-check-")
     os.makedirs(tmp, exist_ok=True)
     rows: list = []

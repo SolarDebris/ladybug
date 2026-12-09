@@ -108,10 +108,10 @@ def main(argv=None):
         gicv3()
     if not os.path.exists(IMAGE):
         print(f"skipped: no {IMAGE} (firmware/build_arm64.sh)")
-        return 2
+        return 77
     if not shutil.which(QEMU[0]):
         print(f"skipped: no {QEMU[0]}")
-        return 2
+        return 77
     work = a.work or tempfile.mkdtemp(prefix="lb-kvm-")
     os.makedirs(work, exist_ok=True)
     t0 = time.time()

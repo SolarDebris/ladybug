@@ -52,7 +52,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not (os.path.exists(FLASH) and os.path.exists(ROM)):
         print("esp32c3_crypto: no images (firmware/build_esp32c3.sh apps)")
-        return 2
+        return 77
     if a.ladybug:
         p = subprocess.run([a.ladybug, "emu", "--machine", MACHINE, "--max-insns", str(a.max_insns), FLASH],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)

@@ -139,7 +139,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not (os.path.exists(FLASH) and os.path.exists(ROM)):
         print("esp32c3_echo: no images (firmware/build_esp32c3.sh apps)")
-        return 2
+        return 77
     if a.record_fork:
         fork, fok = run_fork(a.timeout)
         if not fok:

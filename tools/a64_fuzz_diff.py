@@ -383,7 +383,7 @@ def main():
             regs, nzcv, body, notes = build(rng, a.length)
             img, body_start, brk_at = image(regs, nzcv, body)
             open(path, "wb").write(img)
-            lb = subprocess.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault", "--max-insns", "100000", path],
+            lb = subprocess.run(timeout=120, args=[a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault", "--max-insns", "100000", path],
                                 capture_output=True, text=True)
             lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             if not lb.stderr.rstrip().endswith(f"bkpt 0x00 at pc=0x{brk_at:08x}"):

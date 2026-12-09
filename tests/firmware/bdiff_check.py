@@ -196,15 +196,15 @@ def main() -> int:
     lb = os.path.abspath(a.ladybug)
     if not shutil.which("zig"):
         print("skipped: no zig on PATH for the test app")
-        return 2
+        return 77
     if not os.path.exists(PLC):
         print(f"skipped: no {os.path.relpath(PLC, ROOT)} (firmware/fetch.sh)")
-        return 2
+        return 77
     try:
         import elftools  # noqa: F401
     except ImportError:
         print("skipped: no pyelftools")
-        return 2
+        return 77
     wd = a.keep or tempfile.mkdtemp(prefix="bdiff-check-")
     os.makedirs(wd, exist_ok=True)
     try:

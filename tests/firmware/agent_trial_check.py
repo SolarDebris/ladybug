@@ -157,7 +157,7 @@ def main():
     missing = [p for p in (G474, G474_SVD, G474_EXP, FE310, FE310_EXP) if not os.path.exists(p)]
     if missing:
         print(f"agent_trial: SKIP, missing {missing[0]} (firmware/build_agent_trial.sh)")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-agent-trial-")
     os.makedirs(tmp, exist_ok=True)
     try:

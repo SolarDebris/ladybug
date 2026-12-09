@@ -429,12 +429,25 @@ def main(argv=None):
     args = ap.parse_args(argv)
     names = list(ARCHES) if args.arch == "all" else [args.arch]
     total_pass = total = 0
+    broken = []   # suites whose programs did not all build: a failure, not fewer tests
     for name in names:
         a = ARCHES[name]
         d = os.path.join(HERE, a["dir"])
-        subprocess.run(a["make"], cwd=d, capture_output=True)
+        mk = subprocess.run(a["make"], cwd=d, capture_output=True, text=True)
         elfs = sorted(glob.glob(os.path.join(d, a["elfs"])))
         print(f"\n== {name}  (QEMU -M {a['board']} -cpu {a['cpu']}; trace: {a['trace']})")
+        # Every test with an expected UART must have been built: a `make`
+        # that failed, or built only some, would otherwise shrink the total
+        # and still read N/N (PLAN.md M32 BUG-1).
+        built = {os.path.basename(e)[:-4] for e in elfs}
+        missing = sorted(t for t in expected_tests(a, d)
+                         if t not in built and (not args.only or t in args.only.split(",")))
+        if mk.returncode != 0 or missing or not elfs:
+            why = (f"make exited {mk.returncode}: {(mk.stderr.strip().splitlines() or [''])[-1][:160]}"
+                   if mk.returncode != 0 else
+                   f"not built: {', '.join(missing[:8])}" if missing else "no test programs")
+            print(f"   BUILD FAIL  {why}")
+            broken.append(name)
         for elf in elfs:
             t = os.path.basename(elf)[:-4]
             if args.only and t not in args.only.split(","):
@@ -512,8 +525,17 @@ def main(argv=None):
             if not ok and args.verbose:
                 print("     got:", repr(got[-160:]))
     what = "expected UART on QEMU" + (" and QEMU's trace" if args.trace else "")
-    print(f"\n{total_pass}/{total} arch tests match {what}")
-    return 0 if total_pass == total else 1
+    print(f"\n{total_pass}/{total} arch tests match {what}"
+          + (f"; BUILD FAIL: {', '.join(broken)}" if broken else ""))
+    return 0 if total_pass == total and total > 0 and not broken else 1
+
+
+def expected_tests(a, d) -> list:
+    """The tests a suite has an expected UART for: what its build must make.
+    The expected directory is `expected`, or the ELFs' build directory with
+    `build` read as `expected` (a32's build/v5te -> expected/v5te)."""
+    sub = a.get("expected") or os.path.dirname(a["elfs"]).replace("build", "expected", 1)
+    return [os.path.basename(u)[:-5] for u in glob.glob(os.path.join(d, sub, "*.uart"))]
 
 
 if __name__ == "__main__":

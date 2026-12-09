@@ -362,7 +362,7 @@ def main():
             image = struct.pack("<II", STACK, CODE | 1) + b"\0" * (CODE - 8) + code
             open(path, "wb").write(image)
             body_start = CODE + len(prelude)
-            lb = subprocess.run([a.ladybug, "emu", "--machine", a.machine, "--trace", path],
+            lb = subprocess.run(timeout=120, args=[a.ladybug, "emu", "--machine", a.machine, "--trace", path],
                                 capture_output=True, text=True)
             lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             if not lb.stderr.rstrip().endswith(f"bkpt 0x00 at pc=0x{bkpt_at:08x}"):

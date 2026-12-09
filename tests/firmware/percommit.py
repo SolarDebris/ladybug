@@ -52,9 +52,22 @@ jobs.txt has every job's.
 The checks, by area, in report order (--list puts here each area's
 entries, from its module's docstring):
 
-A check whose feature the build does not have (exit 2, or a tool that is
-not in the tree yet) is reported as "skipped", not as a failure. The exit
-code is 1 if any check failed, 0 otherwise.
+A check skips by exiting 77 (SKIP) after saying why: a missing image,
+tool or toolchain, or a feature the build has not got. Any other nonzero
+exit is a failure -- exit 2 too, which is what argparse and `zig build`
+give for errors of their own -- and so is a verdict line that counts no
+cases ("0/0", "0 of 0"). A check split into jobs reports its worst: failed
+over skipped over passed. A skip is a missing prerequisite, not a pass:
+the exit code is 1 if any check failed *or skipped*, 0 otherwise;
+--allow-skips makes skips exit 0 (a partial checkout, a check run on
+purpose without its images). Names given to --only that no check or group
+has are an error (exit 2).
+
+The slow checks that need a fast binary run {fast}: a ReleaseFast build
+of the same code as --ladybug, given as --fast-ladybug (--commit builds
+ReleaseFast already, so there it is the build under test). Without one
+they are skipped -- never run on the reference build, which would judge
+another commit.
 """
 from __future__ import annotations
 
@@ -72,6 +85,9 @@ import sys
 import tempfile
 import threading
 import time
+
+# A check's exit code for "skipped": any other nonzero exit is a failure.
+SKIP = 77
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -166,6 +182,21 @@ def prebuild():
             subprocess.run(a["make"], cwd=d, capture_output=True)
 
 
+# A verdict line that counts nothing: "0/0 ...", "0 of 0 ...".
+NOTHING = re.compile(r"(?<![\d/])0 ?(/|of) ?0\b")
+
+
+def verdict(name, r) -> tuple:
+    """One job's (line, "pass" | "fail" | "skip"). Skipped only when it
+    said so with SKIP; a pass that ran no cases is a failure."""
+    if r.rc == SKIP:
+        return (r.text.strip().splitlines() or [f"exit {SKIP}"])[-1], "skip"
+    line, ok = summarise(name, r.text, r.rc)   # an area's SUMMARY reads the exit code itself
+    if ok and NOTHING.search(line):
+        return line + " (no cases ran)", "fail"
+    return line, "pass" if ok else "fail"
+
+
 def summarise(name, out, rc):
     """The last line that looks like a verdict, and whether it reads as a
     pass -- or, for a check whose area says how to read it, that."""
@@ -231,9 +262,9 @@ def mem_available_gb() -> float | None:
 
 def listing() -> str:
     """--list: this docstring with each area's entries in place."""
-    head, tail = __doc__.split("A check whose feature", 1)
+    head, tail = __doc__.split("A check skips", 1)
     body = "\n\n".join(f"  -- {name} (gate/{name}.py)\n\n" + gate.entries(m) for name, m in AREAS)
-    return head + body + "\n\nA check whose feature" + tail
+    return head + body + "\n\nA check skips" + tail
 
 
 def main(argv=None) -> int:
@@ -243,6 +274,11 @@ def main(argv=None) -> int:
     g.add_argument("--commit")
     g.add_argument("--ladybug")
     ap.add_argument("--ref-ladybug", help="the build whose traces are the reference")
+    ap.add_argument("--fast-ladybug",
+                    help="a ReleaseFast build of the code under test, for the slow checks ({fast});"
+                         " the default with --commit is the build itself")
+    ap.add_argument("--allow-skips", action="store_true",
+                    help="exit 0 when checks skipped but none failed (by default a skip fails the run)")
     ap.add_argument("--out", help="keep each check's full output in this directory")
     ap.add_argument("--only", help="a comma-separated subset of the check names")
     ap.add_argument("--quick", action="store_true",
@@ -266,6 +302,12 @@ def main(argv=None) -> int:
     if a.out:
         os.makedirs(a.out, exist_ok=True)
     want = a.only.split(",") if a.only else list(QUICK_TIER) if a.quick else None
+    if a.only:
+        known = {c.name for c in CHECKS} | {c.group for c in CHECKS if c.group}
+        unknown = [n for n in want if n not in known]
+        if unknown:
+            ap.error(f"--only: no check or group named {', '.join(unknown)} (--list has them)")
+    fast = os.path.abspath(a.fast_ladybug) if a.fast_ladybug else None if a.ladybug else lb
     avail = mem_available_gb()
     slots = max(1, a.jobs if a.jobs else default_jobs(avail))
     mem = a.mem if a.mem else max(4.0, 0.75 * avail) if avail else 1e9
@@ -301,6 +343,10 @@ def main(argv=None) -> int:
             lines[key] = [f"{c.name:<12} skipped (no reference build)"]
             skipped += 1
             continue
+        if "{fast}" in c.cmd and not fast:
+            lines[key] = [f"{c.name:<12} skipped (no --fast-ladybug: a ReleaseFast build of this code)"]
+            skipped += 1
+            continue
         if a.quick and c.name in QUICK and QUICK[c.name] is None:
             continue
         jobs.append(c)
@@ -309,7 +355,7 @@ def main(argv=None) -> int:
     # tracecheck.py runs their programs too, and a reference recorded on a
     # program `make` then rebuilds would disagree with every later run.
     if any(c.group == "arch" or c.name in ("a-fastmem", "run-c", "run-lua") or "{ref}" in c.cmd
-           for c in jobs):
+           or "{fast}" in c.cmd for c in jobs):
         prebuild()
     ref_json = reference_record(ref) if ref and any("{ref}" in c.cmd for c in jobs) else None
     for c in jobs[:]:
@@ -334,7 +380,7 @@ def main(argv=None) -> int:
         started[c.name] = time.time()
         scratch = os.path.join(root, c.name)
         os.makedirs(os.path.join(scratch, "tmp"), exist_ok=True)
-        fmt = dict(lb=lb, ref=ref or "", json=ref_json or "", scratch=scratch, src=src)
+        fmt = dict(lb=lb, ref=ref or "", fast=fast or "", json=ref_json or "", scratch=scratch, src=src)
         full = [x.format(**fmt) for x in c.cmd]
         full = ([sys.executable] + full) if c.script else full
         if a.quick:
@@ -360,29 +406,35 @@ def main(argv=None) -> int:
             return None
         nonlocal bad, skipped
         if key == "arch":
-            out = []
+            out, worst = [], "pass"
             for c in cs:
                 r = results[c.name]
                 m = re.search(r"(\d+)/(\d+) arch tests match", r.text)
-                out.append(f"{c.name[5:]} {m.group(0).split(' ')[0] if m else 'FAIL'}")
-                bad += r.rc != 0 or not m or m.group(1) != m.group(2)
+                if r.rc == SKIP:
+                    out.append(f"{c.name[5:]} skipped")
+                    worst = "fail" if worst == "fail" else "skip"
+                    continue
+                ok = r.rc == 0 and m and m.group(1) == m.group(2) and int(m.group(2)) > 0
+                out.append(f"{c.name[5:]} {m.group(0).split(' ')[0] if m else 'FAIL'}"
+                           + ("" if ok or not m else " FAIL"))
+                worst = worst if ok else "fail"
+            bad += worst == "fail"
+            skipped += worst == "skip"
             return [f"{'arch':<12} " + ", ".join(out) + f"  [{sum(results[x.name].secs for x in cs):.0f}s]"]
         c = cs[0]
-        r = results[c.name]
-        if len(cs) > 1:
-            # A check split into jobs (instr): the first is the check's own
-            # line; a failing job's last words replace it.
-            failing = [results[x.name] for x in cs if results[x.name].rc not in (0, 2)]
-            r = Result((failing[0] if failing and r.rc in (0, 2) else r).text,
-                       r.rc if r.rc == 2 or not failing else 1,
-                       sum(results[x.name].secs for x in cs), max(results[x.name].maxrss_gb for x in cs))
-        if r.rc == 2:
+        # A check split into jobs (io, instr): its worst job speaks for it,
+        # failed over skipped over passed; the first job's line otherwise.
+        verdicts = [(x, results[x.name], verdict(x.name, results[x.name])) for x in cs]
+        worst = next((v for v in verdicts if v[2][1] == "fail"), None) or \
+            next((v for v in verdicts if v[2][1] == "skip"), None) or verdicts[0]
+        secs = sum(v[1].secs for v in verdicts)
+        x, r, (line, how) = worst
+        who = f"{x.name}: " if len(cs) > 1 and x is not cs[0] else ""
+        if how == "skip":
             skipped += 1
-            return [f"{c.name:<12} skipped ({(r.text.strip().splitlines() or ['exit 2'])[-1][:90]})"
-                    f"  [{r.secs:.0f}s]"]
-        line, ok = summarise(c.name, r.text, r.rc)
-        bad += not ok
-        return [f"{c.name:<12} {'' if ok else 'FAIL '}{line[:140]}  [{r.secs:.0f}s]"]
+            return [f"{c.name:<12} skipped ({who}{line[:90]})  [{secs:.0f}s]"]
+        bad += how == "fail"
+        return [f"{c.name:<12} {'' if how == 'pass' else 'FAIL '}{who}{line[:140]}  [{secs:.0f}s]"]
 
     printed = 0
 
@@ -456,8 +508,10 @@ def main(argv=None) -> int:
         slow = sorted(results.items(), key=lambda kv: -kv[1].secs)[:SLOWEST]
         print(f"percommit: slowest of {len(results)} jobs (wall {time.time() - t0:.0f}s): "
               + ", ".join(f"{name} {r.secs:.0f}s" for name, r in slow))
-    print(f"percommit: {bad} failed, {skipped} skipped")
-    return 1 if bad else 0
+    print(f"percommit: {bad} failed, {skipped} skipped"
+          + (" (a skip fails the run: --allow-skips to accept them)" if skipped and not bad
+             and not a.allow_skips else ""))
+    return 1 if bad or (skipped and not a.allow_skips) else 0
 
 
 if __name__ == "__main__":

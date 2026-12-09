@@ -649,7 +649,7 @@ def main(argv=None):
         b = subprocess.run(["zig", "build"], cwd=ROOT, capture_output=True, text=True)
         if b.returncode != 0:
             print("zig build failed:\n" + b.stderr[-2000:])
-            return 2
+            return 1
 
     cases = discover(a)
     have_emu, why = ladybug_has_emu()

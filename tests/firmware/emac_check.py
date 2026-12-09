@@ -71,7 +71,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not (os.path.exists(IMAGE) and os.path.exists(ROM)):
         print("emac_check: no images (firmware/build_esp32.sh eth)")
-        return 2
+        return 77
     import io_check
     lb = os.path.abspath(a.ladybug)
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-emac-")

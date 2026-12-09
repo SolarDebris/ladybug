@@ -125,17 +125,17 @@ def main():
     r = subprocess.run([lb, "triage", "--help"], capture_output=True, text=True)
     if "--max-blocks" not in r.stdout:
         print("triage: this ladybug has no triage (before PLAN.md M28): skipped")
-        return 2
+        return 77
     need = (PLC, PLC_BIN, UPY, C3, C3_FLASH, ESP32, ZEPHYR, ESPRUINO)
     missing = [p for p in need if not os.path.exists(p)]
     if missing:
         print(f"triage: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 2
+        return 77
     try:
         import elftools  # noqa: F401
     except ImportError:
         print("triage: skipped (no pyelftools)")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-triage-")
     os.makedirs(tmp, exist_ok=True)
     try:

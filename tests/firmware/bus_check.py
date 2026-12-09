@@ -229,7 +229,7 @@ def main(argv=None):
         print(f"bus_check: {failed} failed")
         return 1
     if skipped:
-        return 2
+        return 77
     print("bus_check: all agree")
     return 0
 

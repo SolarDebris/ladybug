@@ -421,7 +421,7 @@ def main():
                        "entry_state": entry_state(regs, flags)}, open(mpath, "w"))
             open(path, "wb").write(image)
             # A fault stops the run where unicorn stops (not delivered).
-            lb = subprocess.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault",
+            lb = subprocess.run(timeout=120, args=[a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault",
                                  "--max-insns", "100000", path],
                                 capture_output=True, text=True)
             lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]

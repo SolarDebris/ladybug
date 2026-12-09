@@ -149,7 +149,7 @@ def main(argv=None) -> int:
     if a.record:
         if not os.path.exists(IMAGE):
             print(f"xtensa_lx60: no {IMAGE} (firmware/build_xtensa.sh)")
-            return 2
+            return 77
         return record(a.record, a.timeout, a.ladybug, a.machine)
     if a.check:
         missing = check(open(a.check, encoding="latin-1").read())

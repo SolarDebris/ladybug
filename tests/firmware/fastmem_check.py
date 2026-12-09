@@ -84,7 +84,7 @@ def main(argv=None) -> int:
             x, y = run(lb, w, on, trace), run(lb, w, off, trace)
             if y["unknown"]:
                 print(f"{w['name']}: this ladybug does not know {a.off!r}: {[l for l in y['log'] if 'unknown' in l][0]}")
-                return 2
+                return 77
             what = [k for k in ("console", "stop", "stats", "trace") if x[k] != y[k]]
             if trace and "trace" not in what:
                 what = [k for k in what if k != "trace"]

@@ -261,7 +261,7 @@ def main(argv=None) -> int:
         ws.append(w)
     if not ws:
         print("formats_check: no test ELFs built (make in tests/firmware and its arch dirs)")
-        return 2
+        return 77
     bad = runs = 0
     with tempfile.TemporaryDirectory(prefix="ladybug-formats-") as d:
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:

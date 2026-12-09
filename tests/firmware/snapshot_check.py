@@ -264,13 +264,13 @@ def main(argv=None) -> int:
         except Unknown as e:
             print(f"this ladybug has no snapshot CLI yet: {e}")
             # A skip must not swallow what was already found: the gate reads
-            # exit 2 as "this build has not got the feature".
+            # exit 77 as "this build has not got the feature".
             if bad:
                 for l in ([bad] if isinstance(bad, int) else bad):
                     pass
                 print(f"... but {bad} problem(s) were already found above")
                 return 1
-            return 2
+            return 77
         return 1 if bad else 0
     finally:
         shutil.rmtree(tmp, True)

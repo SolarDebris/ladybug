@@ -223,11 +223,11 @@ def main():
     r = subprocess.run([lb, "emu", "--help"], capture_output=True, text=True)
     if "--hle" not in r.stdout + r.stderr:
         print("hle: this ladybug has no --hle (before PLAN.md M28 RH-2): skipped")
-        return 2
+        return 77
     missing = [p for p in (G474, G474_SVD, G474_EXPECTED, C3, C3_ELF, C3_ROM) if not os.path.exists(p)]
     if missing:
         print(f"hle: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-hle-")
     os.makedirs(tmp, exist_ok=True)
     try:

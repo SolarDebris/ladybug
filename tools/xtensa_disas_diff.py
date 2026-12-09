@@ -124,7 +124,7 @@ def main(argv=None):
         a.objdump = {"esp32": ESP32_OBJDUMP, "esp32s3": ESP32S3_OBJDUMP}.get(a.core, OBJDUMP)
     if not os.path.exists(a.objdump):
         print(f"xtensa_disas_diff: no {a.objdump} (firmware/build_xtensa.sh)")
-        return 2
+        return 77  # skipped (percommit.py)
     with tempfile.TemporaryDirectory() as d:
         chunks = []
         if a.elf:

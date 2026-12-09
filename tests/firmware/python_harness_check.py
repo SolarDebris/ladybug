@@ -297,7 +297,7 @@ def main(argv=None) -> int:
     lb = os.path.abspath(a.ladybug)
     ladybug = import_bindings(lb)
     if ladybug is None:
-        return 2
+        return 77
     print(f"python_harness_check: bindings {ladybug.version()} over {os.environ.get('LADYBUG_LIB', '(found by the loader)')}")
     want = a.only.split(",") if a.only else None
     bad = []

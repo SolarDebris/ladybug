@@ -40,7 +40,7 @@ M31 ST-6).
                  other G474 firmware (skipped without the images)
   esp32-emac     emac_check.py: ESP-IDF's esp_eth on the ESP32's EMAC
                  (esp32_emac.lua) answering io/netpeer.py's ARP, pings, TCP
-                 echo and UDP (the reference build)
+                 echo and UDP (the fast build)
 """
 
 from . import C, HERE
@@ -64,7 +64,7 @@ CHECKS = [
     C("model-draft", [f"{HERE}/model_check.py", "--ladybug", "{lb}"], mem=1, est=90),
     # ... and the ESP32's EMAC under ESP-IDF's esp_eth and lwIP, answering
     # io/netpeer.py (no QEMU has it); skipped without the image.
-    C("esp32-emac", [f"{HERE}/emac_check.py", "--ladybug", "{ref}"], mem=1, est=40),
+    C("esp32-emac", [f"{HERE}/emac_check.py", "--ladybug", "{fast}"], mem=1, est=40),
 ]
 
 QUICK_TIER = ()

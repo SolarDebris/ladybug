@@ -462,7 +462,7 @@ def parse(line):
 def run_m16(a, t, e, prog, mpath, path, code, body_at, notes, seg):
     """Run a MIPS16 program on both; (instructions or programs checked,
     programs differing)."""
-    lb = subprocess.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault", "--max-insns", "100000", path],
+    lb = subprocess.run(timeout=120, args=[a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault", "--max-insns", "100000", path],
                         capture_output=True, text=True)
     lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
     stop = next((l for l in reversed(lb.stderr.splitlines()) if l.startswith("stop:")), "")
@@ -548,7 +548,7 @@ def main():
                 continue
             img, seg = elf(t, code)
             open(path, "wb").write(img)
-            lb = subprocess.run([a.ladybug, "emu", "--machine", mpaths[e], "--trace", "--stop-on-fault", "--max-insns", "100000", path],
+            lb = subprocess.run(timeout=120, args=[a.ladybug, "emu", "--machine", mpaths[e], "--trace", "--stop-on-fault", "--max-insns", "100000", path],
                                 capture_output=True, text=True)
             lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             stop = next((l for l in reversed(lb.stderr.splitlines()) if l.startswith("stop:")), "")

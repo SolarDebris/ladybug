@@ -9,7 +9,7 @@ The firmware is QEMU's own bios-256k.bin, SeaBIOS, as QEMU 11.1.1 ships it
 on the machine the reference was made on (Arch Linux's seabios 1.17.0-2,
 "SeaBIOS (version Arch Linux 1.17.0-2-2)"): the file in QEMU's data
 directory, or --bios, pinned by SHA-256 (BIOS_SHA256). Another build boots
-differently, so without the pinned file the check is skipped (exit 2).
+differently, so without the pinned file the check is skipped (exit 77).
 
 The board is machines/x86-pc-seabios.json, QEMU's
 
@@ -133,12 +133,12 @@ def main(argv=None):
     bios = find_bios(a.bios)
     if bios is None:
         print("seabios_check: no bios-256k.bin (QEMU's SeaBIOS): skipped")
-        return 2
+        return 77
     sha = hashlib.sha256(open(bios, "rb").read()).hexdigest()
     if sha != BIOS_SHA256:
         print(f"seabios_check: {bios} is not the SeaBIOS build the reference is of "
               f"(SHA-256 {sha[:16]}..., want {BIOS_SHA256[:16]}...): skipped")
-        return 2
+        return 77
     if a.record_qemu:
         return record_qemu(bios, a.record_qemu)
     status = 0

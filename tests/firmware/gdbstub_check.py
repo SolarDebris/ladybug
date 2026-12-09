@@ -443,7 +443,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if not shutil.which("gdb"):
         print("no gdb")
-        return 2
+        return 77
     lb = os.path.abspath(a.ladybug)
     want = a.only.split(",") if a.only else None
     passed = failed = skipped = 0

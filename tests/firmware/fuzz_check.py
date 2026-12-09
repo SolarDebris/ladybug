@@ -40,7 +40,7 @@ recorded (HEAP_EXPECT), the overflow and the use-after-free among them,
 and every bucket's minimised input replaying under emu --sanitize to
 the same kind, and clean without it.
 
-Skipped (exit 2) without a family's toolchain or images: Xtensa without
+Skipped (exit 77) without a family's toolchain or images: Xtensa without
 firmware/build_xtensa.sh's gcc, the ESP32-C3 without its ROM
 (firmware/build_esp32c3.sh).
 """
@@ -445,14 +445,14 @@ def main():
     r = sh([lb, "fuzz", "--help"])
     if "--stop-on-crash" not in r.stdout:
         print("fuzz_check: this ladybug has no --stop-on-crash (before FZ-1): skipped")
-        return 2
+        return 77
     xt = build()
     fz_help = sh([lb, "fuzz", "--help"]).stdout
     cmplog = [f"{n}-cmplog" for n in FAMILIES] if "--cmplog" in fz_help else []
     heap = list(HEAP) if "--sanitize" in fz_help else []
     if a.m28 and not (cmplog and heap):
         print("fuzz_check: this ladybug has no --cmplog/--sanitize (before PLAN.md M28): skipped")
-        return 2
+        return 77
     every = list(FAMILIES) + ["parser"] + list(CM_MODELS) + cmplog + heap
     default = cmplog + heap if a.m28 else list(FAMILIES) + ["parser"] + list(CM_MODELS)
     names = [n for n in every if n in a.only.split(",")] if a.only else default

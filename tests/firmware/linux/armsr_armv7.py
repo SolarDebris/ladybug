@@ -259,7 +259,7 @@ def main(argv=None) -> int:
     if a.record:
         if not os.path.exists(IMAGE):
             print(f"armsr_armv7: no {IMAGE} (firmware/fetch.sh --linux)")
-            return 2
+            return 77
         rc = record(a.record, a.timeout, a.ladybug, a.machine)
         if a.compare:
             return compare(a.record, a.compare, a.agree) or rc

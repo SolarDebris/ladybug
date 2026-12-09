@@ -139,12 +139,12 @@ def main():
     r = subprocess.run([lb, "scaffold", "--help"], capture_output=True, text=True)
     if "--no-library" not in r.stdout:
         print("library: this ladybug has no model library (before PLAN.md M28 RH-1): skipped")
-        return 2
+        return 77
     names = a.only.split(",") if a.only else list(TARGETS)
     missing = sorted({p for n in names for p in TARGETS[n][:2] if p and not os.path.exists(p)})
     if missing:
         print(f"library: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 2
+        return 77
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-library-")
     os.makedirs(tmp, exist_ok=True)
     results = []

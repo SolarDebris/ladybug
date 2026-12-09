@@ -28,7 +28,9 @@ TOOLS = os.path.join(REPO, "tools")
 @dataclasses.dataclass
 class Check:
     """One job. `cmd` is a script run with this interpreter ({lb} is the
-    build, {ref} the reference build, {json} its recorded traces, {src} the
+    build, {ref} the reference build, {fast} a ReleaseFast build of the
+    code under test for the checks too slow on a Debug one -- never {ref},
+    which is another commit --, {json} its recorded traces, {src} the
     build's source tree), or a program when `script` is False. `cpu` is how
     many threads it keeps busy, `mem` roughly its peak in GB, `est` its
     seconds on a Debug build (only the order jobs start in depends on it).

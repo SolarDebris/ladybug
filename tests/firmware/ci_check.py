@@ -329,7 +329,7 @@ def main() -> int:
                                (T_HELLO, os.path.exists(T_HELLO))) if not ok]
     if missing:
         print(f"SKIP: missing {', '.join(missing)}")
-        return 2
+        return 77
     wd = a.keep or tempfile.mkdtemp(prefix="ladybug-ci-")
     os.makedirs(wd, exist_ok=True)
     try:

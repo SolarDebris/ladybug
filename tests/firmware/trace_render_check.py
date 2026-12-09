@@ -88,7 +88,7 @@ def main(argv=None) -> int:
             if err:
                 print(f"{w['name']:<40} {err}")
                 if err.startswith("no --trace-out"):
-                    return 2
+                    return 77
                 diff += 1
                 continue
             fd = compare(t, r)

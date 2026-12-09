@@ -10010,6 +10010,41 @@ later "0 failed, 0 skipped" rests on it.
   an error; a nonzero exit on any skip (`--allow-skips` for a partial
   checkout); the subject binary named per check. Then the full gate
   again, and whatever it now reports goes here.
+
+  *Done (2026-12-08).* Not the structured verdict file per job -- that
+  needs every script changed, and is ST-11's -- but its rules, in
+  percommit.py:
+  - A skip is declared: exit 77 (`SKIP`) after saying why. The 70
+    skips in tests/firmware and tools were moved to it; any other
+    nonzero exit, exit 2 included, is a failure. Three exits 2 that were
+    not skips are now failures: run.py's `zig build` failing,
+    replay_check's and io_check's unknown names.
+  - `verdict()` per job: a pass whose verdict line counts nothing ("0/0",
+    "0 of 0") fails; determinism with no runs and snapshot with no
+    restores fail. A check split into jobs reports its worst job, failed
+    over skipped over passed, and names it; arch the same per suite.
+  - run_arch.py checks `make`'s status and that every test with an
+    expected UART was built (`expected_tests`), and fails on zero tests.
+  - `--only` names are checked (exit 2 on one no check or group has);
+    the gate exits 1 on a skip unless `--allow-skips`.
+  - `{fast}`: the 18 checks that ran the reference build as their
+    subject run a ReleaseFast build of the code under test,
+    `--fast-ladybug` (the build itself with `--commit`); without one
+    they skip. AGENTS.md's command gives it. With it, EX-6's armv8
+    two-CPU consoles are gate checks: a64-smp-console and
+    a64-smp-gicv3-console (armsr_armv8.py exits 77 without the image).
+  - The five emulator runs in tools/{a64,thumb,mips,x86}_fuzz_diff.py
+    have a 120 s timeout.
+  Not done: partial skips inside a passing check (fuzz_boot_check with
+  one target's images missing, snapshot's "not built in this ladybug,
+  skipped" parts) still pass; ST-11's verdict file is where they get
+  counted. Gate (Debug of this tree, its ReleaseFast as both the fast
+  build and the reference: no emulator code changed): **0 failed, 0
+  skipped**, 142 jobs, 1850 s wall -- after one correction found by that
+  run: the first `verdict()` also demanded exit 0 where an area's
+  SUMMARY reads the exit code itself (run-c, run-lua: run.py exits 1 on
+  its known-permanent statuses), rerun with the fix. Both new armv8
+  console checks pass on their first run.
 - **BUG-2. A trace swallows `on_pc`** (src/emu/chain.zig:67
   `traceUsable`; run). `chain_quiet` (engine.zig:1349) lists `on_pc`,
   `traceUsable` does not, so once a caller is joined with a callee's

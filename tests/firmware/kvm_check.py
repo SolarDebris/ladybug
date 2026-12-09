@@ -8,7 +8,7 @@ runs each to the halt, ten sessions at once by the end). What hardware
 and QEMU may differ on is taken from KVM and counted (src/core/x86_kvm.zig
 says what).
 
-Skipped (exit 2) where /dev/kvm cannot be opened.
+Skipped (exit 77) where /dev/kvm cannot be opened.
 
   kvm_check.py --ladybug L [--to-end] [--only t_alu,t_pf] [--jobs N]
 """
@@ -40,7 +40,7 @@ def main() -> int:
         os.close(os.open("/dev/kvm", os.O_RDWR))
     except OSError as e:
         print(f"kvm_check: skipped: /dev/kvm: {e.strerror}")
-        return 2
+        return 77
     subprocess.run(["make", "-s"], cwd=X86, check=True)
     tests = [t for t in TESTS if not a.only or t in a.only.split(",")]
 

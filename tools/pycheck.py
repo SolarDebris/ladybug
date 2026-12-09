@@ -60,14 +60,14 @@ def main(argv: list[str]) -> int:
     image = os.path.join(out, "bin", "hello")
     if not os.path.exists(lib):
         print(f"no {lib} in this build (an older commit, or `zig build` did not install it)")
-        return 2
+        return 77  # skipped (percommit.py)
     if not os.path.exists(image):
         print(f"no {image} in this build")
-        return 2
+        return 77  # skipped (percommit.py)
     python = interpreter()
     if python is None:
         print("no interpreter with pytest: set LADYBUG_PYTHON, or make a .venv (see tools/pycheck.py)")
-        return 2
+        return 77  # skipped (percommit.py)
     # LADYBUG_BIN: the MCP server's scaffold and diff run this build.
     env = dict(os.environ, LADYBUG_LIB=lib, LADYBUG_IMAGE=image, LADYBUG_BIN=lb)
     # No .pytest_cache: it would be written into the tree, by every run at once
