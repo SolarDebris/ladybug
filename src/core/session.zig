@@ -1022,7 +1022,9 @@ pub const Session = struct {
 
     pub const Snapshot = emu.snapfile.Snapshot;
 
-    pub const CaptureError = error{ Unsavable, ReadFailed } || Allocator.Error;
+    /// `NotExact`: the machine runs `"schedule": "threads"`, whose cores
+    /// stop at no one instant (`threads_refused`).
+    pub const CaptureError = error{ Unsavable, ReadFailed, NotExact } || Allocator.Error;
 
     /// What this machine is: ladybug, the core, the hashes of the machine
     /// file, the image and each plugin (by content, so the same files at
@@ -1102,7 +1104,7 @@ pub const Session = struct {
         // Under threads the cores' states are of no one instant, and the
         // run that follows a restore could not be the run that followed
         // the capture: refused (PLAN.md M32 SP-6, docs/snapshot-format.md).
-        if (self.threads != null) return error.Unsavable;
+        if (self.threads != null) return error.NotExact;
         var snap = Snapshot.init(self.gpa);
         errdefer snap.deinit();
         const a = snap.allocator();
@@ -1292,7 +1294,7 @@ pub const Session = struct {
     /// peripherals and CPU layout must match even when forced.
     pub fn apply(self: *Session, snap: *const Snapshot, force: bool) ApplyError!void {
         if (self.threads != null) {
-            self.snap_diag.set("schedule threads: a snapshot is not restored into a run that is not exact", .{});
+            self.snap_diag.set("restoring a snapshot{s}", .{threads_refused});
             return error.Refused;
         }
         if (try self.checkSnapshot(snap)) |_| {
@@ -2301,6 +2303,51 @@ pub const Session = struct {
         return self.threads != null;
     }
 
+    /// How every refusal of a threads run ends: "<what> is not available
+    /// with "schedule": "threads" (not exact)" (docs/machine-file.md).
+    pub const threads_refused = " is not available with \"schedule\": \"threads\" (not exact)";
+
+    /// What a threads run takes is an allowlist, decided in two places
+    /// that refuse by default: the CLI's options (`emu_run.threadsRefusal`)
+    /// and the C API's calls (`capi.threads_allowed`). This is the third,
+    /// the run's own: whatever is attached to the cores or the address
+    /// space beyond what a threads run is built for -- the cores' engines
+    /// bare but for their block hooks (which run under the machine lock),
+    /// the devices and plugins, and no address-space hook -- is named here,
+    /// and the run refuses to start (`runThreads`). Null: nothing is.
+    /// An instruction hook runs inside a block, without the lock, on every
+    /// core's thread at once; a trace, taint, coverage, breakpoints and
+    /// the like have one writer and promise an exact order of events.
+    pub fn threadsRefusal(self: *Session) ?[]const u8 {
+        if (self.threads == null) return null;
+        if (self.sys.space.hooks.items.len != 0)
+            return "an address-space hook (a watchpoint, --mmio-stats, --mmio-log, --mmio-report, --stop-on-unmodelled, --sanitize, a memory hook)" ++ threads_refused;
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| {
+                const e = &c.engine;
+                if (e.env.on_insn != null)
+                    return "an instruction hook (--script, --hle, a machine file's \"hle\", lb_hook_add)" ++ threads_refused;
+                if (e.on_translate != null)
+                    return "a translation hook (--script, lb_hook_add)" ++ threads_refused;
+                if (e.trace_out != null or e.trace_rec != null or e.retire_observer != null)
+                    return "a trace (--trace, --trace-out, lb_trace_text, lb_trace_binary, the timeline)" ++ threads_refused;
+                if (e.env.taint != null)
+                    return "taint tracking (--taint, --dataflow, --triage)" ++ threads_refused;
+                if (e.env.cmplog != null)
+                    return "comparison logging (the fuzzer's cmplog)" ++ threads_refused;
+                if (e.env.breaks != null or e.debug_exact)
+                    return "a breakpoint (the debuggers, lb_breakpoint_add)" ++ threads_refused;
+                if (e.coverage != null)
+                    return "coverage" ++ threads_refused;
+                if (e.stop_at != null or e.on_pc != null)
+                    return "a stop or an injection at a pc (--start, --snapshot-at pc=, lb_run_to, a machine file's \"injections\")" ++ threads_refused;
+                if (c.cpu.trace_events != null)
+                    return "an exception-event hook (--mmio-log, a binary trace, lb_hook_add)" ++ threads_refused;
+            },
+        };
+        return null;
+    }
+
     fn setupThreads(self: *Session, io: Io) Error!void {
         const gpa = self.gpa;
         const n: u8 = @intCast(self.coreCount());
@@ -2353,6 +2400,11 @@ pub const Session = struct {
         t.budgeted = max_insns != null;
         t.left.store(max_insns orelse std.math.maxInt(u64), .release);
         if (max_insns) |m| if (m == 0) return .max_insns;
+        // Something attached that a threads run cannot honour: no run. The
+        // front ends refuse it first, by name; this is what a path they do
+        // not know of meets (a stop the CLI and the C API report as a
+        // setup error).
+        if (self.threadsRefusal()) |why| return .{ .plugin_error = why };
         // Where the machine clock stands: the furthest core's.
         for (0..sh.n) |i| switch (self.coreAt(i).*) {
             inline else => |*c| sh.clock = @max(sh.clock, c.engine.env.retired +% c.engine.sleep_offset),

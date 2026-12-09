@@ -342,11 +342,11 @@ pub const Run = struct {
         const s = self.sess();
         // Each core on its own host thread (PLAN.md M32 SP-6 item 3): said,
         // and nothing that needs the run to be one instant after another.
+        // What it takes is an allowlist (`cli.threads_options`): any other
+        // option is refused, exit 3, before anything runs.
         if (s.notExact()) {
-            if (opts.trace or opts.trace_out.len > 0 or opts.debug or opts.gdb.len > 0 or opts.snapshot_at != null or
-                opts.snapshot_out.len > 0 or opts.restore.len > 0 or opts.keyframe_every != null)
-            {
-                try err.writeAll("ladybug: schedule threads is not exact: no trace, debugger or snapshot with it\n");
+            if (cli.threadsRefusedOption(&opts)) |name| {
+                try err.print("ladybug: {s}{s}\n", .{ name, Session.threads_refused });
                 return EXIT_SETUP;
             }
             try err.print("ladybug: schedule threads: {d} cores, each on its own host thread -- this run is not exact (not QEMU's schedule, not repeatable)\n", .{s.coreCount()});
@@ -680,6 +680,13 @@ pub const Run = struct {
             },
             .stop, .output => {},
         };
+        // Anything the machine file attached that a threads run cannot
+        // honour (its "hle", its "injections"): refused here, as an option
+        // is, not met by the run.
+        if (s.threadsRefusal()) |why| {
+            try err.print("ladybug: {s}\n", .{why});
+            return EXIT_SETUP;
+        }
         if (self.san) |p| p.armed = true;
         return null;
     }
@@ -1031,6 +1038,7 @@ fn writeSnapshot(gpa: Allocator, io: Io, s: *Session, path: []const u8, err: *Io
     var snap = s.capture() catch |e| {
         switch (e) {
             error.Unsavable => try err.print("ladybug: cannot snapshot: {s}\n", .{s.sys.failure.message() orelse "a peripheral cannot save its state"}),
+            error.NotExact => try err.print("ladybug: cannot snapshot: a snapshot{s}\n", .{Session.threads_refused}),
             else => try err.print("ladybug: cannot snapshot: {t}\n", .{e}),
         }
         return error.SnapshotFailed;

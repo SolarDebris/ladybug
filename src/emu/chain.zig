@@ -284,7 +284,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             // What the loop looks at between blocks, besides the arch's
             // own (`quietBoundary`): code written, a stop asked for, the
             // fuzz input gone, a device deadline, a failed plugin.
-            if (self.space.code_written or self.stop_requested or self.space.input.exhausted) return 0;
+            if (self.space.code_written or self.stop_requested or self.space.hubOf().input.exhausted) return 0;
             // A budget that would end inside it wants the exact form (and
             // one already spent, the loop's stop at the boundary).
             if (self.env.budget) |left| if (left < l.insns or left == 0) return 0;

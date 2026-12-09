@@ -128,6 +128,15 @@ pub fn signExtend(value: u64, ty: Type) i64 {
     };
 }
 
+/// `imm` of a `guest_ld` and the `cmpxchg` after it that are one atomic
+/// read-modify-write, lifted as a compare-and-swap loop for `"schedule":
+/// "threads"` (RISC-V's AMOs): where the memory is not RAM (a device) the
+/// read is the only one, and the store follows it under the same hold of
+/// the machine lock (`interp.AccessInfo.rmw`, `AddressSpace.memLoad`), as
+/// on one core. In `imm`, which neither op uses otherwise, not in `MemOp`:
+/// an instruction stays within 64 bytes.
+pub const rmw_imm: u64 = 1;
+
 /// The size, signedness and byte order of a memory access.
 pub const MemOp = struct {
     size: Size = .q,
@@ -493,7 +502,8 @@ pub const Opcode = enum {
     ///
     /// Deliberately distinct from `ld`: every guest load and store in a lifted
     /// program is one of these, which makes them the single place to hook for
-    /// tracing, taint tracking or a shadow-memory check.
+    /// tracing, taint tracking or a shadow-memory check. `imm` is 0, or
+    /// `rmw_imm`.
     guest_ld,
     /// `[a] = b`, a store to the guest's address space.
     guest_st,
@@ -507,6 +517,9 @@ pub const Opcode = enum {
     /// on its own events -- exception entry and return -- outside the IR.)
     excl_clear,
     /// `dst = [a]`; if it equals `b`, `[a] = c`. One atomic step. CAS.
+    /// `imm` is 0, or `rmw_imm`: with a `guest_ld` of the same `imm`
+    /// before it, the two halves of one lifted atomic read-modify-write
+    /// (`rmw_imm`).
     cmpxchg,
     /// A memory barrier of kind `imm` (`Barrier`). Orders nothing in a
     /// one-core interpreter, but an optimiser must not move guest accesses

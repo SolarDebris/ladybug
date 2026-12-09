@@ -499,7 +499,7 @@ fn GuestLd(comptime T: type, comptime AT: type) type {
             }
             const raw = access: {
                 if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
-                break :access env.memory.load(env.memory.ctx, addr, .{ .pc = r.cur.pc, .mem = x.mem });
+                break :access env.memory.load(env.memory.ctx, addr, .{ .pc = r.cur.pc, .mem = x.mem, .rmw = x.imm == op.rmw_imm });
             } catch |e| {
                 var at = r.cur;
                 at.op = x.x;
@@ -934,6 +934,7 @@ fn compileOne(b: *const Block, inst: *const Inst, index: u32, frame: []u64, stat
         .guest_ld, .guest_st => {
             if (inst.mem.size == .o) return fallback;
             o.mem = inst.mem;
+            o.imm = inst.imm; // `op.rmw_imm`, or 0
             const addr_ty = b.temps.items[inst.args[0].index()].ty;
             const st_ = inst.op == .guest_st;
             return switch (inst.ty) {

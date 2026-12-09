@@ -1422,7 +1422,7 @@ pub fn Engine(comptime Arch: type) type {
             // after each block from the block that ran (a trace is one).
             const watch = self.watchers(true);
             self.chain_quiet = self.jit_chain and self.chain and !watch.insns and !watch.blocks and
-                self.space.models == null;
+                self.space.hubOf().models == null;
             if (self.chain_quiet and self.jump_links == null) {
                 if (self.gpa.create([jump_cache_size]chain_mod.Link)) |j| {
                     j.* = @splat(.{});
@@ -1461,7 +1461,7 @@ pub fn Engine(comptime Arch: type) type {
                 if (comptime @hasDecl(Arch, "takeExtraTicks")) self.sleep_offset +%= self.arch.takeExtraTicks();
                 // A plugin that read past the end of the fuzz input could not
                 // report it through the C ABI; the latch catches it here.
-                if (self.space.input.exhausted) return .input_exhausted;
+                if (self.space.hubOf().input.exhausted) return .input_exhausted;
                 // The block left through a lookup of its successor: QEMU's
                 // helper_lookup_tb_ptr translates the next pc for its fetch
                 // with a fault (get_page_addr_code), so a Prefetch Abort
@@ -1575,7 +1575,7 @@ pub fn Engine(comptime Arch: type) type {
                         // come (live, or later in a replayed log) is not a
                         // timer spinning: it may sleep as long as it likes.
                         if (idle_wakes >= (1 << 20)) {
-                            if (!self.space.console_in.awaiting()) return self.arch.sleepStop();
+                            if (!self.space.hubOf().console_in.awaiting()) return self.arch.sleepStop();
                             idle_wakes = 0;
                         }
                         if (w > self.clock) self.sleep_offset +%= w - self.clock;
@@ -1754,7 +1754,12 @@ pub fn Engine(comptime Arch: type) type {
                     interp.run(block, &self.env, tb.opt.?.scratch)
                 else
                     interp.run(block, &self.env, self.scratch.items);
-                if (self.mt) |m| m.lock();
+                if (self.mt) |m| {
+                    // An AMO's device read whose store never came (the
+                    // block left between them): its hold goes.
+                    self.space.releaseRmw();
+                    m.lock();
+                }
                 const result = try ran_or;
                 self.env.stop_retired = null;
                 // Machine code may have chained on: the exit, or the stop,
@@ -1861,7 +1866,7 @@ pub fn Engine(comptime Arch: type) type {
 
                 // Infer models for any MMIO read sites this block discovered,
                 // from the block's own IR.
-                if (self.space.models) |m| {
+                if (self.space.hubOf().models) |m| {
                     if (m.pending.items.len != 0) inferPending(ran_block, m);
                 }
             }

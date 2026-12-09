@@ -153,6 +153,54 @@ test "a replay's device round trip leaves the machine as it was" {
     try testing.expectEqualStrings("hello\n", out.buffered());
 }
 
+
+/// RV32 harts that boot as Linux does -- each from QEMU's reset ROM into
+/// the "bios" at the start of RAM, here `code` (the kernel image is never
+/// reached) -- under `schedule`, with the unmapped policy `unmapped`.
+const Harts = struct {
+    tmp: testing.TmpDir,
+    path: []u8,
+    machine: []u8,
+    s: *ladybug.session.Session,
+
+    fn open(code: []const u32, schedule: []const u8, cpus: u8, unmapped: []const u8) !Harts {
+        var image: [0x108]u8 = @splat(0);
+        for (code, 0..) |w, i| std.mem.writeInt(u32, image[i * 4 ..][0..4], w, .little);
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "amo.bin", .data = &image });
+        const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/amo.bin", .{tmp.sub_path});
+        errdefer testing.allocator.free(path);
+        const machine = try std.fmt.allocPrint(testing.allocator,
+            \\{{"name": "t", "arch": "rv32imac", "cpu": "rv32", "cpus": {d}, "schedule": "{s}",
+            \\ "memory": [{{"name": "ram", "kind": "ram", "base": "0x80000000", "size": "256M"}},
+            \\            {{"name": "mrom", "kind": "rom", "base": "0x1000", "size": "0xf000", "fill": "0x00"}}],
+            \\ "flash": "ram", "boot": "linux", "bios": "{s}", "dtb": "machines/riscv-virt-linux-smp2.dtb",
+            \\ "interrupt_controller": {{"kind": "plic", "base": "0xc000000", "clint_base": "0x2000000"}},
+            \\ "test_device": "0x100000", "unmapped": "{s}",
+            \\ "timebase": {{"tick_ns": 8, "count_hz": 10000000, "boot_ticks": 0}}}}
+        , .{ cpus, schedule, path, unmapped });
+        errdefer testing.allocator.free(machine);
+        var diag = ladybug.session.Diagnostic{};
+        const s = ladybug.session.Session.create(testing.allocator, testing.io, .{
+            .machine_path = "threads.json",
+            .machine_text = machine,
+            .image_path = path,
+        }, &diag) catch |e| {
+            std.debug.print("\n    setup failed: {s}\n", .{diag.message()});
+            return e;
+        };
+        return .{ .tmp = tmp, .path = path, .machine = machine, .s = s };
+    }
+
+    fn close(self: *Harts) void {
+        self.s.destroy();
+        testing.allocator.free(self.machine);
+        testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
 test "schedule threads: two harts' AMOs on one counter lose no update, and the run says it is not exact (PLAN.md M32 SP-6 item 3)" {
     // Each hart adds 1 to the word at 0x80000100 100,000 times with
     // amoadd.w, then to the word at 0x80000104 once; the one that finds
@@ -177,36 +225,9 @@ test "schedule threads: two harts' AMOs on one counter lose no update, and the r
         0x00d62023, // sw    a3, 0(a2)
         0x0000006f, // spin: j spin
     };
-    var image: [0x108]u8 = @splat(0);
-    for (code, 0..) |w, i| std.mem.writeInt(u32, image[i * 4 ..][0..4], w, .little);
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "amo.bin", .data = &image });
-    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/amo.bin", .{tmp.sub_path});
-    defer testing.allocator.free(path);
-    // Several harts boot as Linux does: both from QEMU's reset ROM into the
-    // "bios" at the start of RAM -- the code above (the kernel image is
-    // never reached).
-    const machine = try std.fmt.allocPrint(testing.allocator,
-        \\{{"name": "t", "arch": "rv32imac", "cpu": "rv32", "cpus": 2, "schedule": "threads",
-        \\ "memory": [{{"name": "ram", "kind": "ram", "base": "0x80000000", "size": "256M"}},
-        \\            {{"name": "mrom", "kind": "rom", "base": "0x1000", "size": "0xf000", "fill": "0x00"}}],
-        \\ "flash": "ram", "boot": "linux", "bios": "{s}", "dtb": "machines/riscv-virt-linux-smp2.dtb",
-        \\ "interrupt_controller": {{"kind": "plic", "base": "0xc000000", "clint_base": "0x2000000"}},
-        \\ "test_device": "0x100000", "unmapped": "fault",
-        \\ "timebase": {{"tick_ns": 8, "count_hz": 10000000, "boot_ticks": 0}}}}
-    , .{path});
-    defer testing.allocator.free(machine);
-    var diag = ladybug.session.Diagnostic{};
-    const s = ladybug.session.Session.create(testing.allocator, testing.io, .{
-        .machine_path = "threads.json",
-        .machine_text = machine,
-        .image_path = path,
-    }, &diag) catch |e| {
-        std.debug.print("\n    setup failed: {s}\n", .{diag.message()});
-        return e;
-    };
-    defer s.destroy();
+    var h = try Harts.open(&code, "threads", 2, "fault");
+    defer h.close();
+    const s = h.s;
     try testing.expect(s.notExact());
     try testing.expect(s.boot() == null);
     const stop = try s.run(10_000_000);
@@ -215,6 +236,102 @@ test "schedule threads: two harts' AMOs on one counter lose no update, and the r
     try s.sys.space.readBytes(0x8000_0100, &b);
     try testing.expectEqual(200_000, std.mem.readInt(u32, b[0..4], .little));
     try testing.expectEqual(2, std.mem.readInt(u32, b[4..8], .little));
-    // Neither instant nor repeatable: no snapshot either way.
-    try testing.expectError(error.Unsavable, s.capture());
+    // Neither instant nor repeatable: no snapshot either way, and said so.
+    try testing.expectError(error.NotExact, s.capture());
+}
+
+test "schedule threads: an AMO on something not RAM reads it once and writes it once, as the exact schedule does, and the unmapped counts are the machine's (PLAN.md M32 SP-6 item 3)" {
+    // Hart 0 does one amoadd.w on an unmapped word (the "log" policy reads
+    // it as 0 and counts it), then powers off; hart 1 spins. The CAS loop
+    // threads lift an AMO to read the word again inside its compare-and-
+    // swap, twice in all (a device whose register changes on a read, more);
+    // and each core's view counted its unmapped accesses in a copy nobody
+    // read, so `--json` said 0.
+    const code = [_]u32{
+        0xf14022f3, // csrr  t0, mhartid
+        0x02029063, // bnez  t0, spin
+        0x50000537, // lui   a0, 0x50000       (nothing there)
+        0x00100313, // li    t1, 1
+        0x006523af, // amoadd.w t2, t1, (a0)
+        0x00100637, // lui   a2, 0x100         (the test device)
+        0x000056b7, // lui   a3, 0x5
+        0x55568693, // addi  a3, a3, 0x555     (FINISHER_PASS)
+        0x00d62023, // sw    a3, 0(a2)
+        0x0000006f, // spin: j spin
+    };
+    for ([_][]const u8{ "qemu-rr-icount", "threads" }) |sched| {
+        var h = try Harts.open(&code, sched, 2, "log");
+        defer h.close();
+        const s = h.s;
+        try testing.expectEqual(std.mem.eql(u8, sched, "threads"), s.notExact());
+        try testing.expect(s.boot() == null);
+        const stop = try s.run(10_000_000);
+        try testing.expect(stop == .halt);
+        try testing.expectEqual(1, s.sys.space.stats.unmapped_reads);
+        try testing.expectEqual(1, s.sys.space.stats.unmapped_writes);
+        // The lock the AMO's read took went with its store.
+        try testing.expect(!ladybug.emu.mt.Shared.held());
+    }
+}
+
+test "schedule threads: the hart that powers the machine off is the one the stop names (PLAN.md M32 SP-6 item 3)" {
+    // Hart 1 writes FINISHER_PASS at 0x80000014 and spins at 0x80000018;
+    // hart 0 spins at 0x8000001c from the start. sifive_test is hart 0's
+    // device: it stopped hart 0, at hart 0's pc, on hart 0's thread.
+    const code = [_]u32{
+        0xf14022f3, // csrr  t0, mhartid
+        0x00028c63, // beqz  t0, spin0
+        0x00100637, // lui   a2, 0x100         (the test device)
+        0x000056b7, // lui   a3, 0x5
+        0x55568693, // addi  a3, a3, 0x555     (FINISHER_PASS)
+        0x00d62023, // sw    a3, 0(a2)         (0x80000014)
+        0x0000006f, // j     .                 (0x80000018)
+        0x0000006f, // spin0: j spin0          (0x8000001c)
+    };
+    for (0..3) |_| {
+        var h = try Harts.open(&code, "threads", 2, "fault");
+        defer h.close();
+        const s = h.s;
+        try testing.expect(s.boot() == null);
+        const stop = try s.run(10_000_000);
+        try testing.expect(stop == .halt);
+        if (stop.halt < 0x8000_0008 or stop.halt > 0x8000_0018) std.debug.print("\n    halt at 0x{x}\n", .{stop.halt});
+        try testing.expect(stop.halt >= 0x8000_0008 and stop.halt <= 0x8000_0018);
+        try testing.expectEqual(1, s.focus);
+    }
+}
+
+test "schedule threads: an instruction hook, a trace or a memory hook is refused, not run on every core's thread at once (PLAN.md M32 SP-6 item 3)" {
+    const code = [_]u32{0x0000006f}; // j .
+    var h = try Harts.open(&code, "threads", 2, "fault");
+    defer h.close();
+    const s = h.s;
+    try testing.expect(s.boot() == null);
+    try testing.expectEqual(null, s.threadsRefusal());
+    const Hook = struct {
+        fn f(_: ?*anyopaque, _: u64) ladybug.ir.interp.Action {
+            return .go;
+        }
+    };
+    var pcs: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer pcs.deinit(testing.allocator);
+    try pcs.put(testing.allocator, 0x8000_0000, {});
+    s.setInsnHook(.{ .ctx = null, .pcs = &pcs, .func = Hook.f });
+    const why = s.threadsRefusal() orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, why, "instruction hook") != null);
+    try testing.expect(std.mem.endsWith(u8, why, "is not available with \"schedule\": \"threads\" (not exact)"));
+    // The run refuses to start, as a setup error.
+    const stop = try s.run(1000);
+    try testing.expect(stop == .plugin_error);
+    try testing.expectEqual(0, s.retired());
+    s.setInsnHook(null);
+    try testing.expectEqual(null, s.threadsRefusal());
+    // So does a hook on the address space (a watchpoint, --mmio-stats).
+    const Mem = struct {
+        fn f(_: ?*anyopaque, _: ladybug.emu.space.Access) ?u64 {
+            return null;
+        }
+    };
+    try s.sys.space.addHook(.{ .func = Mem.f });
+    try testing.expect(std.mem.indexOf(u8, s.threadsRefusal().?, "address-space hook") != null);
 }

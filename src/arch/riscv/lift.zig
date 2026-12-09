@@ -1206,7 +1206,11 @@ pub fn Lifter(comptime xlen: u8) type {
                         const old = try self.b.newLocal(T);
                         const again = try self.b.newLabel();
                         try self.b.setLabel(again);
-                        try self.b.guestLoad(T, old, ea, mo);
+                        // `rmw_imm` on the read and the compare-and-swap:
+                        // a device's word is read once, and stored without
+                        // being read again (AddressSpace.memLoad), as on
+                        // one hart.
+                        try self.b.emit(.{ .op = .guest_ld, .ty = T, .dst = old, .args = .{ ea, .none, .none, .none }, .mem = mo, .imm = ir.rmw_imm });
                         const new = switch (f5) {
                             1 => c,
                             0 => try self.bin(.add, old, c),
@@ -1219,7 +1223,7 @@ pub fn Lifter(comptime xlen: u8) type {
                             else => try self.movcond(.gtu, old, c, old, c),
                         };
                         const got = try self.tmp();
-                        try self.b.emit(.{ .op = .cmpxchg, .ty = T, .dst = got, .args = .{ ea, old, new, .none }, .mem = mo });
+                        try self.b.emit(.{ .op = .cmpxchg, .ty = T, .dst = got, .args = .{ ea, old, new, .none }, .mem = mo, .imm = ir.rmw_imm });
                         // (The word read comes back zero-extended.)
                         const was = if (rv64 and size == .l) try self.word(got) else got;
                         try self.b.brcond(T, .ne, was, old, again);
