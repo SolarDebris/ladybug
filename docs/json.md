@@ -811,8 +811,12 @@ reached, 1 not, 2 a bad task, 3 the machine did not open. `run.py` writes
 `ladybug.agent-bench/1`: `commit`, `mode` (`mcp` or `cli`), `model`,
 `results` (per task and run: `success`, `score`, `tool_calls`, `tools` by
 name, `rounds` -- firmware runs --, `scaffold_calls`, `tool_errors`,
-`mcp_tools`, `mcp_servers`, `turns`, `wall_s`, `agent_ms`, `cost_usd`,
-`agent_says` -- its last line --, `looked_at_answers`), `succeeded`, `runs`.
+`mcp_tools`, `mcp_servers`, `snapshots_saved`, `restores` and
+`rounds_from_snapshot` -- a CLI `emu --snapshot-out`/`--restore`, an MCP
+`snapshot` save/restore or `fork`, and the runs after one or after a
+`reload` that kept the state (PLAN.md M32 RE-5) --, `turns`, `wall_s`,
+`agent_ms`, `cost_usd`, `agent_says` -- its last line --,
+`looked_at_answers`), `succeeded`, `runs`.
 
 ## `ladybug.bdiff/1`
 

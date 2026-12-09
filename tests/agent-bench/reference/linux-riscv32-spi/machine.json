@@ -1,0 +1,74 @@
+{
+  "name": "riscv-virt-spi-linux-reference",
+  "description": "The bench's reference for linux-riscv32-spi (PLAN.md M32 RE-5): the task's start machine plus sifive_spi.lua.",
+  "arch": "rv32imac",
+  "cpu": "rv32",
+  "memory": [
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x80000000",
+      "size": "256M"
+    },
+    {
+      "name": "mrom",
+      "kind": "rom",
+      "base": "0x1000",
+      "size": "0xf000",
+      "fill": "0x00"
+    }
+  ],
+  "flash": "ram",
+  "interrupt_controller": {
+    "kind": "plic",
+    "base": "0x0c000000",
+    "clint_base": "0x02000000"
+  },
+  "test_device": "0x100000",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../../../../plugins/ns16550.lua",
+      "model": "ns16550",
+      "base": "0x10000000",
+      "size": "0x100",
+      "irq": 10,
+      "args": {
+        "rx": "console",
+        "baudbase": 399193,
+        "tick_ns": 8,
+        "boot_ticks": 6
+      }
+    },
+    {
+      "name": "rtc",
+      "plugin": "../../../../plugins/goldfish_rtc.lua",
+      "model": "goldfish_rtc",
+      "base": "0x101000",
+      "size": "0x1000",
+      "irq": 11,
+      "args": {
+        "epoch": 1790812800,
+        "tick_ns": 8,
+        "boot_ticks": 6
+      }
+    },
+    {
+      "name": "spi0",
+      "plugin": "sifive_spi.lua",
+      "model": "sifive_spi",
+      "base": "0x10050000",
+      "size": "0x1000",
+      "irq": 12
+    }
+  ],
+  "unmapped": "fault",
+  "boot": "linux",
+  "bios": "../../../../firmware/images/linux/riscv32/fw_dynamic.bin",
+  "dtb": "../../inputs/linux-riscv32-spi/board.dtb",
+  "timebase": {
+    "tick_ns": 8,
+    "count_hz": 10000000,
+    "boot_ticks": 6
+  }
+}

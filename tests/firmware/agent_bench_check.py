@@ -7,6 +7,7 @@ never an agent (tests/agent-bench/run.py spends tokens; this does not).
   tasks      tests/agent-bench/tasks.json is valid, every image and
              reference machine is there
   reference  score.py on each task's reference machine: the goal reached
+             (not a `long` task's: agent_bench_long_check.py, ReleaseFast)
   negative   score.py on scaffold's first round with stubs only (no model
              library) for the console tasks: not reached
   library    scaffold's first round (every library model of the family,
@@ -15,12 +16,15 @@ never an agent (tests/agent-bench/run.py spends tokens; this does not).
   parser     run.py's stream parser on a recorded transcript
              (tests/agent-bench/fixtures/stream.jsonl): tool calls, rounds,
              scaffold calls, errors, MCP tools, cost, the agent's last line
-             and that it looked at an answer
+             and that it looked at an answer; and on one resumed after a
+             background command (fixtures/stream-resumed.jsonl): snapshots
+             saved, restores and rounds from a snapshot (RE-5)
   prompts    run.py --dry-run writes every task's prompt and command: the
              image, the output contract, the skill, an MCP config in mcp
-             mode and none in cli mode, no path to an answer
+             mode and none in cli mode, no path to an answer; a task's
+             start machine copied into its output directory
 
-Exit 2 (skipped) without the images (firmware/fetch.sh,
+Exit 77 (skipped) without the images (firmware/fetch.sh,
 firmware/build_agent_trial.sh, firmware/build_agent_bench.sh).
 """
 from __future__ import annotations
@@ -57,6 +61,18 @@ def score(lb, tid, machine, budget=None):
         return p.returncode, json.loads(p.stdout)
     except ValueError:
         return p.returncode, {"error": p.stderr[-400:]}
+
+
+def start_ok(work):
+    """The start machine run.py copied into `work`/out: there, and every
+    file it names exists."""
+    try:
+        m = json.load(open(os.path.join(work, "out", "machine.json")))
+    except (OSError, ValueError):
+        return False
+    base = os.path.join(work, "out")
+    paths = [m.get(k) for k in ("bios", "dtb") if m.get(k)] + [p["plugin"] for p in m.get("peripherals", [])]
+    return all(os.path.exists(os.path.join(base, x)) for x in paths)
 
 
 def library_rounds(lb, task, out, most):
@@ -111,6 +127,8 @@ def main():
     check(not refs, f"tasks: every reference machine exists{': missing ' + ', '.join(refs) if refs else ''}")
 
     for tid, t in tasks.items():
+        if t.get("long"):
+            continue  # billions of instructions: agent_bench_long_check.py, on a ReleaseFast build
         rc, r = score(lb, tid, os.path.join(ROOT, t["reference"]))
         check(rc == 0 and r.get("success"), f"reference: {tid} reaches {t['goal'].get('text') or t['goal'].get('name')} "
               f"at instruction {r.get('reached_at')} ({r.get('stop')}, {r.get('seconds')} s{', ' + r['error'] if r.get('error') else ''})")
@@ -150,6 +168,16 @@ def main():
                 "looked_at_answers": ["tests/firmware/agent-trial"]}
         diff = {k: (m.get(k), v) for k, v in want.items() if m.get(k) != v}
         check(not diff, f"parser: the recorded stream's metrics{' differ: ' + str(diff) if diff else ''}")
+        # RE-5: the short way counted on both sides (MCP snapshot/reload, CLI
+        # --snapshot-out/--restore), and a session resumed after a background
+        # command (one `result` a turn) summed, its answer the one saying GOAL.
+        with open(os.path.join(BENCH, "fixtures", "stream-resumed.jsonl")) as f:
+            m = R.parse_stream(f)
+        want = {"rounds": 5, "rounds_from_snapshot": 3, "snapshots_saved": 2, "restores": 2, "turns": 11,
+                "agent_ms": 123000, "cost_usd": 0.72, "agent_says": "GOAL REACHED",
+                "mcp_tools": {"open": 1, "run": 3, "snapshot": 2, "reload": 1}}
+        diff = {k: (m.get(k), v) for k, v in want.items() if m.get(k) != v}
+        check(not diff, f"parser: a resumed stream with snapshots and restores{' differs: ' + str(diff) if diff else ''}")
 
         for mode in ("mcp", "cli"):
             out = os.path.join(tmp, f"dry-{mode}")
@@ -165,6 +193,11 @@ def main():
             # A task's other inputs (the RP2040's mask ROM) are named in its prompt.
             inputs_ok = all(os.path.join(ROOT, x["path"]) in pr for r, pr in zip(rows, prompts)
                             for x in tasks[r["task"]].get("inputs", []))
+            # A task that starts from a machine (RE-5's) finds it in its output
+            # directory, every path in it resolving.
+            starts_ok = all(start_ok(r["dir"]) for r in rows if tasks[r["task"]].get("start"))
+            check(starts_ok, f"prompts: {mode} mode, every start machine copied into its task's out/ with its "
+                  f"paths resolving")
             check(p.returncode == 0 and len(rows) == len(tasks) and not leaks and all(c == (mode == "mcp") for c in cfgs)
                   and cmds_ok and inputs_ok and all(R.SKILL in pr and "/out/machine.json" in pr for pr in prompts),
                   f"prompts: {mode} mode, {len(rows)} prompts and commands"

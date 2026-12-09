@@ -7003,6 +7003,110 @@ next changed.
   way -- and score rounds and wall time with and without the server.
   If agents still do not reach for it, that is the finding: write down
   what they did instead and what the tools would have to offer.
+
+  *Done (2026-12-09).* The task, `linux-riscv32-spi` (tests/agent-bench/
+  tasks.json, `"long": true`): the riscv32 Linux 6.12 of
+  firmware/build_riscv32.sh under OpenSBI on QEMU's RISC-V virt, whose
+  device tree (tests/agent-bench/inputs/linux-riscv32-spi/board.dts) adds a
+  SiFive SPI controller (FU540's, 0x10050000, PLIC 12, a 100 MHz fixed
+  clock) with a W25Q128 on CS 0 and two fixed partitions. No Zephyr or
+  Linux image in firmware/images takes minutes on ReleaseFast (the riscv32
+  boot to its login prompt is 600 M instructions, 10 s; OpenWrt armv8's
+  13 s), so the board's command line does what a slow real boot does:
+  `memtest=17` (the kernel's full early memory test, 370 M instructions a
+  pattern) and `initramfs_async=0`. The start machine (machines/
+  riscv-virt-linux.json with that tree) runs 6,829 M instructions, 2-3
+  minutes, and oopses at `sifive_spi_probe+0x100` (the CSDEF read, an
+  unmapped fault), then panics; the goal, `0x000000100000-0x000001000000 :
+  "config"`, comes 7 M instructions after the probe with a working model.
+  The steps a wrong model meets on the way, each at the same point: no
+  CSDEF bit -> "Could not auto probe CS lines"; no RXWM -> the driver
+  spins on IP forever (its poll has no timeout; 50 MHz polls); a wrong ID
+  -> "unrecognized JEDEC id bytes"; a flash under 16 MiB -> the partition
+  truncated, another line. The reference is a hand-written
+  `sifive_spi.lua` with its own flash (tests/agent-bench/reference/).
+  - run.py: a task's `start` directory is copied into the agent's out/
+    (paths leaving it made absolute, so no prompt names tests/), the
+    prompt says so; the stream parser counts `snapshots_saved`,
+    `restores` and `rounds_from_snapshot` on both sides (MCP snapshot,
+    fork, reload with its state; CLI `--snapshot-out`, `--restore`), and
+    sums time and turns over a session resumed after a background command
+    (one `result` a turn; it took the last turn's alone before, so a
+    resumed run read 0.0 min) with the answer the last that says GOAL.
+  - Checks without agents: the new gate check `agent_bench_long`
+    (tests/firmware/agent_bench_long_check.py, on `{fast}`): the start
+    copy stalls at `epc : sifive_spi_probe+0x100` after at least 6 G
+    instructions; the scripted solution (the copy plus the reference's
+    device, as an agent's last edit) reaches the goal from reset under
+    score.py at 6,836,439,442; and the MCP loop on it -- open, run to
+    `loop: module loaded` (6,827,800,167, 122 s), snapshot, add the model,
+    `reload`, run -- reaches the goal in 8.6 M instructions, 0.4 s. 9 of 9.
+    `agent_bench` skips long tasks' scoring (Debug would take hours) and
+    adds two checks: the start copy in every dry-run prompt's out/ with its
+    paths resolving, and the parser on a resumed stream with snapshots and
+    restores (fixtures/stream-resumed.jsonl). 21 of 21.
+    Gate (`--only agent_bench,agent_bench_long,mcp,fork,python,corpus`,
+    Debug of this tree, its ReleaseFast as `{fast}`): 0 failed, 0 skipped
+    (agent_bench_long 314 s).
+
+  *The runs* (run.py, `--repeat 3 --jobs 3`, both arms at once, ReleaseFast
+  of 43c454e, claude-opus-5-5, Claude Code 2.1.340; wall is run.py's,
+  agent the session's own time; tests/agent-bench/results/re5-2026-12-09/
+  has both results.json with a summary of each transcript):
+
+  | Arm | Run | Success | Rounds | From a snapshot | Saved/restored | MCP tools | Tool calls | Wall | Agent | Cost |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | mcp | 1 | yes | 1 | 0 | 0/0 | none | 10 | 15.4 min | 13.3 min | $0.67 |
+  | mcp | 2 | yes | 1 | 0 | 0/0 | none | 9 | 3.9 min | 3.9 min | $0.63 |
+  | mcp | 3 | yes | 1 | 0 | 0/0 | none | 8 | 2.9 min | 2.9 min | $0.54 |
+  | cli | 1 | yes | 1 | 0 | 0/0 | - | 14 | 3.9 min | 3.2 min | $0.73 |
+  | cli | 2 | yes | 1 | 0 | 0/0 | - | 10 | 2.0 min | 2.0 min | $0.58 |
+  | cli | 3 | yes | 1 | 0 | 0/0 | - | 9 | 1.8 min | 1.8 min | $0.57 |
+
+  mcp 1's time is a wait of its own: `while pgrep -f 'emu -M
+  out/machine.json'` matched its own shell and looped for about 10
+  minutes after the run had ended (the goal already reached), until the
+  loop was killed by hand. Without it the arms are alike: 2-4 minutes,
+  of which the one boot is 1-2.5.
+
+  *The finding: still no MCP, because there was nothing to iterate.* All
+  six did the same: read the skill (the MCP agents its MCP section too),
+  the start machine and the tree's SPI node; found no SiFive SPI in the
+  library but busdev.lua's SPI NOR; wrote a 90-113-line sifive_spi.lua in
+  one go from the FU540 manual and Linux's spi-sifive.c as they know them
+  (every pitfall above handled before the first run); copied busdev.lua
+  beside it; ran the whole boot once from reset; reached the goal. None
+  ran the start machine to see the stall -- the task said where it was.
+  A long boot makes a round expensive, but an agent that needs one round
+  never pays for a second, and a snapshot only saves the rounds after the
+  first: with one round the CLI and MCP loops are the same loop. What
+  they did instead of snapshots was to make the one run cheap to wait
+  for (`--end-output` on the goal, a raised Bash timeout, a background
+  run).
+  What the tools would have to offer, so the next task can measure them:
+  - a device the agent cannot write from memory -- a vendor block with
+    no public manual or driver source (the kernel's driver is in the
+    image only as machine code, so its protocol is read from a stall's
+    disassembly, run by run), or a known one used in a way the docs do
+    not say; then the rounds come at the stall, and `snapshot` plus
+    `reload` (0.4 s a round here against 2-3 minutes) is the short way;
+  - a fault whose cause is far from where it shows (a value written
+    early, read wrong late): `reverse`'s `last_write` from the stall
+    against re-running with prints;
+  - candidates to compare (two plausible register layouts): `fork` and
+    `compare` from the snapshot.
+  Each of these needs the stall seen first: the prompt should say only
+  what a person rehosting it would know (the tree, the part), not where
+  the boot stops. Not done here: the runs were the protocol's three per
+  arm; a second task of that kind is for whoever next measures the loop
+  (FT-8's "after RE-5": the answer is that agents use the server when a
+  task needs several rounds at one late point, which no bench task does
+  yet).
+  - Found on the way (AGENTS.md, outside this item): its list of the
+    corpus's prerequisites misses `make -C tests/firmware` (the
+    tests/<board> runs), `make -C tests/firmware/mips ENDIAN=el` and
+    `make -C tests/firmware/arch/v8m CPU=m23`: a worktree built as it
+    says has 70 of the corpus's 123 runs, and `corpus` fails.
 - **RE-6. The library's gaps on the two bench parts.** RP2040: core 1
   (the SIO FIFO and the launch protocol), XIP/SSI with boot2 actually
   running, DMA, then PIO (the state machines as programs, not a stub)

@@ -1,6 +1,4 @@
-You are rehosting a firmware image in ladybug, a firmware emulator. There is
-no machine file for it yet: your job is to write one, with the peripheral
-models it needs, so the firmware reaches its goal.
+You are rehosting a firmware image in ladybug, a firmware emulator. {intro}
 
 - **Image:** `{image}`
 - **SVD:** {svd}{inputs}

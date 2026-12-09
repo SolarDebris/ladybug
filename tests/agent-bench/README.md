@@ -22,6 +22,28 @@ the RP2040, the latter with the chip's mask ROM as a second input
 (`inputs` in tasks.json: each is named in the prompt). Both references
 are hand-written machines in `reference/`.
 
+One task is long (M32 RE-5, `"long": true`): *linux-riscv32-spi*, where a
+round is expensive, to measure whether agents take the short way
+(`snapshot`, `reload`, `fork`, `reverse`; or `emu --snapshot-at` and
+`--restore`). The agent starts from a machine (`start`: `inputs/
+linux-riscv32-spi/`, copied into its output directory, its paths outside
+made absolute): Linux 6.12 under OpenSBI on QEMU's RISC-V virt board, whose
+device tree adds a SiFive SPI controller with a W25Q128 flash and a
+command line with the kernel's full memory test. The kernel reaches the
+controller about 6.8 billion instructions after reset (about 2 minutes
+on ReleaseFast), oopses there and panics (`stall` in tasks.json); the
+goal is the flash's second partition registered, a few million
+instructions later. The reference is a hand-written `sifive_spi.lua`.
+Because each boot takes minutes, its checks run on a ReleaseFast build in
+the gate's `agent_bench_long` (`tests/firmware/agent_bench_long_check.py`:
+the stall where tasks.json says, the scripted solution from reset, and
+the MCP loop from a snapshot before the probe); `agent_bench` skips it.
+
+| Directory | What |
+|---|---|
+| `inputs/` | what a task starts from (`start`): the board so far |
+| `results/` | recorded bench runs (RE-5 on): run.py's `results.json` per arm, each run with a `summary` of its transcript (what the agent did, how it ran the firmware) |
+
 ## Running it
 
 ```sh
