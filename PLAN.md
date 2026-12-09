@@ -7465,6 +7465,25 @@ profile since argues for the stores).
   armv8 budgets at 4.82G are QEMU's main loop racing its vCPU thread
   in host time.
 
+*Done (2026-12-09), the second boot.* No change: ladybug's rule is the
+fork's. A light gdb run (scratch espgdb.py: no breakpoint until
+qemu_system_reset after boot 1's PRO_CPU reset, then icount_percpu_budget
+for the next tops, each walking qemu_clocks' timerlists and
+timers_state) read the deadline at every post-reset top, three runs
+alike: the nearest VIRTUAL timer is rr_kick's at +100,000,000 ns (the
+eFuse's esp32_efuse_timer_cb at +100 ms behind it), and the budgets are
+6,249,988, halving (icount 83,167,267 -> 89,417,255, ...) -- ladybug's.
+That run's console, to the second MARK, is
+expected/esp32-hello.qemu.console byte for byte. The warp at the reset
+goes to the CCOMPARE timers (+60.8 s, a bias jump), not to a 34.8 ms
+deadline. EX-6's 2,173,476 came from its per-turn gdb run (a breakpoint
+on every turn of the reset's own round: the host thread races the reset's
+pause_all_vcpus there), so it is no rule of the fork's. *Not done:*
+kick-all judged by the console again -- EX-6's patch (S3-style kicks on
+the eFuse/cache blk_pread, memory_region_set_enabled and the UART's
+accept_input) is lost with its scratch, and today's console agreement
+above leaves nothing for it to explain on the second boot.
+
 **Coverage (CV-4), on demand only.** Listed so they are not rediscovered,
 taken up when an image in hand needs one, each then checked against
 QEMU as CV-1..3 were: AArch32 FP16 and the other v8.x additions of
