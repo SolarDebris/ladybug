@@ -10486,6 +10486,13 @@ inject/hot-callee), jit 246, arch every suite full, mcp 28, fork 15,
 every kernel fingerprint and QEMU console, the two new armv8 console
 checks.
 
+*ST-8, ST-9, BUG-6, ST-12, ST-13 merge gate (2026-12-09, Debug of
+3c568de's tree against the ReleaseFast reference of cbd19c7, its own
+ReleaseFast as {fast}):* 0 failed, 0 skipped. unit, gen-tables 7/7
+(with capi-py), corpus 123 of 123, trace 123, snapshot 123 restore
+exactly, tracejoin 124, jit 246, agent 17 (with the boot-stop case),
+arch every suite full, every kernel fingerprint and QEMU console.
+
 **Structure (ST-8..15), what the audit found repeated.** As M31's: no
 behaviour change, every trace, snapshot and fingerprint the same against
 a ReleaseFast build of the code before. The first five are small and
