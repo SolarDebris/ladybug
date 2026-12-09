@@ -42,7 +42,7 @@ the MCP loop from a snapshot before the probe); `agent_bench` skips it.
 | Directory | What |
 |---|---|
 | `inputs/` | what a task starts from (`start`): the board so far |
-| `results/` | each recorded bench run: its `results.json` and a summary of each agent's transcript |
+| `results/` | recorded bench runs (RE-5 on): run.py's `results.json` per arm, each run with a `summary` of its transcript (what the agent did, how it ran the firmware) |
 
 ## Running it
 

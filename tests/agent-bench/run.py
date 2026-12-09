@@ -162,6 +162,11 @@ def parse_stream(lines) -> dict:
     # with its state or forked).
     saved, restores, from_snap, restored = 0, 0, 0, False
     result, init = None, None
+    # An agent that ends a turn waiting on a background command is resumed
+    # when it finishes: one `result` per turn. Time and turns add up, the
+    # cost is the session's total so far, and the answer is the last one
+    # that says GOAL (a later turn may only be about a helper).
+    results = []
     for raw in lines:
         raw = raw.strip()
         if not raw:
@@ -220,13 +225,16 @@ def parse_stream(lines) -> dict:
                     errors += 1
         elif kind == "result":
             result = ev
+            results.append(ev)
     servers = [s.get("name") + ":" + s.get("status", "?") for s in (init or {}).get("mcp_servers") or []]
-    final = (result or {}).get("result") or ""
+    said = [r for r in results if "GOAL" in (r.get("result") or "")]
+    final = ((said or results or [{}])[-1]).get("result") or ""
     last = final.strip().splitlines()[-1] if final.strip() else ""
     return {"tool_calls": calls, "tools": names, "rounds": rounds, "scaffold_calls": scaffolds,
             "tool_errors": errors, "mcp_tools": mcp_tools, "mcp_servers": servers,
             "snapshots_saved": saved, "restores": restores, "rounds_from_snapshot": from_snap,
-            "turns": (result or {}).get("num_turns"), "agent_ms": (result or {}).get("duration_ms"),
+            "turns": sum(r.get("num_turns") or 0 for r in results) if results else None,
+            "agent_ms": sum(r.get("duration_ms") or 0 for r in results) if results else None,
             "cost_usd": (result or {}).get("total_cost_usd"), "finished": result is not None,
             "agent_says": last[:300], "looked_at_answers": peeked}
 

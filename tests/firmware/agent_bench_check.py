@@ -16,7 +16,9 @@ never an agent (tests/agent-bench/run.py spends tokens; this does not).
   parser     run.py's stream parser on a recorded transcript
              (tests/agent-bench/fixtures/stream.jsonl): tool calls, rounds,
              scaffold calls, errors, MCP tools, cost, the agent's last line
-             and that it looked at an answer
+             and that it looked at an answer; and on one resumed after a
+             background command (fixtures/stream-resumed.jsonl): snapshots
+             saved, restores and rounds from a snapshot (RE-5)
   prompts    run.py --dry-run writes every task's prompt and command: the
              image, the output contract, the skill, an MCP config in mcp
              mode and none in cli mode, no path to an answer; a task's
@@ -166,6 +168,16 @@ def main():
                 "looked_at_answers": ["tests/firmware/agent-trial"]}
         diff = {k: (m.get(k), v) for k, v in want.items() if m.get(k) != v}
         check(not diff, f"parser: the recorded stream's metrics{' differ: ' + str(diff) if diff else ''}")
+        # RE-5: the short way counted on both sides (MCP snapshot/reload, CLI
+        # --snapshot-out/--restore), and a session resumed after a background
+        # command (one `result` a turn) summed, its answer the one saying GOAL.
+        with open(os.path.join(BENCH, "fixtures", "stream-resumed.jsonl")) as f:
+            m = R.parse_stream(f)
+        want = {"rounds": 5, "rounds_from_snapshot": 3, "snapshots_saved": 2, "restores": 2, "turns": 11,
+                "agent_ms": 123000, "cost_usd": 0.72, "agent_says": "GOAL REACHED",
+                "mcp_tools": {"open": 1, "run": 3, "snapshot": 2, "reload": 1}}
+        diff = {k: (m.get(k), v) for k, v in want.items() if m.get(k) != v}
+        check(not diff, f"parser: a resumed stream with snapshots and restores{' differs: ' + str(diff) if diff else ''}")
 
         for mode in ("mcp", "cli"):
             out = os.path.join(tmp, f"dry-{mode}")

@@ -1,0 +1,170 @@
+{
+ "schema": "ladybug.agent-bench/1",
+ "commit": "43c454e",
+ "mode": "cli",
+ "model": null,
+ "ladybug": "rel/bin/ladybug (ReleaseFast of 43c454e)",
+ "results": [
+  {
+   "task": "linux-riscv32-spi",
+   "run": 1,
+   "mode": "cli",
+   "model": null,
+   "dir": "bench-cli/linux-riscv32-spi-1",
+   "exit": 0,
+   "wall_s": 233.9,
+   "tool_calls": 14,
+   "tools": {
+    "Bash": 13,
+    "ToolSearch": 1
+   },
+   "rounds": 1,
+   "scaffold_calls": 0,
+   "tool_errors": 1,
+   "mcp_tools": {},
+   "mcp_servers": [],
+   "snapshots_saved": 0,
+   "restores": 0,
+   "rounds_from_snapshot": 0,
+   "turns": 16,
+   "agent_ms": 193734,
+   "cost_usd": 0.7252418,
+   "finished": true,
+   "agent_says": "GOAL REACHED",
+   "looked_at_answers": [],
+   "score": {
+    "schema": "ladybug.agent-bench-score/1",
+    "task": "linux-riscv32-spi",
+    "goal": {
+     "kind": "console",
+     "text": "0x000000100000-0x000001000000 : \"config\""
+    },
+    "success": true,
+    "budget": 9000000000,
+    "stop": "output",
+    "stop_text": "end-output \"0x000000100000-0x000001000000 : \\\"config\\\"\", requested at pc=0xc055e1a0",
+    "retired": 6836439442,
+    "reached_at": 6836439442,
+    "pc": "0xc055e1a0",
+    "symbol": null,
+    "console_bytes": 14568,
+    "console_tail": "itions found on MTD device spi0.0\r\n[    3.770815] Creating 2 MTD partitions on \"spi0.0\":\r\n[    3.771033] 0x000000000000-0x000000100000 : \"boot\"\r\n[    3.777743] 0x000000100000-0x000001000000 : \"config\"",
+    "seconds": 13.89
+   },
+   "success": true,
+   "summary": {
+    "what": "Read the skill (its MCP section included) and out/machine.json, grepped board.dts for the SPI node; found no SiFive SPI in plugins/lib (sifive.lua: PRCI, UART) but busdev.lua's SPI NOR; read docs/plugins.md on require and stm32.lua's SPI; wrote sifive_spi.lua in one go from the FU540 manual and Linux's spi-sifive.c as it knew them (CSDEF one bit, CSMODE HOLD/AUTO, TXDATA never full, an 8-entry RX FIFO with bit 31 empty, IP TXWM/RXWM against the marks, IRQ on IE & IP), copied busdev.lua beside it, added spi0 (irq 12, a 16 MiB spinor, jedec 0xef4018); one run from reset to the goal. Never ran the start machine, no MCP tool, no snapshot saved or restored.",
+    "model_lines": 106,
+    "the_run": "foreground emu, 900 s cap; the Bash tool's 2-minute default moved it to the background, the agent ended its turn and was resumed when it finished (two results)"
+   }
+  },
+  {
+   "task": "linux-riscv32-spi",
+   "run": 2,
+   "mode": "cli",
+   "model": null,
+   "dir": "bench-cli/linux-riscv32-spi-2",
+   "exit": 0,
+   "wall_s": 119.6,
+   "tool_calls": 10,
+   "tools": {
+    "Bash": 9,
+    "Write": 1
+   },
+   "rounds": 1,
+   "scaffold_calls": 0,
+   "tool_errors": 0,
+   "mcp_tools": {},
+   "mcp_servers": [],
+   "snapshots_saved": 0,
+   "restores": 0,
+   "rounds_from_snapshot": 0,
+   "turns": 11,
+   "agent_ms": 118575,
+   "cost_usd": 0.5825758000000001,
+   "finished": true,
+   "agent_says": "GOAL REACHED",
+   "looked_at_answers": [],
+   "score": {
+    "schema": "ladybug.agent-bench-score/1",
+    "task": "linux-riscv32-spi",
+    "goal": {
+     "kind": "console",
+     "text": "0x000000100000-0x000001000000 : \"config\""
+    },
+    "success": true,
+    "budget": 9000000000,
+    "stop": "output",
+    "stop_text": "end-output \"0x000000100000-0x000001000000 : \\\"config\\\"\", requested at pc=0xc055e1a0",
+    "retired": 6836439442,
+    "reached_at": 6836439442,
+    "pc": "0xc055e1a0",
+    "symbol": null,
+    "console_bytes": 14568,
+    "console_tail": "itions found on MTD device spi0.0\r\n[    3.770815] Creating 2 MTD partitions on \"spi0.0\":\r\n[    3.771033] 0x000000000000-0x000000100000 : \"boot\"\r\n[    3.777743] 0x000000100000-0x000001000000 : \"config\"",
+    "seconds": 16.41
+   },
+   "success": true,
+   "summary": {
+    "what": "Read the skill (its MCP section included) and out/machine.json, grepped board.dts for the SPI node; found no SiFive SPI in plugins/lib (sifive.lua: PRCI, UART) but busdev.lua's SPI NOR; read docs/plugins.md on require and stm32.lua's SPI; wrote sifive_spi.lua in one go from the FU540 manual and Linux's spi-sifive.c as it knew them (CSDEF one bit, CSMODE HOLD/AUTO, TXDATA never full, an 8-entry RX FIFO with bit 31 empty, IP TXWM/RXWM against the marks, IRQ on IE & IP), copied busdev.lua beside it, added spi0 (irq 12, a 16 MiB spinor, jedec 0xef4018); one run from reset to the goal. Never ran the start machine, no MCP tool, no snapshot saved or restored.",
+    "model_lines": 109,
+    "the_run": "foreground emu, 900 s cap"
+   }
+  },
+  {
+   "task": "linux-riscv32-spi",
+   "run": 3,
+   "mode": "cli",
+   "model": null,
+   "dir": "bench-cli/linux-riscv32-spi-3",
+   "exit": 0,
+   "wall_s": 107.4,
+   "tool_calls": 9,
+   "tools": {
+    "Bash": 9
+   },
+   "rounds": 1,
+   "scaffold_calls": 0,
+   "tool_errors": 0,
+   "mcp_tools": {},
+   "mcp_servers": [],
+   "snapshots_saved": 0,
+   "restores": 0,
+   "rounds_from_snapshot": 0,
+   "turns": 10,
+   "agent_ms": 106581,
+   "cost_usd": 0.5713474000000001,
+   "finished": true,
+   "agent_says": "GOAL REACHED",
+   "looked_at_answers": [],
+   "score": {
+    "schema": "ladybug.agent-bench-score/1",
+    "task": "linux-riscv32-spi",
+    "goal": {
+     "kind": "console",
+     "text": "0x000000100000-0x000001000000 : \"config\""
+    },
+    "success": true,
+    "budget": 9000000000,
+    "stop": "output",
+    "stop_text": "end-output \"0x000000100000-0x000001000000 : \\\"config\\\"\", requested at pc=0xc055e1a0",
+    "retired": 6836439442,
+    "reached_at": 6836439442,
+    "pc": "0xc055e1a0",
+    "symbol": null,
+    "console_bytes": 14568,
+    "console_tail": "itions found on MTD device spi0.0\r\n[    3.770815] Creating 2 MTD partitions on \"spi0.0\":\r\n[    3.771033] 0x000000000000-0x000000100000 : \"boot\"\r\n[    3.777743] 0x000000100000-0x000001000000 : \"config\"",
+    "seconds": 21.19
+   },
+   "success": true,
+   "summary": {
+    "what": "Read the skill (its MCP section included) and out/machine.json, grepped board.dts for the SPI node; found no SiFive SPI in plugins/lib (sifive.lua: PRCI, UART) but busdev.lua's SPI NOR; read docs/plugins.md on require and stm32.lua's SPI; wrote sifive_spi.lua in one go from the FU540 manual and Linux's spi-sifive.c as it knew them (CSDEF one bit, CSMODE HOLD/AUTO, TXDATA never full, an 8-entry RX FIFO with bit 31 empty, IP TXWM/RXWM against the marks, IRQ on IE & IP), copied busdev.lua beside it, added spi0 (irq 12, a 16 MiB spinor, jedec 0xef4018); one run from reset to the goal. Never ran the start machine, no MCP tool, no snapshot saved or restored.",
+    "model_lines": 90,
+    "the_run": "emu in the background, polled until done"
+   }
+  }
+ ],
+ "succeeded": 3,
+ "runs": 3,
+ "about": "PLAN.md M32 RE-5: linux-riscv32-spi, three agents with the MCP server and three without, at the same time, a ReleaseFast build of 43c454e, claude-opus-5-5, Claude Code 2.1.340; re-parsed with the parser of the commit after (time and turns summed over a resumed session)."
+}
