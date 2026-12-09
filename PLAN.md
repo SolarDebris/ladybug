@@ -7567,6 +7567,27 @@ wake it (new cpu.zig test, failing before); a stop asleep in WFE names
 the WFE, as WFI's does (same test). Left: SEVONPEND (no hook at the
 NVIC's pending edges), and the single-core WFE above.
 
+*EX-7 proofreading (2026-12-09), to fix before SP-6:* the lifter exits,
+`fetchFaultCounted`'s engine side and the ID registers check against
+QEMU 11.1.1's source (x86 translate.c's jmp_opt and gen_eob, RISC-V
+trans_mret/sret, MIPS ERET's DISAS_EXIT, cpu32.c's cortex_a9_initfn).
+Open: (1) MIPS `beforeBlock` holds a pending interrupt back whenever
+`fetchFaults()` is true, a misaligned pc included -- QEMU's lookup
+translates only the page, so it takes the interrupt first and the AdEL
+at decode (CONFIRMED: t_lookup jumping to 1f+2 on malta-bare-icount,
+QEMU `irq epc 8010050a` then the fault, ladybug the fault first, on this
+merge and the base); by reading the same for a DISAS_EXIT block (every
+mtc0 Status/Cause and EI under icount) whose next page needs a refill.
+(2) MIPS counts a fetch bus error (IBE, error.Unmapped) as an
+instruction, where QEMU raises it at translation (read, not tested).
+(3) t_lookup left out of the corpus loses RISC-V coverage: the corpus's
+riscv-virt-bare is the icount machine run_arch uses, and the run differs
+from the base (irq epc 40000000 against 80000604) -- list RISC-V's, and
+MIPS's on malta-bare{,-el}-icount, in trace_corpus.txt. Also outside
+EX-7: QEMU's SFENCE.VMA does not end the TB, ladybug's `.end` does.
+*EX-7 merge gate (Debug of 3d64caa's tree against the ReleaseFast
+reference of 2758592's behaviour):* 0 failed, 0 skipped.
+
 **Coverage (CV-4), on demand only.** Listed so they are not rediscovered,
 taken up when an image in hand needs one, each then checked against
 QEMU as CV-1..3 were: AArch32 FP16 and the other v8.x additions of
