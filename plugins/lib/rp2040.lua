@@ -688,6 +688,410 @@ function dma.peek(self, dev, o)
   return dma.read(self, dev, o)
 end
 
+-- PIO: four state machines running their programs (RP2040 datasheet 3.4),
+-- the 32-word instruction memory, the FIFOs (four deep, eight joined),
+-- the eight IRQ flags, the pins as the PIO drives them. A state machine
+-- runs one instruction per its clock (clk_sys over CLKDIV, clk_sys one
+-- cycle a guest instruction: args.insns_per_cycle is not a thing, the
+-- timer's 125 per microsecond), caught up to the clock whenever the
+-- block is touched and by a timer while one is not stalled; stalled ones
+-- cost nothing. Every instruction (JMP and its conditions, WAIT on a
+-- GPIO, a pin or an IRQ flag, IN, OUT with EXEC and PC, PUSH/PULL with
+-- IfFull/IfEmpty and Block, MOV with invert and bit-reverse and STATUS,
+-- IRQ with wait, clear and relative, SET), side-set (optional, to pins or
+-- pindirs), delays, wrap, autopush/autopull with their thresholds and
+-- shift directions, SM_INSTR's and OUT/MOV EXEC's executee, SM_RESTART,
+-- FIFO joins (a change clears the FIFOs), FSTAT, FLEVEL, FDEBUG, INTR and
+-- the two interrupt lines, the DMA's DREQs. A pin reads what the PIO
+-- drives on it (an output pin reads back; an input reads 0): the GPIO
+-- function select, the pads and the other drivers are not modelled.
+-- Narrow writes are replicated across the word, as the bus does (the
+-- SDK's 8-bit TXF writes land in the bits an MSB-first OUT takes).
+local M32 = 0xffffffff
+local function mask(n) return n >= 32 and M32 or ((1 << n) - 1) end
+local function brev(v) return rev32(v) end
+local PIO_CAP = 1 << 16                 -- cycles a state machine catches up by at most
+local function pio_new_sm()
+  return { pc = 0, x = 0, y = 0, isr = 0, isrc = 0, osr = 0, osrc = 32, delay = 0,
+           clkdiv = 0x10000, execctrl = 0x1f << 12, shiftctrl = 0x000c0000, pinctrl = 0x14000000,
+           tx = {}, rx = {}, acc = 0 }
+end
+local pio = { create = base(function(self, dev)
+  self.sm = {}
+  for i = 1, 4 do self.sm[i] = pio_new_sm() end
+  self.imem, self.out, self.dirs, self.irqf = {}, 0, 0, 0
+  self.en, self.fdebug, self.inte, self.intf, self.last = 0, 0, { 0, 0 }, { 0, 0 }, 0
+  self.sync_bypass = 0
+  self.index = (dev.base >> 20) & 1      -- PIO0 at 0x50200000, PIO1 at 0x50300000
+  PEERS.pio = PEERS.pio or {}
+  PEERS.pio[self.index] = { self = self, dev = dev }
+end) }
+local function tx_depth(sm)
+  if sm.shiftctrl & (1 << 30) ~= 0 then return 8 elseif sm.shiftctrl & (1 << 31) ~= 0 then return 0 end
+  return 4
+end
+local function rx_depth(sm)
+  if sm.shiftctrl & (1 << 31) ~= 0 then return 8 elseif sm.shiftctrl & (1 << 30) ~= 0 then return 0 end
+  return 4
+end
+local function thresh(sm, bit)
+  local t = (sm.shiftctrl >> bit) & 0x1f
+  return t == 0 and 32 or t
+end
+local function pins_in(self) return self.out & self.dirs end
+local function rot_in(self, sm)
+  local b = (sm.pinctrl >> 15) & 0x1f
+  local p = pins_in(self)
+  return ((p >> b) | (p << (32 - b))) & M32
+end
+local function put_pins(cur, base_, count, data)
+  for i = 0, count - 1 do
+    local p = (base_ + i) % 32
+    cur = (cur & ~(1 << p)) | (((data >> i) & 1) << p)
+  end
+  return cur
+end
+local function irq_index(idx, smi)
+  if idx & 0x10 ~= 0 then return (idx & 4) | ((idx + smi) & 3) end
+  return idx & 7
+end
+local function sm_restart(sm)
+  sm.isrc, sm.osrc, sm.delay, sm.exec, sm.irq_wait, sm.push_stall = 0, 32, 0, nil, nil, nil
+end
+-- One cycle of state machine `smi` (0-3): true if it got on, false if it
+-- stalled.
+local function sm_step(self, smi)
+  local sm = self.sm[smi + 1]
+  if sm.delay > 0 then sm.delay = sm.delay - 1; return true end
+  if sm.push_stall then
+    if #sm.rx >= rx_depth(sm) then self.fdebug = self.fdebug | (1 << smi); return false end
+    sm.rx[#sm.rx + 1] = sm.isr; sm.isr, sm.isrc, sm.push_stall = 0, 0, nil
+    return true
+  end
+  local from_exec = sm.exec ~= nil
+  local ins = from_exec and sm.exec or (self.imem[sm.pc] or 0)
+  local ec, pc_ = sm.execctrl, sm.pinctrl
+  -- side-set, asserted even when the instruction stalls
+  local ssc = (pc_ >> 29) & 7
+  local field = (ins >> 8) & 0x1f
+  local dbits = 5 - ssc
+  local delay = field & mask(dbits)
+  if ssc > 0 then
+    local on, n, val = true, ssc, field >> dbits
+    if ec & (1 << 30) ~= 0 then on = (field >> 4) & 1 ~= 0; n = ssc - 1; val = val & mask(n) end
+    if on and n > 0 then
+      local b = (pc_ >> 10) & 0x1f
+      if ec & (1 << 29) ~= 0 then self.dirs = put_pins(self.dirs, b, n, val) else self.out = put_pins(self.out, b, n, val) end
+    end
+  end
+  local op, arg = ins >> 13, ins & 0xff
+  local jumped, nodelay, stall = false, false, false
+  if op == 0 then                                       -- JMP
+    local cond, ok = (arg >> 5) & 7, true
+    if cond == 1 then ok = sm.x == 0
+    elseif cond == 2 then ok = sm.x ~= 0; sm.x = (sm.x - 1) & M32
+    elseif cond == 3 then ok = sm.y == 0
+    elseif cond == 4 then ok = sm.y ~= 0; sm.y = (sm.y - 1) & M32
+    elseif cond == 5 then ok = sm.x ~= sm.y
+    elseif cond == 6 then ok = (pins_in(self) >> ((ec >> 24) & 0x1f)) & 1 ~= 0
+    elseif cond == 7 then ok = sm.osrc < thresh(sm, 25) end
+    if ok then sm.pc = arg & 0x1f; jumped = true end
+  elseif op == 1 then                                   -- WAIT
+    local pol, src, idx = (arg >> 7) & 1, (arg >> 5) & 3, arg & 0x1f
+    local v
+    if src == 0 then v = (pins_in(self) >> idx) & 1
+    elseif src == 1 then v = (pins_in(self) >> ((((pc_ >> 15) & 0x1f) + idx) % 32)) & 1
+    elseif src == 2 then v = (self.irqf >> irq_index(idx, smi)) & 1
+    else v = pol end
+    if v ~= pol then stall = true
+    elseif src == 2 and pol == 1 then self.irqf = self.irqf & ~(1 << irq_index(idx, smi)) end
+  elseif op == 2 then                                   -- IN
+    local src, n = (arg >> 5) & 7, arg & 0x1f
+    if n == 0 then n = 32 end
+    local d = 0
+    if src == 0 then d = rot_in(self, sm) elseif src == 1 then d = sm.x elseif src == 2 then d = sm.y
+    elseif src == 6 then d = sm.isr elseif src == 7 then d = sm.osr end
+    d = d & mask(n)
+    if sm.shiftctrl & (1 << 18) ~= 0 then
+      sm.isr = n == 32 and d or ((sm.isr >> n) | (d << (32 - n))) & M32
+    else
+      sm.isr = n == 32 and d or ((sm.isr << n) | d) & M32
+    end
+    sm.isrc = math.min(32, sm.isrc + n)
+    if sm.shiftctrl & (1 << 16) ~= 0 and sm.isrc >= thresh(sm, 20) then
+      if #sm.rx < rx_depth(sm) then sm.rx[#sm.rx + 1] = sm.isr; sm.isr, sm.isrc = 0, 0
+      else sm.push_stall = true end
+    end
+  elseif op == 3 then                                   -- OUT
+    local dst, n = (arg >> 5) & 7, arg & 0x1f
+    if n == 0 then n = 32 end
+    local autopull = sm.shiftctrl & (1 << 17) ~= 0
+    if autopull and sm.osrc >= thresh(sm, 25) then
+      if #sm.tx == 0 then stall = true; self.fdebug = self.fdebug | (1 << (24 + smi))
+      else sm.osr = table.remove(sm.tx, 1); sm.osrc = 0 end
+    end
+    if not stall then
+      local d
+      if sm.shiftctrl & (1 << 19) ~= 0 then
+        d = sm.osr & mask(n); sm.osr = n == 32 and 0 or sm.osr >> n
+      else
+        d = (sm.osr >> (32 - n)) & mask(n); sm.osr = n == 32 and 0 or (sm.osr << n) & M32
+      end
+      sm.osrc = math.min(32, sm.osrc + n)
+      if dst == 0 then self.out = put_pins(self.out, pc_ & 0x1f, (pc_ >> 20) & 0x3f, d)
+      elseif dst == 1 then sm.x = d elseif dst == 2 then sm.y = d
+      elseif dst == 4 then self.dirs = put_pins(self.dirs, pc_ & 0x1f, (pc_ >> 20) & 0x3f, d)
+      elseif dst == 5 then sm.pc = d & 0x1f; jumped = true
+      elseif dst == 6 then sm.isr = d; sm.isrc = n
+      elseif dst == 7 then sm.next_exec = d & 0xffff; nodelay = true end
+      if autopull and sm.osrc >= thresh(sm, 25) and #sm.tx > 0 then
+        sm.osr = table.remove(sm.tx, 1); sm.osrc = 0
+      end
+    end
+  elseif op == 4 then                                   -- PUSH / PULL
+    local cond, block = (arg >> 6) & 1 ~= 0, (arg >> 5) & 1 ~= 0
+    if arg & 0x80 == 0 then
+      if not (cond and sm.isrc < thresh(sm, 20)) then
+        if #sm.rx < rx_depth(sm) then sm.rx[#sm.rx + 1] = sm.isr; sm.isr, sm.isrc = 0, 0
+        elseif block then stall = true; self.fdebug = self.fdebug | (1 << smi)
+        else sm.isr, sm.isrc = 0, 0 end
+      end
+    else
+      if not (cond and sm.osrc < thresh(sm, 25)) then
+        if #sm.tx > 0 then sm.osr = table.remove(sm.tx, 1); sm.osrc = 0
+        elseif block then stall = true; self.fdebug = self.fdebug | (1 << (24 + smi))
+        else sm.osr = sm.x; sm.osrc = 0 end
+      end
+    end
+  elseif op == 5 then                                   -- MOV
+    local dst, mop, src = (arg >> 5) & 7, (arg >> 3) & 3, arg & 7
+    local d = 0
+    if src == 0 then d = rot_in(self, sm) elseif src == 1 then d = sm.x elseif src == 2 then d = sm.y
+    elseif src == 5 then
+      local n = ec & 0xf
+      local lvl = (ec & 0x10 ~= 0) and #sm.rx or #sm.tx
+      d = lvl < n and M32 or 0
+    elseif src == 6 then d = sm.isr elseif src == 7 then d = sm.osr end
+    if mop == 1 then d = (~d) & M32 elseif mop == 2 then d = brev(d) end
+    if dst == 0 then self.out = put_pins(self.out, pc_ & 0x1f, (pc_ >> 20) & 0x3f, d)
+    elseif dst == 1 then sm.x = d elseif dst == 2 then sm.y = d
+    elseif dst == 4 then sm.next_exec = d & 0xffff; nodelay = true
+    elseif dst == 5 then sm.pc = d & 0x1f; jumped = true
+    elseif dst == 6 then sm.isr, sm.isrc = d, 0
+    elseif dst == 7 then sm.osr, sm.osrc = d, 0 end
+  elseif op == 6 then                                   -- IRQ
+    local idx = irq_index(arg & 0x1f, smi)
+    if arg & 0x40 ~= 0 then self.irqf = self.irqf & ~(1 << idx)
+    elseif arg & 0x20 ~= 0 then
+      if not sm.irq_wait then self.irqf = self.irqf | (1 << idx); sm.irq_wait = true; stall = true
+      elseif (self.irqf >> idx) & 1 ~= 0 then stall = true
+      else sm.irq_wait = nil end
+    else self.irqf = self.irqf | (1 << idx) end
+  else                                                  -- SET
+    local dst, d = (arg >> 5) & 7, arg & 0x1f
+    if dst == 0 then self.out = put_pins(self.out, (pc_ >> 5) & 0x1f, (pc_ >> 26) & 7, d)
+    elseif dst == 1 then sm.x = d elseif dst == 2 then sm.y = d
+    elseif dst == 4 then self.dirs = put_pins(self.dirs, (pc_ >> 5) & 0x1f, (pc_ >> 26) & 7, d) end
+  end
+  if stall then return false end
+  if from_exec then sm.exec = nil
+  elseif not jumped then
+    if sm.pc == (ec >> 12) & 0x1f then sm.pc = (ec >> 7) & 0x1f else sm.pc = (sm.pc + 1) & 0x1f end
+  end
+  if sm.next_exec then sm.exec, sm.next_exec = sm.next_exec, nil end
+  if not nodelay then sm.delay = delay end
+  return true
+end
+local function pio_intr(self)
+  local v = (self.irqf & 0xf) << 8
+  for i = 0, 3 do
+    local sm = self.sm[i + 1]
+    if #sm.rx > 0 then v = v | (1 << i) end
+    if #sm.tx < tx_depth(sm) then v = v | (1 << (4 + i)) end
+  end
+  return v
+end
+local function pio_irq(self, dev)
+  local v = pio_intr(self)
+  for k = 1, 2 do dev:irq(k - 1, ((v | self.intf[k]) & self.inte[k]) ~= 0) end
+end
+-- Catch the enabled state machines up to the clock, cycle by cycle in
+-- turn, until each has had its cycles or none of them gets on.
+local function pio_sync(self, dev)
+  local now = dev:icount()
+  local dt = now - self.last
+  self.last = now
+  if self.en == 0 then return end
+  local left, any = {}, false
+  for i = 0, 3 do
+    left[i] = 0
+    if (self.en >> i) & 1 ~= 0 then
+      local sm = self.sm[i + 1]
+      local int = sm.clkdiv >> 16
+      local div = (int == 0 and 0x10000 or int) * 256 + ((sm.clkdiv >> 8) & 0xff)
+      sm.acc = sm.acc + dt * 256
+      left[i] = math.min(sm.acc // div, PIO_CAP)
+      sm.acc = sm.acc % div
+      if left[i] > 0 then any = true end
+    end
+  end
+  local moved = false
+  while any do
+    any = false
+    local progress = false
+    for i = 0, 3 do
+      if left[i] > 0 then
+        left[i] = left[i] - 1
+        if sm_step(self, i) then progress = true; moved = true end
+        if left[i] > 0 then any = true end
+      end
+    end
+    if not progress then
+      self.stalled = true
+      break
+    end
+    self.stalled = false
+  end
+  if moved then
+    pio_irq(self, dev)
+    if PEERS.dma_kick then PEERS.dma_kick() end
+  end
+  -- A state machine still getting on is caught up by a timer too (its
+  -- interrupts and DREQs with no CPU access); stalled ones are left be.
+  if not self.stalled then dev:schedule(0, now + 1024) end
+end
+PEERS.pio_dreq = function(sel)
+  local p = PEERS.pio and PEERS.pio[sel >> 3]
+  if not p then return true end
+  local sm = p.self.sm[(sel & 3) + 1]
+  if sel & 4 == 0 then return #sm.tx < tx_depth(sm) end
+  return #sm.rx > 0
+end
+function pio.tick(self, dev, key, now) pio_sync(self, dev) end
+function pio.read(self, dev, o)
+  pio_sync(self, dev)
+  if o == 0x000 then return self.en end
+  if o == 0x004 then
+    local v = 0
+    for i = 0, 3 do
+      local sm = self.sm[i + 1]
+      if #sm.rx >= rx_depth(sm) then v = v | (1 << i) end
+      if #sm.rx == 0 then v = v | (1 << (8 + i)) end
+      if #sm.tx >= tx_depth(sm) then v = v | (1 << (16 + i)) end
+      if #sm.tx == 0 then v = v | (1 << (24 + i)) end
+    end
+    return v
+  end
+  if o == 0x008 then return self.fdebug end
+  if o == 0x00c then
+    local v = 0
+    for i = 0, 3 do v = v | (#self.sm[i + 1].tx << (8 * i)) | (#self.sm[i + 1].rx << (8 * i + 4)) end
+    return v
+  end
+  if o >= 0x020 and o < 0x030 then
+    local i = (o - 0x020) // 4
+    local sm = self.sm[i + 1]
+    if #sm.rx == 0 then self.fdebug = self.fdebug | (1 << (8 + i)); return 0 end
+    local v = table.remove(sm.rx, 1)
+    pio_irq(self, dev)
+    if PEERS.dma_kick then PEERS.dma_kick() end
+    return v
+  end
+  if o == 0x030 then return self.irqf end
+  if o == 0x038 then return self.sync_bypass end
+  if o == 0x03c then return self.out end
+  if o == 0x040 then return self.dirs end
+  if o == 0x044 then return 0x00200404 end
+  if o >= 0x0c8 and o < 0x128 then
+    local i, r = (o - 0x0c8) // 0x18, (o - 0x0c8) % 0x18
+    local sm = self.sm[i + 1]
+    if r == 0 then return sm.clkdiv elseif r == 4 then return sm.execctrl | (sm.exec and (1 << 31) or 0)
+    elseif r == 8 then return sm.shiftctrl elseif r == 0xc then return sm.pc
+    elseif r == 0x10 then return sm.exec or self.imem[sm.pc] or 0 else return sm.pinctrl end
+  end
+  if o == 0x128 then return pio_intr(self) end
+  if o == 0x12c then return self.inte[1] elseif o == 0x130 then return self.intf[1] end
+  if o == 0x134 then return (pio_intr(self) | self.intf[1]) & self.inte[1] end
+  if o == 0x138 then return self.inte[2] elseif o == 0x13c then return self.intf[2] end
+  if o == 0x140 then return (pio_intr(self) | self.intf[2]) & self.inte[2] end
+  return 0
+end
+function pio.write(self, dev, o, v)
+  pio_sync(self, dev)
+  if o == 0x000 then
+    for i = 0, 3 do
+      local sm = self.sm[i + 1]
+      if (v >> (4 + i)) & 1 ~= 0 then sm_restart(sm) end
+      if (v >> (8 + i)) & 1 ~= 0 then sm.acc = 0 end
+    end
+    self.en = v & 0xf
+  elseif o == 0x008 then self.fdebug = self.fdebug & ~v
+  elseif o >= 0x010 and o < 0x020 then
+    local i = (o - 0x010) // 4
+    local sm = self.sm[i + 1]
+    if #sm.tx >= tx_depth(sm) then self.fdebug = self.fdebug | (1 << (16 + i))
+    else sm.tx[#sm.tx + 1] = v end
+  elseif o == 0x030 then self.irqf = self.irqf & ~(v & 0xff)
+  elseif o == 0x034 then self.irqf = self.irqf | (v & 0xff)
+  elseif o == 0x038 then self.sync_bypass = v
+  elseif o >= 0x048 and o < 0x0c8 then self.imem[(o - 0x048) // 4] = v & 0xffff
+  elseif o >= 0x0c8 and o < 0x128 then
+    local i, r = (o - 0x0c8) // 0x18, (o - 0x0c8) % 0x18
+    local sm = self.sm[i + 1]
+    if r == 0 then sm.clkdiv = v & 0xffffff00
+    elseif r == 4 then sm.execctrl = v & 0x7fffffff
+    elseif r == 8 then
+      if (v ~ sm.shiftctrl) & 0xc0000000 ~= 0 then sm.tx, sm.rx = {}, {} end
+      sm.shiftctrl = v
+    elseif r == 0x10 then
+      -- executed at once, whether or not the state machine is enabled; one
+      -- that stalls stays the next thing it runs
+      sm.exec = v & 0xffff
+      sm_step(self, i)
+    elseif r == 0x14 then sm.pinctrl = v end
+  elseif o == 0x12c then self.inte[1] = v & 0xfff elseif o == 0x130 then self.intf[1] = v & 0xfff
+  elseif o == 0x138 then self.inte[2] = v & 0xfff elseif o == 0x13c then self.intf[2] = v & 0xfff
+  end
+  pio_irq(self, dev)
+  if self.en ~= 0 then dev:schedule(0, dev:icount() + 1) end
+end
+-- What a SET/CLR/XOR alias starts from: the stored value, none of a
+-- read's side effects (an RXF pop).
+function pio.peek(self, dev, o)
+  if o == 0x000 then return self.en elseif o == 0x038 then return self.sync_bypass end
+  if o >= 0x0c8 and o < 0x128 then
+    local i, r = (o - 0x0c8) // 0x18, (o - 0x0c8) % 0x18
+    local sm = self.sm[i + 1]
+    if r == 0 then return sm.clkdiv elseif r == 4 then return sm.execctrl
+    elseif r == 8 then return sm.shiftctrl elseif r == 0x14 then return sm.pinctrl end
+    return 0
+  end
+  if o == 0x12c then return self.inte[1] elseif o == 0x130 then return self.intf[1] end
+  if o == 0x138 then return self.inte[2] elseif o == 0x13c then return self.intf[2] end
+  return 0
+end
+-- The aliases, with narrow accesses as the bus makes them: a narrow write
+-- replicated across the word, a narrow read the word's lane (a FIFO read
+-- pops once).
+local function bus_aliased(m)
+  local t = { create = m.create, reset = m.reset, tick = m.tick }
+  t.read = function(self, dev, off, size)
+    local o = off & 0xfff
+    local v = m.read(self, dev, o & ~3) or 0
+    return (v >> (8 * (o & 3))) & mask(8 * (size or 4))
+  end
+  t.write = function(self, dev, off, size, v)
+    if size == 1 then v = (v & 0xff) * 0x01010101 elseif size == 2 then v = (v & 0xffff) * 0x00010001 end
+    local kind, o = (off >> 12) & 3, off & 0xffc
+    if kind ~= 0 then
+      local cur = m.peek(self, dev, o)
+      if kind == 1 then v = cur ~ v elseif kind == 2 then v = cur | v else v = cur & ~v end
+    end
+    return m.write(self, dev, o, w32(v))
+  end
+  return t
+end
+
 -- Every model registers its instance on the bus (by base), as its create
 -- runs: the DMA reaches it there.
 local function on_bus(t)
@@ -703,4 +1107,4 @@ end
 return { name = "lib-rp2040", models = {
   regs = on_bus(aliased(regs)), io_qspi = on_bus(aliased(io_qspi)), ssi = on_bus(ssi), resets = on_bus(aliased(resets)),
   clocks = on_bus(aliased(clocks)), xosc = on_bus(aliased(xosc)), pll = on_bus(aliased(pll)), timer = on_bus(aliased(timer)),
-  uart = on_bus(aliased(uart)), sio = on_bus(sio), dma = on_bus(aliased(dma)) } }
+  uart = on_bus(aliased(uart)), sio = on_bus(sio), dma = on_bus(aliased(dma)), pio = on_bus(bus_aliased(pio)) } }

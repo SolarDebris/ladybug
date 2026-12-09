@@ -44,6 +44,12 @@ note says, to its console:
                      the data channel writes the UART on its TX DREQ
   rp2040-dma-sniff   dma/sniff_crc: the sniffer's bit-reversed CRC-32 over
                      data and its CRC is 0
+  rp2040-pio         pio/addition: a PIO state machine adds two numbers
+                     by counting down (PULL, MOV with invert, JMP X--/Y--,
+                     PUSH)
+  rp2040-pio-spi     pio/spi/spi_loopback: SPI in its four modes on PIO
+                     programs, side-set clock, autopush/autopull at 8
+                     bits, MOSI read back as MISO
 
 Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
 images in firmware/images/agent-trial/; firmware/build_library.sh's).
@@ -98,6 +104,15 @@ EXAMPLES = {
     "rp2040-dma-sniff": (os.path.join(LIB, "rp2040/sniff_crc.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
                          os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000,
                          ["DMA sniff accumulator value: 0x0\r\n", "CRC32 check is good"]),
+    "rp2040-pio": (os.path.join(LIB, "rp2040/pio_addition.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                   os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000,
+                   ["Doing some random additions:", "33 + 43 = 76", "52 + 56 = 108", "69 + 32 = 101"]),
+    "rp2040-pio-spi": (os.path.join(LIB, "rp2040/pio_spi_loopback.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                       os.path.join(LIB, "rp2040/bootrom.bin"), 20_000_000,
+                       ["CPHA = 0, CPOL = 0\r\nTX: 51 b1 b5 03 70 fd 8b 29 89 03 cd 77 a3 e4 83 e1 2d 1f 03 f7\r\n"
+                        "RX: 51 b1 b5 03 70 fd 8b 29 89 03 cd 77 a3 e4 83 e1 2d 1f 03 f7\r\nOK",
+                        "CPHA = 1, CPOL = 1\r\nTX: f3 48 eb 11 e5 41 70 b4 69 89 9a ba 6d e3 9e b9 27 83 1e 11\r\n"
+                        "RX: f3 48 eb 11 e5 41 70 b4 69 89 9a ba 6d e3 9e b9 27 83 1e 11\r\nOK"]),
 }
 
 

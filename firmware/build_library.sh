@@ -16,6 +16,10 @@
 #                                IRQ_QUIET's null trigger) that writes the
 #                                UART on its TX DREQ
 #   rp2040/sniff_crc.elf         dma/sniff_crc: the sniffer's CRC-32
+#   rp2040/pio_addition.elf      pio/addition: a PIO program adds by counting
+#   rp2040/pio_spi_loopback.elf  pio/spi/spi_loopback: SPI in the four modes
+#                                on PIO programs (side-set clock, autopush/
+#                                autopull, MOSI read back as MISO)
 #   rp2040/bootrom.bin           the B2 mask ROM (build_agent_bench.sh's),
 #                                where both cores start
 #
@@ -57,6 +61,8 @@ RP2040_EXAMPLES=(
     "hello_dma 9b5a6bf9d7d88a2ef67fe24b5855eddacc8b7538d3eee5e5098f565489f051a5"
     "dma_control_blocks b065a2a10a74860ff88966767604670ad84fda31cb5b1f615d53270a62d948d3"
     "sniff_crc 5bea4fac0467f7b185fd1e89eeab88c85c79016dc4efdcc66f2ea51f9981f8c3"
+    "pio_addition 035e08499eb08b62415416cde715d8c8b36accd4723b17252f06d120c43f3e19"
+    "pio_spi_loopback adf9535802ce5825edc5fb40c44c92d3315f1b0e64a12a380964a0fa35350141"
 )
 BOOTROM_BIN_SHA=9c19b46f068c21f90d200c514faad4a0d5cecfc978f155b8c9d25cb6bc2efd81
 
@@ -133,7 +139,8 @@ build_rp2040() {
         cmake -G Ninja -S "$SRCDIR/rp2040" -B "$b" -DPICO_BOARD=pico -DCMAKE_BUILD_TYPE=Release \
         -DPICO_EXAMPLES_PATH="$ex" >"$b.log" 2>&1 \
         || { tail -30 "$b.log" >&2; return 1; }
-    PATH="$tc/bin:$PATH" ninja -C "$b" >>"$b.log" 2>&1 || { tail -30 "$b.log" >&2; return 1; }
+    # pioasm, a host tool the SDK builds, asks for a CMake older than 4 allows.
+    CMAKE_POLICY_VERSION_MINIMUM=3.5 PATH="$tc/bin:$PATH" ninja -C "$b" >>"$b.log" 2>&1 || { tail -30 "$b.log" >&2; return 1; }
     mkdir -p "$DEST/rp2040"
     local e n s
     for e in "${RP2040_EXAMPLES[@]}"; do
