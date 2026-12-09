@@ -10445,6 +10445,16 @@ hostio paths; restore then run giving an uninterrupted run's
 gate's own ground), session.zig's reset between runs, timeline, snaptree,
 most of capi.zig.
 
+*BUG-2..5 merge gate (2026-12-08, Debug of 1848912's tree against the
+ReleaseFast reference of bddc64a, its own ReleaseFast as {fast}):* 1
+failed, 0 skipped -- snapshot's netduinoplus2 t_except restore came back
+empty (RW-1's recurring empty restore, above; not reproducible alone or
+under load). Everything else passes, 143 jobs: trace, trace-opt1,
+trace-defer 123 of 123, corpus 123 of 123, tracejoin 124 (with
+inject/hot-callee), jit 246, arch every suite full, mcp 28, fork 15,
+every kernel fingerprint and QEMU console, the two new armv8 console
+checks.
+
 **Structure (ST-8..15), what the audit found repeated.** As M31's: no
 behaviour change, every trace, snapshot and fingerprint the same against
 a ReleaseFast build of the code before. The first five are small and
@@ -10601,6 +10611,13 @@ line a finding or a pass:
   under gate 67's load: the restore alone in a loop under the same
   load (`-j` as the gate's), to make it a timeout with a number or a
   fault with a cause.
+  *Again (2026-12-08, the gate after BUG-2..5 merged): t_except this
+  time*, "restored trace (0 lines) ... state None retired=None ...
+  stop ''" -- the restored run ended before printing anything. Alone
+  10 of 10 exact; three whole snapshot checks side by side 369 of 369.
+  No timeout in snapshot_check's runs, so not a kill. The check now
+  appends the restored run's exit code and last log lines when it has no
+  state, so the next one names its cause.
 - a64-smp-console as a gate check (EX-6 left it by hand: the `{ref}`
   checks judge the code under test only against a ReleaseFast build of
   the same commit). Settle `{ref}` for all of them -- the gate builds or

@@ -122,6 +122,11 @@ def check_run(lb, w, at, budget_mode, tmp):
         bad.append(f"stop {back['stop']!r} vs {full['stop']!r}")
     if take["console"] + back["console"] != full["console"]:
         bad.append("console: take + restore != full")
+    if bad and back["state"] is None:
+        # The restored run ended before its state line: say how, so a
+        # failure seen only under the gate's load names its cause (PLAN.md
+        # M32 RW-1: netduinoplus2's empty restores, gates 67 and 70).
+        bad.append(f"the restore exited {back['rc']}: {back['log'][-3:]}")
     os.unlink(snap)
     return "; ".join(bad) if bad else None
 
