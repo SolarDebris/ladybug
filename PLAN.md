@@ -10845,6 +10845,11 @@ next changed.
   the kernel fingerprints malta, riscv (RV32), x86, xtensa, a64-secure
   and a32-smp agree. Not done: `-Dfrontends=` (no measurement taken) and
   the `zig fmt` commit (the orchestrator's).
+  *`zig fmt` done (2026-12-09, by the orchestrator, after ST-11/14/15
+  merged):* 28 files (none generated) in one formatting-only commit; a
+  gate check `fmt` (`zig fmt --check src build.zig`, in the quick tier)
+  keeps it, shown failing on an unformatted line. `-Dfrontends=` not
+  measured, not done.
 - *Not now:* one contract for the built-in SoC and interrupt-controller
   devices (Xtensa has a `Soc` object, RISC-V keeps ACLINT, PLIC and the
   ESP32-C3's matrix in `Cpu`, x86 registers 20 port devices from

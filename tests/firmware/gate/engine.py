@@ -75,6 +75,8 @@ CHECKS = [
     C("unit", ["zig", "build", "test"], script=False, cpu=4, mem=2, est=30),
     # PLAN.md M31 ST-4: the generated tables against their generators.
     C("gen-tables", [f"{HERE}/gen_tables_check.py"], est=15),
+    # PLAN.md M32 ST-15: the Zig sources stay `zig fmt` clean.
+    C("fmt", ["zig", "fmt", "--check", "{src}/src", "{src}/build.zig"], script=False, est=3),
     C("proc", [f"{HERE}/proc.py", "--self-test"], est=3),
     C("corpus", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--corpus"], est=2),
     C("trace", TRACE, est=130),
@@ -115,7 +117,7 @@ CHECKS = [
       est=90),
 ]
 
-QUICK_TIER = ("unit", "corpus", "trace", "determinism", "snapshot")
+QUICK_TIER = ("unit", "fmt", "corpus", "trace", "determinism", "snapshot")
 
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in
@@ -188,5 +190,15 @@ def unit_summary(out, rc):
     return (lines[-1] if lines else "(no output)"), False
 
 
+def fmt_summary(out, rc):
+    if rc == 0:
+        return "zig fmt: every file formatted", True
+    files = [l for l in _lines(out) if l.endswith(".zig")]
+    if files:
+        return f"zig fmt: {len(files)} file(s) not formatted, e.g. {files[0]}", False
+    lines = _lines(out)
+    return (lines[0] if lines else f"zig fmt exited {rc}"), False
+
+
 SUMMARY = {"run-c": run_summary, "run-lua": run_summary, "determinism": determinism_summary,
-           "snapshot": snapshot_summary, "unit": unit_summary}
+           "snapshot": snapshot_summary, "unit": unit_summary, "fmt": fmt_summary}
