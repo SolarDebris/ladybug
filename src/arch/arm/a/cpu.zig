@@ -386,9 +386,43 @@ pub const Cpu = struct {
         },
     });
 
-    pub fn saveCore(self: *const Cpu) Core {
-        return snap.save(self);
-    }
+    // The contract functions every core writes the same way, and the
+    // helpers' shared ones (src/emu/cpumixin.zig, PLAN.md M32 ST-15).
+    const mix = emu.cpumixin.Mixin(Cpu);
+    pub const saveCore = mix.saveCore;
+    pub const restoreCore = mix.restoreCore;
+    pub const stateBytes = mix.stateBytes;
+    pub const helpers = mix.helpers;
+    pub const takeStop = mix.takeStop;
+    pub const redirected = mix.redirected;
+    /// Drop every translated block: translation, or where the vectors are,
+    /// changed under them.
+    pub const takeTbFlush = mix.takeTbFlush;
+    pub const takeRemap = mix.takeRemap;
+    pub const takeYield = mix.takeYield;
+    /// The exception a helper raised takes its instruction's time, as
+    /// QEMU's does for one it raises without rewinding (an UNDEFINED
+    /// instruction or coprocessor access, decided at translation or in a
+    /// helper that does not unwind); memory faults (`onMemFault`) take
+    /// none.
+    pub const exceptionTimed = mix.exceptionTimed;
+    pub const trapUnalignedPtr = mix.trapUnalignedPtr;
+    pub const exitRequestPtr = mix.exitRequestPtr;
+    pub const monitorPtr = mix.monitorPtr;
+    pub const lastRetiredPtr = mix.lastRetiredPtr;
+    pub const setClockHook = mix.setClockHook;
+    pub const exactTime = mix.exactTime;
+    pub const resyncClock = mix.resyncClock;
+    pub const isSleeping = mix.isSleeping;
+    pub const hasQueuedWork = mix.hasQueuedWork;
+    pub const writeTrace = mix.writeTrace;
+    /// With exact time, the machine clock brought up to the instruction
+    /// running, mid-block: the timer registers are ARM_CP_IO on QEMU, so
+    /// the access ends its TB and its count is exact (PLAN.md M30 EX-4).
+    const syncClock = mix.syncClock;
+    const hClockSync = mix.hClockSync;
+    const from = mix.from;
+    const stopWith = mix.stopWith;
 
     pub fn saveCustom(self: *const Cpu, c: *Core) void {
         c.vic = null;
@@ -407,10 +441,6 @@ pub const Cpu = struct {
             copy.space = null;
             c.gic = emu.snapfile.canonicalBytes(gic_mod.Gic, &copy);
         }
-    }
-
-    pub fn restoreCore(self: *Cpu, c: Core) void {
-        snap.restore(self, &c);
     }
 
     /// What `restoreCore` derives once `Core`'s fields are back, and the
@@ -505,12 +535,6 @@ pub const Cpu = struct {
         self.space.mmu = if (on) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
     }
 
-    /// WFE or YIELD ran on one of several cores: its turn is over.
-    pub fn takeYield(self: *Cpu) bool {
-        defer self.yielded = false;
-        return self.yielded;
-    }
-
     /// The hints (args: the instruction's address, the hint): YIELD ends
     /// the turn of one of several cores (QEMU's EXCP_YIELD); WFE, SEV and
     /// SEVL as QEMU 11 has them (helper_wfe, helper_sev; PLAN.md M30 EX-4).
@@ -602,12 +626,6 @@ pub const Cpu = struct {
         }
     }
 
-    /// A PSCI CPU_ON waits (QEMU's queued work, which the round-robin loop
-    /// runs at its top).
-    pub fn hasQueuedWork(self: *const Cpu) bool {
-        return self.pending_on != null;
-    }
-
     /// Carry out the CPU_ON: the core reset (its GIC's banked state is not
     /// the core's) and entered in SVC mode at the entry point -- Thumb if
     /// its bit 0 is set -- with r0 the context ID (QEMU's
@@ -679,10 +697,6 @@ pub const Cpu = struct {
 
     // -- engine interface --------------------------------------------------
 
-    pub fn stateBytes(self: *Cpu) []u8 {
-        return std.mem.asBytes(&self.state);
-    }
-
     pub fn pc(self: *Cpu) u64 {
         return self.state.r[15];
     }
@@ -747,18 +761,6 @@ pub const Cpu = struct {
         return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu, .smp = self.space.schedule.takesTurns() }, @truncate(at), m, max_insns, b);
     }
 
-    pub fn monitorPtr(self: *Cpu) *interp.Monitor {
-        return &self.monitor;
-    }
-
-    pub fn trapUnalignedPtr(self: *Cpu) *const bool {
-        return &self.unalign_trap;
-    }
-
-    pub fn exitRequestPtr(self: *Cpu) *bool {
-        return &self.exit_request;
-    }
-
     /// Unaligned word and halfword accesses fault with SCTLR.A -- and, on
     /// ARMv7-A, whenever the MMU is off: every data access is then to
     /// Strongly-ordered memory, where an unaligned one faults whatever A
@@ -766,20 +768,6 @@ pub const Cpu = struct {
     fn syncUnalign(self: *Cpu) void {
         const mmu_off = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 == 0;
         self.unalign_trap = self.sctlr & 2 != 0 or mmu_off;
-    }
-
-    pub fn takeStop(self: *Cpu) ?Stop {
-        defer self.stop = null;
-        return self.stop;
-    }
-
-    pub fn redirected(self: *Cpu) bool {
-        defer self.redirect = false;
-        return self.redirect;
-    }
-
-    pub fn isSleeping(self: *Cpu) bool {
-        return self.sleeping != .awake;
     }
 
     /// The generic timer's next rising output, the only thing the core
@@ -836,37 +824,12 @@ pub const Cpu = struct {
         return @min(t, self.wfe_due orelse std.math.maxInt(u64));
     }
 
-    pub fn exactTime(self: *const Cpu) bool {
-        return self.cfg.exact_time;
-    }
-
     /// A block that leaves through a lookup of its successor (a computed
     /// branch, or a direct one to another page) has QEMU's
     /// helper_lookup_tb_ptr translate the next pc with a fault: a Prefetch
     /// Abort there is taken at that block's end, before the interrupts and
     /// before a turn ends (PLAN.md M31 EX-6).
     pub const lookup_probes_fetch = {};
-
-    /// The exception a helper raised takes its instruction's time, as
-    /// QEMU's does for one it raises without rewinding (an UNDEFINED
-    /// instruction or coprocessor access, decided at translation or in a
-    /// helper that does not unwind); memory faults (`onMemFault`) take
-    /// none.
-    pub fn exceptionTimed(self: *Cpu) bool {
-        defer self.exc_timed = false;
-        return self.exc_timed;
-    }
-
-    /// With exact time, the machine clock brought up to the instruction
-    /// running, mid-block: the timer registers are ARM_CP_IO on QEMU, so
-    /// the access ends its TB and its count is exact (PLAN.md M30 EX-4).
-    fn syncClock(self: *Cpu) void {
-        if (!self.cfg.exact_time) return;
-        if (self.clock_hook) |h| {
-            h.func(h.ctx);
-            self.last_retired = h.now.*;
-        }
-    }
 
     /// The counter as a timer register access sees it: with exact time,
     /// with the instruction itself counted, as QEMU's icount has it; else
@@ -898,10 +861,6 @@ pub const Cpu = struct {
 
     pub fn sleepStop(self: *Cpu) Stop {
         return if (self.sleeping == .wfi or self.sleeping == .wfe) .{ .wfi = self.sleep_pc } else .{ .halt = self.sleep_pc };
-    }
-
-    pub fn resyncClock(self: *Cpu, now: u64) void {
-        self.last_retired = now;
     }
 
     // -- CPSR and the banks ------------------------------------------------
@@ -1143,12 +1102,6 @@ pub const Cpu = struct {
         return t;
     }
 
-    /// The time `quietBoundary` notes, for a patched jump between blocks
-    /// to note it as it does (PLAN.md M31 SP-5).
-    pub fn lastRetiredPtr(self: *Cpu) *u64 {
-        return &self.last_retired;
-    }
-
     /// The mode at a direct exit is its block's: every instruction that
     /// changes it is a helper call or ends its block otherwise, or changes
     /// it the same way on every path (the IT state's advance), so a direct exit
@@ -1158,10 +1111,6 @@ pub const Cpu = struct {
     fn vicLines(ctx: ?*anyopaque) void {
         const self: *Cpu = @ptrCast(@alignCast(ctx.?));
         self.exit_request = true;
-    }
-
-    pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
-        return formatTrace(std.mem.asBytes(&self.state), 0, w, at);
     }
 
     /// A text trace line from a state alone: what `writeTrace` writes, and
@@ -1205,15 +1154,6 @@ pub const Cpu = struct {
     }
 
     // -- helpers -------------------------------------------------------------
-
-    fn from(ctx: ?*anyopaque) *Cpu {
-        return @ptrCast(@alignCast(ctx.?));
-    }
-
-    fn stopWith(self: *Cpu, s: Stop) interp.HelperError {
-        self.stop = s;
-        return interp.HelperError.Stop;
-    }
 
     /// BXWritePC: bit 0 picks the instruction set.
     fn bxWritePc(self: *Cpu, target: u32) void {
@@ -2050,18 +1990,6 @@ pub const Cpu = struct {
         return mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), @truncate(va), kind, priv, &self.mmu_fault);
     }
 
-    /// Drop every translated block: translation, or where the vectors are,
-    /// changed under them.
-    pub fn takeTbFlush(self: *Cpu) bool {
-        defer self.tb_flush = false;
-        return self.tb_flush;
-    }
-
-    pub fn takeRemap(self: *Cpu) u2 {
-        defer self.remap = 0;
-        return self.remap;
-    }
-
     fn undefAt(self: *Cpu, at: u32) interp.HelperError!u64 {
         self.state.r[15] = at;
         return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
@@ -2142,7 +2070,7 @@ pub const Cpu = struct {
         return self.stopWith(.{ .lifter_error = self.state.r[15] });
     }
 
-    const helper_table = blk: {
+    pub const helper_table = blk: {
         const impl = .{
             .bx_write_pc = hBxWritePc,
             .undefined_insn = hUndefined,
@@ -2189,12 +2117,6 @@ pub const Cpu = struct {
         break :blk t;
     };
 
-    /// Where the engine wants to be told about a block boundary a trace
-    /// swallowed (`clock_sync`).
-    pub fn setClockHook(self: *Cpu, h: emu.engine.ClockHook) void {
-        self.clock_hook = h;
-    }
-
     /// Which helper a trace calls at a boundary it swallowed.
     pub fn clockSyncHelper() u64 {
         return @intFromEnum(lift.HelperId.clock_sync);
@@ -2221,17 +2143,6 @@ pub const Cpu = struct {
         return 0;
     }
 
-    fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = args;
-        const self = from(ctx);
-        if (self.clock_hook) |h| h.func(h.ctx);
-        return 0;
-    }
-
-    pub fn helpers(self: *Cpu) []const interp.Helper {
-        _ = self;
-        return &helper_table;
-    }
 };
 
 test "two cores on qemu-rr: an Inner Shareable TLBI reaches the other core's TLB and kicks no core" {

@@ -470,17 +470,39 @@ pub const Cpu = struct {
         },
     });
 
-    pub fn saveCore(self: *const Cpu) Core {
-        return snap.save(self);
-    }
+    // The contract functions every core writes the same way, and the
+    // helpers' shared ones (src/emu/cpumixin.zig, PLAN.md M32 ST-15).
+    const mix = emu.cpumixin.Mixin(Cpu);
+    pub const saveCore = mix.saveCore;
+    pub const restoreCore = mix.restoreCore;
+    pub const stateBytes = mix.stateBytes;
+    pub const helpers = mix.helpers;
+    pub const takeStop = mix.takeStop;
+    pub const redirected = mix.redirected;
+    pub const takeRemap = mix.takeRemap;
+    /// Does the exception a helper just raised take its instruction's
+    /// time? QEMU raises what its translator finds -- INT n, INT3, INTO,
+    /// INT1, a decoded #UD, a privilege or IOPL #GP, #NM -- without
+    /// rewinding icount, so the clock counts the instruction; what a
+    /// helper raises at run time (a descriptor's #GP, #DE, #PF) rewinds.
+    pub const exceptionTimed = mix.exceptionTimed;
+    pub const trapUnalignedPtr = mix.trapUnalignedPtr;
+    pub const exitRequestPtr = mix.exitRequestPtr;
+    pub const setClockHook = mix.setClockHook;
+    pub const exactTime = mix.exactTime;
+    pub const resyncClock = mix.resyncClock;
+    pub const isSleeping = mix.isSleeping;
+    pub const sleepStop = mix.sleepStop;
+    pub const traceFlags = mix.traceFlags;
+    pub const writeTrace = mix.writeTrace;
+    /// The exact clock, in the middle of a block.
+    const syncClock = mix.syncClock;
+    const from = mix.from;
+    const stopWith = mix.stopWith;
 
     pub fn saveCustom(self: *const Cpu, c: *Core) void {
         c.fw_cfg = if (self.cfg.fw_cfg) |f| f.st else .{};
         c.pc = self.chipset.st;
-    }
-
-    pub fn restoreCore(self: *Cpu, c: Core) void {
-        snap.restore(self, &c);
     }
 
     /// What `restoreCore` derives once `Core`'s fields are back, and the
@@ -610,11 +632,6 @@ pub const Cpu = struct {
     fn mappingChanged(self: *Cpu) void {
         self.space.tlb.flush();
         self.remap = 3;
-    }
-
-    pub fn takeRemap(self: *Cpu) u2 {
-        defer self.remap = 0;
-        return self.remap;
     }
 
     /// The CPL now: CR0.PE clear is real mode, CPL 0.
@@ -753,10 +770,6 @@ pub const Cpu = struct {
 
     // -- engine interface ----------------------------------------------------
 
-    pub fn stateBytes(self: *Cpu) []u8 {
-        return std.mem.asBytes(&self.state);
-    }
-
     fn linMask(self: *const Cpu) u64 {
         return if (self.state.code64()) std.math.maxInt(u64) else 0xffff_ffff;
     }
@@ -808,38 +821,6 @@ pub const Cpu = struct {
         return lift.translate(space, layout, at, m, max_insns, b);
     }
 
-    pub fn trapUnalignedPtr(self: *Cpu) *const bool {
-        return &self.unalign_trap;
-    }
-
-    pub fn exitRequestPtr(self: *Cpu) *bool {
-        return &self.exit_request;
-    }
-
-    pub fn takeStop(self: *Cpu) ?Stop {
-        defer self.stop = null;
-        return self.stop;
-    }
-
-    /// Does the exception a helper just raised take its instruction's
-    /// time? QEMU raises what its translator finds -- INT n, INT3, INTO,
-    /// INT1, a decoded #UD, a privilege or IOPL #GP, #NM -- without
-    /// rewinding icount, so the clock counts the instruction; what a
-    /// helper raises at run time (a descriptor's #GP, #DE, #PF) rewinds.
-    pub fn exceptionTimed(self: *Cpu) bool {
-        defer self.exc_timed = false;
-        return self.exc_timed;
-    }
-
-    pub fn redirected(self: *Cpu) bool {
-        defer self.redirect = false;
-        return self.redirect;
-    }
-
-    pub fn isSleeping(self: *Cpu) bool {
-        return self.sleeping;
-    }
-
     /// While halted: the APIC timer's or the PIT's next event, if any.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
         _ = now;
@@ -851,22 +832,6 @@ pub const Cpu = struct {
     /// The soonest clock at which the core has something to do by itself.
     pub fn nextDue(self: *const Cpu) u64 {
         return @min(self.timer_due, self.pit_due);
-    }
-
-    pub fn sleepStop(self: *Cpu) Stop {
-        return .{ .wfi = self.sleep_pc };
-    }
-
-    pub fn exactTime(self: *const Cpu) bool {
-        return self.cfg.exact_time;
-    }
-
-    pub fn setClockHook(self: *Cpu, h: emu.engine.ClockHook) void {
-        self.clock_hook = h;
-    }
-
-    pub fn resyncClock(self: *Cpu, now: u64) void {
-        self.last_retired = now;
     }
 
     /// A fetch that faults is no instruction of the count and has no trace
@@ -975,14 +940,6 @@ pub const Cpu = struct {
         if (self.pendingWork(now)) return false;
         self.last_retired = now;
         return true;
-    }
-
-    pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
-        return formatTrace(std.mem.asBytes(&self.state), self.traceFlags(), w, at);
-    }
-
-    pub fn traceFlags(self: *const Cpu) u32 {
-        return if (self.cfg.trace_fp) emu.trace.FLAG_FP else 0;
     }
 
     /// The pinned x86 trace line (tests/firmware/oracle_x86.py). In 64-bit
@@ -1355,15 +1312,6 @@ pub const Cpu = struct {
     }
 
     // -- time -------------------------------------------------------------------
-
-    /// The exact clock, in the middle of a block.
-    fn syncClock(self: *Cpu) void {
-        if (!self.cfg.exact_time) return;
-        if (self.clock_hook) |h| {
-            h.func(h.ctx);
-            self.last_retired = h.now.*;
-        }
-    }
 
     /// Virtual time (ns) as the instruction after `t` retired ones sees
     /// it: QEMU's icount clock counts the instruction reading it.
@@ -2030,15 +1978,6 @@ pub const Cpu = struct {
 
     // -- helpers ---------------------------------------------------------------
 
-    fn from(ctx: ?*anyopaque) *Cpu {
-        return @ptrCast(@alignCast(ctx.?));
-    }
-
-    fn stopWith(self: *Cpu, s: Stop) interp.HelperError {
-        self.stop = s;
-        return interp.HelperError.Stop;
-    }
-
     fn logFault(self: *Cpu, what: []const u8, at: u64) void {
         if (self.cfg.fault_log) |w| {
             w.print("fault: {s} at pc=0x{x:0>16}\n", .{ what, at }) catch {};
@@ -2582,7 +2521,7 @@ pub const Cpu = struct {
         }
     }
 
-    const helper_table = blk: {
+    pub const helper_table = blk: {
         const impl = .{
             .exception = hException,
             .cpuid = hCpuid,
@@ -2606,11 +2545,6 @@ pub const Cpu = struct {
         for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
         break :blk t;
     };
-
-    pub fn helpers(self: *Cpu) []const interp.Helper {
-        _ = self;
-        return &helper_table;
-    }
 
     pub fn clockSyncHelper() u64 {
         return @intFromEnum(HelperId.clock_sync);

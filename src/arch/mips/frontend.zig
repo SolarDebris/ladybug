@@ -32,8 +32,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         return b.fail("{s}: unknown cpu '{s}' (ladybug models {s})", .{ opts.machine_path, cpu_name, cpu_mod.Model.known });
     };
     const ram = desc.flashRegion().?;
-    const tb = desc.timebase;
-    const cpu = Cpu.create(b.gpa, &b.s.sys.space, .{
+    const cpu = Cpu.create(b.gpa, &b.s.sys.space, emu.cpumixin.timed(cpu_mod.Config, desc.timebase, .{
         .model = model,
         .endian = march.endian(),
         // The low RAM: what the Malta decodes below its I/O at 256 MiB.
@@ -41,11 +40,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .fault_log = opts.fault_log,
         .stop_on_fault = opts.stop_on_fault,
         .console = opts.console,
-        .tick_ns = if (tb) |t| t.tick_ns else 1,
-        .count_hz = if (tb) |t| t.count_hz else 500_000_000,
-        .boot_ticks = if (tb) |t| t.boot_ticks else 0,
-        .exact_time = tb != null,
-    }) catch |e| {
+    })) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };
     errdefer cpu.destroy(b.gpa);

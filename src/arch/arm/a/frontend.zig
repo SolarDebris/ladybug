@@ -65,7 +65,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     if (desc.interrupt_controller) |ic| if (ic.kind == .gicv3) {
         return b.fail("{s}: a GICv3 needs an AArch64 core", .{opts.machine_path});
     };
-    const cpu = Cpu.create(b.gpa, &b.s.sys.space, .{
+    const cpu = Cpu.create(b.gpa, &b.s.sys.space, emu.cpumixin.timed(cpu_mod.Config, desc.timebase, .{
         .model = model,
         .high_vectors = desc.high_vectors,
         .vic_base = if (desc.interrupt_controller) |ic| (if (ic.kind == .pl190) @as(u32, @truncate(ic.base)) else null) else null,
@@ -79,8 +79,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .psci = desc.psci,
         .linux_dtb = if (stub) null else dtb_at,
         .cpus = desc.cpus,
-        .exact_time = desc.timebase != null,
-    }) catch |e| {
+    })) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };
     errdefer cpu.destroy(b.gpa);

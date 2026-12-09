@@ -181,16 +181,30 @@ pub fn Core(comptime cfg: Config) type {
                 },
             });
 
-            pub fn saveCore(self: *const Cpu) Cpu.Core {
-                return snap.save(self);
-            }
+            // The contract functions every core writes the same way, and the
+            // helpers' shared ones (src/emu/cpumixin.zig, PLAN.md M32 ST-15).
+            const mix = emu.cpumixin.Mixin(Cpu);
+            pub const saveCore = mix.saveCore;
+            pub const restoreCore = mix.restoreCore;
+            pub const stateBytes = mix.stateBytes;
+            pub const helpers = mix.helpers;
+            pub const takeStop = mix.takeStop;
+            pub const redirected = mix.redirected;
+            pub const takeRemap = mix.takeRemap;
+            pub const exceptionTimed = mix.exceptionTimed;
+            pub const trapUnalignedPtr = mix.trapUnalignedPtr;
+            pub const exitRequestPtr = mix.exitRequestPtr;
+            pub const monitorPtr = mix.monitorPtr;
+            pub const setClockHook = mix.setClockHook;
+            pub const resyncClock = mix.resyncClock;
+            pub const isSleeping = mix.isSleeping;
+            pub const sleepStop = mix.sleepStop;
+            pub const writeTrace = mix.writeTrace;
+            const from = mix.from;
+            const stopWith = mix.stopWith;
 
             pub fn saveCustom(self: *const Cpu, c: *Cpu.Core) void {
                 c.soc = if (self.primary == null) if (self.soc) |sc| sc.st else .{} else .{};
-            }
-
-            pub fn restoreCore(self: *Cpu, c: Cpu.Core) void {
-                snap.restore(self, &c);
             }
 
             /// What `restoreCore` derives once `Core`'s fields are back,
@@ -374,11 +388,6 @@ pub fn Core(comptime cfg: Config) type {
             fn mappingChanged(self: *Cpu) void {
                 self.space.tlb.flush();
                 self.remap = 3;
-            }
-
-            pub fn takeRemap(self: *Cpu) u2 {
-                defer self.remap = 0;
-                return self.remap;
             }
 
             pub fn codeHalf(va: u64) u1 {
@@ -629,10 +638,6 @@ pub fn Core(comptime cfg: Config) type {
 
             // -- engine interface ----------------------------------------------
 
-            pub fn stateBytes(self: *Cpu) []u8 {
-                return std.mem.asBytes(&self.state);
-            }
-
             pub fn pc(self: *Cpu) u64 {
                 return self.state.pc;
             }
@@ -691,32 +696,6 @@ pub fn Core(comptime cfg: Config) type {
                 return L.translate(space, at, m, max_insns, b);
             }
 
-            pub fn monitorPtr(self: *Cpu) *interp.Monitor {
-                return &self.monitor;
-            }
-
-            pub fn trapUnalignedPtr(self: *Cpu) *const bool {
-                return &self.unalign_trap;
-            }
-
-            pub fn exitRequestPtr(self: *Cpu) *bool {
-                return &self.exit_request;
-            }
-
-            pub fn takeStop(self: *Cpu) ?Stop {
-                defer self.stop = null;
-                return self.stop;
-            }
-
-            pub fn redirected(self: *Cpu) bool {
-                defer self.redirect = false;
-                return self.redirect;
-            }
-
-            pub fn isSleeping(self: *Cpu) bool {
-                return self.sleeping;
-            }
-
             pub fn wakeDeadline(self: *Cpu, t: u64) ?u64 {
                 _ = t;
                 if (cfg.tie) if (self.holdDue()) |h| return @min(h, self.regs.timer_due);
@@ -741,25 +720,8 @@ pub fn Core(comptime cfg: Config) type {
                 return sc.holdClock(self.opts.index);
             }
 
-            pub fn exceptionTimed(self: *Cpu) bool {
-                defer self.exc_timed = false;
-                return self.exc_timed;
-            }
-
             pub fn exactTime(self: *const Cpu) bool {
                 return self.opts.exact_time;
-            }
-
-            pub fn setClockHook(self: *Cpu, h: emu.engine.ClockHook) void {
-                self.clock_hook = h;
-            }
-
-            pub fn sleepStop(self: *Cpu) Stop {
-                return .{ .wfi = self.sleep_pc };
-            }
-
-            pub fn resyncClock(self: *Cpu, t: u64) void {
-                self.last_retired = t;
             }
 
             /// A fetch, load or store failed: the exception QEMU raises for it
@@ -873,10 +835,6 @@ pub fn Core(comptime cfg: Config) type {
                 return self.pendingLevel() != 0;
             }
 
-            pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
-                return formatTrace(std.mem.asBytes(&self.state), 0, w, at);
-            }
-
             pub fn traceFlags(self: *const Cpu) u32 {
                 _ = self;
                 return 0;
@@ -949,15 +907,6 @@ pub fn Core(comptime cfg: Config) type {
             }
 
             // -- helpers ------------------------------------------------------
-
-            fn from(ctx: ?*anyopaque) *Cpu {
-                return @ptrCast(@alignCast(ctx.?));
-            }
-
-            fn stopWith(self: *Cpu, s: Stop) interp.HelperError {
-                self.stop = s;
-                return interp.HelperError.Stop;
-            }
 
             /// Leave the block for the vector an exception set. QEMU raises
             /// every exception a helper finds by cpu_loop_exit, without
@@ -1466,7 +1415,7 @@ pub fn Core(comptime cfg: Config) type {
                 return 0;
             }
 
-            const helper_table = blk: {
+            pub const helper_table = blk: {
                 const impl = .{
                     .exception = hException,
                     .debug_exception = hDebugException,
@@ -1493,11 +1442,6 @@ pub fn Core(comptime cfg: Config) type {
                 for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
                 break :blk t;
             };
-
-            pub fn helpers(self: *Cpu) []const interp.Helper {
-                _ = self;
-                return &helper_table;
-            }
 
             pub fn clockSyncHelper() u64 {
                 return @intFromEnum(HelperId.clock_sync);

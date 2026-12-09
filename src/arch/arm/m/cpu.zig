@@ -412,20 +412,30 @@ pub const Cpu = struct {
         "exit_request",
     } });
 
-    pub fn saveCore(self: *const Cpu) Core {
-        return snap.save(self);
-    }
-
-    /// Did the last helper deliver an exception rather than stop? Cleared by
-    /// the read, for the engine to poll once per helper stop.
-    pub fn redirected(self: *Cpu) bool {
-        defer self.redirect = false;
-        return self.redirect;
-    }
-
-    pub fn restoreCore(self: *Cpu, core: Core) void {
-        snap.restore(self, &core);
-    }
+    // The contract functions every core writes the same way, and the
+    // helpers' shared ones (src/emu/cpumixin.zig, PLAN.md M32 ST-15).
+    const mix = emu.cpumixin.Mixin(Cpu);
+    pub const saveCore = mix.saveCore;
+    pub const restoreCore = mix.restoreCore;
+    pub const stateBytes = mix.stateBytes;
+    pub const helpers = mix.helpers;
+    pub const takeStop = mix.takeStop;
+    pub const redirected = mix.redirected;
+    /// Drop every translated block: the SAU changed.
+    pub const takeTbFlush = mix.takeTbFlush;
+    /// A live flag for `CCR.UNALIGN_TRP`, kept in sync on every CCR write, so
+    /// the interpreter sees a change on the very next access in the same
+    /// block.
+    pub const trapUnalignedPtr = mix.trapUnalignedPtr;
+    pub const exitRequestPtr = mix.exitRequestPtr;
+    pub const monitorPtr = mix.monitorPtr;
+    pub const setClockHook = mix.setClockHook;
+    pub const isSleeping = mix.isSleeping;
+    pub const traceFlags = mix.traceFlags;
+    pub const writeTrace = mix.writeTrace;
+    const hClockSync = mix.hClockSync;
+    const from = mix.from;
+    const stopWith = mix.stopWith;
 
     /// What `restoreCore` derives once `Core`'s fields are back.
     pub fn afterRestore(self: *Cpu, _: *const Core) void {
@@ -489,10 +499,6 @@ pub const Cpu = struct {
 
     // -- the engine's interface ------------------------------------------------
 
-    pub fn stateBytes(self: *Cpu) []u8 {
-        return std.mem.asBytes(&self.state);
-    }
-
     pub fn pc(self: *Cpu) u64 {
         return self.state.r[15];
     }
@@ -536,12 +542,6 @@ pub const Cpu = struct {
         }
         if (self.trigger != null) due = @min(due, self.trigger_next);
         return due;
-    }
-
-    /// Drop every translated block: the SAU changed.
-    pub fn takeTbFlush(self: *Cpu) bool {
-        defer self.tb_flush = false;
-        return self.tb_flush;
     }
 
     // -- ARMv8-M: Security states and stack limits ------------------------------
@@ -786,21 +786,6 @@ pub const Cpu = struct {
         return 0;
     }
 
-    /// A live flag for `CCR.UNALIGN_TRP`, kept in sync on every CCR write, so
-    /// the interpreter sees a change on the very next access in the same
-    /// block.
-    pub fn monitorPtr(self: *Cpu) *interp.Monitor {
-        return &self.monitor;
-    }
-
-    pub fn trapUnalignedPtr(self: *Cpu) *const bool {
-        return &self.unalign_trap;
-    }
-
-    pub fn exitRequestPtr(self: *Cpu) *bool {
-        return &self.exit_request;
-    }
-
     fn syncUnalign(self: *Cpu) void {
         // Without the Main Extension there is no unaligned support at all:
         // UNALIGN_TRP is RAO. The CCR is banked by Security state.
@@ -826,7 +811,7 @@ pub const Cpu = struct {
     }
 
     /// The lifter's helpers, by `HelperId`: every id must have one.
-    const helper_table = blk: {
+    pub const helper_table = blk: {
         const impl = .{
             .bx_write_pc = hBxWritePc,
             .undefined_insn = hUndefined,
@@ -874,32 +859,9 @@ pub const Cpu = struct {
         break :blk t;
     };
 
-    /// Where the engine wants to be told about a block boundary a trace
-    /// swallowed (`clock_sync`).
-    pub fn setClockHook(self: *Cpu, h: emu.engine.ClockHook) void {
-        self.clock_hook = h;
-    }
-
     /// Which helper a trace calls at a boundary it swallowed.
     pub fn clockSyncHelper() u64 {
         return @intFromEnum(lift.HelperId.clock_sync);
-    }
-
-    fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = args;
-        const self = from(ctx);
-        if (self.clock_hook) |h| h.func(h.ctx);
-        return 0;
-    }
-
-    pub fn helpers(self: *Cpu) []const interp.Helper {
-        _ = self;
-        return &helper_table;
-    }
-
-    pub fn takeStop(self: *Cpu) ?Stop {
-        defer self.stop = null;
-        return self.stop;
     }
 
     /// Record a fault, then either stop (if `stop_on_fault`) or deliver it as
@@ -1113,12 +1075,6 @@ pub const Cpu = struct {
         self.nvic.pend(pick);
     }
 
-    /// Is the core in WFI/idle, i.e. it wants the engine to skip ahead rather
-    /// than run a block?
-    pub fn isSleeping(self: *Cpu) bool {
-        return self.sleeping != .awake;
-    }
-
     /// The clock value at which SysTick would next raise a preemptable
     /// interrupt, or null if it cannot wake the core. The engine takes the
     /// minimum of this and any plugin deadline.
@@ -1163,16 +1119,6 @@ pub const Cpu = struct {
         settle.run();
         self.sleeping = .awake;
         return self.exceptionEntry(n);
-    }
-
-    /// One line of `--trace`: the contract in PLAN.md, M9.
-    pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
-        return formatTrace(std.mem.asBytes(&self.state), self.traceFlags(), w, at);
-    }
-
-    /// The text trace's formatter flags (`emu.trace.FLAG_FP`).
-    pub fn traceFlags(self: *const Cpu) u32 {
-        return if (self.cfg.trace_fp) emu.trace.FLAG_FP else 0;
     }
 
     /// A text trace line from a state alone: what `writeTrace` writes, and
@@ -1715,15 +1661,6 @@ pub const Cpu = struct {
     }
 
     // -- helpers -----------------------------------------------------------
-
-    fn from(ctx: ?*anyopaque) *Cpu {
-        return @ptrCast(@alignCast(ctx.?));
-    }
-
-    fn stopWith(self: *Cpu, s: Stop) interp.HelperError {
-        self.stop = s;
-        return interp.HelperError.Stop;
-    }
 
     fn hBxWritePc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
