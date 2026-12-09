@@ -76,6 +76,21 @@
       "time_limit_s": 1800,
       "reference": "tests/agent-bench/reference/freertos-rp2040/machine.json",
       "source": "RE-3"
+    },
+    {
+      "id": "linux-riscv32-spi",
+      "image": "firmware/images/linux/riscv32/Image",
+      "start": "tests/agent-bench/inputs/linux-riscv32-spi",
+      "start_about": "a machine file that boots this kernel under OpenSBI on QEMU's RISC-V virt board, and the board's device tree (board.dts, compiled to board.dtb). The board also has a SiFive SPI controller (the FU540-C000's, at 0x10050000, PLIC source 12, its clock 100 MHz) with a Winbond W25Q128 SPI NOR flash (16 MiB, JEDEC ID ef 40 18) on chip select 0, which the machine does not model yet. The boot is long: the kernel's command line runs its full memory test, and the kernel reaches the SPI controller about 6.8 billion instructions after reset",
+      "about": "Linux 6.12 (rv32_defconfig, a Buildroot initramfs) on QEMU's RISC-V virt board plus a SiFive SPI controller with a SPI NOR flash. With the given machine the kernel boots for about 6.8 billion instructions, then oopses in the SPI controller's probe and panics.",
+      "goal": {"kind": "console", "text": "0x000000100000-0x000001000000 : \"config\""},
+      "budget": 9000000000,
+      "time_limit_s": 2700,
+      "reference": "tests/agent-bench/reference/linux-riscv32-spi/machine.json",
+      "long": true,
+      "stall": {"text": "epc : sifive_spi_probe+0x100", "end": "end Kernel panic", "min_insns": 6000000000,
+                "snapshot_at": "loop: module loaded"},
+      "source": "RE-5"
     }
   ]
 }

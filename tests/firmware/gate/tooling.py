@@ -81,6 +81,15 @@ M31 ST-6).
                  stream parser on a
                  recorded transcript, its prompts in both modes (skipped
                  without the images; ~25 s)
+  agent_bench_long agent_bench_long_check.py: the benchmark's long tasks
+                 (PLAN.md M32 RE-5), on the ReleaseFast build: the RISC-V
+                 Linux board with a SiFive SPI flash -- the start machine
+                 stalls in the controller's probe after 6.8 billion
+                 instructions, the scripted solution reaches the flash's
+                 partitions from reset, and through `ladybug mcp` a
+                 snapshot before the probe, the model added and `reload`
+                 reach them in a few million (skipped without
+                 build_riscv32.sh's image; ~8 min)
   package        package_check.py: the release packaging (PLAN.md M28
                  PK-1) -- tools/release.py packs this build's prefix as a
                  tarball and a wheel; the tarball's ladybug runs hello,
@@ -124,6 +133,8 @@ CHECKS = [
     C("analysis", [f"{HERE}/analysis_check.py", "--ladybug", "{lb}"], est=35),
     C("fork", [f"{HERE}/fork_check.py", "--ladybug", "{lb}"], cpu=3, est=40),
     C("agent_bench", [f"{HERE}/agent_bench_check.py", "--ladybug", "{lb}"], est=25),
+    # PLAN.md M32 RE-5: boots of billions of instructions, so ReleaseFast.
+    C("agent_bench_long", [f"{HERE}/agent_bench_long_check.py", "--ladybug", "{fast}"], mem=1, est=480),
     # PLAN.md M28 PK-1/PK-3.
     C("package", [f"{HERE}/package_check.py", "--ladybug", "{lb}"], cpu=4, mem=2, est=120),
     C("bdiff", [f"{HERE}/bdiff_check.py", "--ladybug", "{lb}"], est=60),

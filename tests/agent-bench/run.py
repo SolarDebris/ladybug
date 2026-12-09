@@ -68,6 +68,42 @@ def allowed_tools(ladybug: str, mode: str) -> list[str]:
     return t
 
 
+PATH_KEYS = ("plugin", "bios", "dtb", "file", "kernel", "initrd")
+
+
+def materialize_start(task: dict, out: str) -> list[str]:
+    """Copy a task's `start` directory (the board's machine file so far, its
+    device tree, ...) into `out`, the agent's output directory, so the agent
+    edits it in place and nothing it reads names the repository's tests/.
+    A relative path in machine.json that leaves the start directory (the
+    repository's plugins, a firmware blob) becomes absolute; the files
+    beside it stay relative. Returns the names copied."""
+    src = os.path.join(REPO, task["start"])
+    names = sorted(os.listdir(src))
+    for n in names:
+        shutil.copy(os.path.join(src, n), os.path.join(out, n))
+    mpath = os.path.join(out, "machine.json")
+    if os.path.exists(mpath):
+        with open(mpath) as f:
+            m = json.load(f)
+
+        def fix(o):
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    if k in PATH_KEYS and isinstance(v, str) and not os.path.isabs(v) \
+                            and os.path.normpath(v).startswith(".." + os.sep):
+                        o[k] = os.path.normpath(os.path.join(src, v))
+                    else:
+                        fix(v)
+            elif isinstance(o, list):
+                for v in o:
+                    fix(v)
+        fix(m)
+        with open(mpath, "w") as f:
+            json.dump(m, f, indent=2)
+    return names
+
+
 def goal_text(goal: dict) -> str:
     if goal["kind"] == "console":
         return f"the firmware prints `{goal['text']}` on its console (UART)"
@@ -88,7 +124,18 @@ def build_prompt(task: dict, work: str, out: str, ladybug: str, mode: str) -> st
     # Other files the task gives (a mask ROM): a line each.
     inputs = "".join(f"\n- **Also given:** `{os.path.join(REPO, x['path'])}`: {x.get('about', '')}"
                      for x in task.get("inputs", []))
-    return tpl.format(image=os.path.join(REPO, task["image"]), svd=svd, inputs=inputs, about=task.get("about", ""),
+    # A task that starts from a machine (RE-5's): it is already in `out`.
+    if task.get("start"):
+        names = ", ".join(f"`{n}`" for n in sorted(os.listdir(os.path.join(REPO, task["start"]))))
+        inputs += (f"\n- **Start from:** `{out}` already holds the board's files so far ({names}): "
+                   f"{task.get('start_about', 'the machine file to extend')}. Edit them there.")
+    if task.get("start"):
+        intro = ("Its machine file is not finished: your job is to add the peripheral models it\n"
+                 "still needs, so the firmware reaches its goal.")
+    else:
+        intro = ("There is\nno machine file for it yet: your job is to write one, with the peripheral\n"
+                 "models it needs, so the firmware reaches its goal.")
+    return tpl.format(intro=intro, image=os.path.join(REPO, task["image"]), svd=svd, inputs=inputs, about=task.get("about", ""),
                       goal_text=goal_text(task["goal"]), budget=f"{task['budget']:,}", budget_n=task["budget"], out=out,
                       skill=SKILL, ladybug=ladybug, tools=tools, work=work, docs=os.path.join(REPO, "docs"),
                       minutes=task["time_limit_s"] // 60)
@@ -109,6 +156,11 @@ def parse_stream(lines) -> dict:
     """The metrics of a `claude -p --output-format stream-json` transcript."""
     calls, names, rounds, scaffolds, errors, peeked = 0, {}, 0, 0, 0, []
     mcp_tools: dict[str, int] = {}
+    # The short way past a long boot (PLAN.md M32 RE-5): snapshots saved and
+    # restored on either side, and rounds that started from one (a CLI
+    # `emu --restore`; an MCP run once the session has restored, reloaded
+    # with its state or forked).
+    saved, restores, from_snap, restored = 0, 0, 0, False
     result, init = None, None
     for raw in lines:
         raw = raw.strip()
@@ -138,13 +190,28 @@ def parse_stream(lines) -> dict:
                     mcp_tools[tool] = mcp_tools.get(tool, 0) + 1
                     if tool in RUN_TOOLS:
                         rounds += 1
+                        from_snap += 1 if restored else 0
                     elif tool == "scaffold":
                         scaffolds += 1
+                    elif tool == "snapshot" and inp.get("action") == "save":
+                        saved += 1
+                    elif tool == "snapshot" and inp.get("action") == "restore" or tool == "fork":
+                        restores += 1
+                        restored = True
+                    elif tool == "reload" and inp.get("keep_state", True):
+                        restored = True
+                    elif tool == "open":
+                        restored = False
                 elif name == "Bash":
                     cmd = str(inp.get("command", ""))
                     words = cmd.replace("\n", " ").split()
                     if "ladybug" in cmd and ("emu" in words or "diff" in words):
                         rounds += 1
+                        if "--restore" in words:
+                            restores += 1
+                            from_snap += 1
+                        if "--snapshot-out" in words:
+                            saved += 1
                     if "scaffold" in words:
                         scaffolds += 1
         elif kind == "user":
@@ -158,6 +225,7 @@ def parse_stream(lines) -> dict:
     last = final.strip().splitlines()[-1] if final.strip() else ""
     return {"tool_calls": calls, "tools": names, "rounds": rounds, "scaffold_calls": scaffolds,
             "tool_errors": errors, "mcp_tools": mcp_tools, "mcp_servers": servers,
+            "snapshots_saved": saved, "restores": restores, "rounds_from_snapshot": from_snap,
             "turns": (result or {}).get("num_turns"), "agent_ms": (result or {}).get("duration_ms"),
             "cost_usd": (result or {}).get("total_cost_usd"), "finished": result is not None,
             "agent_says": last[:300], "looked_at_answers": peeked}
@@ -169,6 +237,8 @@ def run_task(task: dict, k: int, a, out_root: str) -> dict:
         shutil.rmtree(work)
     out = os.path.join(work, "out")
     os.makedirs(out)
+    if task.get("start"):
+        materialize_start(task, out)
     cfg = None
     if a.mode == "mcp":
         cfg = os.path.join(work, "mcp.json")
@@ -205,14 +275,17 @@ def run_task(task: dict, k: int, a, out_root: str) -> dict:
 
 
 def table(rows) -> str:
-    head = "| Task | Run | Mode | Success | Rounds | Tool calls | Wall | Cost | Agent says |\n|---|---|---|---|---|---|---|---|---|\n"
+    head = ("| Task | Run | Mode | Success | Rounds | From a snapshot | Saved/restored | MCP tools | Tool calls | Wall "
+            "| Cost | Agent says |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n")
     body = ""
     for r in rows:
         cost = f"${r['cost_usd']:.2f}" if isinstance(r.get("cost_usd"), (int, float)) else "-"
         wall = f"{r.get('wall_s', 0) / 60:.1f} min" if r.get("wall_s") is not None else "-"
+        mcp = ", ".join(f"{k} {v}" for k, v in sorted((r.get("mcp_tools") or {}).items())) or "none"
         body += (f"| {r['task']} | {r['run']} | {r['mode']} | {'yes' if r.get('success') else 'no'} | "
-                 f"{r.get('rounds', '-')} | {r.get('tool_calls', '-')} | {wall} | {cost} | "
-                 f"{(r.get('agent_says') or '').replace('|', '/')[:60]} |\n")
+                 f"{r.get('rounds', '-')} | {r.get('rounds_from_snapshot', '-')} | "
+                 f"{r.get('snapshots_saved', '-')}/{r.get('restores', '-')} | {mcp} | {r.get('tool_calls', '-')} | "
+                 f"{wall} | {cost} | {(r.get('agent_says') or '').replace('|', '/')[:60]} |\n")
     return head + body
 
 
