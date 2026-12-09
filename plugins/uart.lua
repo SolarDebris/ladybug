@@ -36,7 +36,25 @@ local IFLS, IMSC, RIS, MIS, ICR = 0x034, 0x038, 0x03c, 0x040, 0x044
 local ID = 0xfe0 -- 0xfe0..0xffc: peripheral and cell IDs
 
 local INT_RX, INT_TX, INT_RT = 1 << 4, 1 << 5, 1 << 6
-local FR_RXFE, FR_TXFE = 1 << 4, 1 << 7
+local FR_RXFE, FR_RXFF, FR_TXFE = 1 << 4, 1 << 6, 1 << 7
+local LCRH_FEN = 1 << 4
+
+-- FR as QEMU's pl011 computes it. Transmit is instant: the FIFO is always
+-- empty and never full. Receive is empty unless a source is feeding it;
+-- with the FIFO off QEMU's receive FIFO is one deep, so a held byte also
+-- makes it full (RXFF; M32 RW-1: the bdiff app parted from QEMU at its
+-- first FR read). With the FIFO on, RXFF needs 16 held bytes: the host
+-- says only whether input waits, so it stays clear (not exact past 16).
+local function flags(self)
+  local fr = FR_TXFE
+  if self.rx == "console" then
+    if not self.rx_ready then fr = fr | FR_RXFE
+    elseif self.lcrh & LCRH_FEN == 0 then fr = fr | FR_RXFF end
+  elseif self.rx ~= "fuzz" then
+    fr = fr | FR_RXFE
+  end
+  return fr
+end
 -- How often a console receiver looks for input, in clock ticks.
 local RX_POLL = 100000
 
@@ -83,13 +101,7 @@ end
 -- polls FR in a tight loop runs at native speed. Keep them in step with
 -- `self` whenever the register changes.
 local function shadow(self, dev)
-  local fr = FR_TXFE
-  if self.rx == "console" then
-    if not self.rx_ready then fr = fr | FR_RXFE end
-  elseif self.rx ~= "fuzz" then
-    fr = fr | FR_RXFE
-  end
-  dev:shadow(FR, fr)
+  dev:shadow(FR, flags(self))
   dev:shadow(IBRD, self.ibrd)
   dev:shadow(FBRD, self.fbrd)
   dev:shadow(LCRH, self.lcrh)
@@ -149,15 +161,7 @@ function pl011.read(self, dev, offset, size)
     end
     return 0
   elseif offset == FR then
-    -- Transmit is instant: the FIFO is always empty and never full. Receive
-    -- is empty unless a source is feeding it.
-    local fr = FR_TXFE
-    if self.rx == "console" then
-      if not self.rx_ready then fr = fr | FR_RXFE end
-    elseif self.rx ~= "fuzz" then
-      fr = fr | FR_RXFE
-    end
-    return fr
+    return flags(self)
   elseif offset == IBRD then return self.ibrd
   elseif offset == FBRD then return self.fbrd
   elseif offset == LCRH then return self.lcrh

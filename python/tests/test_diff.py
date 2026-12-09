@@ -105,3 +105,21 @@ def test_console_input_reaches_both_sides(tmp_path):
     assert "--console-in" in obj["ladybug"]["command"]
     assert any("input-path=" in c for c in obj["reference"]["command"])
     assert obj["reference"]["insns"] > 0 and obj["compared"] > 0
+
+
+def test_console_input_agrees_with_qemu(tmp_path):
+    """With a byte held and the FIFO off, QEMU's PL011 sets FR.RXFF (its
+    FIFO is one deep): the model did not, and the app parted from QEMU at
+    its first FR read (instruction 57, 0xc0 against 0x80; M32 RW-1)."""
+    _need_qemu()
+    from ladybug import diff
+
+    app, machine = _bdiff_app(tmp_path)
+    cin = tmp_path / "in.txt"
+    cin.write_text("S 3 7\nQ\n")
+    obj = diff.diff(app, "qemu-m:lm3s6965evb", machine=machine, max_insns=20000, timeout=60, ladybug=LB,
+                    console_in=str(cin))
+    assert obj["error"] is None, obj["error"]
+    assert not obj["diverged"], obj["divergence"] and (obj["divergence"]["index"], obj["divergence"]["differing"],
+                                                       obj["divergence"]["ladybug"]["line"][:80],
+                                                       obj["divergence"]["reference"]["line"][:80])

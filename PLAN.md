@@ -7306,7 +7306,13 @@ line a finding or a pass:
   console input parts from QEMU at its first FR read (instruction 57,
   0x80 against 0xc0) -- `ladybug diff --console-in` reports it. A Debug
   `emu` of the bdiff app with console input takes ~10 s at its final
-  `b .` before stopping `halt` (not looked into).
+  `b .` before stopping `halt` (not looked into). *RXFF fixed (2026-12-09, the
+  orchestrator):* FR is computed in one place (`flags`), RXFF set for a
+  held byte with the FIFO off; python/tests/test_diff.py
+  `test_console_input_agrees_with_qemu` (failed at 57 before) agrees for
+  20,000 instructions. With the FIFO on RXFF needs 16 held bytes and the
+  host says only whether input waits: still clear there (not exact past
+  16 bytes). Trace, snapshot, bdiff, io, ci unchanged.
 - *Gates*: `--only snapshot,esp32-isa,esp32s3-isa,bdiff,package,python,
   corpus,trace -j 4` (Debug against the ReleaseFast reference of
   820b482, which is also {fast}: no Zig source changed): 0 failed, 0

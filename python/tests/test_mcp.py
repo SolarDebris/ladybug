@@ -288,7 +288,7 @@ def test_diff_against_a_recorded_trace(server, tmp_path):
     assert same["schema"] == "ladybug.diff/1" and not same["diverged"] and same["compared"] > 50
     # A planted divergence: the flag register reads with BUSY (bit 3) set,
     # which the firmware never tests -- only the register it loads differs.
-    assert src.count("local fr = FR_TXFE\n") == 2
+    assert src.count("local fr = FR_TXFE\n") == 1   # flags(), both the shadow and the read
     (board / "uart.lua").write_text(src.replace("local fr = FR_TXFE\n", "local fr = FR_TXFE | 0x08\n"))
     ok(server, "reload")
     d = ok(server, "diff", reference=f"trace:{good}", max_insns=200)
