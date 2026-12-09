@@ -2358,6 +2358,42 @@ test "a code write on a trace's page drops the trace and the blocks there" {
     try testing.expectEqual(r0 + 60, toy.state.r0);
 }
 
+test "a pc hook inside a trace still runs at every entry of its block (PLAN.md M32 BUG-2)" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    // A (0): r0 += 1 ; jump B   B (4): r0 += 2 ; jump A -- hot, so A + B
+    // becomes a trace, and B's entry is inside it.
+    try toyProgram(&s, &.{ 0x0101, 0x0202, 0x0102, 0x0200 });
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    e.hot = 2;
+    e.trace_warmup = 0;
+    _ = try e.run(400);
+    try testing.expect(e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?.trace != null);
+
+    // An injection at B's entry, as a machine file's `injections` makes:
+    // r0 = 100 there, every time.
+    const Inject = struct {
+        var n: u32 = 0;
+        fn hook(ctx: ?*anyopaque, at: u64) void {
+            if (at != 4) return;
+            const t: *Toy = @ptrCast(@alignCast(ctx.?));
+            t.state.r0 = 100;
+            n += 1;
+        }
+    };
+    Inject.n = 0;
+    e.on_pc = .{ .ctx = &toy, .func = Inject.hook };
+    toy.state.pc = 0;
+    toy.state.r0 = 0;
+    // 10 iterations of A and B: B's entry 10 times, each ending r0 = 102.
+    _ = try e.run(40);
+    try testing.expectEqual(10, Inject.n);
+    try testing.expectEqual(102, toy.state.r0);
+}
+
 /// Every block and trace the page index lists is alive and on that page,
 /// and every cached block (and its trace) is listed under each of its pages.
 fn checkIndex(e: anytype) !void {
