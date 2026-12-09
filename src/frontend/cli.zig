@@ -82,6 +82,8 @@ pub const ParseError = error{
     BadNumber,
     /// A size with a suffix that does not fit a usize.
     SizeTooLarge,
+    /// `--jit-cache` past `max_jit_cache_mib`.
+    JitCacheTooLarge,
     /// Not one of real/protected/long.
     BadCpuMode,
     /// `run` needs an image to run.
@@ -468,6 +470,11 @@ pub const EmuOptions = struct {
 /// Parse the arguments after `emu`:
 ///
 ///     --machine FILE [--plugin FILE]... [--trace] [--max-insns N] [--input FILE] IMAGE
+/// The largest `--jit-cache`: a jump patched between two blocks of the
+/// machine-code cache is rel32 (`ir.jit.Cache.link`), so the cache must
+/// stay under 2 GiB (PLAN.md M32 BUG-7).
+pub const max_jit_cache_mib = 2047;
+
 pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptions {
     var opts = EmuOptions{};
     var have_image = false;
@@ -597,7 +604,8 @@ pub fn parseEmu(args: []const []const u8, diag: *Diagnostic) ParseError!EmuOptio
             opts.no_jit_chain = true;
         } else if (std.mem.eql(u8, a, "--jit-cache")) {
             const n = try parseAddr(try next(args, &i, diag));
-            if (n == 0 or n > 4096) return ParseError.BadNumber;
+            if (n == 0) return ParseError.BadNumber;
+            if (n > max_jit_cache_mib) return ParseError.JitCacheTooLarge;
             opts.jit_cache_mib = @intCast(n);
         } else if (std.mem.eql(u8, a, "--no-fast-mem")) {
             opts.no_fast_mem = true;
@@ -1156,6 +1164,7 @@ pub fn explain(err: ParseError) []const u8 {
         ParseError.UnknownOption => "unknown option",
         ParseError.BadNumber => "not a number",
         ParseError.SizeTooLarge => "size is too large",
+        ParseError.JitCacheTooLarge => std.fmt.comptimePrint("the machine-code cache is at most {d} MiB (a patched jump reaches 2 GiB)", .{max_jit_cache_mib}),
         ParseError.BadCpuMode => "not a cpu mode (real, protected, long)",
         ParseError.MissingImage => "no image given",
         ParseError.TooManyImages => "more than one image given",
@@ -1198,6 +1207,16 @@ test "command words map to commands" {
     try testing.expectEqual(Command.version, Command.parse("-V").?);
     try testing.expectEqual(null, Command.parse("frobnicate"));
     try testing.expectEqual(null, Command.parse("RUN"));
+}
+
+test "--jit-cache stops below 2 GiB, where a patched jump would not reach (PLAN.md M32 BUG-7)" {
+    var diag = Diagnostic{};
+    const o = try parseEmu(&.{ "--machine", "m", "--jit-cache", "2047", "fw" }, &diag);
+    try testing.expectEqual(@as(?u32, 2047), o.jit_cache_mib);
+    try testing.expectError(ParseError.JitCacheTooLarge, parseEmu(&.{ "--machine", "m", "--jit-cache", "2048", "fw" }, &diag));
+    try testing.expectError(ParseError.JitCacheTooLarge, parseEmu(&.{ "--machine", "m", "--jit-cache", "4096", "fw" }, &diag));
+    try testing.expectError(ParseError.BadNumber, parseEmu(&.{ "--machine", "m", "--jit-cache", "0", "fw" }, &diag));
+    try testing.expect(std.mem.indexOf(u8, explain(ParseError.JitCacheTooLarge), "2047 MiB") != null);
 }
 
 test "addresses take hex, decimal and separators" {

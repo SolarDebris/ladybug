@@ -287,25 +287,40 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             self.last_exit = .none;
             self.jump_cache = @splat(null);
             if (written.len == 0) return;
-            for (written) |k| {
-                const gop = try self.smc_counts.getOrPut(self.gpa, k);
-                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* +| 1 else 1;
-            }
+            // The record of the written pages is gone: whatever cannot be
+            // done below for want of memory, the whole cache goes instead
+            // (PLAN.md M32 BUG-7), rather than blocks on a written page
+            // staying. What can fail is reserved before anything changes.
+            errdefer self.flush();
+            try self.smc_counts.ensureUnusedCapacity(self.gpa, @intCast(written.len));
             // None of this core's blocks are on those pages (another core's
             // write, to pages only the others run code from).
-            if (!self.space.written_mine) return;
-
+            const mine = self.space.written_mine;
             // The blocks and traces on the written pages, from the page
-            // index (a scan of the whole cache before PLAN.md M29 SP-3).
+            // index (a scan of the whole cache before PLAN.md M29 SP-3):
+            // room for every one listed, before any is marked.
             var dead: std.ArrayList(*Tb) = .empty;
             defer dead.deinit(self.gpa);
             var dead_traces: std.ArrayList(*Tb) = .empty;
             defer dead_traces.deinit(self.gpa);
+            if (mine) {
+                var most = self.unknown_tbs.items.len;
+                for (written) |k| {
+                    if (self.page_tbs.get(k)) |list| most += list.items.len;
+                }
+                try dead.ensureTotalCapacity(self.gpa, most);
+                try dead_traces.ensureTotalCapacity(self.gpa, most);
+            }
+            for (written) |k| {
+                const gop = self.smc_counts.getOrPutAssumeCapacity(k);
+                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* +| 1 else 1;
+            }
+            if (!mine) return;
             for (written) |k| {
                 const list = self.page_tbs.get(k) orelse continue;
-                for (list.items) |tb| try self.doomed(tb, &dead, &dead_traces);
+                for (list.items) |tb| doomed(tb, &dead, &dead_traces);
             }
-            for (self.unknown_tbs.items) |tb| try self.doomed(tb, &dead, &dead_traces);
+            for (self.unknown_tbs.items) |tb| doomed(tb, &dead, &dead_traces);
             // A trace through a written page goes; its block, if not on
             // one itself, stays.
             for (dead_traces.items) |tr| {
@@ -322,14 +337,14 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
         }
 
         /// `tb`, indexed under a written page: a cached block to drop, or
-        /// a trace to free -- each listed once.
-        pub fn doomed(self: *Self, tb: *Tb, dead: *std.ArrayList(*Tb), dead_traces: *std.ArrayList(*Tb)) Allocator.Error!void {
+        /// a trace to free -- each listed once, in room reserved.
+        pub fn doomed(tb: *Tb, dead: *std.ArrayList(*Tb), dead_traces: *std.ArrayList(*Tb)) void {
             if (tb.dying) return;
             tb.dying = true;
             if (tb.trace_blocks != 0) {
-                try dead_traces.append(self.gpa, tb);
+                dead_traces.appendAssumeCapacity(tb);
             } else {
-                try dead.append(self.gpa, tb);
+                dead.appendAssumeCapacity(tb);
             }
         }
 
@@ -401,13 +416,7 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
 
         pub fn freeTb(self: *Self, tb: *Tb) void {
             tb.raw.deinit();
-            if (tb.opt) |o| {
-                // The epilogues' code borrows the block's frame: first.
-                self.freeDeferred(&o.deferred);
-                o.block.deinit();
-                self.gpa.free(o.scratch);
-                self.gpa.destroy(o);
-            }
+            if (tb.opt) |o| self.freeOpt(o);
             if (tb.fast) |*f| f.deinit(self.gpa);
             if (tb.live_in) |l| {
                 l.deinit(self.gpa);
@@ -421,14 +430,27 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             self.free_gen +%= 1;
         }
 
-        pub fn freeDeferred(self: *Self, d: *Deferred) void {
-            for (d.epis) |*e| {
+        /// Free an optimised form and everything it holds.
+        pub fn freeOpt(self: *Self, o: *Opt) void {
+            // The epilogues' code borrows the block's frame: first.
+            self.freeDeferred(&o.deferred);
+            o.block.deinit();
+            self.gpa.free(o.scratch);
+            self.gpa.destroy(o);
+        }
+
+        pub fn freeEpis(self: *Self, epis: []Epi) void {
+            for (epis) |*e| {
                 if (e.fast) |*f| f.deinit(self.gpa);
                 e.block.deinit();
                 self.gpa.free(e.writes);
                 e.wbits.deinit(self.gpa);
                 self.gpa.free(e.wwords);
             }
+        }
+
+        pub fn freeDeferred(self: *Self, d: *Deferred) void {
+            self.freeEpis(d.epis);
             self.gpa.free(d.epis);
             for (d.stops) |*st| st.must.deinit(self.gpa);
             self.gpa.free(d.stops);
@@ -545,11 +567,16 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             if (self.dump.op) if (self.dump_out) |w| {
                 ir.writeBlock(w, b.*) catch {};
             };
-            if (self.on_translate) |h| h.func(h.ctx, pc, b.pc_end, tb.insns);
+            // Everything that can fail before the cache takes the block
+            // (PLAN.md M32 BUG-7: it kept a freed one when a later step
+            // failed), and before the hook is told of it.
+            if (b.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, b.temps.items.len);
+            try self.cache.ensureUnusedCapacity(self.gpa, 1);
+            // (A page list may have taken it before another's failed.)
             errdefer self.unindexTb(tb);
             try self.indexTb(tb);
-            try self.cache.put(self.gpa, key, tb);
-            if (b.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, b.temps.items.len);
+            self.cache.putAssumeCapacityNoClobber(key, tb);
+            if (self.on_translate) |h| h.func(h.ctx, pc, b.pc_end, tb.insns);
             self.stats.translations += 1;
             return tb;
         }

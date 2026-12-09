@@ -10059,6 +10059,14 @@ later "0 failed, 0 skipped" rests on it.
   `ir.trace.touches` (src/ir/trace.zig:144) does not count `.cmpxchg`
   (RISC-V's SC, x86, Xtensa), so a head whose only access is one that
   writes the tail's code or stops the run goes on into the tail.
+  *Done (2026-12-08).* `traceUsable` refuses a trace while `on_pc` is
+  set; `touches` counts `.cmpxchg`. Tests: tracejoin_check's new case
+  `inject/hot-callee` (the Thumb loop above, built at run time on
+  microbit.json with an injection at the callee, which must stop at
+  `bkpt 0x00` with traces as without -- it read `bkpt 0x01` before);
+  engine.zig "a pc hook inside a trace still runs at every entry of its
+  block" (2 hook calls of 10 before); trace.zig "a compare-and-swap is an
+  access a join tells the engine about". ST-10's predicate below.
 - **BUG-3. Input that panics** where docs/json.md promises exit 1 or 3
   and an object, and image_formats.zig's header "never a panic". On a
   ReleaseFast build the same lines wrap or read out of bounds.
@@ -10184,6 +10192,24 @@ later "0 failed, 0 skipped" rests on it.
     `std.testing.checkAllAllocationFailures`.
   - ir/jit.zig:149: a patched jump is rel32 and `--jit-cache` accepts
     4096 MiB (cli.zig:600). Cap it at 2047.
+  *Done (2026-12-08), these two bullets.* tbcache `lookup` reserves the
+  scratch, the hash table's room and the page index before the cache
+  takes the block (and tells `on_translate` after); `optimizeTb` builds
+  the optimised form, its compact form and its epilogues aside and gives
+  them to the Tb last (the 1064 and 1022 cases; an epilogue's writes and
+  word masks are freed on failure too, which leaked); `buildStops` fills
+  its table only whole, so `ensureStops` can retry; `joinTrace` frees the
+  trace Tb whole when optimising or indexing it fails;
+  `invalidateWritten` reserves the SMC counts and the dead lists before
+  marking anything, and flushes the whole cache if that fails (the
+  written pages are already taken from the address space). Test:
+  engine.zig "a failed allocation leaves the block cache sound" under
+  `checkAllAllocationFailures` (translate, optimise plain and deferred,
+  join, invalidate two pages; it panicked on the old `lookup`).
+  `--jit-cache` above 2047 is refused with its own message
+  (`JitCacheTooLarge`), and `ir.jit.Cache.init` refuses more than
+  `max_size` (a guard for any other caller); tests in cli.zig
+  and jit.zig. The usage line in main.zig does not state the bound.
   - ci.py's finish: a pull request from a fork has a read-only token,
     the comment's POST is refused, exit 3 with every check passing; the
     comment it edits is any that holds the marker, whoever wrote it.
