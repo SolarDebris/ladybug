@@ -30,6 +30,10 @@ pub const Family = struct {
     /// What scaffold says about the family's map (`"note"`): a mask ROM it
     /// cannot supply, say.
     note: ?[]const u8 = null,
+    /// Machine-file keys a new machine of the family gets with its memory
+    /// (`"machine"`): the RP2040's two cores, started at the boot ROM's
+    /// vector table (PLAN.md M32 RE-6).
+    machine: ?Value = null,
 };
 
 pub const Instance = struct {
@@ -330,6 +334,7 @@ fn parseInto(lib: *Library, a: Allocator, root: Value, diag: *[]const u8) LoadEr
                 .description = str(f.object.get("description")) orelse "",
                 .memory = f.object.get("memory"),
                 .note = str(f.object.get("note")),
+                .machine = f.object.get("machine"),
             });
         }
     };
@@ -499,11 +504,11 @@ test "the shipped manifest parses, and every plugin it names exists" {
     }
 }
 
-test "an instance's several interrupt lines and a family's note (M31 RE-3)" {
+test "an instance's several interrupt lines, a family's note and machine keys (M31 RE-3, M32 RE-6)" {
     var diag: []const u8 = "";
     var lib = try parse(testing.allocator, "/lib",
         \\{ "schema": "ladybug.model-library/1",
-        \\  "families": { "rp2040": { "match": ["rp2040"], "note": "give the boot ROM a file",
+        \\  "families": { "rp2040": { "match": ["rp2040"], "note": "give the boot ROM a file", "machine": { "cpus": 2 },
         \\                            "memory": [ { "name": "flash", "kind": "rom", "base": "0x10000000", "size": "2M" } ] } },
         \\  "models": [
         \\    { "id": "rp2040.timer", "families": ["rp2040"], "svd": ["TIMER"], "plugin": "rp2040.lua", "model": "timer",
@@ -511,6 +516,7 @@ test "an instance's several interrupt lines and a family's note (M31 RE-3)" {
     , &diag);
     defer lib.deinit();
     try testing.expectEqualStrings("give the boot ROM a file", lib.family("rp2040").?.note.?);
+    try testing.expectEqual(@as(i64, 2), lib.family("rp2040").?.machine.?.object.get("cpus").?.integer);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var amb = false;

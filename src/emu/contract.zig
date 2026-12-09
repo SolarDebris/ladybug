@@ -529,7 +529,9 @@ test "the optional hooks a frontend provides are listed" {
     // profile has no MMU and never chains a jump past a boundary.
     try testing.expect(has(arm.a64.Frontend, "codeEpochs") and !has(arm.a64.Frontend, "takeRemap"));
     try testing.expect(has(arm.a.Frontend, "takeRemap") and !has(arm.a.Frontend, "codeEpochs"));
-    try testing.expect(!has(arm.m.Frontend, "quietBoundary") and !has(arm.m.Frontend, "createSecondary"));
+    // Several M-profile cores (the RP2040's, PLAN.md M32 RE-6) take turns
+    // without a chained jump past a boundary.
+    try testing.expect(!has(arm.m.Frontend, "quietBoundary") and has(arm.m.Frontend, "createSecondary"));
     try testing.expect(has(arm.m.Frontend, "gdb"));
     if (false) { // the table in docs/frontends.md: flip to print it
         inline for (session.frontends) |F| {

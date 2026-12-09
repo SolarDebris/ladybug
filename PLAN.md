@@ -7010,6 +7010,28 @@ next changed.
   channels 20-31 (the fixed ones). Each checked as the library's models
   are: a pinned SDK example to its console, QEMU's or the vendor
   fork's where one models the part, the recorded board's otherwise.
+  - *Core 1 and boot2 (2026-12-09).* Both cores start in the B2 boot
+    ROM (the family's `"machine"`: `cpus` 2, `vector_table` 0): the
+    ROM parks core 1 in wait_for_vector and core 0 boots the flash
+    through IO_QSPI and the SSI model (03h read, CRC, boot2's quad EBh
+    XIP). Core 1 started at the app's vector table ran crt0's
+    hold_non_core0_in_bootrom on core 0's initial SP and corrupted its
+    stack, so a scaffolded RP2040 first round now boots through the
+    ROM: RE-4's recorded instruction counts for the bench image move.
+    Checked by pico-examples' multicore_runner and multicore_fifo_irqs
+    (firmware/build_library.sh, library_check.py). hello_multicore is
+    not one: its core 0 reaches `_exit`'s bkpt before core 1 prints.
+  - *Found (2026-12-09): RE-3's RP2040 TIMER had INTR/INTE/INTF/INTS at
+    0x30-0x3c*, 4 bytes early (INTR is 0x34 ... INTS 0x40): an alarm's
+    INTR clear landed on INTE. The bench's FreeRTOS reached its ticks by
+    accident; multicore_fifo_irqs re-entered the alarm handler for ever
+    in sleep_ms. Fixed with core 1 (guest-visible: the bench image's
+    console is the same, its instruction counts are not).
+  - *Two M-profile cores change `Cpu.Core`* (`event_reg`, `yielded`, a
+    `wfe` sleep), and the M profile's snapshot layout hash with it: an
+    M-profile snapshot file of an older build is refused. One core's
+    lifting is unchanged (WFE and SEV stay NOPs there): trace 123 of
+    123 identical against 820b482.
 - **RE-7. `ladybug model` beyond replay.** RE-2's draft replays what it
   cannot explain. Recognise, from a recording alone: a countdown a
   write loads (the I2C NBYTES, its TXIS/TC/STOPF then derived, not

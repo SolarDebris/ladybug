@@ -167,13 +167,13 @@ the default named. "Who" is the frontends that have it today.
 
 | Hook | Enables | Who |
 |---|---|---|
-| `createSecondary(setup, primary, index)` (namespace) | `"cpus" > 1` in the machine file (without it, refused) | arm-a, arm-a64, riscv, xtensa esp32/esp32s3 |
-| `takeYield(*Cpu) bool` | WFE or YIELD ends the core's turn | arm-a, arm-a64, riscv |
+| `createSecondary(setup, primary, index)` (namespace) | `"cpus" > 1` in the machine file (without it, refused) | arm-m (the RP2040's two cores), arm-a, arm-a64, riscv, xtensa esp32/esp32s3 |
+| `takeYield(*Cpu) bool` | WFE or YIELD ends the core's turn | arm-m, arm-a, arm-a64, riscv |
 | `takeYieldTick(*Cpu) bool` | an instruction's time with no instruction run (Xtensa's yield under `-icount`) | xtensa |
 | `bindSpace(*Cpu) void` | install this core's MMU in the shared address space when it runs | arm-a, arm-a64, riscv, xtensa |
-| `hasWork(*Cpu, now) bool` | QEMU's `cpu_has_work` (default `!isSleeping()`) | arm-a, arm-a64, riscv, xtensa |
+| `hasWork(*Cpu, now) bool` | QEMU's `cpu_has_work` (default `!isSleeping()`) | arm-m, arm-a, arm-a64, riscv, xtensa |
 | `hasQueuedWork`, `runQueuedWork` | work queued for a core (a PSCI CPU_ON), run at a round's top | arm-a, arm-a64 |
-| `fireTimers(*Cpu, now) void` | fire the core's timers due, whether or not it runs next | arm-a, arm-a64, riscv |
+| `fireTimers(*Cpu, now) void` | fire the core's timers due, whether or not it runs next | arm-m, arm-a, arm-a64, riscv |
 | `nextDueNs(*const Cpu) ?u64` | `nextDue` in ns, for deadlines not on a tick (mtimecmp) | riscv |
 | `onWarp(*Cpu, now, by) void` | the clock jumped while every core slept | riscv |
 | `releaseReset(*Cpu) bool` | a reset asked for while every core sleeps | xtensa |

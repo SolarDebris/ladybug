@@ -591,6 +591,13 @@ pub const Instance = struct {
     }
 
     /// The machine's clock (instructions retired plus sleep).
+    /// The core making the access now (0 on a machine with one): an
+    /// RP2040's SIO answers CPUID and its FIFOs by it (PLAN.md M32 RE-6).
+    pub fn core(self: *const Instance) u8 {
+        const space = self.host.space orelse return 0;
+        return space.core;
+    }
+
     pub fn icount(self: *Instance) u64 {
         if (self.host.clock_sync) |ps| if (ps.*) |s| s.func(s.ctx);
         const pp = self.host.clock orelse return 0;

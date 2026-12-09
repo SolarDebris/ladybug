@@ -2222,6 +2222,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "console_live", devConsoleLive },
     .{ "log", devLog },
     .{ "icount", devIcount },
+    .{ "core", devCore },
     .{ "schedule", devSchedule },
     .{ "cancel", devCancel },
     .{ "host_poll", devHostPoll },
@@ -2336,6 +2337,12 @@ fn devLog(L0: ?*State) callconv(.c) c_int {
 fn devIcount(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
     c.lua_pushinteger(L, @bitCast(devOf(L).inst.icount()));
+    return 1;
+}
+
+fn devCore(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    c.lua_pushinteger(L, devOf(L).inst.core());
     return 1;
 }
 
@@ -3142,6 +3149,14 @@ test "Lua: create sees dev and args, require loads siblings, the sandbox holds" 
     try testing.expectEqual(15, try ts.load(0x4000_00e0)); // lib/libmod.lua, and its lib/libmod2.lua
     try ts.sys.space.store(0x4000_0010, 8, .little, 0xdead_beef_1234);
     try testing.expectEqual(0xdead_beef_1234, try ts.sys.space.load(0x4000_0010, 8, .little));
+}
+
+test "Lua: dev:core() is the core making the access (PLAN.md M32 RE-6)" {
+    const ts = try TestSys.init(regs_machine, &.{testdev()});
+    defer ts.deinit();
+    try testing.expectEqual(0, try ts.load(0x4000_00e4));
+    ts.sys.space.core = 1;
+    try testing.expectEqual(1, try ts.load(0x4000_00e4));
 }
 
 test "Lua: error(\"bus\") is a bus error, any other error stops the run with a message" {

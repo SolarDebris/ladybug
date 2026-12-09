@@ -46,7 +46,7 @@ says).
 | ESP32-C3 | UART, TIMG, SYSTIMER, AES, SHA, RSA, HMAC, DS, GDMA (`plugins/esp32c3.lua`'s) |
 | ESP32-S3 (M29 CV-2) | AES, SHA (with the SHA-512 family), RSA and DS (4096 bits), HMAC, GDMA (the S3's map): `plugins/esp32c3.lua`'s with the S3's args |
 | SiFive FE310 | PRCI, UART, AON/GPIO/QSPI as storage, the CLINT (ladybug's own, at the 32768 Hz RTC rate); the memory map (XIP flash, DTIM) |
-| Raspberry Pi RP2040 (M31 RE-3) | RESETS, CLOCKS, XOSC, PLL_SYS/PLL_USB, TIMER (four alarms, four interrupt lines), UART0/1 (a PL011), SIO (spinlocks, the divider), SYSINFO, the rest as storage -- every block with its SET/CLR/XOR aliases (`plugins/lib/rp2040.lua`); the memory map (XIP flash, SRAM, the boot ROM's region, which the B2 ROM's file fills: `"file"`, docs/machine-file.md) |
+| Raspberry Pi RP2040 (M31 RE-3, M32 RE-6) | RESETS, CLOCKS, XOSC, PLL_SYS/PLL_USB, TIMER (four alarms, four interrupt lines), UART0/1 (a PL011), SIO (CPUID and a divider per core, the inter-core FIFOs and their interrupts, spinlocks), XIP_SSI with the QSPI flash behind it (the boot ROM's flash boot and boot2 run; flash program and erase), IO_QSPI, SYSINFO, the rest as storage -- every block with its SET/CLR/XOR aliases (`plugins/lib/rp2040.lua`); the memory map (XIP flash, SRAM, the boot ROM's region, which the B2 ROM's file fills: `"file"`, docs/machine-file.md) and the machine keys: two cores, both starting in the boot ROM (`"cpus": 2`, `"vector_table": "0x0"`), core 1 launched by the SDK over the FIFOs |
 | QEMU boards (`--family` only) | 16550 (riscv virt), PL011 (versatilepb, arm virt), SP804 (versatilepb) |
 | nRF52 and ESP32-C3/S3 buses (M29 CV-2) | the nRF52's TWIM and SPIM (`nrf.lua`'s `twim`, `spim`, and `gpio` for a SPIM chip select), the C3's and S3's I2C master and GP-SPI2 (`esp_bus.lua`): masters with `plugins/lib/busdev.lua`'s devices in `args.devices` (docs/devices.md). Scaffold wires the controller with no devices: add them |
 | STM32 buses (M28 IO-2) | I2C v1 (F1/F2/F4) and v2 (F7/L4/G4), SPI v1 and v2: masters with `plugins/lib/busdev.lua`'s devices in `args.devices` -- 24Cxx EEPROM, SPI NOR flash, a scriptable sensor, an SSD1306 (docs/devices.md). Scaffold wires the controller with no devices: add them |
@@ -104,6 +104,7 @@ four.
 | `families.<id>.match` | lower-case strings naming the family: a prefix of an SVD device name, or a string in the image |
 | `families.<id>.memory` | optional: a machine file's `memory` for a new machine |
 | `families.<id>.note` | optional: what scaffold says about the family's machine (a ROM file it cannot supply) |
+| `families.<id>.machine` | optional: machine-file keys a new machine gets with the family's memory, over what the image says (the RP2040's `"cpus": 2` and its boot ROM's `"vector_table": "0x0"`; PLAN.md M32 RE-6) |
 | `models[].plugin`, `model`, `args` | what the machine file's peripheral entry gets (`plugin` relative to the manifest, or `builtin`) |
 | `models[].machine` | instead of a plugin: machine-file keys to set |
 | `models[].svd` | SVD peripheral-name globs |
@@ -127,3 +128,12 @@ cannot answer on every one (scaffold does not regenerate a device it
 modelled before); the library's boots reach the P2IM PLC's Modbus loop,
 GRBL's settings on the P2IM CNC, MicroPython's REPL prompt, the STM32G474
 trial firmware's clock line and the FE310's `hello world!`.
+
+The same check runs pinned SDK examples for the models the two bench parts'
+firmware uses beyond those (PLAN.md M32 RE-6; `firmware/build_library.sh`
+builds them): each on scaffold's first round of its family, the boot ROM's
+file given as the note says, to the console its source prints -- neither
+part has a QEMU board. The RP2040's `multicore_runner` (both cores from
+the boot ROM, boot2 through XIP_SSI, core 1 launched and fed functions
+over the FIFOs) and `multicore_fifo_irqs` (each core's FIFO interrupt,
+`sleep_ms` on the TIMER).

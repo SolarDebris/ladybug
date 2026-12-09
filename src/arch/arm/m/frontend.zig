@@ -78,13 +78,23 @@ pub fn create(b: *Setup) session.Error!*Cpu {
             .every = it.every,
             .irqs = it.irqs,
         } else null,
+        .cpus = desc.cpus,
     }) catch |e| {
+        if (e == error.SmpNeedsNoSecurity) return b.fail("{s}: several cores with the Security Extension are not modelled", .{opts.machine_path});
         return b.fail("cannot map the Cortex-M system control space: {t}", .{e});
     };
     errdefer cpu.destroy(b.gpa);
     b.adopt(@This(), cpu);
     try b.loadImage(@This(), cpu, b.flash_base);
     return cpu;
+}
+
+/// Core `index` of a machine with several (PLAN.md M32 RE-6): its own
+/// NVIC and SysTick, reset from the same vector table as core 0.
+pub fn createSecondary(b: *Setup, primary: *Cpu, index: u8) session.Error!*Cpu {
+    return Cpu.createSecondary(b.gpa, primary, index) catch |e| {
+        return b.fail("cannot create core {d}: {t}", .{ index, e });
+    };
 }
 
 pub fn elfArch(_: *const Cpu) loader.ElfArch {

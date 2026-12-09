@@ -33,8 +33,11 @@ M31 ST-6).
                  library's boots get further by the report's summary and
                  reach each firmware's console or main loop, and from
                  scaffold's first round with the family's models (M32
-                 RE-4) as far in no more rounds (skipped without the
-                 images; ~25 s)
+                 RE-4) as far in no more rounds; pinned SDK examples on
+                 the bench parts' first rounds to their consoles (M32
+                 RE-6: the RP2040's two cores, boot2 through XIP_SSI)
+                 (skipped without the images, firmware/build_library.sh's
+                 among them; ~25 s)
   hle            hle_check.py: high-level emulation of functions (PLAN.md
                  M28 RH-2) -- the STM32G474 HAL firmware to its ticks with
                  no peripheral modelled, the library's machine without its

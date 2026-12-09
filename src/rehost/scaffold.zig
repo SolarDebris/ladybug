@@ -529,6 +529,9 @@ const Plan = struct {
     /// A family's memory map from the library (an image whose segments do
     /// not say where its RAM is: the FE310's DTIM).
     family_memory: ?Value = null,
+    /// The family's machine-file keys (`"machine"`: the RP2040's `cpus`
+    /// and the boot ROM's `vector_table`), over what the image says.
+    family_machine: ?Value = null,
 
     fn note(self: *Plan, comptime fmt: []const u8, args: anytype) !void {
         try self.notes.append(self.arena, try std.fmt.allocPrint(self.arena, fmt, args));
@@ -985,6 +988,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                 // SRAM) over what the segments say.
                 if (family) |f| if (library) |*lib| if (lib.family(f)) |fam| if (fam.memory) |mem| {
                     plan.family_memory = mem;
+                    plan.family_machine = fam.machine;
                     try plan.note("memory: the {s} family's map from the model library ({s})", .{ f, fam.description });
                     if (fam.note) |n| try plan.note("{s}: {s}", .{ f, n });
                 };
@@ -1162,6 +1166,13 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             try machine_obj.put(a, "flash", .{ .string = if (plan.flash != null) "flash" else "ram" });
         }
         if (plan.vector_table) |vt| try machine_obj.put(a, "vector_table", try hexStr(a, vt));
+        if (plan.family_machine) |fm| if (fm == .object) {
+            var it = fm.object.iterator();
+            while (it.next()) |kv| {
+                try machine_obj.put(a, kv.key_ptr.*, kv.value_ptr.*);
+                try plan.note("\"{s}\": the family's (the model library's \"machine\"), over the image's", .{kv.key_ptr.*});
+            }
+        };
         if (isMArch(plan.arch)) if (device) |*dv| if (dv.cpu) |c| if (c.nvic_prio_bits) |n| try machine_obj.put(a, "nvic_prio_bits", .{ .integer = n });
         try machine_obj.put(a, "peripherals", .{ .array = .init(a) });
         try machine_obj.put(a, "unmapped", .{ .string = "log" });

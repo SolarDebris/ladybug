@@ -24,8 +24,22 @@ scaffold's own first round, every library model of the family wired
   fe310   AG-7's FE310 trial firmware (freedom-e-sdk, no SVD): the family's
           memory map, the CLINT, "hello world!"
 
-Exit 2 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
-images in firmware/images/agent-trial/).
+Then the SDK examples that check the models the bench parts' firmware
+uses beyond the five (PLAN.md M32 RE-6; firmware/build_library.sh pins and
+builds them): neither part has a QEMU board, so the reference is the
+console each example's source prints. Each runs on scaffold's first round
+of its family (with the SVD), the boot ROM's file given as the family's
+note says, to its console:
+
+  rp2040-multicore   pico-examples' multicore_runner: both cores start in
+                     the boot ROM, core 0's flash boot runs boot2 through
+                     XIP_SSI, the SDK launches core 1 over the SIO FIFOs and
+                     hands it functions to run
+  rp2040-fifo-irqs   multicore_fifo_irqs: each core takes its own SIO FIFO
+                     interrupt, sleep_ms on the TIMER's alarms
+
+Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
+images in firmware/images/agent-trial/; firmware/build_library.sh's).
 """
 from __future__ import annotations
 
@@ -55,6 +69,20 @@ TARGETS = {
     "g474": (os.path.join(TRIAL, "stm32g474/app.elf"), os.path.join(TRIAL, "stm32g474/STM32G474xx.svd"),
              3_000_000, "SYSCLK 170000000 Hz", None),
     "fe310": (os.path.join(TRIAL, "fe310/hello.elf"), None, 3_000_000, "hello world!", None),
+}
+
+
+LIB = os.path.join(IMG, "library")
+
+# name: (family's image, svd, boot ROM file or None, budget, lines the
+#        console must hold)
+EXAMPLES = {
+    "rp2040-multicore": (os.path.join(LIB, "rp2040/multicore_runner.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                         os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000,
+                         ["Hello, multicore_runner!", "Factorial 10 is 3628800", "Fibonacci 10 is 55"]),
+    "rp2040-fifo-irqs": (os.path.join(LIB, "rp2040/multicore_fifo_irqs.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                         os.path.join(LIB, "rp2040/bootrom.bin"), 20_000_000,
+                         ["Hello, multicore_fifo_irqs!", "core 0 got 123, core 1 got 321!"]),
 }
 
 
@@ -141,6 +169,34 @@ def target(lb, name, tmp, rounds):
     return name, res, time.time() - t0
 
 
+def example(lb, name, tmp):
+    """An SDK example on scaffold's first round of its family: its console."""
+    image, svd, rom, budget, want = EXAMPLES[name]
+    t0 = time.time()
+    out = os.path.join(tmp, name)
+    rc, sj, err = jrun(lb, ["scaffold", image, "--out", out, "--force", "--svd", svd])
+    mpath = os.path.join(out, "machine.json")
+    if rc != 0 or not os.path.exists(mpath):
+        return name, [(False, f"{name}: scaffold failed: exit {rc} {err.strip()[-300:]}")], time.time() - t0
+    m = json.load(open(mpath))
+    if rom:
+        # The family's note: the boot ROM's region takes its file.
+        for reg in m.get("memory", []):
+            if reg.get("name") == "bootrom":
+                reg["file"] = rom
+    m.pop("unmapped", None)
+    json.dump(m, open(mpath, "w"), indent=1)
+    rc, j, err = jrun(lb, ["emu", "-M", mpath, "--max-insns", str(budget), image])
+    con = j.get("console", "")
+    st = j.get("stop", {})
+    missing = [w for w in want if w not in con]
+    ok = rc == 0 and not missing and not st.get("fault")
+    line = (f"{name}: {sj.get('family')} first round ({len(sj.get('plugins', []))} library models, cpus "
+            f"{m.get('cpus', 1)}): {len(con)} B of console, stop {st.get('kind')} at {st.get('symbol')}"
+            + (f"; missing {missing!r}" if missing else "") + (f"; {err.strip()[-200:]}" if rc != 0 else ""))
+    return name, [(ok, line)], time.time() - t0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ladybug", required=True)
@@ -152,8 +208,13 @@ def main():
     r = proc.run([lb, "scaffold", "--help"], 60, text=True)
     if "--no-library" not in r.stdout:
         return proc.skip("library: this ladybug has no model library (before PLAN.md M28 RH-1): skipped")
-    names = a.only.split(",") if a.only else list(TARGETS)
-    missing = sorted({p for n in names for p in TARGETS[n][:2] if p and not os.path.exists(p)})
+    names = a.only.split(",") if a.only else list(TARGETS) + list(EXAMPLES)
+    unknown = [n for n in names if n not in TARGETS and n not in EXAMPLES]
+    if unknown:
+        print(f"library: no target {', '.join(unknown)} (targets: {', '.join(list(TARGETS) + list(EXAMPLES))})")
+        return 2
+    missing = sorted({p for n in names for p in (TARGETS[n][:2] if n in TARGETS else EXAMPLES[n][:3])
+                      if p and not os.path.exists(p)})
     if missing:
         return proc.skip(f"library: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-library-")
@@ -161,7 +222,8 @@ def main():
     results = []
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(names)) as ex:
-            for name, res, secs in ex.map(lambda n: target(lb, n, tmp, a.rounds), names):
+            for name, res, secs in ex.map(lambda n: target(lb, n, tmp, a.rounds) if n in TARGETS else example(lb, n, tmp),
+                                          names):
                 results.extend(res)
                 print(f"  ({name}: {secs:.0f} s)")
     finally:

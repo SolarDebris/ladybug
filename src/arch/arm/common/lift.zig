@@ -1219,7 +1219,10 @@ const L = struct {
                 break :blk .jumped;
             },
             .sev, .sevl => blk: {
-                if (self.a_arch == null or !self.a_arch.?.atLeast(.v7a)) break :blk .next;
+                // The M profile: only on one of several cores (PLAN.md M32
+                // RE-6); on one, SEV is a NOP as before.
+                const m_smp = self.a_arch == null and self.smp;
+                if (!m_smp and (self.a_arch == null or !self.a_arch.?.atLeast(.v7a))) break :blk .next;
                 try self.call(.yield, null, &.{ try self.c(self.pc), try self.c(if (i.op == .sev) 4 else 5) }, .{});
                 break :blk .next;
             },
