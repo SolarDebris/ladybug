@@ -1,5 +1,6 @@
-//! Machine code for the compact form (M12.P S4): an x86-64 emitter and the
-//! code cache it writes into.
+//! Machine code for the compact form (M12.P S4): an x86-64 emitter, an
+//! AArch64 one (`jit_a64.zig`, PLAN.md M32 SP-6), and the code cache they
+//! write into.
 //!
 //! What it compiles is `ir.fast.Code` -- an optimised block in the compact
 //! form, which the engine runs only where nothing needs every instruction
@@ -14,11 +15,16 @@
 //! alone. Correct by construction; what it removes is the threaded form's
 //! indirect tail call per op. Later steps put the common ops inline.
 //!
-//! The cache is one memory file (memfd) mapped twice: read-execute where
-//! the code runs, read-write where it is written -- a block as it is
+//! On Linux the cache is one memory file (memfd) mapped twice: read-execute
+//! where the code runs, read-write where it is written -- a block as it is
 //! compiled, a direct jump as it is patched to its target or back
 //! (PLAN.md M31 SP-5). No mapping is writable and executable at once, and
-//! neither a compile nor a patch needs an mprotect. When the cache is full it is
+//! neither a compile nor a patch needs an mprotect. On macOS (arm64), which
+//! allows no such double mapping, it is one MAP_JIT mapping that the
+//! writing thread switches between writable and executable
+//! (`pthread_jit_write_protect_np`) around each write. On AArch64 a compile
+//! then makes the instruction cache see the new code; a patch writes only
+//! data (`jit_a64.zig`). When the cache is full it is
 //! reset whole -- its generation moves on, so every block's machine code
 //! is stale at once and the block falls back to its compact form until it
 //! is hot again (QEMU's policy; no per-block bookkeeping). A block's bytes
@@ -32,8 +38,36 @@ const interp = @import("interp.zig");
 const Block = @import("block.zig").Block;
 const op = @import("op.zig");
 
-/// Machine code is generated only for x86-64 Linux hosts (System V).
-pub const supported = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux;
+/// Machine code is generated for x86-64 Linux hosts (System V), and for
+/// AArch64 Linux and macOS hosts (AAPCS64).
+pub const supported = (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) or
+    (builtin.cpu.arch == .aarch64 and (builtin.os.tag == .linux or builtin.os.tag == .macos));
+
+const a64 = @import("jit_a64.zig");
+const is_a64 = builtin.cpu.arch == .aarch64;
+/// macOS: one MAP_JIT mapping, made writable per thread around a write.
+const darwin = builtin.os.tag == .macos;
+
+extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
+extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+extern fn __clear_cache(start: *anyopaque, end: *anyopaque) void;
+
+/// Make the instruction cache see code just written at `p` (`n` bytes,
+/// the executable view's address). x86-64 needs nothing.
+fn syncCode(p: [*]u8, n: usize) void {
+    if (comptime !is_a64) return;
+    if (comptime darwin) {
+        sys_icache_invalidate(p, n);
+    } else {
+        __clear_cache(p, p + n);
+    }
+}
+
+/// macOS: the writing thread's view of the MAP_JIT pages, writable
+/// (`on`) or executable. Elsewhere nothing: the views are two mappings.
+fn writable(on: bool) void {
+    if (comptime darwin) pthread_jit_write_protect_np(if (on) 0 else 1);
+}
 
 const page = std.heap.page_size_min;
 
@@ -72,9 +106,13 @@ pub const Cache = struct {
     /// cache (`OutOfMemory`), so the engine runs without one.
     pub fn init(size: usize) Error!Cache {
         if (!supported) return error.Unsupported;
-        const linux = std.os.linux;
         if (size > max_size) return error.OutOfMemory;
         const len = std.mem.alignForward(usize, @max(size, page), page);
+        if (comptime darwin) {
+            const m = std.posix.mmap(null, len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0) catch return error.OutOfMemory;
+            return .{ .mem = m, .rw = m, .fd = -1 };
+        }
+        const linux = std.os.linux;
         const fd_rc = linux.memfd_create("ladybug-jit", linux.MFD.CLOEXEC);
         if (linux.errno(fd_rc) != .SUCCESS) return error.OutOfMemory;
         const fd: i32 = @intCast(fd_rc);
@@ -88,8 +126,10 @@ pub const Cache = struct {
 
     pub fn deinit(self: *Cache, gpa: Allocator) void {
         std.posix.munmap(self.mem);
-        std.posix.munmap(self.rw);
-        _ = std.os.linux.close(self.fd);
+        if (comptime !darwin) {
+            std.posix.munmap(self.rw);
+            _ = std.os.linux.close(self.fd);
+        }
         self.buf.deinit(gpa);
         self.fixups.deinit(gpa);
         self.labels.deinit(gpa);
@@ -104,7 +144,7 @@ pub const Cache = struct {
         if (self.gen == 0) self.gen = 1;
         self.resets += 1;
         // Give the pages back to the file's hole; they read as zeroes.
-        if (comptime supported) _ = std.os.linux.madvise(self.rw.ptr, self.rw.len, std.os.linux.MADV.REMOVE);
+        if (comptime supported and !darwin) _ = std.os.linux.madvise(self.rw.ptr, self.rw.len, std.os.linux.MADV.REMOVE);
     }
 
     /// The machine code of `code`, if it has some in this generation.
@@ -120,12 +160,18 @@ pub const Cache = struct {
     pub fn compile(self: *Cache, gpa: Allocator, code: *fast.Code, block: *const Block, owner: usize) Error!void {
         self.buf.clearRetainingCapacity();
         var sites: [2]u32 = .{ fast.no_site, fast.no_site };
-        try emit(self, gpa, code, block, owner, &sites);
+        if (comptime is_a64) {
+            // A branch out of its range: the block stays compact.
+            if (!try a64.emit(self, gpa, code, block, owner, &sites)) return;
+        } else try emit(self, gpa, code, block, owner, &sites);
         const n = self.buf.items.len;
         if (n > self.mem.len) return;
         if (self.used + n > self.mem.len) self.reset();
         const at = self.used;
+        writable(true);
         @memcpy(self.rw[at..][0..n], self.buf.items);
+        writable(false);
+        syncCode(self.mem.ptr + at, n);
         // The next block starts 16-aligned.
         self.used = std.mem.alignForward(usize, at + n, 16);
         code.jit = @ptrCast(@alignCast(self.mem.ptr + at)); // 16-aligned (above); x86-64 needs no cast, aarch64 does
@@ -148,6 +194,13 @@ pub const Cache = struct {
     /// nonzero `mask`: only while `Env.chain_epochs & mask == seen`.
     pub fn link(self: *Cache, at: usize, to: *const fast.Entry, insns: u64, mask: u64, seen: u64) void {
         const w = self.rw.ptr + (at - @intFromPtr(self.mem.ptr));
+        if (comptime is_a64) {
+            writable(true);
+            a64.link(w, @intFromPtr(to), insns, mask, seen);
+            writable(false);
+            self.patches += 1;
+            return;
+        }
         const i: u32 = @intCast(@min(@max(insns, 1), std.math.maxInt(i32)));
         std.mem.writeInt(u32, w[site_insns0..][0..4], i, .little);
         std.mem.writeInt(u32, w[site_insns1..][0..4], i, .little);
@@ -165,6 +218,12 @@ pub const Cache = struct {
     /// engine's `chain`.
     pub fn unlink(self: *Cache, at: usize) void {
         const w = self.rw.ptr + (at - @intFromPtr(self.mem.ptr));
+        if (comptime is_a64) {
+            writable(true);
+            a64.unlink(w);
+            writable(false);
+            return;
+        }
         std.mem.writeInt(i32, w[site_gate..][0..4], site_len - (site_gate + 4), .little);
     }
 };
@@ -189,13 +248,13 @@ const never: bool = false;
 
 // The exits machine code takes without the step: `Run.exit` set, the last
 // instruction already counted retired in r15.
-fn exitTb(r: *fast.Run, imm: u64) callconv(.c) void {
+pub fn exitTb(r: *fast.Run, imm: u64) callconv(.c) void {
     r.exit = .{ .exit_tb = imm };
 }
-fn exitGoto(r: *fast.Run, imm: u64) callconv(.c) void {
+pub fn exitGoto(r: *fast.Run, imm: u64) callconv(.c) void {
     r.exit = .{ .goto_tb = imm };
 }
-fn exitLookup(r: *fast.Run, _: u64) callconv(.c) void {
+pub fn exitLookup(r: *fast.Run, _: u64) callconv(.c) void {
     r.exit = .lookup_and_goto_ptr;
 }
 
@@ -622,7 +681,7 @@ const out_label = std.math.maxInt(u32);
 /// place, and its epilogue is the one every block shares), the `Env` and
 /// the counts (already in their registers), at the loads of the state and
 /// frame bases (M12.P S4 step 5).
-pub const chain_entry = 17 + 4 * 7;
+pub const chain_entry = if (is_a64) a64.chain_entry else 17 + 4 * 7;
 
 /// `mov rax, v; mov [base + disp], rax`.
 fn entryStore(a: Asm, base: Reg, disp: usize, v: u64) Allocator.Error!void {
@@ -785,7 +844,7 @@ fn storeCur(a: Asm, o: *const fast.Op) Allocator.Error!void {
 /// and arrive at the same instruction (no `insn_start` between them, in
 /// either direction)? Then by induction each op is reached having passed
 /// the `insn_start`s before it in the code, and those alone.
-fn lazyInsns(code: *const fast.Code, block: *const Block) bool {
+pub fn lazyInsns(code: *const fast.Code, block: *const Block) bool {
     // The `insn_start`s before each op, counted up to the branch and up
     // to its target: equal, or one lies between them.
     for (code.ops, code.steps, 0..) |o, st, j| {
@@ -1312,6 +1371,10 @@ fn guest(a: Asm, bs: Bases, o: *const fast.Op, st: fast.Stepper, block: *const B
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test {
+    _ = a64;
+}
 
 test "machine code runs a block as the threaded form does" {
     if (!supported) return error.SkipZigTest;

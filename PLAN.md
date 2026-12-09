@@ -7567,6 +7567,62 @@ So an arm64 user today runs the Linux boots at 1.9-9.8x QEMU (most
   is not measured until RW-1 has arm64 hardware, and QEMU's on an arm64
   host has its own TCG backend.
 
+*SP-6 item 2, Done (2026-12-09): an AArch64 JIT backend.*
+`src/ir/jit_a64.zig` is the second emitter behind `ir.jit`'s one
+interface (`Cache`, `run`, `chain_entry`, `site`/`link`/`unlink`; the
+dispatch is comptime, the x86-64 emitter unchanged): the x86-64 design op
+for op in A64 -- the compact form and step calls, the same inline ops
+(insn_start's common path, moves, ALU, shifts and rotates, compares,
+setcond, movcond, branches, width changes, field ops as ubfx/sbfx/bfi,
+state loads and stores, a guest access's TLB hit in both byte orders),
+the five register copies (x9-x13), the lazy `Run.cur`, the counts in
+x23/x24, direct chaining through the engine's `chain` and SP-5's patched
+jumps. Two differences of form, not of behaviour: a site's patch is data
+(a gate word and the target, mask, seen and size that the site loads as
+literals), so no instruction is rewritten and only a compile syncs the
+instruction cache (`__clear_cache`); and the target goes through `br`, so
+the 2 GiB rel32 limit does not bind on arm64 (`max_size` kept as is). A
+block whose branches would be out of an A64 branch's range is not
+compiled (stays compact). W^X: Linux as on x86-64 (memfd mapped twice);
+macOS one MAP_JIT mapping, `pthread_jit_write_protect_np` around each
+write and `sys_icache_invalidate` -- **compiled and linked for
+aarch64-macos.13.0 here, never run** (no macOS machine; a hardened-runtime
+signature would need `com.apple.security.cs.allow-jit`).
+`ir.jit.supported` now covers aarch64 Linux and macOS.
+*Stages:* (a) and (b) landed as one commit -- the chaining and patch code
+is the x86-64's structure transcribed, and both are verified by the same
+runs -- (c) the check is its own.
+*Verified* (x86-64 host, an aarch64-linux-gnu.2.28 build under qemu-user
+11.1.1 with an arm64 Debian glibc that `firmware/build_a64_sysroot.sh`
+fetches -- RW-1's Docker-exported sysroot was gone, and Docker is not to
+be touched): `zig build test` for aarch64 under qemu-user (-fqemu
+--libc-runtimes): the JIT's tests (random blocks against the threaded
+form, cache resets, the branch-back case) and the engine's chaining and
+patched-jump tests pass on the machine code; the new `jit-a64` gate check
+(`tools/jit_a64_check.py`): **126 of 126 runs identical** -- traced with
+the JIT and with --no-jit against the x86-64 reference's record, and
+`--state-hash` with and without the JIT, default and eager, against the
+x86-64 build -- the eager runs having compiled 14,925 blocks, chained
+529,631 runs and patched 503 jumps. Tests beside the code: logical
+immediates against the architecture's decoding, branch re-aiming in and
+out of range, and on every host the emitter taking 400 random compact
+blocks. Bugs found on the way, before any commit: x16 (the chain call's
+target) clobbered by the count flush.
+*Gate (x86-64 host, Debug against 2aac47c's ReleaseFast reference):*
+unit, corpus 126/126, trace / trace-opt1 / trace-defer 126 identical,
+determinism, snapshot 126, tracejoin 127, jit 252, jit-a64 126 (306 s),
+package, the arch group all pass: 0 failed, 0 skipped. The x86-64 JIT's
+traces are the reference's.
+*Not measured: speed.* qemu-user's timings say nothing about the
+backend; its speed (and whether item 1's 1.4-2.4x holds on an arm64
+core) is measured only on arm64 hardware, which does not exist here --
+when RW-1 has a runner.
+*Finding:* on an aarch64 build `zig build test` fails outside the JIT, on
+the x86 KVM hypervisor's tests that do not check the host: `kvm/abi_verify`
+does not compile (x86 KVM structs), `guest.test.*` (36) and
+`kvm.ioctl.test.a bad file descriptor...` fail -- the same on 2aac47c
+untouched. They want a host-architecture skip.
+
 **Exactness (EX-7), what EX-6 left.**
 - *The ESP32's second boot.* The fork's post-reset rounds have budgets
   of 2,173,476, halving (a deadline 34.8 ms on, the length of the warp
