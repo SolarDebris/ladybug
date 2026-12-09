@@ -83,6 +83,15 @@ compact interpreter (the same results, slower), as `--no-jit` does. The
 macOS builds are cross-compiled and link-checked here; there is no macOS
 machine in the gate, so they have not been run.
 
+The `linux-aarch64` build has been run (PLAN.md M32 RW-1), not on arm64
+hardware but under qemu-user (`qemu-aarch64 -L ROOT`, ROOT an arm64
+Debian's files): `version`, hello; every arch suite's programs, 132,
+traced byte for byte as the x86-64 build traces them (the test boards'
+C plugins cross-built for it with `zig cc -target aarch64-linux-gnu`);
+the wheel installed into an arm64 Python, whose bindings run hello; and
+the tarball's `ladybug mcp`, with that Python, opening and running a
+machine.
+
 `ladybug diff`'s QEMU references (docs/mcp.md) need the oracles, which
 are scripts in the source tree's `tests/firmware`: an install finds them
 through `$LADYBUG_SRC` (a checkout), and the Docker image has them.
@@ -117,7 +126,12 @@ In CI the image runs a firmware project's checks (`docker run ... ladybug
 ci`, or the GitHub Action's `docker-image` input): [ci.md](ci.md). Git
 trusts any directory in it (`safe.directory`), since a mounted checkout
 belongs to the runner's user, not the container's. x86-64 only:
-Arch Linux publishes no arm64 image.
+Arch Linux publishes no arm64 image (nor does its archive keep arm64
+packages), so an arm64 image needs another base -- and, on an x86-64
+host, binfmt_misc registered for arm64 (root) -- and has not been built.
+
+`--esp` has been built and its smoke tests passed (PLAN.md M32 RW-1;
+3.9 GB, about 25 minutes, most of it the two QEMU builds).
 
 ## Building the pieces by hand
 
