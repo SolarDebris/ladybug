@@ -37,6 +37,13 @@ note says, to its console:
                      hands it functions to run
   rp2040-fifo-irqs   multicore_fifo_irqs: each core takes its own SIO FIFO
                      interrupt, sleep_ms on the TIMER's alarms
+  rp2040-dma         hello_dma: a memory-to-memory DMA copy
+  rp2040-dma-chain   dma/control_blocks: a control channel reprograms a
+                     data channel through its AL3 trigger (a ring on the
+                     write address, CHAIN_TO, IRQ_QUIET's null trigger) and
+                     the data channel writes the UART on its TX DREQ
+  rp2040-dma-sniff   dma/sniff_crc: the sniffer's bit-reversed CRC-32 over
+                     data and its CRC is 0
 
 Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
 images in firmware/images/agent-trial/; firmware/build_library.sh's).
@@ -83,6 +90,14 @@ EXAMPLES = {
     "rp2040-fifo-irqs": (os.path.join(LIB, "rp2040/multicore_fifo_irqs.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
                          os.path.join(LIB, "rp2040/bootrom.bin"), 20_000_000,
                          ["Hello, multicore_fifo_irqs!", "core 0 got 123, core 1 got 321!"]),
+    "rp2040-dma": (os.path.join(LIB, "rp2040/hello_dma.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                   os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000, ["Hello, world! (from DMA)"]),
+    "rp2040-dma-chain": (os.path.join(LIB, "rp2040/dma_control_blocks.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                         os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000,
+                         ["DMA control block example:", "Transferring one word at a time.\nDMA finished."]),
+    "rp2040-dma-sniff": (os.path.join(LIB, "rp2040/sniff_crc.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                         os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000,
+                         ["DMA sniff accumulator value: 0x0\r\n", "CRC32 check is good"]),
 }
 
 

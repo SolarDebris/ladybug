@@ -446,6 +446,261 @@ function sio.write(self, dev, o, size, v)
   d.dirty = true
 end
 
+-- The bus as the DMA sees it: memory through dev:mem_read/mem_write, and
+-- this script's other instances (the UART's DR, the PIOs' FIFOs, the DMA's
+-- own registers -- a control block chain) through their own read and
+-- write, alias decoding and all. A device of another script is not
+-- reachable from here: its accesses read 0 and drop the write.
+PEERS.bus = PEERS.bus or {}
+local function bus_find(addr)
+  for _, e in pairs(PEERS.bus) do
+    if addr >= e.dev.base and addr < e.dev.base + e.dev.size then return e end
+  end
+end
+local function bus_read(dev, addr, size)
+  local e = bus_find(addr)
+  if e then
+    local o = addr - e.dev.base
+    local v = e.m.read(e.self, e.dev, o & ~3, 4) or 0
+    return (v >> (8 * (o & 3))) & ((1 << (8 * size)) - 1)
+  end
+  local s = dev:mem_read(addr, size)
+  if not s then return 0 end
+  return string.unpack(size == 4 and "<I4" or size == 2 and "<I2" or "<I1", s)
+end
+local function bus_write(dev, addr, size, v)
+  local e = bus_find(addr)
+  if e then
+    -- A narrow write to a device register is replicated across the word,
+    -- as the RP2040's APB bridge does.
+    if size == 1 then v = (v & 0xff) * 0x01010101 elseif size == 2 then v = (v & 0xffff) * 0x00010001 end
+    e.m.write(e.self, e.dev, (addr - e.dev.base) & ~3, 4, v)
+    return
+  end
+  dev:mem_write(addr, string.pack(size == 4 and "<I4" or size == 2 and "<I2" or "<I1", v))
+end
+
+-- DMA: twelve channels, each READ_ADDR, WRITE_ADDR, TRANS_COUNT (written:
+-- the reload value; read: the live count) and CTRL_TRIG, and the three
+-- aliases (AL1-AL3) whose last register triggers; INTR/INTE0-1/INTF0-1/
+-- INTS0-1 (lines 0 and 1: DMA_IRQ_0/1), MULTI_CHAN_TRIGGER, the sniffer
+-- (CRC-32, CRC-32 bit-reversed, CRC-16-CCITT and its reverse, XOR, sum;
+-- BSWAP, OUT_REV, OUT_INV), CHAN_ABORT, N_CHANNELS, DBG_TCR. A triggered
+-- channel runs its transfers at once (no bus timing), in channel order,
+-- a trigger from a transfer (a control block) waiting for the transfer
+-- that made it; CHAIN_TO, IRQ_QUIET's null trigger, RING_SIZE/RING_SEL,
+-- the data sizes and BSWAP as the datasheet has them (2.5). A DREQ that is
+-- not ready (a PIO FIFO full or empty) leaves the channel busy until its
+-- peer calls PEERS.dma_kick(); the others (UART TX, the timers, a
+-- permanent request) are always ready.
+local N_DMA = 12
+local dma = { create = base(function(self, dev)
+  self.ch = {}
+  for i = 1, N_DMA do self.ch[i] = { rd = 0, wr = 0, count = 0, reload = 0, ctrl = 0, busy = false } end
+  self.intr, self.inte, self.intf = 0, { 0, 0 }, { 0, 0 }
+  self.sniff_ctrl, self.sniff = 0, 0
+  PEERS.dma = { self = self, dev = dev }
+end) }
+local function dma_irq(self, dev)
+  for k = 1, 2 do dev:irq(k - 1, ((self.intr | self.intf[k]) & self.inte[k]) ~= 0) end
+end
+local function rev32(v)
+  local r = 0
+  for _ = 1, 32 do r = (r << 1) | (v & 1); v = v >> 1 end
+  return r
+end
+local function sniff_byte(self, b)
+  local calc = (self.sniff_ctrl >> 5) & 0xf
+  local acc = self.sniff
+  if calc == 0 or calc == 1 then                      -- CRC-32 (0x04c11db7), data MSB or LSB first
+    for k = 0, 7 do
+      local bit = calc == 0 and (b >> (7 - k)) & 1 or (b >> k) & 1
+      local top = (acc >> 31) & 1
+      acc = (acc << 1) & 0xffffffff
+      if top ~= bit then acc = acc ~ 0x04c11db7 end
+    end
+  elseif calc == 2 or calc == 3 then                  -- CRC-16-CCITT (0x1021)
+    for k = 0, 7 do
+      local bit = calc == 2 and (b >> (7 - k)) & 1 or (b >> k) & 1
+      local top = (acc >> 15) & 1
+      acc = (acc << 1) & 0xffff
+      if top ~= bit then acc = acc ~ 0x1021 end
+    end
+  end
+  self.sniff = acc
+end
+local function sniff_data(self, v, size)
+  local calc = (self.sniff_ctrl >> 5) & 0xf
+  if self.sniff_ctrl & 0x200 ~= 0 then                -- BSWAP
+    if size == 4 then v = ((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >> 8) & 0xff00) | (v >> 24)
+    elseif size == 2 then v = ((v & 0xff) << 8) | (v >> 8) end
+  end
+  if calc == 0xe then self.sniff = self.sniff ~ v
+  elseif calc == 0xf then self.sniff = (self.sniff + v) & 0xffffffff
+  else for k = 0, size - 1 do sniff_byte(self, (v >> (8 * k)) & 0xff) end end
+end
+-- Is the DREQ a channel waits on ready? 0x3f permanent, 0x3b-0x3e the
+-- pacing timers; the PIOs' TX (0-3, 8-11) while not full, RX (4-7, 12-15)
+-- while not empty, through PEERS.pio_dreq.
+local function dreq_ready(sel)
+  if sel <= 15 and PEERS.pio_dreq then return PEERS.pio_dreq(sel) end
+  return true
+end
+local function dma_trigger(self, i)
+  local c = self.ch[i + 1]
+  if c.ctrl & 1 == 0 then return end                  -- not EN
+  c.count, c.busy = c.reload, true
+  self.queue = true
+end
+local function dma_complete(self, dev, i)
+  local c = self.ch[i + 1]
+  c.busy = false
+  if c.ctrl & (1 << 21) == 0 then self.intr = self.intr | (1 << i) end
+  local to = (c.ctrl >> 11) & 0xf
+  if to ~= i then dma_trigger(self, to) end
+end
+local function dma_run(self, dev)
+  if self.running then return end                     -- a trigger from a transfer: the loop picks it up
+  self.running = true
+  local budget = 1 << 20
+  local again = true
+  while again and budget > 0 do
+    again = false
+    for i = 0, N_DMA - 1 do
+      local c = self.ch[i + 1]
+      while c.busy and budget > 0 do
+        if c.count == 0 then dma_complete(self, dev, i); again = true; break end
+        if not dreq_ready((c.ctrl >> 15) & 0x3f) then break end
+        local size = 1 << ((c.ctrl >> 2) & 3)
+        local v = bus_read(dev, c.rd, size)
+        if c.ctrl & (1 << 22) ~= 0 and size > 1 then     -- BSWAP
+          if size == 4 then v = ((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >> 8) & 0xff00) | (v >> 24)
+          else v = ((v & 0xff) << 8) | (v >> 8) end
+        end
+        if c.ctrl & (1 << 23) ~= 0 and self.sniff_ctrl & 1 ~= 0 and ((self.sniff_ctrl >> 1) & 0xf) == i then
+          sniff_data(self, v, size)
+        end
+        local ring, sel = (c.ctrl >> 6) & 0xf, (c.ctrl >> 10) & 1
+        local function step(a, incr, wraps)
+          if not incr then return a end
+          if ring ~= 0 and wraps then
+            local mask = (1 << ring) - 1
+            return (a & ~mask) | ((a + size) & mask)
+          end
+          return w32(a + size)
+        end
+        local wr = c.wr
+        c.rd = step(c.rd, c.ctrl & 0x10 ~= 0, sel == 0)
+        c.wr = step(c.wr, c.ctrl & 0x20 ~= 0, sel == 1)
+        c.count = c.count - 1
+        budget = budget - 1
+        bus_write(dev, wr, size, v)
+        if c.count == 0 then dma_complete(self, dev, i); again = true; break end
+      end
+    end
+  end
+  self.running = false
+  dma_irq(self, dev)
+end
+PEERS.dma_kick = function()
+  local d = PEERS.dma
+  if d then dma_run(d.self, d.dev) end
+end
+-- The channel register at `o` (0x00-0x3f): which (rd, wr, count, ctrl) and
+-- whether a write to it triggers.
+local CHREG = {
+  [0x00] = "rd", [0x04] = "wr", [0x08] = "count", [0x0c] = "ctrl+",
+  [0x10] = "ctrl", [0x14] = "rd", [0x18] = "wr", [0x1c] = "count+",
+  [0x20] = "ctrl", [0x24] = "count", [0x28] = "rd", [0x2c] = "wr+",
+  [0x30] = "ctrl", [0x34] = "wr", [0x38] = "count", [0x3c] = "rd+",
+}
+function dma.read(self, dev, o)
+  if o < 0x300 then
+    local c = self.ch[o // 0x40 + 1]
+    local r = CHREG[o % 0x40]
+    if not c or not r then return 0 end
+    r = r:gsub("%+", "")
+    if r == "ctrl" then return (c.ctrl & ~(1 << 24)) | (c.busy and (1 << 24) or 0) end
+    return c[r]
+  end
+  if o == 0x400 then return self.intr end
+  if o == 0x404 then return self.inte[1] elseif o == 0x408 then return self.intf[1] end
+  if o == 0x40c then return (self.intr | self.intf[1]) & self.inte[1] end
+  if o == 0x414 then return self.inte[2] elseif o == 0x418 then return self.intf[2] end
+  if o == 0x41c then return (self.intr | self.intf[2]) & self.inte[2] end
+  if o == 0x434 then return self.sniff_ctrl end
+  if o == 0x438 then
+    local v = self.sniff
+    if self.sniff_ctrl & 0x400 ~= 0 then v = rev32(v) end
+    if self.sniff_ctrl & 0x800 ~= 0 then v = (~v) & 0xffffffff end
+    return v
+  end
+  if o == 0x448 then return N_DMA end
+  if o >= 0x800 and o < 0x800 + 0x40 * N_DMA and o % 0x40 == 4 then   -- CHn_DBG_TCR
+    return self.ch[(o - 0x800) // 0x40 + 1].reload
+  end
+  return self.r[o] or 0
+end
+function dma.write(self, dev, o, v)
+  if o < 0x300 then
+    local i = o // 0x40
+    local c = self.ch[i + 1]
+    local r = CHREG[o % 0x40]
+    if not c or not r then return end
+    local trig = r:sub(-1) == "+"
+    r = r:gsub("%+", "")
+    if r == "count" then c.reload = v elseif r == "ctrl" then c.ctrl = v & ~(1 << 24) else c[r] = v end
+    if trig then
+      if v == 0 and r ~= "ctrl" then
+        -- a null trigger: no start; with IRQ_QUIET, the channel's interrupt
+        if c.ctrl & (1 << 21) ~= 0 then self.intr = self.intr | (1 << i) end
+      else
+        dma_trigger(self, i)
+      end
+    end
+    dma_run(self, dev)
+    return
+  end
+  if o == 0x400 or o == 0x40c or o == 0x41c then self.intr = self.intr & ~v   -- INTR/INTS: a 1 clears
+  elseif o == 0x404 then self.inte[1] = v & 0xfff elseif o == 0x408 then self.intf[1] = v & 0xfff
+  elseif o == 0x414 then self.inte[2] = v & 0xfff elseif o == 0x418 then self.intf[2] = v & 0xfff
+  elseif o == 0x430 then                              -- MULTI_CHAN_TRIGGER
+    for i = 0, N_DMA - 1 do if (v >> i) & 1 ~= 0 then dma_trigger(self, i) end end
+    dma_run(self, dev)
+  elseif o == 0x434 then self.sniff_ctrl = v
+  elseif o == 0x438 then self.sniff = v
+  elseif o == 0x444 then                              -- CHAN_ABORT: done at once
+    for i = 0, N_DMA - 1 do if (v >> i) & 1 ~= 0 then self.ch[i + 1].busy = false end end
+  else self.r[o] = v end
+  dma_irq(self, dev)
+end
+-- What a SET/CLR/XOR alias starts from: the stored value (CTRL without
+-- BUSY, TRANS_COUNT's reload), not a read's.
+function dma.peek(self, dev, o)
+  if o < 0x300 then
+    local c, r = self.ch[o // 0x40 + 1], CHREG[o % 0x40]
+    if not c or not r then return 0 end
+    r = r:gsub("%+", "")
+    if r == "ctrl" then return c.ctrl elseif r == "count" then return c.reload end
+    return c[r]
+  end
+  if o == 0x400 or o == 0x40c or o == 0x41c then return 0 end   -- W1C: an alias clears only what it names
+  return dma.read(self, dev, o)
+end
+
+-- Every model registers its instance on the bus (by base), as its create
+-- runs: the DMA reaches it there.
+local function on_bus(t)
+  local create = t.create
+  t.create = function(dev, args)
+    local self = create(dev, args)
+    PEERS.bus[dev.base] = { m = t, self = self, dev = dev }
+    return self
+  end
+  return t
+end
+
 return { name = "lib-rp2040", models = {
-  regs = aliased(regs), io_qspi = aliased(io_qspi), ssi = ssi, resets = aliased(resets), clocks = aliased(clocks), xosc = aliased(xosc),
-  pll = aliased(pll), timer = aliased(timer), uart = aliased(uart), sio = sio } }
+  regs = on_bus(aliased(regs)), io_qspi = on_bus(aliased(io_qspi)), ssi = on_bus(ssi), resets = on_bus(aliased(resets)),
+  clocks = on_bus(aliased(clocks)), xosc = on_bus(aliased(xosc)), pll = on_bus(aliased(pll)), timer = on_bus(aliased(timer)),
+  uart = on_bus(aliased(uart)), sio = on_bus(sio), dma = on_bus(aliased(dma)) } }

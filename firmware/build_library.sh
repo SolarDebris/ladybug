@@ -10,6 +10,12 @@
 #                                given functions to run over the FIFOs
 #   rp2040/multicore_fifo_irqs.elf   multicore/multicore_fifo_irqs: each core
 #                                takes its own SIO FIFO interrupt
+#   rp2040/hello_dma.elf         dma/hello_dma: a memory-to-memory copy
+#   rp2040/dma_control_blocks.elf    dma/control_blocks: a control channel
+#                                reprograms a data channel (ring, chain,
+#                                IRQ_QUIET's null trigger) that writes the
+#                                UART on its TX DREQ
+#   rp2040/sniff_crc.elf         dma/sniff_crc: the sniffer's CRC-32
 #   rp2040/bootrom.bin           the B2 mask ROM (build_agent_bench.sh's),
 #                                where both cores start
 #
@@ -48,6 +54,9 @@ BOOTROM_SHA=3a3c4c617d83bc9b910a6fa7bfdffa11ce26ff89370271d861507be821cc49aa  # 
 RP2040_EXAMPLES=(
     "multicore_runner 3299522ac2cb9bf2ddbf36a87811e688a6f2f4827c806d84dc9552848d497cf4"
     "multicore_fifo_irqs 1ac0cf628a3ebeec7991220114dec5082a9c806007b3bfbc09ceb845494617ae"
+    "hello_dma 9b5a6bf9d7d88a2ef67fe24b5855eddacc8b7538d3eee5e5098f565489f051a5"
+    "dma_control_blocks b065a2a10a74860ff88966767604670ad84fda31cb5b1f615d53270a62d948d3"
+    "sniff_crc 5bea4fac0467f7b185fd1e89eeab88c85c79016dc4efdcc66f2ea51f9981f8c3"
 )
 BOOTROM_BIN_SHA=9c19b46f068c21f90d200c514faad4a0d5cecfc978f155b8c9d25cb6bc2efd81
 
