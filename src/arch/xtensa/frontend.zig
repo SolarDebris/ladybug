@@ -41,15 +41,12 @@ pub fn For(comptime cfg: Config) type {
             const desc = &b.s.desc;
             const opts = b.opts;
             const ram = desc.flashRegion().?;
-            const tb = desc.timebase;
             const tagptr: u32 = (cfg.sysrom + 0x20000 - 33) & ~@as(u32, 0xff);
-            const cpu = Cpu.create(b.gpa, &b.s.sys.space, .{
+            const cpu = Cpu.create(b.gpa, &b.s.sys.space, emu.cpumixin.timed(cpu_mod.Options, desc.timebase, .{
                 .fault_log = opts.fault_log,
                 .stop_on_fault = opts.stop_on_fault,
-                .tick_ns = if (tb) |t| t.tick_ns else 1,
-                .exact_time = tb != null,
                 .boot_a2 = tagptr,
-            }) catch |e| {
+            })) catch |e| {
                 return b.fail("cannot create the {s} core: {t}", .{ cfg.name, e });
             };
             errdefer cpu.destroy(b.gpa);
@@ -145,15 +142,12 @@ pub const Esp32 = struct {
     }
 
     fn options(b: *Setup, index: u8) cpu_mod.Options {
-        const tb = b.s.desc.timebase;
-        return .{
+        return emu.cpumixin.timed(cpu_mod.Options, b.s.desc.timebase, .{
             .fault_log = b.opts.fault_log,
             .stop_on_fault = b.opts.stop_on_fault,
-            .tick_ns = if (tb) |t| t.tick_ns else 1,
-            .exact_time = tb != null,
             .prid = prid[index],
             .index = index,
-        };
+        });
     }
 
     fn loadRom(b: *Setup, path: []const u8, at: u64) session.Error!void {
@@ -291,15 +285,12 @@ pub const Esp32s3 = struct {
     }
 
     fn options(b: *Setup, index: u8) cpu_mod.Options {
-        const tb = b.s.desc.timebase;
-        return .{
+        return emu.cpumixin.timed(cpu_mod.Options, b.s.desc.timebase, .{
             .fault_log = b.opts.fault_log,
             .stop_on_fault = b.opts.stop_on_fault,
-            .tick_ns = if (tb) |t| t.tick_ns else 1,
-            .exact_time = tb != null,
             .prid = prid[index],
             .index = index,
-        };
+        });
     }
 
     fn loadRom(b: *Setup, path: []const u8, at: u64) session.Error!void {

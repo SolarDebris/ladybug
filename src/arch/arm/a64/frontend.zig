@@ -63,7 +63,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     }
     // One core: QEMU's boot stub runs first, from reset (`writeBootStub`).
     const stub = desc.boot == .linux and desc.bios == null and desc.cpus == 1;
-    const cpu = Cpu.create(b.gpa, &b.s.sys.space, .{
+    const cpu = Cpu.create(b.gpa, &b.s.sys.space, emu.cpumixin.timed(cpu_mod.Config, desc.timebase, .{
         .model = model,
         .fault_log = opts.fault_log,
         .stop_on_fault = opts.stop_on_fault,
@@ -77,9 +77,8 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .trace_fp = desc.fpu != null,
         .linux_dtb = if (stub) null else dtb_at,
         .el_max = desc.el_max,
-        .exact_time = desc.timebase != null,
         .cpus = desc.cpus,
-    }) catch |e| {
+    })) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };
     errdefer cpu.destroy(b.gpa);

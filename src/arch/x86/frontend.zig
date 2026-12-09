@@ -84,18 +84,17 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     const entry = if (desc.entry_state) |text| cpu_mod.parseEntry(text) orelse {
         return b.fail("{s}: \"entry_state\" is not key=value words as oracle_x86.py writes them", .{opts.machine_path});
     } else cpu_mod.Entry.reset;
-    const cpu = Cpu.create(b.gpa, &b.s.sys.space, .{
+    const cpu = Cpu.create(b.gpa, &b.s.sys.space, emu.cpumixin.timed(cpu_mod.Config, desc.timebase, .{
         .model = model,
         .entry = entry,
         .tsc_boot = if (desc.timebase) |t| t.boot_ticks else 0,
-        .tick_ns = if (desc.timebase) |t| t.tick_ns else 1,
         .board = board,
         .fw_cfg = fw,
         .pc = pc_cfg,
         .fault_log = opts.fault_log,
         .stop_on_fault = opts.stop_on_fault,
         .trace_fp = if (desc.fpu) |f| !std.mem.eql(u8, f, "none") else false,
-    }) catch |e| {
+    })) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };
     fw = null; // the CPU's now

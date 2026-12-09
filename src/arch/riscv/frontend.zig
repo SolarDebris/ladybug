@@ -45,7 +45,6 @@ pub fn For(comptime XLEN: u8) type {
             };
             const ram = desc.flashRegion().?;
             const ram_end = @min(ram.base + ram.size, 0x1_0000_0000);
-            const tb = desc.timebase;
             // A Linux boot, as QEMU's virt lays out -bios, -kernel and its device
             // tree: the firmware at the start of RAM, the kernel at the next 4 MiB
             // after it (2 MiB for RV64: riscv_calc_kernel_start_addr), the device
@@ -73,16 +72,12 @@ pub fn For(comptime XLEN: u8) type {
                 if (desc.bios == null) return b.fail("{s}: an esp32c3 machine needs its ROM as \"bios\"", .{opts.machine_path});
                 bios = try b.readBeside(desc.bios.?, 0x60000 + 1, "ROM");
             }
-            const cpu = Cpu.create(gpa, &b.s.sys.space, .{
+            const cpu = Cpu.create(gpa, &b.s.sys.space, emu.cpumixin.timed(cpu_mod.Config, desc.timebase, .{
                 .model = model,
                 .fdt_addr = fdt_at,
                 .fault_log = opts.fault_log,
                 .stop_on_fault = opts.stop_on_fault,
                 .console = opts.console,
-                .tick_ns = if (tb) |t| t.tick_ns else 1,
-                .boot_ticks = if (tb) |t| t.boot_ticks else 0,
-                .time_hz = if (tb) |t| t.count_hz else 10_000_000,
-                .exact_time = tb != null,
                 .aclint_base = if (desc.interrupt_controller) |ic| switch (ic.kind) {
                     .clint => ic.base,
                     .plic => ic.clint_base orelse 0x0200_0000,
@@ -95,7 +90,7 @@ pub fn For(comptime XLEN: u8) type {
                 .harts = desc.cpus,
                 .rom_start = desc.cpus > 1 and linux,
                 .trace_fp = if (desc.fpu) |f| !std.mem.eql(u8, f, "none") else false,
-            }) catch |e| {
+            })) catch |e| {
                 return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
             };
             errdefer cpu.destroy(gpa);

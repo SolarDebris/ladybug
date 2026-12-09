@@ -101,11 +101,11 @@ pub const Config = struct {
     /// Time, as QEMU's virt keeps it under -icount: each instruction
     /// `tick_ns` ns of virtual time, the first `boot_ticks` of them the
     /// reset ROM's. mcycle counts ns, minstret instructions (both with
-    /// the one reading them), and `time` the ACLINT's mtime at `time_hz`
+    /// the one reading them), and `time` the ACLINT's mtime at `count_hz`
     /// (the ACLINT keeps the same).
     tick_ns: u32 = 1,
     boot_ticks: u32 = 0,
-    time_hz: u64 = 10_000_000,
+    count_hz: u64 = 10_000_000,
     /// Time to the instruction: CSR reads see the instruction doing them.
     exact_time: bool = false,
     /// The ACLINT (virt's: MSWI at +0, MTIMER's mtimecmp at +0x4000 and
@@ -497,13 +497,41 @@ pub fn Hart(comptime xlen: u8) type {
                 "yielded",
             } });
 
-            pub fn saveCore(self: *const Cpu) Core {
-                return snap.save(self);
-            }
-
-            pub fn restoreCore(self: *Cpu, c: Core) void {
-                snap.restore(self, &c);
-            }
+            // The contract functions every core writes the same way, and the
+            // helpers' shared ones (src/emu/cpumixin.zig, PLAN.md M32 ST-15).
+            const mix = emu.cpumixin.Mixin(Cpu);
+            pub const saveCore = mix.saveCore;
+            pub const restoreCore = mix.restoreCore;
+            pub const stateBytes = mix.stateBytes;
+            pub const helpers = mix.helpers;
+            pub const takeStop = mix.takeStop;
+            pub const redirected = mix.redirected;
+            pub const takeRemap = mix.takeRemap;
+            /// A WFI with an interrupt pending on one of several harts: the
+            /// turn is over (`yielded`).
+            pub const takeYield = mix.takeYield;
+            /// Does the exception a helper just raised take its instruction's
+            /// time? QEMU raises what its decoder finds -- ECALL, EBREAK, an
+            /// illegal instruction -- without rewinding icount, so the clock (time,
+            /// mcycle) counts the instruction; what a helper refuses at run time (a
+            /// CSR, MRET/SRET/WFI/SFENCE.VMA by privilege) rewinds, as a memory
+            /// fault does. minstret counts neither (`Csr.instret_lost`).
+            pub const exceptionTimed = mix.exceptionTimed;
+            pub const trapUnalignedPtr = mix.trapUnalignedPtr;
+            pub const exitRequestPtr = mix.exitRequestPtr;
+            pub const monitorPtr = mix.monitorPtr;
+            pub const lastRetiredPtr = mix.lastRetiredPtr;
+            pub const setClockHook = mix.setClockHook;
+            pub const exactTime = mix.exactTime;
+            pub const resyncClock = mix.resyncClock;
+            pub const isSleeping = mix.isSleeping;
+            pub const sleepStop = mix.sleepStop;
+            pub const traceFlags = mix.traceFlags;
+            pub const writeTrace = mix.writeTrace;
+            /// The exact clock, in the middle of a block (a counter's CSR).
+            const syncClock = mix.syncClock;
+            const from = mix.from;
+            const stopWith = mix.stopWith;
 
             /// What `restoreCore` derives once `Core`'s fields are back.
             pub fn afterRestore(self: *Cpu, _: *const Core) void {
@@ -683,11 +711,6 @@ pub fn Hart(comptime xlen: u8) type {
                 self.space.tlb.flush();
                 if (self.hasH()) self.qtlb.flush();
                 self.remap = 3;
-            }
-
-            pub fn takeRemap(self: *Cpu) u2 {
-                defer self.remap = 0;
-                return self.remap;
             }
 
             pub fn codeHalf(va: u64) u1 {
@@ -919,10 +942,6 @@ pub fn Hart(comptime xlen: u8) type {
 
             // -- engine interface ----------------------------------------------------
 
-            pub fn stateBytes(self: *Cpu) []u8 {
-                return std.mem.asBytes(&self.state);
-            }
-
             pub fn pc(self: *Cpu) u64 {
                 return self.state.pc;
             }
@@ -960,28 +979,6 @@ pub fn Hart(comptime xlen: u8) type {
                 return lift.Lifter(xlen).translate(space, layout, self.cfg.model.ext, at, m, max_insns, b);
             }
 
-            pub fn monitorPtr(self: *Cpu) *interp.Monitor {
-                return &self.monitor;
-            }
-
-            pub fn trapUnalignedPtr(self: *Cpu) *const bool {
-                return &self.unalign_trap;
-            }
-
-            pub fn exitRequestPtr(self: *Cpu) *bool {
-                return &self.exit_request;
-            }
-
-            pub fn takeStop(self: *Cpu) ?Stop {
-                defer self.stop = null;
-                return self.stop;
-            }
-
-            pub fn redirected(self: *Cpu) bool {
-                defer self.redirect = false;
-                return self.redirect;
-            }
-
             /// When the hart's timer fires in ns (QEMU's timer list is ordered by
             /// them): mtimecmp's deadline need not be on a tick.
             pub fn nextDueNs(self: *const Cpu) ?u64 {
@@ -1003,13 +1000,6 @@ pub fn Hart(comptime xlen: u8) type {
 
             /// The time of instructions counted and not run, once (the engine
             /// adds it to the machine clock).
-            /// A WFI with an interrupt pending on one of several harts: the
-            /// turn is over (`yielded`).
-            pub fn takeYield(self: *Cpu) bool {
-                defer self.yielded = false;
-                return self.yielded;
-            }
-
             pub fn takeExtraTicks(self: *Cpu) u64 {
                 const k = self.extra_ticks;
                 self.extra_ticks = 0;
@@ -1049,10 +1039,6 @@ pub fn Hart(comptime xlen: u8) type {
                 return n;
             }
 
-            pub fn isSleeping(self: *Cpu) bool {
-                return self.sleeping != .awake;
-            }
-
             /// While waiting: when the timer will wake the hart (it wakes for a
             /// pending interrupt that is enabled in mie, whatever MIE says).
             pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
@@ -1065,33 +1051,6 @@ pub fn Hart(comptime xlen: u8) type {
             /// so a superblock trace is not run past it.
             pub fn nextDue(self: *const Cpu) u64 {
                 return self.csr.timer_due;
-            }
-
-            /// Does the exception a helper just raised take its instruction's
-            /// time? QEMU raises what its decoder finds -- ECALL, EBREAK, an
-            /// illegal instruction -- without rewinding icount, so the clock (time,
-            /// mcycle) counts the instruction; what a helper refuses at run time (a
-            /// CSR, MRET/SRET/WFI/SFENCE.VMA by privilege) rewinds, as a memory
-            /// fault does. minstret counts neither (`Csr.instret_lost`).
-            pub fn exceptionTimed(self: *Cpu) bool {
-                defer self.exc_timed = false;
-                return self.exc_timed;
-            }
-
-            pub fn exactTime(self: *const Cpu) bool {
-                return self.cfg.exact_time;
-            }
-
-            pub fn setClockHook(self: *Cpu, h: emu.engine.ClockHook) void {
-                self.clock_hook = h;
-            }
-
-            pub fn sleepStop(self: *Cpu) Stop {
-                return .{ .wfi = self.sleep_pc };
-            }
-
-            pub fn resyncClock(self: *Cpu, now: u64) void {
-                self.last_retired = now;
             }
 
             /// A fetch, load or store failed: an access fault, a misaligned
@@ -1208,25 +1167,11 @@ pub fn Hart(comptime xlen: u8) type {
                 return self.csr.timer_due;
             }
 
-            /// The time `quietBoundary` notes, for a patched jump between
-            /// blocks to note it as it does (PLAN.md M31 SP-5).
-            pub fn lastRetiredPtr(self: *Cpu) *u64 {
-                return &self.last_retired;
-            }
-
             /// The mode at a direct exit is its block's: every instruction
             /// that changes it is a helper call or ends its block
             /// otherwise, so a direct exit may be patched to its target
             /// once (PLAN.md M31 SP-5).
             pub const direct_exit_mode_fixed = {};
-
-            pub fn writeTrace(self: *Cpu, w: *std.Io.Writer, at: u64) !void {
-                return formatTrace(std.mem.asBytes(&self.state), self.traceFlags(), w, at);
-            }
-
-            pub fn traceFlags(self: *const Cpu) u32 {
-                return if (self.cfg.trace_fp) emu.trace.FLAG_FP else 0;
-            }
 
             /// The pinned RISC-V trace line (tests/firmware/oracle_riscv.py): `pc
             /// x1-x31`, each %08x (%016x on RV64). With FLAG_FP (PLAN.md M24),
@@ -1436,7 +1381,7 @@ pub fn Hart(comptime xlen: u8) type {
             /// mtime at virtual time `ns` (QEMU's muldiv64 of the ns, plus what
             /// writes to mtime added).
             fn rtc(self: *const Cpu, ns: u64) u64 {
-                const t: u64 = @truncate(@as(u128, ns) * self.cfg.time_hz / std.time.ns_per_s);
+                const t: u64 = @truncate(@as(u128, ns) * self.cfg.count_hz / std.time.ns_per_s);
                 return t +% self.csr.mtime_delta;
             }
 
@@ -1467,8 +1412,8 @@ pub fn Hart(comptime xlen: u8) type {
                 }
                 c.ip_hw &= ~IP.mti;
                 const diff = v - r;
-                if (diff > @as(u64, std.math.maxInt(i64)) / std.time.ns_per_s * self.cfg.time_hz) return;
-                c.timer_deadline = ns + @as(u64, @truncate(@as(u128, diff) * std.time.ns_per_s / self.cfg.time_hz));
+                if (diff > @as(u64, std.math.maxInt(i64)) / std.time.ns_per_s * self.cfg.count_hz) return;
+                c.timer_deadline = ns + @as(u64, @truncate(@as(u128, diff) * std.time.ns_per_s / self.cfg.count_hz));
                 c.timer_due = self.clockFor(c.timer_deadline);
                 // Several harts: the scheduler hears (QEMU's timer_mod), the
                 // deadline in place (`nextDueNs`).
@@ -1706,15 +1651,6 @@ pub fn Hart(comptime xlen: u8) type {
                 const k = i >> 1;
                 c.ctr_frozen[k][h] = v;
                 c.ctr_base[k][h] = self.rawHalf(i, h) -% v;
-            }
-
-            /// The exact clock, in the middle of a block (a counter's CSR).
-            fn syncClock(self: *Cpu) void {
-                if (!self.cfg.exact_time) return;
-                if (self.clock_hook) |h| {
-                    h.func(h.ctx);
-                    self.last_retired = h.now.*;
-                }
             }
 
             /// The CSRs only RV32 has: the high halves (mstatush, medelegh,
@@ -3211,15 +3147,6 @@ pub fn Hart(comptime xlen: u8) type {
 
             // -- helpers ---------------------------------------------------------------
 
-            fn from(ctx: ?*anyopaque) *Cpu {
-                return @ptrCast(@alignCast(ctx.?));
-            }
-
-            fn stopWith(self: *Cpu, s: Stop) interp.HelperError {
-                self.stop = s;
-                return interp.HelperError.Stop;
-            }
-
             fn logFault(self: *Cpu, what: []const u8, at: u64, word: u32) void {
                 if (self.cfg.fault_log) |w| {
                     w.print("fault: {s} at pc=0x{x:0>8} (insn 0x{x:0>8})\n", .{ what, at, word }) catch {};
@@ -3441,7 +3368,7 @@ pub fn Hart(comptime xlen: u8) type {
                 return @as(W, @truncate(r));
             }
 
-            const helper_table = blk: {
+            pub const helper_table = blk: {
                 const impl = .{
                     .exception = hException,
                     .csr = hCsr,
@@ -3460,11 +3387,6 @@ pub fn Hart(comptime xlen: u8) type {
                 for (ids) |id| t[@intFromEnum(id)] = @field(impl, @tagName(id));
                 break :blk t;
             };
-
-            pub fn helpers(self: *Cpu) []const interp.Helper {
-                _ = self;
-                return &helper_table;
-            }
 
             pub fn clockSyncHelper() u64 {
                 return @intFromEnum(HelperId.clock_sync);

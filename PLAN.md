@@ -10730,6 +10730,51 @@ next changed.
   commit, then a gate check. `-Dfrontends=` for developer builds
   (session.zig instantiates the engine for 11 frontends), if a
   measurement says the edit-compile loop gains.
+  *Done, the mixin (2026-12-09).* src/emu/cpumixin.zig: `Mixin(Cpu)`
+  holds the functions every core wrote the same way, and a core names
+  each it takes (`const mix = emu.cpumixin.Mixin(Cpu); pub const
+  takeStop = mix.takeStop;` -- Zig 0.16 has no `usingnamespace`), so
+  the declarations, their names and signatures are the contract's as
+  before and contract.zig is unchanged. 149 definitions over the seven
+  cores became aliases: `takeStop`, `redirected`, `takeTbFlush`,
+  `takeRemap`, `takeYield`, `exceptionTimed`, `stateBytes`,
+  `trapUnalignedPtr`, `exitRequestPtr`, `monitorPtr`, `lastRetiredPtr`,
+  `helpers` (each core's `helper_table` is now `pub` for it),
+  `setClockHook`, `exactTime`, `resyncClock`, `isSleeping` (a bool
+  `sleeping` or an enum's `!= .awake`, chosen at compile time),
+  `sleepStop`, `hasQueuedWork`, `traceFlags`, `writeTrace` (the core's
+  `formatTrace` with its `traceFlags`, 0 without), `saveCore`,
+  `restoreCore`, and the helpers' private `from`, `stopWith`,
+  `syncClock`, `hClockSync`. A script checked each removed body against
+  the mixin's before folding it; a core-specific doc comment (what QEMU
+  counts in `exceptionTimed`, what flushes in `takeTbFlush`) stays on
+  the alias. Kept, because they differ: M's `resyncClock` (also
+  re-anchors the trigger) and `sleepStop` (fault loop, halt or WFI), A's
+  `sleepStop` (halt vs WFI/WFE); MIPS's and Xtensa's `traceFlags` (always
+  0); Xtensa's `exactTime` and `syncClock` (its configuration is
+  `opts`); RISC-V's, Xtensa's and x86's `hClockSync` (never calls the
+  hook). Not folded though alike: `regSink`/`irqSink` and
+  `clockSyncHelper` (they name file-private `regSet`, `irqLine`,
+  `HelperId`, as many lines to pass in as to keep; RISC-V's and Xtensa's
+  `irqSink` differ anyway), MIPS's and x86's `quietBoundary` (calls a
+  private `pendingWork`), M's and A's `hWfi` (an instruction's helper).
+  The timebase: `emu.cpumixin.timed(Config, desc.timebase, .{...})` in
+  each frontend sets whichever of `tick_ns`, `count_hz`, `boot_ticks`,
+  `exact_time` the configuration has; without a timebase the
+  configuration's defaults, which are the values the frontends wrote
+  (RISC-V's `time_hz` renamed `count_hz` for it; x86's `tsc_boot` stays
+  explicit -- x86/kvm_state.zig reads it -- and its `exact_time` defaults
+  true as before). Net -537 lines in src/arch (cpu.zig -517, frontends
+  -20) for 220 of mixin plus 170 of its tests. Tests: cpumixin.zig
+  "Mixin: ..." (each function on a stand-in core, and its signatures
+  through `contract.cpuProblems`) and "timed: ..."; contract.zig's
+  "every shipped frontend meets the contract" unchanged. No behaviour
+  change, against a ReleaseFast build of cdfde4e: unit, corpus (123),
+  trace, trace-opt1, trace-defer, determinism, snapshot, snapfile,
+  revcheck, tracejoin, jit, fork and arch pass on Debug; on ReleaseFast
+  the kernel fingerprints malta, riscv (RV32), x86, xtensa, a64-secure
+  and a32-smp agree. Not done: `-Dfrontends=` (no measurement taken) and
+  the `zig fmt` commit (the orchestrator's).
 - *Not now:* one contract for the built-in SoC and interrupt-controller
   devices (Xtensa has a `Soc` object, RISC-V keeps ACLINT, PLIC and the
   ESP32-C3's matrix in `Cpu`, x86 registers 20 port devices from
