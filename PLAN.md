@@ -10391,6 +10391,19 @@ later "0 failed, 0 skipped" rests on it.
   Test: agent_check.py `json` (a Cortex-M reset vector without the Thumb
   bit: the object, the three files, the text run's stop line; failed
   on cbd19c7). docs/json.md says it.
+  *Proofreading (2026-12-09):* "as it was" holds for a plain run only.
+  After a stop in the reset the setup that follows the boot still runs,
+  so an option that fails there (a missing `--hle`/`--script`/`--svd`
+  file, `--snapshot-at pc=` an unknown symbol, `--taint` without
+  `--dataflow`) or a point never reached (`--snapshot-at insn=10
+  --snapshot-out`) now ends the run with that error (exit 2 or 3, no
+  `stop:` line; under `--json` the setup-failure form) where the old code
+  printed the stop and exited 1; `--snapshot-at stop` writes a snapshot
+  at 0 instructions. This is what any early stop does, so kept; docs/json.md
+  says so. Not covered by BUG-6: `fuzz` (text or `--json`) on such an
+  image still says "could not reach the fuzzing start point: BootFailed"
+  and exits 3 with nothing on stdout, as before (the C API reports it
+  through `lb_open`/`lb_reset`'s stop).
 - **BUG-7. Smaller.**
   - Ownership handed over before the last fallible step, on OOM only
     (read): tbcache.zig:549 (`cache.put`, then a resize fails: the
@@ -10520,6 +10533,13 @@ next changed.
   `LB_API_VERSION = 2` against the header's 3 (unused by the bindings;
   its docstring said everything was declared against version 2 though
   version 3's functions are) -- now 3. No behaviour change.
+  *Proofreading (2026-12-09), two leniencies, neither hiding a mismatch
+  today:* capi_abi_verify.zig:177 lets any 32-bit Zig integer match a C
+  `unsigned` whatever its sign (the header has no plain `unsigned`;
+  enums are checked value by value), and `usize` matches `uint64_t` on a
+  64-bit host; capi_py_check.py cannot see a `size_t`/`uint64_t` swap
+  (shown: lb_mem_read's two swapped in a copy of the header, still
+  "agree") and checks only the `LB_*` constants _capi.py defines.
 - **ST-9. Core snapshot code derived.** The seven cores each list their
   state three times (the struct, save, restore: a/cpu.zig:340-432,
   riscv/cpu.zig:447-492, mips/cpu.zig:230-267, ...). A comptime field

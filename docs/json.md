@@ -65,7 +65,10 @@ setup), stdout is still one object:
 A guest that stops in its reset (a Cortex-M reset vector without the
 Thumb bit is `invalid_state` before the first instruction) has a stop:
 the run's whole object below, `retired` 0, and `--mmio-report`,
-`--coverage` and `--trace-out` are written as at any other stop.
+`--coverage` and `--trace-out` are written as at any other stop. The
+setup after the boot still runs, so, as after any early stop, an option
+that cannot be met then (a missing `--hle` script, a `--snapshot-at`
+point never reached) ends the run with its own error instead.
 
 `error` is the text output's last `ladybug:` line (without the prefix),
 else stderr's last line; `null` when the run reached its stop.
