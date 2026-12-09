@@ -7453,6 +7453,120 @@ Not taken up: the register allocator for a block's temps (SP-5 item 3;
 the read-caching experiment found nothing to gain in reloads, and no
 profile since argues for the stores).
 
+*SP-6 item 1 results (2026-12-09).* Measured on 28b4853 built
+ReleaseFast, on this x86-64 host (24 threads, no other coder running; a
+browser's media process at ~70% of one core throughout). Nothing in the
+engine changed.
+
+*How.* `perf` is not installed, and LADYBUG_HOSTPROF samples only the
+leaf rip, which does not say which phase an inlined helper belongs to.
+So a scratch build (branch `sp6-txprof-scratch`, not for merging:
+`src/emu/txprof.zig`, LADYBUG_TXPROF=FILE) sums rdtsc around each part of
+the translation path and writes the sums at SIGTERM: *lift* (the arch's
+`translate`, the guest fetch through the MMU included), *the rest of the
+translation* (`tbcache.lookup` after the cache miss: newTb, clone out of
+the scratch, verify, page index), *optimise* (`optimizeTb`: the passes,
+the compact form, the epilogues), *JIT* (`jit.Cache.compile`) and *trace
+joins* (`joinTrace` up to its own optimizeTb, which is counted under
+optimise). Wall time is from the first engine's init to the SIGTERM at
+the boot's last bench.py mark (a scratch driver following bench.py's
+marks). The instrumentation costs nothing measurable: interleaved with
+the uninstrumented build (`bench.py --boots --runs 3 --no-qemu`), armv8
+7.81/7.95 s, arm64-kvm 5.40/5.38, rv64 5.32/5.17, secure 3.95/3.99.
+
+*1a. Where translation time goes* (JIT on, the default; medians of 3
+runs, run-to-run spread 1-4%; ms, and % of wall):
+
+| boot (to) | wall | translation | lift | rest of translation | optimise (of it compact) | JIT | trace joins | translations / optimised / JIT-compiled |
+|---|---|---|---|---|---|---|---|---|
+| secure (login) | 3917 | 1284 (32.8%) | 485 (12.4%) | 247 | 355 (67) | 178 | 19 | 225k / 72k / 27k |
+| arm64-kvm (guest) | 5419 | 1485 (27.4%) | 531 (9.8%) | 276 | 393 (74) | 260 | 23 | 239k / 77k / 39k |
+| armv8 (enter) | 7901 | 1288 (16.3%) | 393 (5.0%) | 210 | 362 (69) | 304 | 22 | 184k / 72k / 46k |
+| rv64 (login) | 5322 | 1134 (21.3%) | 489 (9.2%) | 176 | 285 (52) | 168 | 15 | 174k / 74k / 29k |
+
+The lift is 36-38% of translation on the two translation-bound boots
+(30% armv8, 43% rv64) -- the largest single part, but not the larger
+part: optimise + compact 26-28%, JIT 14-18%, the rest of a translation
+(clone, verify, index) 19%. Per block: a lift ~2.2 us, the rest ~1.1 us,
+an optimisation ~5 us, a JIT compile ~6.7 us. Two thirds of the blocks
+translated never get hot enough to be optimised. Lifts of a (pc, pa,
+mode) already lifted earlier in the same run (one run each): secure 15%
+of lifts (73 ms), arm64-kvm 7% (37 ms), armv8 6% (22 ms), rv64 22% (95
+ms) -- an in-memory cache of lifted IR across flushes would save at most
+those.
+
+With `--no-jit` (an arm64 build's path, below) translation is 19% of
+wall on secure (lift 8.4%), arm64-kvm 16% (6.8%), armv8 7% (2.8%), rv64
+12% (6.0%).
+
+*1b. What an arm64 host runs today.* `ir.jit.supported` is
+`x86_64 and linux`, and `Engine.jit_on` defaults to it; nothing else in
+the engine depends on the host's architecture (hostprof and KVM aside).
+So a Linux/arm64 build (the Docker image) runs exactly the path `emu
+--no-jit` takes on x86-64: optimised blocks in the compact form, cold
+ones in the IR interpreter, no chaining. (A macOS build also lacks
+space.zig's mmap'd, huge-page region backing; not measured.) Timed here
+on x86-64 -- *not* arm64 hardware, and not the aarch64 build under
+qemu-user -- with a wrapper adding `--no-jit` to the reference build,
+interleaved with the JIT build and QEMU (`bench.py --boots --runs 3`,
+seconds, medians; every row's three runs within 4% but xtensa's no-JIT
+7.1-8.0 and esp32s3's JIT 2.9-3.3):
+
+| boot (end point) | QEMU | JIT | ratio | no JIT (arm64 today) | ratio | JIT gain |
+|---|---|---|---|---|---|---|
+| armv7 (press Enter) | 5.40 | 13.51 | 2.50x | 32.46 | 6.01x | 2.40x |
+| armv7-smp2 | 10.71 | 32.75 | 3.06x | 104.53 | 9.76x | 3.19x |
+| armv8 | 6.32 | 7.88 | 1.25x | 14.14 | 2.24x | 1.79x |
+| armv8-smp2 | 4.17 | 9.88 | 2.37x | 16.44 | 3.94x | 1.66x |
+| armv8-gicv3 | 6.29 | 7.89 | 1.26x | 14.09 | 2.24x | 1.79x |
+| armv8-gicv3-smp2 | 4.20 | 10.02 | 2.38x | 16.73 | 3.98x | 1.67x |
+| arm64-compat (login) | 0.70 | 2.99 | 4.27x | 4.39 | 6.27x | 1.47x |
+| arm64-kvm (host login) | 0.77 | 3.25 | 4.23x | 5.00 | 6.51x | 1.54x |
+| arm64-kvm (nested guest) | 1.38 | 5.46 | 3.96x | 7.65 | 5.54x | 1.40x |
+| malta-be | 3.64 | 11.64 | 3.20x | 16.21 | 4.45x | 1.39x |
+| malta-le | 3.97 | 13.20 | 3.33x | 18.05 | 4.55x | 1.37x |
+| rv32 (login) | 1.76 | 5.48 | 3.11x | 10.27 | 5.83x | 1.87x |
+| rv32-smp2 | 2.11 | 7.00 | 3.32x | 12.36 | 5.86x | 1.77x |
+| rv64 | 1.24 | 5.18 | 4.18x | 7.87 | 6.36x | 1.52x |
+| rv64-smp2 | 1.61 | 6.81 | 4.22x | 9.51 | 5.90x | 1.40x |
+| rv64gc | 1.32 | 5.58 | 4.23x | 8.91 | 6.75x | 1.60x |
+| rv64h (host to lkvm) | 1.97 | 7.12 | 3.61x | 15.35 | 7.78x | 2.16x |
+| rv64h (login) | 4.88 | 17.89 | 3.66x | 29.47 | 6.03x | 1.65x |
+| x86 microvm (login) | 1.57 | 5.68 | 3.61x | 6.87 | 4.37x | 1.21x |
+| xtensa lx60 (login) | 3.69 | 7.00 | 1.90x | 7.17 | 1.94x | 1.02x |
+| secure chain (login) | 0.86 | 3.97 | 4.65x | 5.84 | 6.82x | 1.47x |
+| esp32 (second reset) | 9.85 | 8.83 | 0.90x | 9.10 | 0.92x | 1.03x |
+| esp32c3 | 0.28 | 0.52 | 1.89x | 0.53 | 1.93x | 1.02x |
+| esp32s3 | 4.00 | 2.94 | 0.74x | 3.17 | 0.79x | 1.08x |
+
+So an arm64 user today runs the Linux boots at 1.9-9.8x QEMU (most
+4.4-6.8x), the ESP boards about as on x86-64.
+
+*Recommendation (item 1's answer to items 2 and 4).*
+- *Item 4, translations cached on disk: not worth it as designed.* The
+  plan's condition is not met: the lift is 36-38% of translation on the
+  secure chain and arm64-kvm, not the larger part. Caching the lifted IR
+  saves at most the lift -- 12.4% of the secure chain's wall (3.97 s ->
+  ~3.48, 4.65x -> ~4.1x QEMU), 9.8% of arm64-kvm's -- less the cost of
+  reading and hashing each block's code bytes (part of what the lift's
+  time already is) and loading the IR, so a few percent in practice; on
+  an arm64 build, where translation is a smaller share, 7-8% at most. The
+  optimised form, which would double the saving, is not a function of
+  the code bytes alone (an exit's live-in comes from the successors it
+  has run into). If the translation-bound boots are worth more work, the
+  translation count is the lever (225k translations for 72k optimised
+  blocks on the secure chain; 7-22% of lifts repeat a block lifted
+  earlier in the run), and the optimiser and JIT per block, not the disk.
+- *Item 2, an AArch64 JIT backend: worth it, for the arm64 user.* If it
+  does for an arm64 host what the x86-64 JIT does here, it is a
+  1.4-2.4x speed-up on the Linux boots (median ~1.6x; 3.2x armv7-smp2,
+  1.2x x86, ~1.0x xtensa and the ESP boards, whose blocks are short and
+  whose time is elsewhere): the secure chain 6.8x -> 4.7x QEMU, arm64-kvm
+  5.5x -> 4.0x, armv7 6.0x -> 2.5x, rv64 6.4x -> 4.2x. Caveat: these are
+  x86-64 numbers for both sides; an arm64 core's interpreter/JIT ratio
+  is not measured until RW-1 has arm64 hardware, and QEMU's on an arm64
+  host has its own TCG backend.
+
 **Exactness (EX-7), what EX-6 left.**
 - *The ESP32's second boot.* The fork's post-reset rounds have budgets
   of 2,173,476, halving (a deadline 34.8 ms on, the length of the warp
