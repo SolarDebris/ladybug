@@ -12,8 +12,9 @@ instrumentation, the debugger stub, image formats and the firmware tests
                  and compared byte for byte (PLAN.md M31 ST-4; skipped
                  without an input: capstone, unicorn, LLVM, or the ESP
                  QEMU fork's source tarball firmware/build_esp32c3.sh
-                 fetches; ~15-40 s)
-  corpus         tracecheck.py --corpus: every run trace_corpus.txt lists is
+                 fetches; ~15-40 s); and python/ladybug/_capi.py's ctypes
+                 declarations against include/ladybug.h (M32 ST-8)
+  corpus        tracecheck.py --corpus: every run trace_corpus.txt lists is
                  built and no other exists -- the floor for the checks
                  below that walk the corpus (PLAN.md M32 BUG-1)
   trace          tracecheck.py: every corpus run's trace against a reference

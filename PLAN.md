@@ -10466,6 +10466,42 @@ next changed.
   a `@cImport` verifier; ladybug.h has none (tests/capi links by name
   and cannot see a wrong type). Add capi_abi_verify, and generate or
   check _capi.py from the header in the gate's gen-tables check.
+
+  *Done (2026-12-08).* `src/capi_abi_verify.zig`, in `zig build test`
+  beside the plugin verifier: `@cImport`s ladybug.h and, at compile
+  time, holds the set of `export fn`s equal to the header's `lb_*`
+  functions, each one's parameter count, parameter and return types,
+  the five structs (size, align, each field's name, offset and type,
+  through the console and hook callbacks), the four enums' values
+  against their `LB_*` constants, and `LB_API_VERSION`. Every mismatch
+  is listed in one compile error. The exports are not `pub`, so no other
+  file can name them: their signatures are read from capi.zig's source
+  (`export fn` at a line's start; `sources` lists the files, so an
+  export moved to another file needs adding there -- the check then
+  says "declared in ladybug.h, not exported") and each type in them is
+  resolved by the compiler as a builtin or a `pub` decl of capi.zig.
+  Making the exports `pub` would let it take them by name; left to after
+  the runs restructuring that owns capi.zig. Proved able to fail: with
+  ladybug.h edited (lb_run_to's max_insns `uint32_t`, lb_stop's
+  `is_fault` `long`, lb_hook_options' `reads` `long`, lb_dataflow_end
+  replaced by a new `lb_new_thing`, LB_HOOK_STOP 6) and capi.zig's
+  lb_breakpoint_add taking a `u32`, the build failed listing all six
+  (and the structs reached through them); restored after.
+  `_capi.py` is checked rather than generated (its library search, the
+  version-2/3 optional declarations and the Python names read better by
+  hand): `tests/firmware/capi_py_check.py`, run by gen-tables as
+  `capi-py`, parses the header (the C it uses; anything else is a
+  failure), runs `_declare` against a recorder and compares every
+  function's restype/argtypes, every Structure's fields (`from` is
+  `from_pc`) and every `LB_*` constant; on LP64 `c_size_t` and
+  `c_uint64` are one class, so those two cannot be told apart. Proved on
+  scratch copies: a wrong argtype, a wrong field type, a callback's
+  wrong argument, a missing declaration, a wrong constant, a header
+  function _capi.py lacks -- each reported, exit 1. Mismatches found:
+  none between capi.zig and the header; one in _capi.py,
+  `LB_API_VERSION = 2` against the header's 3 (unused by the bindings;
+  its docstring said everything was declared against version 2 though
+  version 3's functions are) -- now 3. No behaviour change.
 - **ST-9. Core snapshot code derived.** The seven cores each list their
   state three times (the struct, save, restore: a/cpu.zig:340-432,
   riscv/cpu.zig:447-492, mips/cpu.zig:230-267, ...). A comptime field

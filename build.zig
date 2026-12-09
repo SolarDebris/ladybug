@@ -190,6 +190,20 @@ pub fn build(b: *std.Build) void {
     const plugin_verify = b.addTest(.{ .root_module = plugin_verify_mod });
     test_step.dependOn(&b.addRunArtifact(plugin_verify).step);
 
+    // The same for the C API: capi.zig's exports against include/ladybug.h,
+    // every signature and struct (PLAN.md M32 ST-8). A disagreement is a
+    // compile error listing each one.
+    const capi_verify_mod = b.createModule(.{
+        .root_source_file = b.path("src/capi_abi_verify.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "ladybug", .module = mod }},
+    });
+    capi_verify_mod.addIncludePath(b.path("include"));
+    const capi_verify = b.addTest(.{ .root_module = capi_verify_mod });
+    test_step.dependOn(&b.addRunArtifact(capi_verify).step);
+
     // The frontend contract (src/emu/contract.zig), from the side a test
     // cannot see: a frontend missing `pc` and with a wrong `mode` must not
     // compile, and the error must name both.
