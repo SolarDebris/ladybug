@@ -56,6 +56,12 @@ instrumentation, the debugger stub, image formats and the firmware tests
                  on and off -- state hash, stop and console identical
   jit            tools/jitcheck.py: every run with the JIT on and --no-jit,
                  as shipped and with every block compiled at once
+  jit-a64        tools/jit_a64_check.py: the AArch64 JIT (PLAN.md M32 SP-6):
+                 an aarch64-linux build under qemu-user, every run traced
+                 with and without the JIT against the reference, and its
+                 state with and without against this x86-64 build; skips
+                 (77) only without qemu-aarch64 or the arm64 sysroot
+                 (firmware/build_a64_sysroot.sh) -- a missing prerequisite
   a-fastmem      a_fastmem_check.py: every arch/v7a test and a demand pager,
                  the fast memory path on vs --no-fast-mem (ARMv7-A; fastmem
                  covers the M profile)
@@ -109,6 +115,8 @@ CHECKS = [
     C("formats", [f"{HERE}/formats_check.py", "--ladybug", "{lb}", "--jobs", "6"], cpu=6, mem=1, est=245),
     C("tracejoin", [f"{TOOLS}/tracejoin_check.py", "{lb}"], est=50),
     C("jit", [f"{TOOLS}/jitcheck.py", "{lb}"], est=160),
+    C("jit-a64", [f"{TOOLS}/jit_a64_check.py", "{lb}", "--src", "{src}", "--work", "{scratch}",
+                  "--compare", "{json}", "--jobs", "4"], cpu=4, mem=2, est=1200),
     C("a-fastmem", [f"{HERE}/a_fastmem_check.py", "--ladybug", "{lb}"], est=40),
     C("irqfz", [f"{TOOLS}/irqfz_check.py", "{lb}", "--seeds", "0:200", "--jobs", "4"], cpu=4, est=440),
     C("hazard", [f"{TOOLS}/trace_hazard_check.py", "{lb}"], est=310),
@@ -132,6 +140,7 @@ QUICK_ONLY = ("arch/v6m/t_ldst,arch/dspvfp/t_vfp,arch/v8m/m33/t_sau_tt,arch/v81m
 QUICK = {"reader": ["--only", QUICK_ONLY],
          "tracejoin": ["--only", QUICK_ONLY],
          "jit": ["--only", QUICK_ONLY],
+         "jit-a64": ["--only", QUICK_ONLY],
          "snapfile": ["--only", QUICK_ONLY],
          "fastmem": ["--only", QUICK_ONLY],
          # instr's bench step is 10 bench runs; the hook checks are the point.
