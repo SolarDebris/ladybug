@@ -9959,6 +9959,563 @@ library 16 of 16 (the micro:bit's run now wires nrf.ppi, the console the
 same), agent_trial 7 of 7, mcp 19 of 19, every kernel fingerprint and
 QEMU console. The WFI change moved no trace or fingerprint.
 
+### M32 — Rehosting in fewer rounds, what was never run, speed where it is used (proposed 2026-12-08)
+
+M27-M31 made rehosting something an agent does in a few rounds and put
+ladybug into a firmware project's CI, and each left a list: what RE-3's
+agents stumbled on, what was built and only read or documented, a speed
+target missed three times, the schedule's last differences. M32 is those
+lists, ordered by what a person rehosting firmware meets first, and
+before them what an audit of the tree found (2026-12-08): errors
+(BUG-1..7) and the structure that let them in (ST-8..15). ST-7's splits
+still happen when a file is next touched. The features the same audit
+proposed are M33: six planned, the rest listed there as ideas only.
+As before, a fingerprint or reference is re-recorded only with its cause
+written beside it, and every merge passes the gate 0 failed, 0 skipped.
+
+**Errors (BUG-1..7), the audit of 2026-12-08.** Six read-only passes over
+the tree (engine and IR; core and frontend; plugins, I/O, fuzzing and
+analysis; Python, tools and the gate; structure; features) looking where
+the QEMU comparison does not reach: error paths, files and peers that
+lie, the tooling. Each line says how far it was taken: *run* (reproduced
+with the Debug binary), *read* (every step traced in the source), *not
+verified*. The reproductions were scratch files outside the tree: each
+fix writes its own, as a unit test or a gate case, first.
+Fixed before anything else in M32 -- BUG-1 first of all, since every
+later "0 failed, 0 skipped" rests on it.
+
+- **BUG-1. The gate can pass on nothing** (tests/firmware/percommit.py;
+  read).
+  - An arch suite whose `make` failed or built nothing prints "0/0 arch
+    tests match" and passes: run_arch.py (435, 515) and prebuild (153,
+    166) ignore make's status, and percommit (366) asks only that the
+    two numbers agree. A partly failed make shrinks the total silently.
+  - A check split into jobs (`io`, `instr`; 372-382): the line's exit
+    code is the first job's. `io` passing with io-usb exiting 2 (no
+    images) is a pass, not a skip; a first job that skips hides a later
+    job's failure.
+  - `--only` names are not checked: a misspelt name runs nothing and
+    prints "0 failed, 0 skipped", exit 0. The exit code is 0 however
+    many checks skipped.
+  - Exit 2 is "skipped" before the output is read: `zig build test`
+    failing under ZIG_BUILD_ERROR_STYLE=minimal exits 2 (run, on a
+    scratch build.zig), and so does any check script's argparse error.
+  - About 18 checks run `{ref}` as their subject (RW-1's last line):
+    without --ref-ladybug that is the oldest cached build.
+  - Four of tools/*_fuzz_diff.py (a64, thumb, mips, x86) run their
+    subprocesses with no timeout.
+  *Fix:* a verdict per job (pass, fail, skip, and a case count) instead
+  of exit 2 and regexes; a group is fail over skip over pass; zero cases
+  is a failure, with a floor per arch suite; unknown `--only` names are
+  an error; a nonzero exit on any skip (`--allow-skips` for a partial
+  checkout); the subject binary named per check. Then the full gate
+  again, and whatever it now reports goes here.
+- **BUG-2. A trace swallows `on_pc`** (src/emu/chain.zig:67
+  `traceUsable`; run). `chain_quiet` (engine.zig:1349) lists `on_pc`,
+  `traceUsable` does not, so once a caller is joined with a callee's
+  entry the hook there no longer runs. `on_pc` is the machine file's
+  `injections` (session.zig:636) and what the sanitizer and the shadow
+  stack chain onto. A Thumb loop calling a function 300,000 times with
+  an injection `r0=1` at its entry stops at `bkpt 0x01 pc=0x56`; with
+  `--no-trace-opt` at `bkpt 0x00 pc=0x58`, which is right. tracejoin_check
+  did not see it: no corpus image has an injection on a hot callee.
+  Fix: the one line, a tracejoin case with an injection, and ST-10's
+  single predicate. Beside it (read; impact not verified):
+  `ir.trace.touches` (src/ir/trace.zig:144) does not count `.cmpxchg`
+  (RISC-V's SC, x86, Xtensa), so a head whose only access is one that
+  writes the tail's code or stops the run goes on into the tail.
+- **BUG-3. Input that panics** where docs/json.md promises exit 1 or 3
+  and an object, and image_formats.zig's header "never a panic". On a
+  ReleaseFast build the same lines wrap or read out of bounds.
+  - fdt.zig:54: `total - s_off` before the check of line 55. A 48-byte
+    file with the FDT magic, version 16, off_dt_struct past the end:
+    `inspect`, `emu`, `triage` (detect() tries every image). *Run.*
+  - loader.zig:205 (and 170, 196, 201, 216, 221): the ELF symbol walk's
+    unchecked `sh_offset + sh_size`. `emu --json`, `inspect --json`,
+    `triage`. *Run.*
+  - image_formats.zig:320 `gunzip` and emu/snapfile.zig:393: a truncated
+    deflate stream panics inside Zig 0.16's std.compress.flate
+    (Decompress.zig:540, 548), before the `catch`. A uImage with good
+    CRCs and a cut payload (5 of 10 truncations), the FIT and Android
+    gzip paths, a snapshot's MEM section: `inspect`, `snapshot info`,
+    `emu --restore`. *Run.* Ours to work around (a wrapper that checks
+    the stream's framing, or a pinned copy) and to report upstream.
+  - image_formats.zig:547: a FIT `data-offset` of ff x 8. *Run.*
+  - emu/snapdiff.zig:54: `snapshot info` on a region whose base + size
+    wraps (snapfile.read saturates the same sum). *Run.*
+  - emu/trace.zig:699-741: a second `arch` record resizes `state` but
+    not the parked per-core buffers; `trace render --format tenet`
+    indexes 4096 into 4. *Run.* Same function, on OOM only: `regions`
+    and `state` freed, then freed again by deinit (read).
+  - analysis/svd.zig: `@intCast` of `<size>` (347, 394, 434) and of an
+    interrupt's `<value>` (404), `off + size` (402), `msb - lsb + 1`
+    (511, 518); nested `<cluster>` with dim=1024 multiplies per level
+    (a 582-byte file to 1.5 GB). `triage --svd`, `scaffold --svd`. *Run.*
+  - analysis/identify.zig:278: `s.strong -= len` per mask run;
+    overlapping runs in a `--sigs` file underflow. *Run.*
+  - frontend/emu_debug.zig:499 (and 776-812), gdbstub.zig:738:
+    `wt.addr + wt.len` unchecked. A GDB peer's `Z2,1,ffffffffffffffff`
+    then `c` ends the emulator at the guest's next access; the
+    debugger's `w` and `lw` likewise, and through gdb's `monitor`. *Run.*
+  *Fix:* one bounds-checked cursor (core/snapshot.zig's `Reader` with a
+  checked `take(off, len)`) for the ELF section walk, the FDT reader and
+  FIT; one `overlaps(a, alen, b, blen)` with an inclusive end, lengths
+  clamped where a watchpoint is made; checked arithmetic and a total
+  expansion budget in the SVD reader; one `inflate()`. And a mutation
+  test per parser in `zig build test` (the audit's 40-line snapshot
+  mutator found the deflate panic in about 200 inputs; 1,560 mutated
+  snapshots otherwise held, as did 24 hostile machine files and some 30
+  malformed GDB packets).
+- **BUG-4. The MCP server and the bindings** (python/ladybug).
+  - `Hook.remove` (__init__.py:305) forgets the hook before the C call,
+    which refuses from inside a hook (LB_ERR_REENTRANT, capi.zig:1083)
+    and keeps the pointer: a hook that removes itself goes on firing,
+    then calls a freed trampoline. *Run:* SIGSEGV.
+  - mcp.py:2037 `handle` catches only `_RpcError`: a `tools/call` whose
+    `name` is a list (TypeError at 2062), deeply nested JSON, a result
+    json.dumps refuses -- no reply, exit 1, every machine and fork
+    lost. *Run.*
+  - `_export` (1692), which `keep` uses, persists the in-memory
+    snapshots (a `goto` each) and then saves: a fork run to 35 is kept
+    at its parent's snapshot, 10. *Run.* t_reload has the order right.
+  - `h_compare` (1896): an exception other than ToolError after "run"
+    went to every fork leaves their replies unread; each later call to
+    a fork gets the previous one's answer. *Run* (`console_in: "€"`).
+    A dead fork is never waited for (1615).
+  - `t_open` (621) closes the open machine, its snapshots and
+    breakpoints before building the new one: a machine file that does
+    not parse costs the session. *Read.*
+  - usbip.py:371: the emulator's stdout and stderr are pipes nobody
+    reads during a session; past 64 KiB (`"unmapped": "log"`) it blocks.
+    *Not verified.*
+  *Fix:* Python-side state changes after the C call succeeds, and
+  trampolines live as long as the machine; one `except Exception` at the
+  top of handle (-32603), arguments checked against the declared
+  inputSchema; ids on the fork pipe; build before close in open, reload
+  and hle; save before any helper that moves the machine. The mcp check
+  gains a case each.
+- **BUG-5. The Lua sandbox, the models, the sanitizer.**
+  - lua_plugin.zig:631 opens the stock table library: `table.move({},
+    1, 1<<40, 2)` loops in C with no VM instruction and no allocation,
+    past the count hook, the memory cap and the stall watchdog. *Run:*
+    still running at 15 s against a 2 s limit.
+  - The `setmetatable` guard (833) looks at `__gc/__close/__mode` when
+    called; set on the metatable afterwards they work. A weak table
+    makes a model's state depend on the collector: snapshots and fuzz
+    replays stop being exact. *Run.*
+  - plugins/cmsdk_uart.lua:41, 64: with `"rx": "console"` STATE shows
+    RX full whenever RXEN is on and DATA reads 0 from an empty console
+    -- endless NULs; INTSTATUS's RX bit is never set. *Run.* (QEMU's
+    cmsdk-apb-uart is the reference; the corpus runs it with rx off.)
+  - plugins/lib/stm32.lua:790: USART `poll_rx` runs only from `read`, so
+    firmware waiting for RXNE in WFI never wakes. *Not run.*
+  - plugins/sp804.lua:54, 123, 31: one-shot expiry clears CONTROL.EN,
+    writes are masked with 0xef, prescale 3 is /256. *From memory of
+    QEMU's arm_timer.c: diff against it before changing anything.*
+  - fuzz/sanitizer.zig:429: a realloc's old chunk is forgotten before
+    `r == 0` is tested; after a failed realloc `free(old)` passes
+    `base + redzone` to the guest's free. 356 with fuzz_abi.zig:107:
+    `size + 2*redzone` truncated to the register -- `malloc(0xFFFFFFF0)`
+    becomes `malloc(0x10)`, recorded as 4 GiB; calloc's `n *% sz`. Both
+    give crashes that are the sanitizer's own. *Read.*
+  - emu/io/netdev.zig:287: `restoreFrom` resets `next` and `last_at`
+    only; with `"loopback": true` a frame queued late in one fuzz exec
+    is pending in the next. *Read.* usbdev clears its queues.
+  - Smaller, read: plugin.zig:403 returns a `save` slice shorter than
+    its allocation; usbdev.zig:645 accepts an import for any bus ID
+    (the comment says refused) and 581's `rbuf` has no bound;
+    scaffold.zig:384 writes SVD names into Lua strings unescaped, and
+    625's machine name is not made unique.
+  *Fix:* the sandbox by allowlist (`_G`, `table`, `string` built from
+  vetted functions, C-side loops bounded, metatable rules enforced where
+  used); a shared console-RX helper in the model library (pending, and a
+  host_poll tick, as ns16550 has) for cmsdk, stm32 and nrf; the
+  sanitizer's table changed in `returned()` once the result is known;
+  one `resetTransient()` every host port's restore calls; one quoting
+  function in scaffold.
+- **BUG-6. `--json` when the guest stops during boot** (main.zig:1109;
+  run). `emuRun` returns before the JSON writer; cmdEmu's fallback
+  prints the setup-failure form (`exit_code` 1, `error` "stop: ...", no
+  `stop`, `retired` or `registers`), which docs/json.md keeps for exits
+  2 and 3. By reading, `--mmio-report`, `--coverage` and `--trace-out`
+  are not finalised on that path either. Fix: one way out of emuRun
+  (ST-12).
+- **BUG-7. Smaller.**
+  - Ownership handed over before the last fallible step, on OOM only
+    (read): tbcache.zig:549 (`cache.put`, then a resize fails: the
+    cache keeps a freed Tb), engine.zig:1064 (`tb.opt = ob`, then
+    buildStops fails; `--defer` only) and 1022, tbcache.zig:291, 306
+    (written pages forgotten). Build, then commit, each under
+    `std.testing.checkAllAllocationFailures`.
+  - ir/jit.zig:149: a patched jump is rel32 and `--jit-cache` accepts
+    4096 MiB (cli.zig:600). Cap it at 2047.
+  - ci.py's finish: a pull request from a fork has a read-only token,
+    the comment's POST is refused, exit 3 with every check passing; the
+    comment it edits is any that holds the marker, whoever wrote it.
+    *Not verified* -- RW-1's run of the Action on GitHub settles it.
+  - tools/setup.sh:90, 102: under `set -e` the "no wheel or tarball for
+    this host" messages never print.
+  - `--console-input`, `--state-dump`, `--no-defer` and `--teleport`
+    are parsed (cli.zig) and appear in no usage text or doc; main.zig:16
+    still calls ladybug "a hypervisor".
+
+Looked at and found sound, so the next audit starts elsewhere: snapfile
+parsing; the optimiser's folds against `evalScalar`; the JIT's inline ops
+against the threaded form, link cutting and `TbRef` serials; the ctypes
+signatures against ladybug.h; the Action's `run:` steps (inputs through
+env, none through `${{ }}`); `require`'s siblings rule, bytecode loading,
+hostio paths; restore then run giving an uninterrupted run's
+`--state-hash`. Not looked at: the frontends' instruction semantics (the
+gate's own ground), session.zig's reset between runs, timeline, snaptree,
+most of capi.zig.
+
+**Structure (ST-8..15), what the audit found repeated.** As M31's: no
+behaviour change, every trace, snapshot and fingerprint the same against
+a ReleaseFast build of the code before. The first five are small and
+each closes a class of the bugs above; the rest when their files are
+next changed.
+- **ST-8. The C API in one place.** 55 `lb_*` functions and 5 structs
+  are written by hand in capi.zig, include/ladybug.h and
+  python/ladybug/_capi.py. The plugin header and the KVM ABI each have
+  a `@cImport` verifier; ladybug.h has none (tests/capi links by name
+  and cannot see a wrong type). Add capi_abi_verify, and generate or
+  check _capi.py from the header in the gate's gen-tables check.
+- **ST-9. Core snapshot code derived.** The seven cores each list their
+  state three times (the struct, save, restore: a/cpu.zig:340-432,
+  riscv/cpu.zig:447-492, mips/cpu.zig:230-267, ...). A comptime field
+  copy with a per-core `afterRestore`, and a comptime test that every
+  `Cpu` field is in `Core` or in a named not-state list. `Core`'s layout
+  unchanged, so the snapshots are.
+- **ST-10. One predicate for who must see a boundary.** `chain_quiet`,
+  `traceUsable`, `needsExact` and `ir.trace.touches` are four lists kept
+  by hand (BUG-2 is one of them missing an entry); and five cores mirror
+  `beforeBlock` in `quietBoundary` under a comment asking for "the same
+  tests, in the same order" (mips/cpu.zig:582 and 612, riscv/cpu.zig:1115
+  and 1156) -- one `pendingWork(now)` per core that both come from.
+  Trace-critical: alone, behind the full gate.
+- **ST-11. The gate's process runner.** 43 scripts in tests/firmware
+  make 141 direct subprocess calls, about 20 with their own `run`;
+  agent_check, hle_check, library_check and agent_trial_check carry
+  the same `run` and `jrun`; qemu_oracle.py is used by the oracle
+  scripts only. One helper (the timeout, the kill, BUG-1's verdict),
+  the six tools/*_fuzz_diff.py (3.6k lines, each its own image writer,
+  runner and compare loop) and the disas diffs on a shared harness so a
+  new ISA's fuzzer is its generator.
+- **ST-12. One run composition.** main.zig's `emuRun` (803-1504) wires
+  the trace tee, coverage, profile, snapshots, HLE, scripts and gdb
+  around Session.create; capi.zig:527 builds a parallel stack, and
+  fuzz_cli.zig:83 and triage.zig (953, 1519) again. One composition in
+  src/frontend/ with one exit path (BUG-6), which is also ST-1's "main's
+  dispatch" left undone.
+- **ST-13. Options from a table.** cli.zig's parseEmu, parseFuzz,
+  parseDisas and parseRun are if-chains (94 string compares), the usage
+  a 250-line literal in main.zig; nothing ties them or the docs
+  together (BUG-7's four options). A table per subcommand that gives
+  the parser, the help (text unchanged) and a docs check.
+- **ST-14. The KVM half under its own name.** core/{machine, snapshot,
+  devices, mem}.zig, core/devices/, arch/x86_64.zig and
+  frontend/debugger.zig (about 4k lines) are M1-M4's hypervisor behind
+  the emulator's general names (the emulator's machine is
+  machine_file.zig and emu/system.zig, its snapshot emu/snapfile.zig).
+  To src/kvm/, renames only; main.zig, core/x86_kvm.zig and
+  x86/kvm_state.zig are all that touch it.
+- **ST-15. Smaller.** A comptime mixin for what every cpu.zig repeats
+  (`stop`, `redirect`, `sleeping`, `takeStop`, `resyncClock`, ...: 69
+  trivial contract functions over seven files, the timebase mapping in
+  each frontend.zig), with ST-7's splits. `zig fmt --check` clean (21
+  files fail today, not the three M31 named) in one formatting-only
+  commit, then a gate check. `-Dfrontends=` for developer builds
+  (session.zig instantiates the engine for 11 frontends), if a
+  measurement says the edit-compile loop gains.
+- *Not now:* one contract for the built-in SoC and interrupt-controller
+  devices (Xtensa has a `Soc` object, RISC-V keeps ACLINT, PLIC and the
+  ESP32-C3's matrix in `Cpu`, x86 registers 20 port devices from
+  cpu.zig, ARM stores the GIC as bytes in `Core`). Moving state out of
+  `Core` changes the layout hashes: a snapshot version of its own, with
+  ST-7's riscv/cpu.zig split.
+
+**Reach (RE-4..7), RE-3's not-done.**
+- **RE-4. Scaffold's first round, and the two refusals.**
+  - Scaffold wires every library model of the part's family on the first
+    round, or with `--triage` the ones the static device map names,
+    instead of only the devices the run reached (the RP2040 took six
+    rounds, one stuck poll each). A model no access reaches costs
+    nothing at run time; the machine file says which were wired by
+    reach and which by family, so a reader can prune.
+  - `ladybug disas` of an ELF prints its symbols as labels (and
+    `--json` carries them); both round-a agents wanted to find a
+    function.
+  - `"cpu": "cortex-m4f"`, `"cortex-m7f"` and the vendor names are
+    accepted as the cores they are, the canonical name in `--json`.
+  Judged by the agent bench: the RP2040 and nRF52840 tasks again, rounds
+  to the console against RE-3's (six; scaffold, run, scaffold, run).
+- **RE-5. A bench task that measures the MCP loop.** No agent has used
+  an MCP tool in a bench run: the boots take seconds, so a round is
+  cheap. Add a task where a round is expensive -- a long boot (a Linux
+  or Zephyr image, minutes to the stall) with the fault past a
+  snapshot, so `snapshot`, `fork`, `reload` and `reverse` are the short
+  way -- and score rounds and wall time with and without the server.
+  If agents still do not reach for it, that is the finding: write down
+  what they did instead and what the tools would have to offer.
+- **RE-6. The library's gaps on the two bench parts.** RP2040: core 1
+  (the SIO FIFO and the launch protocol), XIP/SSI with boot2 actually
+  running, DMA, then PIO (the state machines as programs, not a stub)
+  and USB device. nRF: the PPI to twim/spim/usbd and to a stub,
+  channels 20-31 (the fixed ones). Each checked as the library's models
+  are: a pinned SDK example to its console, QEMU's or the vendor
+  fork's where one models the part, the recorded board's otherwise.
+- **RE-7. `ladybug model` beyond replay.** RE-2's draft replays what it
+  cannot explain. Recognise, from a recording alone: a countdown a
+  write loads (the I2C NBYTES, its TXIS/TC/STOPF then derived, not
+  keyed by the writes); a free-running counter sampled on a write (the
+  nRF TIMER's CAPTURE into CC, read 15,984 times in the reference
+  recording); a compare timer's delay as a function of the value
+  written; `--t-scale` for a recorder's own time unit; the interrupt
+  number off the M profile. Judged by model_check.py on the existing
+  recordings: lines of replay left in each draft, before and after.
+
+**Run for real (RW-1), what was built and only read.** One item, each
+line a finding or a pass:
+- The GitHub Action on GitHub: a scratch firmware repository with a
+  push and a pull request (bdiff against the base, the comment, the
+  step summary). Its `uses:` wiring has only been read. Needs the
+  user's go-ahead: it creates a repository and runs on their account.
+- The aarch64-linux and macOS release builds executed (qemu-user or an
+  arm64 container for Linux; macOS needs hardware or a hosted runner
+  -- the Action's run can carry it), the Docker image for arm64 and
+  with `WITH_ESP=1` built.
+- `usbip attach` through the kernel's vhci-hcd (needs root and the
+  module: the user's call; documented, never run).
+- The `qemu-m:lm3s6965evb` diff of the bdiff app, which hung past 100 s
+  for 5000 instructions: why (the app polls a UART QEMU never feeds),
+  and `diff` given input or a limit so it reports instead of hanging.
+- snapshot's netduinoplus2 t_it restore that came back empty once
+  under gate 67's load: the restore alone in a loop under the same
+  load (`-j` as the gate's), to make it a timeout with a number or a
+  fault with a cause.
+- a64-smp-console as a gate check (EX-6 left it by hand: the `{ref}`
+  checks judge the code under test only against a ReleaseFast build of
+  the same commit). Settle `{ref}` for all of them -- the gate builds or
+  is given a same-commit ReleaseFast for those checks -- and add it.
+
+**Speed (SP-6), retargeted.** "Every Linux boot at 3x QEMU" was missed by
+SP-3, SP-4 and SP-5, and SP-5's last experiments measured no gain; at or
+under 3x are armv7, the armv8 boots, xtensa and the ESP boards, the rest
+3.2-5x. The target is dropped as a milestone's exit condition; the bench
+table stays and a regression is still a failure. What is taken up is
+speed where ladybug is used:
+1. *Measure first.* The lift's share of translation time on the secure
+   chain and arm64-kvm (SP-5 item 4 was designed without it), and what
+   an arm64 host runs today: the compact interpreter against QEMU on
+   the same boots.
+2. *An AArch64 JIT backend.* The JIT is x86-64 code, so every arm64
+   build (the macOS release, the arm64 Docker image) interprets. The
+   same compact form and step calls, a second emitter behind the one
+   interface, direct chaining and patched jumps as SP-4/SP-5 made them;
+   W^X as macOS requires (MAP_JIT, pthread_jit_write_protect). Exact by
+   the same rule: a trace under the JIT is the interpreter's. Checked
+   on Linux/arm64 under emulation by the whole gate, on hardware when
+   RW-1 has a runner.
+3. *One host thread per core, non-exact* (SP-5 item 5), behind an
+   option (`"schedule": "threads"`, ST-3's policy), exact the default
+   and the gate's. For fuzzing and rehosting on multi-core guests. What
+   the cores share made thread-safe or owned by one thread: code-page
+   tracking and `peer_written`, the devices and the plugin host (Lua on
+   one thread, behind a lock), the interrupt controllers, the exclusive
+   monitor as a host cmpxchg, the kicks. Judged by the two-core boots
+   to a shell (console content, not timestamps) and their wall time
+   against one core's.
+4. *Translations cached on disk* (SP-5 item 4) only if 1 says the lift
+   is the larger part: the lifted IR keyed by the code bytes' hash, the
+   mode and the frontend's version.
+Not taken up: the register allocator for a block's temps (SP-5 item 3;
+the read-caching experiment found nothing to gain in reloads, and no
+profile since argues for the stores).
+
+**Exactness (EX-7), what EX-6 left.**
+- *The ESP32's second boot.* The fork's post-reset rounds have budgets
+  of 2,173,476, halving (a deadline 34.8 ms on, the length of the warp
+  before the reset); ladybug's 6,249,988. Read icount_percpu_budget's
+  deadline at that top (break after the reset's own turn, not in it),
+  make the rule, then judge kick-all again by the console: today 10
+  timestamps differ on `esp-fork-kick-one`, 17 with EX-4's patch. The
+  fresh-turn rule stays (EX-6: the fork's traced and gdb runs disagree
+  with each other there).
+- *`lookup_probes_fetch` on the other frontends.* arm-a and arm-a64
+  take a fetch fault in the turn that branched to it, as QEMU's
+  lookup_and_goto_ptr; MIPS, RISC-V, Xtensa and x86 still take it at
+  the next block, unchecked. A two-hart test per frontend against
+  QEMU's turn list, the marker set where QEMU's does the same.
+- *Identification registers.* The Cortex-A9's and `max`'s ID registers
+  and ACTLR are ladybug's own (only the A15's are QEMU's): take QEMU's,
+  t_idregs traced on each.
+- Not followed, as EX-6 found: the armv7 turn lists at 19.40G and the
+  armv8 budgets at 4.82G are QEMU's main loop racing its vCPU thread
+  in host time.
+
+**Coverage (CV-4), on demand only.** Listed so they are not rediscovered,
+taken up when an image in hand needs one, each then checked against
+QEMU as CV-1..3 were: AArch32 FP16 and the other v8.x additions of
+QEMU's `max` (RDM, DotProd, FHM, BF16, I8MM, FCMA, JSCVT, SB), SPECRES
+and the system-level ID features; GDMA for SPI2 and I2C slave mode on
+the ESP parts, the nRF SPIM3's hardware chip select, octal PSRAM against
+the fork; isochronous endpoints, DMA mode and the OTG_HS core, suspend
+and remote wakeup on USB; Windows; bdiff across different layouts
+without symbols.
+
+**This document (DOC-1).** PLAN.md is over 10,000 lines and its frame is
+the port's: the title is "Porting ladybug to Zig", §1 was last rewritten
+for M14-M21 and names M22-M26 as next, §6 and §7 still weigh the Zig
+version and a container without /dev/kvm. Rewrite §1 for the state
+after M31 (the README's claims and the bench table agree with it), §6
+and §7 for the decisions and risks that are live (the speed target, the
+non-exact mode, what has never run on hardware, the host races
+exactness cannot follow); move M1-M21's sections, unchanged, to
+`docs/history/plan-m1-m21.md` with a line here per milestone; retitle.
+AGENTS.md's "read the milestone you are working in" then means a file
+a reader can hold.
+
+**Order.** BUG-1 first and alone, then the full gate; BUG-2..7 in
+parallel by area (engine; the parsers; python/; plugins and fuzz), each
+with the ST item that closes its class (ST-10 with BUG-2, ST-12 with
+BUG-6, ST-11 with BUG-1); ST-8, ST-9 after them, ST-13..15 as their
+files come up. Then DOC-1 and RE-4 (small, and RE-4 changes what the
+bench measures); RE-5, RE-6, RE-7 and RW-1 in parallel (tests/agent-bench,
+plugins/lib, python/ladybug/modelgen.py and the gate's `{ref}` do not
+meet); EX-7 alone on the cores, before SP-6; SP-6's item 1, then 2 and
+3 one at a time, each benched old against new interleaved in one
+bench.py session.
+
+### M33 — Features (proposed 2026-12-08)
+
+What the audit of 2026-12-08 proposed as new, checked against the tree
+and against M32 so nothing here is already planned or already there (a
+bare-metal heap sanitizer, fuzzing a booted Linux program from a
+snapshot, the AFL++ forkserver, I2C/SPI bus devices, USB/IP and the
+hardware-recording diff all exist). The user chose six of them
+(2026-12-08): those are M33's items, below, each still needing its
+design written here before its first commit. The rest follow under
+"Ideas only" and are not planned. Each item names what it builds on
+and the reference that would prove it, since nothing is done here
+without one. S, M, L are rough sizes; the FT numbers are the audit's
+and are kept, so they have gaps.
+
+**Planned (FT-1, 2, 5, 7, 12, 13).**
+- **FT-1. `ladybug unpack`: update files and filesystems** (M). The
+  vendor's update file is where most reversing starts; `inspect` reads
+  ELF, HEX, S-records, uImage, FIT, Android boot and raw images with
+  the base finder. Missing: TRX and the Broadcom, TP-Link and D-Link
+  headers, SquashFS, JFFS2, UBI, CPIO, ESP partition tables and OTA
+  images, nRF DFU zips, UF2, MCUboot. Reference: extracted files'
+  hashes against binwalk, unsquashfs and esptool on pinned images.
+  Every parser under BUG-3's cursor and mutation test from its first
+  commit.
+- **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
+  No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
+  region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's
+  isolation do not fault as hardware does; there is no R5 or R52.
+  Automotive, baseband and storage-controller firmware. Reference:
+  QEMU's M-profile MPU and its cortex-r5f and r52, instruction for
+  instruction.
+- **FT-5. Fuzzing through the peripherals, typed** (M). What the user
+  put off in September ("eventually fuzz peripherals"). There is
+  `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
+  input and injections. Missing: a stream per modelled bus device (an
+  I2C sensor's replies, a SPI flash's contents, an interrupt's timing)
+  through plugins/lib/busdev.lua, and structure-aware mutation of each.
+  Reference: planted bugs in the firmware/io apps found within a fixed
+  budget and seed, as the lwIP overflow is. After BUG-5's sanitizer and
+  netdev fixes: a crash has to replay alone.
+- **FT-7. The model library wider** (M a family). 69 models over
+  STM32F1/F2/F4/F7/L4/G4, nRF51/52, the RP2040, ESP32-C3/S3 and the
+  FE310. Next by what devices in the field carry: STM32H7 (the I2C and
+  SPI v2 models already claim its layout; RCC, PWR and FLASH are
+  missing), F0/L0/U5/WB, GD32, NXP Kinetis, LPC and i.MX RT, SAM D/E;
+  and CAN, ADC, DMA and watchdog models. Reference, the library's
+  rule: a pinned SDK example to its console, QEMU or the vendor's fork
+  where one models the part, a recording otherwise. Beside it (S-M):
+  triage's static device map on Xtensa, MIPS and the A profile (today
+  "the facts and a note"), which is what RE-4's `scaffold --triage`
+  reads; triage_check.py's measure as it stands.
+- **FT-12. Linked machines and a radio** (L). Two machines, or one and
+  a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
+  the packet port (a Unix socket, TAP, pcap) and MCP's several
+  machines. Missing: one instruction clock over both (deterministic,
+  or it cannot be replayed), UART and CAN links, the nRF RADIO, an ESP
+  Wi-Fi stub. Reference: Zephyr's BLE and 802.15.4 samples to their
+  consoles, the pcaps against Zephyr's own simulated boards.
+- **FT-13. Symbolic execution on the IR** (L). "Which input passes this
+  check", and the multi-block MMIO waits inference cannot explain.
+  M10f chose IR inference over it on purpose, so this is new: values
+  that carry expressions, path constraints, an SMT export; taint,
+  `--cmplog` and triage's constant evaluator are the start. Reference:
+  every solved input replayed concretely reaches its target; angr on
+  the P2IM and Fuzzware corpus for coverage.
+
+**Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
+and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
+and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
+meet): they widen what can be rehosted at all. FT-7 a family at a time
+beside them, the STM32H7 first. FT-5 next. FT-12 and FT-13 are the two
+large ones and each gets its design reviewed before any code: FT-12's
+shared clock touches the schedule (ST-3's policies, EX-7), FT-13 the IR.
+
+**Ideas only -- not planned.** Nothing below is committed to, ordered or
+designed: they are suggestions the audit made, kept so they are not
+thought of twice. None is to be started, by a person or an agent, until
+the user picks it and it moves up into a milestone with a design.
+- **FT-3. RTOS tasks in the debugger, the GDB stub and MCP** (M). The
+  stub's threads are cores (gdbstub.zig:497); a FreeRTOS, Zephyr or
+  ThreadX task is not one. Task lists, a backtrace per task, "which
+  task wrote this" for the last-writer query, a `tasks` MCP tool.
+  Builds on triage's RTOS and version findings, identify's signatures
+  and the sanitizer's allocator hooks. Reference: the agent bench's
+  pinned Zephyr 3.7.1 and FreeRTOS V11.1.0 images against GDB on QEMU
+  with the projects' own thread-awareness scripts.
+- **FT-4. Debug output channels** (S). Much field firmware logs only
+  over SEGGER RTT or ITM: find the RTT control block and serve its up
+  and down buffers as a console, ITM stimulus ports as console output
+  (ITM/SWO is an import format for recordings today, docs/hw-trace.md),
+  semihosting on RISC-V. Reference: QEMU's semihosting consoles; RTT
+  against a board's recording (`diff --ref hw:`).
+- **FT-6. Fault injection (`ladybug glitch`)** (M). Secure boot and
+  readout checks under an instruction skip or a bit flip in a fetched
+  opcode, a register or a load, over a window, from a snapshot per
+  attempt, the outcomes classified, `--json`. Builds on forks, `on_pc`
+  (which can skip an instruction) and `inject.RegSink`. Reference: a
+  pinned bootloader with a compare known to fall to a skip, the
+  campaign deterministic, and a published glitch simulator's results
+  on the same image.
+- **FT-8. MCP resources, prompts, progress** (S). `resources/list` and
+  `prompts/list` answer empty (mcp.py:2068). The console, the MMIO
+  report, the machine file and the snapshot tree as resources, the
+  rehost skill as a prompt, progress and cancellation on a long `run`,
+  `fuzz` or `compare`. After RE-5, which says whether agents use the
+  server at all. Reference: protocol conformance cases in the mcp
+  check, and the bench's rounds before and after.
+- **FT-9. Components and known-vulnerable versions** (S). triage finds
+  the RTOS, SDK, libraries and compiler with versions. Missing:
+  CycloneDX or SPDX output, an advisory table shipped with the release
+  (no network), a `ladybug ci` check kind. Reference: pinned builds of
+  known versions give exactly the expected component list.
+- **FT-10. A harness proposed** (M). Rank entry points from `dataflow`'s
+  taint sources and identify's receive and parse functions, and write
+  the injection block and the seeds for `fuzz --start pc=SYMBOL`; done
+  by hand today. Reference: on the io apps and the P2IM images the
+  proposed harness finds the planted crash within the hand-written
+  one's budget.
+- **FT-11. A Debug Adapter Protocol server** (M). Reverse debugging
+  from an editor: step back, reverse continue, the last writer as a
+  data breakpoint, a peripheral register view from the SVD
+  (analysis/svd.zig). Builds on the debugger's reverse execution and
+  the timeline. Reference: a scripted DAP client against the GDB
+  stub's answers on the same run.
+- **FT-14. Frontends by what the field runs** (L each). MIPS64 and
+  big-endian ARM kernels (routers), then AVR; PowerPC e200/VLE and
+  TriCore (automotive); MSP430. docs/frontends.md has the contract and
+  the checklist. Only those QEMU runs can be held to the standard: it
+  has MIPS64, AVR, PowerPC and TriCore, no MSP430 upstream.
+
 ## 5. Lessons carried over
 
 These cost real time to find the first time. They are not obvious from the KVM
