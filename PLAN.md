@@ -10493,6 +10493,12 @@ ReleaseFast as {fast}):* 0 failed, 0 skipped. unit, gen-tables 7/7
 exactly, tracejoin 124, jit 246, agent 17 (with the boot-stop case),
 arch every suite full, every kernel fingerprint and QEMU console.
 
+*ST-11, ST-14, ST-15 merge gate (2026-12-09, Debug of 6a93470's tree
+against the ReleaseFast reference of cdfde4e's behaviour, its own
+ReleaseFast as {fast}):* 0 failed, 0 skipped -- with the new `fmt` and
+`proc` checks; corpus 123 of 123, trace 123, snapshot 123, tracejoin
+124, jit 246, every fuzz and disas diff, every kernel fingerprint.
+
 **Structure (ST-8..15), what the audit found repeated.** As M31's: no
 behaviour change, every trace, snapshot and fingerprint the same against
 a ReleaseFast build of the code before. The first five are small and
@@ -10693,6 +10699,12 @@ next changed.
   differing, `vcvt.f32.u32 s14, s14, #9` one ulp from unicorn's
   (4aa2ff96 against 4aa2ff97; the same before this change; no gate
   check runs --fp; not investigated -- unicorn's QEMU or ours).
+  *Proofreading (2026-12-09):* clean; two low notes, not acted on.
+  tracecheck's split_trace, trace_render_check and trace_reader_check
+  ignore the exit code as before, so a run the new watchdog kills shows
+  as a trace mismatch, not "timed out" (still a failure; before it hung).
+  instr_check's drcov run now has 600 s against a 150 s estimate on
+  Debug: about 4x headroom under a loaded gate.
 - **ST-12. One run composition.** main.zig's `emuRun` (803-1504) wires
   the trace tee, coverage, profile, snapshots, HLE, scripts and gdb
   around Session.create; capi.zig:527 builds a parallel stack, and
