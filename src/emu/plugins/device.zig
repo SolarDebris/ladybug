@@ -537,6 +537,15 @@ pub const Instance = struct {
         return stream.pending();
     }
 
+    /// Is console receive data waiting, or can more still come (a live
+    /// source that is open, a replayed log with input ahead)? A UART that
+    /// polls for input (plugins/lib/console_rx.lua) polls only while this
+    /// holds, so a run with no console input has no poll timer at all.
+    pub fn consoleLive(self: *Instance) bool {
+        const stream = self.host.console_in orelse return false;
+        return self.consolePending() or stream.awaiting();
+    }
+
     /// A diagnostic line, prefixed with the instance name.
     pub fn log(self: *Instance, comptime fmt: []const u8, args: anytype) void {
         const w = self.host.log_out orelse return;

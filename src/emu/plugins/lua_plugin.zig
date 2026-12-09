@@ -2219,6 +2219,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "console_write", devConsoleWrite },
     .{ "console_read", devConsoleRead },
     .{ "console_pending", devConsolePending },
+    .{ "console_live", devConsoleLive },
     .{ "log", devLog },
     .{ "icount", devIcount },
     .{ "schedule", devSchedule },
@@ -2350,6 +2351,12 @@ fn devSchedule(L0: ?*State) callconv(.c) c_int {
 
 /// dev:host_poll(key): timer `key` polls the host (console input), and is
 /// no deadline of the machine's (PLAN.md M19).
+fn devConsoleLive(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    c.lua_pushboolean(L, @intFromBool(d.inst.consoleLive()));
+    return 1;
+}
 fn devHostPoll(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
     const d = devOf(L);
@@ -2972,6 +2979,122 @@ test "the Lua UART prints, reports its flags and IDs, and maps its IRQ" {
     try ts.store(0x4000_c038, 0x20);
     try testing.expectEqual(5, Seen.irq);
     try testing.expect(Seen.level);
+}
+
+fn shippedPlugin(comptime name: []const u8) []const u8 {
+    return comptime std.fs.path.dirname(build_options.lua_uart).? ++ "/" ++ name;
+}
+
+test "cmsdk_uart rx console: QEMU's one-byte buffer, filled by a poll that wakes WFI" {
+    // PLAN.md M32 BUG-5: STATE showed RX full whenever RXEN was set, DATA
+    // read 0 from an empty console (endless NULs), INTSTATUS.RX was never
+    // set. QEMU's hw/char/cmsdk-apb-uart.c is the reference.
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "u", "plugin": "cmsdk_uart", "model": "cmsdk-uart", "base": "0x40004000", "size": "0x1000",
+        \\    "irqs": [5, 6, 7], "args": { "rx": "console", "poll": 100 } } ] }
+    , &.{shippedPlugin("cmsdk_uart.lua")});
+    defer ts.deinit();
+    const Seen = struct {
+        var level = [_]bool{false} ** 8;
+        fn f(ctx: ?*anyopaque, source: usize, i: u32, l: bool) void {
+            _ = ctx;
+            _ = source;
+            level[i] = l;
+        }
+    };
+    ts.sys.setIrqSink(.{ .func = Seen.f });
+    ts.sys.space.console_in.reset("ab");
+    try ts.store(0x4000_4008, 0x0a); // CTRL: RXEN, RXINTEN
+    // Nothing has arrived yet.
+    try testing.expectEqual(0, try ts.load(0x4000_4004));
+    try testing.expectEqual(0, try ts.load(0x4000_400c));
+    // The poll is a timer: a core asleep in WFI is woken by it.
+    try testing.expectEqual(100, ts.sys.nextDeadline().?);
+    ts.clock = 100;
+    try testing.expect(ts.sys.wakeSoonestTimer());
+    try testing.expectEqual(2, try ts.load(0x4000_4004)); // STATE.RXFULL
+    try testing.expectEqual(2, try ts.load(0x4000_400c)); // INTSTATUS.RX
+    try testing.expect(Seen.level[5]);
+    try testing.expectEqual('a', try ts.load(0x4000_4000));
+    try testing.expectEqual(0, try ts.load(0x4000_4004));
+    try ts.store(0x4000_400c, 2); // W1C
+    try testing.expect(!Seen.level[5]);
+    // The second byte, then none: the console is spent and the poll stops.
+    ts.clock = 300;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(2, try ts.load(0x4000_4004));
+    try testing.expectEqual('b', try ts.load(0x4000_4000));
+    ts.clock = 600;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(0x4000_4004));
+    try testing.expect(ts.sys.nextDeadline() == null);
+    // An empty buffer reads its last byte again, as QEMU's rxbuf does.
+    try testing.expectEqual('b', try ts.load(0x4000_4000));
+}
+
+/// For the console-RX tests: the last level each IRQ line was set to.
+const IrqLevels = struct {
+    var level = [_]bool{false} ** 64;
+    fn f(ctx: ?*anyopaque, source: usize, i: u32, l: bool) void {
+        _ = ctx;
+        _ = source;
+        level[i] = l;
+    }
+};
+
+test "stm32 USART: console input wakes a core waiting in WFI for RXNE" {
+    // PLAN.md M32 BUG-5: poll_rx ran only from read, so firmware asleep
+    // until the RXNE interrupt never woke.
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "usart1", "plugin": "lib-stm32", "model": "usart", "base": "0x40011000", "size": "0x400",
+        \\    "irq": 37, "args": { "layout": "v1", "poll": 100 } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    ts.sys.space.console_in.reset("z");
+    try ts.store(0x4001_100c, (1 << 13) | (1 << 5) | (1 << 2)); // CR1: UE, RXNEIE, RE
+    try testing.expect(!IrqLevels.level[37]);
+    ts.clock = 50;
+    try testing.expect(ts.sys.wakeSoonestTimer()); // WFI: the poll is the wake
+    try testing.expect(IrqLevels.level[37]);
+    try testing.expect(try ts.load(0x4001_1000) & (1 << 5) != 0); // SR.RXNE
+    try testing.expectEqual('z', try ts.load(0x4001_1004)); // DR
+    try testing.expect(!IrqLevels.level[37]);
+}
+
+test "nrf UART: console input wakes a core waiting in WFI for RXDRDY" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "uart0", "plugin": "lib-nrf", "model": "uart", "base": "0x40002000", "size": "0x1000",
+        \\    "irq": 2, "args": { "rx_gap": 100 } } ] }
+    , &.{shippedPlugin("lib/nrf.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    ts.sys.space.console_in.reset("q");
+    try ts.store(0x4000_2500, 4); // ENABLE
+    try ts.store(0x4000_2304, 1 << 2); // INTENSET: RXDRDY
+    try ts.store(0x4000_2000, 1); // STARTRX
+    try testing.expect(!IrqLevels.level[2]);
+    ts.clock = 50;
+    try testing.expect(ts.sys.wakeSoonestTimer());
+    try testing.expect(IrqLevels.level[2]);
+    try testing.expectEqual(1, try ts.load(0x4000_2108)); // EVENTS_RXDRDY
+    try testing.expectEqual('q', try ts.load(0x4000_2518)); // RXD
+}
+
+test "cmsdk_uart rx console with no console input has no poll timer" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "u", "plugin": "cmsdk_uart", "model": "cmsdk-uart", "base": "0x40004000", "size": "0x1000",
+        \\    "irqs": [5, 6, 7], "args": { "rx": "console" } } ] }
+    , &.{shippedPlugin("cmsdk_uart.lua")});
+    defer ts.deinit();
+    try ts.store(0x4000_4008, 0x0b);
+    try ts.store(0x4000_4000, 'x');
+    try testing.expectEqual(0, try ts.load(0x4000_4004));
+    try testing.expect(ts.sys.nextDeadline() == null);
 }
 
 test "Lua: create sees dev and args, require loads siblings, the sandbox holds" {

@@ -173,6 +173,7 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:console_write(str)` | guest output for a human: ladybug's stdout |
 | `dev:console_read()` | one byte of console input (`--console-in`), or `nil` when there is none -- which does not end the run |
 | `dev:console_pending()` | is console input waiting? Consumes nothing: for a UART that raises its receive interrupt itself. With `--console-in -` input comes live from the terminal: a device then sees only what had arrived by the clock it asks at, and `--record-input FILE` logs those instants so `--replay-input FILE` gives the same answers to the same questions (src/emu/io/input_log.zig) |
+| `dev:console_live()` | is console input waiting, or can more still come (`--console-in -` open, a replayed log with input ahead)? False for a run with no console input: a model that polls for input (plugins/lib/console_rx.lua) polls only while it is true |
 | `dev:log(str)` | a diagnostic line on stderr, prefixed with the instance name |
 | `dev:icount()` | the machine clock: instructions retired plus time skipped while asleep |
 | `dev:schedule(key, deadline)` | call `tick(self, dev, key, now)` when the clock reaches `deadline`. `key` 0 to 15: one pending deadline per key, a new call replaces it. The deadline also wakes a CPU sleeping in WFI (ladybug jumps the clock to it). |
