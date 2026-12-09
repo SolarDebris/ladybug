@@ -237,19 +237,29 @@ and any change in what a page is -- a region mapped, a page that comes to
 hold code, a snapshot or restore -- flushes the table.
 
 Each handler is built from a *step* (`fast.Step`): the op's work alone,
-returning whether to go on, stop, or jump. On an x86-64 Linux host, a block
-that has run `--jit-after N` times in the compact form (default 64) is
-compiled to machine code (`ir/jit.zig`; `--no-jit` turns this off). Moves,
+returning whether to go on, stop, or jump. On an x86-64 Linux host, and on
+an AArch64 Linux or macOS host (`ir/jit_a64.zig`, the same design in A64
+instructions), a block that has run `--jit-after N` times in the compact
+form (default 64) is compiled to machine code (`ir/jit.zig`; `--no-jit`
+turns this off). Moves,
 the integer ALU ops, compares, branches, field ops, state loads and stores
 the common path of `insn_start` and a guest access that hits the soft TLB
 (aligned, little-endian) are inline, with the CPU state in r12 and the
-block's frame in r13. Every result is still written to memory, and a copy
+block's frame in r13 (x20 and x21 on AArch64). Every result is still written to memory, and a copy
 stays in one of five registers for the ops after it to read; copies are
 dropped where a branch lands and after any call. Every other op (a TLB miss, exits, helpers, the
 fallback) is a call to its step. The code goes into a W^X
-code cache (`--jit-cache MIB`) that is dropped whole when full.
-`tools/jitcheck.py` checks that every run is the same with and without
-it.
+code cache (`--jit-cache MIB`) that is dropped whole when full: on Linux
+one memory file mapped twice, executable and writable; on macOS one
+MAP_JIT mapping the writing thread switches with
+`pthread_jit_write_protect_np` (a hardened-runtime build needs the
+`com.apple.security.cs.allow-jit` entitlement). A direct exit's jump
+patched into its successor is rewritten in place on x86-64; on AArch64 it
+is data (a gate word and a target the site loads), so only a compile
+needs the instruction cache synchronised. `tools/jitcheck.py` checks that
+every run is the same with and without it; `tools/jit_a64_check.py` runs
+the corpus on an aarch64-linux build under qemu-user against the x86-64
+builds (`firmware/build_a64_sysroot.sh` makes the arm64 glibc it needs).
 
 `ladybug emu -d op,op_opt` prints each block as lifted and as optimised;
 `--no-opt`, `--no-chain`, `--no-compact`, `--no-fast-mem` and
