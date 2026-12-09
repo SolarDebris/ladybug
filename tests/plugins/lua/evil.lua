@@ -61,6 +61,72 @@ local attacks = {
   [0x40] = function(dev) for i = 0, 1000000 do dev:shadow(i * 4, i) end return 1 end,
   -- a malformed pattern gets Lua's error text
   [0x3c] = function() return string.find("x", "(x)%2") end,
+  -- C-side loops with no VM instruction and no allocation (M32 BUG-5):
+  -- each must be charged to the instruction budget
+  [0x44] = function() table.move({}, 1, 1 << 40, 2); return 1 end,
+  -- a length of 2^40, then an insert that shifts every element
+  [0x48] = function()
+    local t = setmetatable({}, { __len = function() return 1 << 40 end })
+    table.insert(t, 1, 0)
+    return 1
+  end,
+  [0x4c] = function()
+    return #table.concat(setmetatable({}, { __index = tostring }), "", 1, 1 << 40)
+  end,
+  [0x50] = function()
+    local t = setmetatable({}, { __len = function() return 1 << 40 end })
+    table.remove(t, 1)
+    return 1
+  end,
+  -- weak tables and finalizers added after setmetatable (M32 BUG-5)
+  [0x54] = function() local mt = {}; setmetatable({}, mt); mt.__mode = "k"; return 1 end,
+  [0x58] = function() local mt = {}; setmetatable({}, mt); rawset(mt, "__mode", "k"); return 1 end,
+  [0x5c] = function() local mt = {}; setmetatable({}, mt); mt.__gc = function() end; return 1 end,
+  [0x60] = function()
+    local mt = {}; setmetatable({}, mt)
+    setmetatable(mt, nil) -- take the guard off, then add __mode
+    mt.__mode = "k"; return 1
+  end,
+  -- a metatable with a metatable of its own is refused
+  [0x64] = function() local mt = setmetatable({}, {}); setmetatable({}, mt); return 1 end,
+  -- what does work: string.rep of nothing, the table library, a class
+  -- table that gains methods after setmetatable, sort with and without
+  -- a comparator
+  [0x68] = function()
+    local ok = #string.rep("", 1 << 40) == 0 and #string.rep("", 1 << 40, "") == 0
+    local t = { 1, 2, 3 }
+    table.insert(t, 4); table.insert(t, 1, 0)
+    ok = ok and table.concat(t, ",") == "0,1,2,3,4"
+    ok = ok and table.remove(t) == 4 and table.remove(t, 1) == 0 and table.concat(t, ",") == "1,2,3"
+    ok = ok and table.concat(table.move(t, 1, 3, 2), ",") == "1,1,2,3"
+    ok = ok and select("#", table.unpack(t)) == 4 and select(2, table.unpack(t, 3)) == 3
+    ok = ok and table.concat(t, "", 2, 3) == "12"
+    local s = {}
+    for i = 1, 2000 do s[i] = (i * 7919) % 2003 end
+    table.sort(s)
+    for i = 2, #s do ok = ok and s[i - 1] <= s[i] end
+    table.sort(s, function(a, b) return a > b end)
+    for i = 2, #s do ok = ok and s[i - 1] >= s[i] end
+    ok = ok and not pcall(table.insert, t, 9, 1) and not pcall(table.insert, t, 1, 2, 3)
+    local C = {}; C.__index = C
+    local o = setmetatable({}, C)
+    function C.get() return 5 end
+    C.extra = 1
+    ok = ok and o.get() == 5 and getmetatable(o) == C
+    return ok and 1 or 0
+  end,
+  -- the sandbox's globals and libraries, by name
+  [0x6c] = function()
+    local function names(t)
+      local n = {}
+      for k in pairs(t) do n[#n + 1] = tostring(k) end
+      table.sort(n)
+      return table.concat(n, " ")
+    end
+    print("G: " .. names(_G))
+    for _, lib in ipairs({ "string", "table", "math", "utf8", "bignum" }) do print(lib .. ": " .. names(_G[lib])) end
+    return 1
+  end,
 }
 
 function m.read(self, dev, off, size)
