@@ -75,6 +75,10 @@ pub const Memory = struct {
     ctx: *anyopaque,
     load: *const fn (ctx: *anyopaque, addr: u64, info: AccessInfo) MemError!u64,
     store: *const fn (ctx: *anyopaque, addr: u64, info: AccessInfo, value: u64) MemError!void,
+    /// A compare-and-swap that other host threads see as one access (the
+    /// value read back, zero-extended; stored only if it was `expected`):
+    /// what `cmpxchg` and a conditional store are under `Env.parallel`.
+    cmpxchg: ?*const fn (ctx: *anyopaque, addr: u64, info: AccessInfo, expected: u64, new: u64) MemError!u64 = null,
 };
 
 /// Returned by a helper that wants the guest to stop. The helper records why
@@ -196,6 +200,11 @@ pub const Env = struct {
     /// engine runs blocks in the exact form (this interpreter) while it is
     /// set.
     cmplog: ?*cmplog_mod.Log = null,
+    /// Other cores run on other host threads at the same time (PLAN.md M32
+    /// SP-6, `"schedule": "threads"`): `cmpxchg` and a conditional store's
+    /// compare and store are one host atomic (`Memory.cmpxchg`), not a
+    /// load and a store. False on every exact schedule.
+    parallel: bool = false,
 };
 
 /// The fast memory path (M12.IR2 1c): guest pages that are plain host
@@ -241,6 +250,11 @@ pub const Tlb = struct {
     /// slow path only, this time and next.
     fill: *const fn (ctx: *anyopaque, addr: u64) ?Entry,
     ctx: *anyopaque,
+    /// Several host threads (`"schedule": "threads"`): asked again after a
+    /// writable entry is installed, whether its page may still be written
+    /// straight -- another core may have made it code meanwhile, and its
+    /// `revokeWrite` scan may have run before the entry was there.
+    recheck: ?*const fn (ctx: *anyopaque, addr: u64) bool = null,
     /// The set `entries` is (`select`; `unknown` after a flush, until the
     /// next select says which), and which groups of it (a bit per
     /// `size / 64` slots) a miss has written since it was last empty.
@@ -338,6 +352,13 @@ pub const Tlb = struct {
         if (self.fill(self.ctx, addr)) |e| {
             s.* = e;
             self.used |= @as(u64, 1) << @intCast(i / group);
+            // The flag published with a full barrier, then the page looked
+            // at again: either this sees the code bit, or the other core's
+            // scan (after it set the bit) sees this entry.
+            if (e.write) if (self.recheck) |rc| {
+                _ = @atomicRmw(bool, &s.write, .Xchg, true, .seq_cst);
+                if (!rc(self.ctx, addr)) @atomicStore(bool, &s.write, false, .release);
+            };
         } else if (!s.read) {
             // Never evict a mapped page for the memory of a miss: a device
             // page sharing a slot with a busy RAM page would thrash it.
@@ -580,9 +601,22 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             const v = try get(block, env, scratch, inst.args[1]);
             const size = inst.mem.size.bytes();
             const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+            var stored = false;
             const ok = if (env.monitor) |mon| blk: {
                 var hit = mon.valid and mon.addr == addr;
                 mon.clear();
+                if (hit and env.parallel and env.memory.cmpxchg != null) {
+                    // Another thread's store comes before or after: one
+                    // host compare-and-swap (QEMU's MTTCG does the same).
+                    const old = (access: {
+                        if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
+                        break :access env.memory.cmpxchg.?(env.memory.ctx, addr, info, mon.val, v);
+                    }) catch |e| {
+                        return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+                    };
+                    stored = true;
+                    break :blk mon.stillHolds(old, size);
+                }
                 if (hit) {
                     // The compare half of QEMU's compare-and-swap; a fault
                     // is the store's.
@@ -597,7 +631,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
                 }
                 break :blk hit;
             } else false;
-            if (ok) {
+            if (ok and !stored) {
                 (access: {
                     if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
                     break :access env.memory.store(env.memory.ctx, addr, info, v);
@@ -618,6 +652,16 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             const new = try get(block, env, scratch, inst.args[2]);
             const size = inst.mem.size.bytes();
             const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+            if (env.parallel) if (env.memory.cmpxchg) |cx| {
+                const old = (access: {
+                    if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
+                    break :access cx(env.memory.ctx, addr, info, expected, new);
+                }) catch |e| {
+                    return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
+                };
+                try set(block, env, scratch, inst.dst, old, inst.ty);
+                return null;
+            };
             const old = (access: {
                 if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
                 break :access env.memory.load(env.memory.ctx, addr, info);
@@ -1356,6 +1400,26 @@ fn globals(b: *Block) ![4]TempRef {
         try b.addGlobal("r2", .i32, @offsetOf(TestState, "r2")),
         try b.addGlobal("r3", .i32, @offsetOf(TestState, "r3")),
     };
+}
+
+test "threads: a writable entry installed while its page became code is read-only once installed (PLAN.md M32 SP-6)" {
+    const T = struct {
+        var byte: [Tlb.page_size]u8 = undefined;
+        fn fill(_: *anyopaque, addr: u64) ?Tlb.Entry {
+            return .{ .tag = addr >> Tlb.page_shift, .host = &byte, .read = true, .write = true };
+        }
+        // The page at 0x2000 became code after the fill looked.
+        fn recheck(_: *anyopaque, addr: u64) bool {
+            return addr >> Tlb.page_shift != 2;
+        }
+    };
+    var dummy: u8 = 0;
+    var tlb = Tlb{ .fill = T.fill, .ctx = &dummy, .recheck = T.recheck };
+    tlb.miss(0x1000);
+    tlb.miss(0x2000);
+    try testing.expect(tlb.slot(0x1000).write);
+    try testing.expect(!tlb.slot(0x2000).write);
+    try testing.expect(tlb.slot(0x2000).read);
 }
 
 test "the soft TLB keeps a set of entries per privilege, and a flush drops them all" {

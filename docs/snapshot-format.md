@@ -13,6 +13,11 @@ a machine where any differs is refused, naming which (`--force` restores
 anyway, as long as the memory map, peripherals and CPU layout match).
 The same files at another path are the same machine.
 
+A machine running `"schedule": "threads"` (each core on its own host
+thread, docs/machine-file.md) neither takes nor restores a snapshot. Its
+cores do not stop at one instant, and no run from a restore could be
+the run that followed the capture.
+
 The image's *path*, on the other hand, is recorded exactly as it was
 typed, and `emu --restore FILE` without an image argument resolves it
 against the current directory. From elsewhere, give the image as the

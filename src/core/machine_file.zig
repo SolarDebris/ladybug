@@ -710,7 +710,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
     }
     if (try optString(obj, "schedule", diag)) |v| {
         m.schedule = Schedule.parse(v) orelse {
-            diag.set("schedule (one of qemu-rr-icount, qemu-rr, esp-fork, esp-fork-kick-one, single)", .{});
+            diag.set("schedule (one of qemu-rr-icount, qemu-rr, esp-fork, esp-fork-kick-one, single, threads)", .{});
             return Error.BadValue;
         };
         if (m.schedule.refusal(m.cpus, m.timebase != null)) |why| {

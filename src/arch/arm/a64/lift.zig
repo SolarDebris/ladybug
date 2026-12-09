@@ -80,6 +80,9 @@ pub const HelperId = enum(u32) {
     excl_hi,
     /// (value): STXP's: the second doubleword as it is now -- unless it is
     /// what LDXP read, the monitor goes (QEMU compares all 128 bits).
+    /// (0, address, low, high) -> 1, 0 or 2, under `"schedule": "threads"`:
+    /// the whole STXP as one host 128-bit compare-and-swap, 2 when it
+    /// cannot be one (the plain sequence then runs).
     excl_hi_check,
 };
 
@@ -187,6 +190,7 @@ pub fn translate(space: *AddressSpace, layout: Layout, target: Target, start: u6
             .target = target,
             .layout = layout,
             .fp_ok = mode & MODE_FP != 0,
+            .parallel = space.schedule.parallel(),
         };
         switch (try l.liftOne()) {
             .next => {},
@@ -298,6 +302,9 @@ pub const L = struct {
     layout: Layout,
     /// SIMD&FP instructions are enabled (MODE_FP).
     fp_ok: bool,
+    /// Each core on its own host thread (`"schedule": "threads"`): STXP's
+    /// 128 bits are one host compare-and-swap (`exclusivePair128`).
+    parallel: bool = false,
 
     // -- temps and constants ---------------------------------------------
 
@@ -1422,6 +1429,21 @@ pub const L = struct {
         // The address survives the branch in a local (a temp would not).
         const a = try self.b.newLocal(.i64);
         try self.b.mov(.i64, a, addr);
+        // Several host threads: all 128 bits compared and stored as one
+        // host atomic (SLUB's cmpxchg_double must not interleave with
+        // another core's). The helper says 2 when it cannot be one (a
+        // fault to take, not RAM): the sequence below then runs, and
+        // takes it.
+        const end = if (self.parallel) try self.b.newLabel() else undefined;
+        if (self.parallel) {
+            const pok = try self.b.newLocal(.i64);
+            const slow = try self.b.newLabel();
+            try self.call(.excl_hi_check, .i64, pok, &.{ try self.k(.i64, 0), a, try self.reg(rt, .i64), try self.reg(rt2, .i64) }, .{});
+            try self.b.brcond(.i64, .eq, pok, try self.k(.i64, 2), slow);
+            try self.setReg(rs, .i32, try self.bin(.i32, .bit_xor, try self.low32(.i64, pok), try self.k(.i32, 1)));
+            try self.b.br(end);
+            try self.b.setLabel(slow);
+        }
         const hi_now = try self.tmp(.i64);
         try self.b.guestLoad(.i64, hi_now, try self.bin(.i64, .add, a, try self.k(.i64, 8)), second);
         try self.call(.excl_hi_check, .i64, null, &.{hi_now}, .{});
@@ -1434,6 +1456,7 @@ pub const L = struct {
         try self.b.setLabel(failed);
         const status = try self.bin(.i32, .bit_xor, try self.low32(.i64, ok), try self.k(.i32, 1));
         try self.setReg(rs, .i32, status);
+        if (self.parallel) try self.b.setLabel(end);
         return .next;
     }
 };

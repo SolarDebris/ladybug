@@ -152,3 +152,69 @@ test "a replay's device round trip leaves the machine as it was" {
     try testing.expect(stop == .halt);
     try testing.expectEqualStrings("hello\n", out.buffered());
 }
+
+test "schedule threads: two harts' AMOs on one counter lose no update, and the run says it is not exact (PLAN.md M32 SP-6 item 3)" {
+    // Each hart adds 1 to the word at 0x80000100 100,000 times with
+    // amoadd.w, then to the word at 0x80000104 once; the one that finds
+    // 1 there is the second to finish and powers off (sifive_test). With a
+    // plain load-add-store in place of the host atomic, two threads lose
+    // updates.
+    const code = [_]u32{
+        0x00000517, // auipc a0, 0
+        0x10050513, // addi  a0, a0, 0x100
+        0x000182b7, // lui   t0, 0x18
+        0x6a028293, // addi  t0, t0, 0x6a0     (100000)
+        0x00100313, // li    t1, 1
+        0x0065202f, // amoadd.w zero, t1, (a0)
+        0xfff28293, // addi  t0, t0, -1
+        0xfe029ce3, // bnez  t0, .-8
+        0x00450593, // addi  a1, a0, 4
+        0x0065a3af, // amoadd.w t2, t1, (a1)
+        0x00038a63, // beqz  t2, spin
+        0x00100637, // lui   a2, 0x100         (the test device)
+        0x000056b7, // lui   a3, 0x5
+        0x55568693, // addi  a3, a3, 0x555     (FINISHER_PASS)
+        0x00d62023, // sw    a3, 0(a2)
+        0x0000006f, // spin: j spin
+    };
+    var image: [0x108]u8 = @splat(0);
+    for (code, 0..) |w, i| std.mem.writeInt(u32, image[i * 4 ..][0..4], w, .little);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "amo.bin", .data = &image });
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/amo.bin", .{tmp.sub_path});
+    defer testing.allocator.free(path);
+    // Several harts boot as Linux does: both from QEMU's reset ROM into the
+    // "bios" at the start of RAM -- the code above (the kernel image is
+    // never reached).
+    const machine = try std.fmt.allocPrint(testing.allocator,
+        \\{{"name": "t", "arch": "rv32imac", "cpu": "rv32", "cpus": 2, "schedule": "threads",
+        \\ "memory": [{{"name": "ram", "kind": "ram", "base": "0x80000000", "size": "256M"}},
+        \\            {{"name": "mrom", "kind": "rom", "base": "0x1000", "size": "0xf000", "fill": "0x00"}}],
+        \\ "flash": "ram", "boot": "linux", "bios": "{s}", "dtb": "machines/riscv-virt-linux-smp2.dtb",
+        \\ "interrupt_controller": {{"kind": "plic", "base": "0xc000000", "clint_base": "0x2000000"}},
+        \\ "test_device": "0x100000", "unmapped": "fault",
+        \\ "timebase": {{"tick_ns": 8, "count_hz": 10000000, "boot_ticks": 0}}}}
+    , .{path});
+    defer testing.allocator.free(machine);
+    var diag = ladybug.session.Diagnostic{};
+    const s = ladybug.session.Session.create(testing.allocator, testing.io, .{
+        .machine_path = "threads.json",
+        .machine_text = machine,
+        .image_path = path,
+    }, &diag) catch |e| {
+        std.debug.print("\n    setup failed: {s}\n", .{diag.message()});
+        return e;
+    };
+    defer s.destroy();
+    try testing.expect(s.notExact());
+    try testing.expect(s.boot() == null);
+    const stop = try s.run(10_000_000);
+    try testing.expect(stop == .halt);
+    var b: [8]u8 = undefined;
+    try s.sys.space.readBytes(0x8000_0100, &b);
+    try testing.expectEqual(200_000, std.mem.readInt(u32, b[0..4], .little));
+    try testing.expectEqual(2, std.mem.readInt(u32, b[4..8], .little));
+    // Neither instant nor repeatable: no snapshot either way.
+    try testing.expectError(error.Unsavable, s.capture());
+}

@@ -326,6 +326,7 @@ pub const Run = struct {
             .mmio_models = opts.mmio_models,
             .mmio_models_out = opts.mmio_models_out,
             .stop_on_reset = opts.stop_on_reset,
+            .schedule = opts.schedule,
         }, &sdiag) catch |e| switch (e) {
             error.SetupFailed => {
                 try err.print("ladybug: {s}\n", .{sdiag.message()});
@@ -339,6 +340,17 @@ pub const Run = struct {
             else => return e,
         };
         const s = self.sess();
+        // Each core on its own host thread (PLAN.md M32 SP-6 item 3): said,
+        // and nothing that needs the run to be one instant after another.
+        if (s.notExact()) {
+            if (opts.trace or opts.trace_out.len > 0 or opts.debug or opts.gdb.len > 0 or opts.snapshot_at != null or
+                opts.snapshot_out.len > 0 or opts.restore.len > 0 or opts.keyframe_every != null)
+            {
+                try err.writeAll("ladybug: schedule threads is not exact: no trace, debugger or snapshot with it\n");
+                return EXIT_SETUP;
+            }
+            try err.print("ladybug: schedule threads: {d} cores, each on its own host thread -- this run is not exact (not QEMU's schedule, not repeatable)\n", .{s.coreCount()});
+        }
         // `--json` and the report name pcs by symbol; `--json` keeps the last
         // blocks entered for the stop's history.
         if (self.js != null or opts.mmio_report.len > 0) self.syms = try AgentJson.Symbols.init(gpa, &s.image, std.mem.eql(u8, s.traceArch().arch, "arm-m"));

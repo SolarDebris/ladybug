@@ -481,6 +481,7 @@ pub fn Lifter(comptime xlen: u8) type {
                     .fs = @truncate(mode >> MODE_FS_SHIFT),
                     .frm = @truncate(mode >> MODE_FRM_SHIFT),
                     .marked = &marked,
+                    .parallel = space.schedule.parallel(),
                 };
                 const f = if (in.w) |w| blk: {
                     l.w = w;
@@ -522,6 +523,10 @@ pub fn Lifter(comptime xlen: u8) type {
             fs: u2 = 0,
             frm: u3 = 0,
             marked: *bool = undefined,
+            /// Other harts run on other host threads (PLAN.md M32 SP-6):
+            /// an AMO is a compare-and-swap loop, never a load and a store
+            /// another hart's AMO could come between.
+            parallel: bool = false,
 
             // -- temps and constants ---------------------------------------------
 
@@ -1190,7 +1195,36 @@ pub fn Lifter(comptime xlen: u8) type {
                         try self.b.setLabel(done);
                         try self.setReg(self.rd(), r);
                     },
-                    0, 1, 4, 8, 12, 16, 20, 24, 28 => {
+                    0, 1, 4, 8, 12, 16, 20, 24, 28 => if (self.parallel) {
+                        // Under threads: load, compute, compare-and-swap
+                        // (`Env.parallel` makes it a host one), again until
+                        // nothing came between -- QEMU's MTTCG atomics.
+                        const ea = try self.local(a);
+                        var c0 = try self.reg(self.rs2());
+                        if (rv64 and size == .l and (f5 >= 16)) c0 = try self.word(c0);
+                        const c = try self.local(c0);
+                        const old = try self.b.newLocal(T);
+                        const again = try self.b.newLabel();
+                        try self.b.setLabel(again);
+                        try self.b.guestLoad(T, old, ea, mo);
+                        const new = switch (f5) {
+                            1 => c,
+                            0 => try self.bin(.add, old, c),
+                            4 => try self.bin(.bit_xor, old, c),
+                            12 => try self.bin(.bit_and, old, c),
+                            8 => try self.bin(.bit_or, old, c),
+                            16 => try self.movcond(.lt, old, c, old, c),
+                            20 => try self.movcond(.gt, old, c, old, c),
+                            24 => try self.movcond(.ltu, old, c, old, c),
+                            else => try self.movcond(.gtu, old, c, old, c),
+                        };
+                        const got = try self.tmp();
+                        try self.b.emit(.{ .op = .cmpxchg, .ty = T, .dst = got, .args = .{ ea, old, new, .none }, .mem = mo });
+                        // (The word read comes back zero-extended.)
+                        const was = if (rv64 and size == .l) try self.word(got) else got;
+                        try self.b.brcond(T, .ne, was, old, again);
+                        try self.setReg(self.rd(), old);
+                    } else {
                         // The AMOs: one read-modify-write (a single hart: nothing
                         // comes between). A fault in either half is the store's
                         // (the CPU knows an AMO by its opcode). An RV64 .W

@@ -7638,6 +7638,138 @@ does not compile (x86 KVM structs), `guest.test.*` (36) and
 `kvm.ioctl.test.a bad file descriptor...` fail -- the same on 2aac47c
 untouched. They want a host-architecture skip.
 
+*SP-6 item A, Done (2026-12-09): the KVM tests skip off x86-64 Linux.*
+`tests/guest.zig`'s `machineOrSkip` and `kvm/ioctl.zig`'s bad-descriptor
+test skip with a message on a host that is not x86-64 Linux, and
+build.zig's `abi-check` default is off there (`kvmTarget`).
+*Verified:* native `zig build test` 1141/1141. For aarch64 under qemu-user
+(`-Dtarget=aarch64-linux-gnu.2.28 -fqemu --libc-runtimes`, the sysroot
+from `firmware/build_a64_sysroot.sh` reached through `.tmp/rt/aarch64-linux-gnu`,
+because zig appends the triple), 1086 of 1125 pass and 37 skip (the KVM
+tests, saying so). Two fail. *Finding:* those two are lua_plugin's
+"containment: catastrophic pattern backtracking..." and "...a
+position-capture back-reference...". Each expects "pattern too
+expensive" and gets "time limit exceeded": under emulation the 5 s
+wall-clock limit runs out before the pattern-cost limit is reached. They
+passed on an earlier run of the same build. They are timing tests: under
+an emulator their limit wants a cost bound, not wall time.
+
+*SP-6 item 3, Done (2026-12-09): one host thread per core, not exact.*
+`"schedule": "threads"` in the machine file, or `--schedule threads`
+(which overrides any machine file's schedule). Each core's engine runs
+on its own host thread, in the manner of QEMU's MTTCG. ARM A, AArch64
+and RISC-V take it; other frontends, one core, a trace, a debugger and
+snapshots are refused. Exact stays the default and the gate's, and is
+unchanged.
+- *Design* (src/emu/mt.zig, docs/machine-file.md):
+  - One recursive machine lock. The engine holds it except while a
+    block runs. It is also taken around every helper (the helper table
+    is wrapped at comptime), MMIO and so the devices and Lua plugins,
+    the ROM writer, unmapped accesses and the devices' timers.
+  - Each core has its own view of the address space: its own TLB, MMU
+    and fault and code-write records, over the same regions.
+  - Code-page tracking. When a page becomes code, it is made read-only
+    in every other view's TLB at once (`revokeWrite`, as QEMU's
+    tlb_reset_dirty), with a recheck by a core that installs an entry
+    meanwhile. Code writes reach the other cores through `peer_written`
+    plus a request bit.
+  - A broadcast TLBI is queued to the target core's own thread and
+    applied at its next boundary.
+  - Atomics. LDREX/STREX, LDXR/STXR and LR/SC store as host cmpxchg.
+    RISC-V AMOs lift to a CAS loop. AArch64 STXP of a register pair is
+    one 128-bit host CAS (CMPXCHG16B, or the builtin on an arm64 host).
+  - Time. The machine clock is the furthest core's, and a core behind it
+    catches up through its sleep offset. A core asleep waits on a futex
+    until it has work or its deadline. When every core sleeps, one warps
+    the clock to the next deadline and fires the timers due there.
+- *Says so:* `"exact": false, "schedule": "threads"` in the `--json`
+  object (docs/json.md), and a line on stderr.
+- *Snapshots are refused*, capture and restore (docs/snapshot-format.md).
+  The cores stop at no one instant, and no run from a restore would be
+  the run that followed the capture. Marking them instead was rejected:
+  a marked snapshot would still promise an exact restore it cannot
+  give.
+- *Judged by the four two-core boots to a shell* (`.tmp/lbt` wraps
+  `--schedule threads` for the boot scripts' `--record --ladybug`).
+  armv7-smp2, armv8-smp2, rv32-smp2 and rv64-smp2 reach the shell. Each
+  passes every milestone, including `uname`, 2 processors and
+  `SHELL-OK 6`. The kernel's console up to "Freeing unused kernel" is
+  the exact run's, line for line, once timestamps and numbers are
+  masked: 149/149 lines on armv8, 122/122 on armv7, 263/263 on rv64.
+  rv32 differs in one audit line's place.
+- *Wall time* (bench.py --boots --no-qemu --runs 3, interleaved, ReleaseFast
+  of this tree, 24-thread x86-64 host; median and the three runs):
+  | Boot (to) | one core | two, exact | two, threads |
+  |---|---|---|---|
+  | armv7 (press Enter) | 14.21 (15.0 14.2 14.0) | 33.16 (32.7 33.2 33.2) | **17.46** (17.2 17.5 17.5) |
+  | armv8 (press Enter) | 8.71 (8.4 8.7 8.8) | 10.65 (10.7 10.8 10.5) | 12.10 (12.2 11.6 12.1) |
+  | rv32 (login) | 5.92 (5.9 6.1 5.8) | 7.41 (7.7 7.4 7.3) | 8.06 (8.4 7.9 8.1) |
+  | rv64 (login) | 5.77 (5.5 5.9 5.8) | 7.46 (7.4 7.5 7.6) | 8.39 (8.6 8.1 8.4) |
+
+  Threads win only where the exact schedule is dear. On armv7, QEMU's
+  rr with a kick per broadcast TLBI costs 2.3x one core; threads cost
+  1.2x, half the exact time. On the others it is 9-14% slower than the
+  exact two-core run. A boot to a shell is serial work on one core while
+  the other idles, so a second host thread buys nothing there and the
+  machine lock costs something. The lock is taken at every return to
+  the engine's loop and around every helper and MMIO access. Workloads
+  that keep both cores busy (the AMO test, fuzzing many processes) are
+  what it is for, and none of them is benched yet.
+- *The thread sanitizer* (`zig build -Dtsan=true`, which builds the
+  `-Dtarget=x86_64-linux-gnu.2.38` way, because the host's kernel
+  headers lack `linux/scc.h`, which zig's libtsan includes). One run of
+  each boot to its shell under it. The first armv8 run oopsed in a
+  kworker: a NULL from SLUB. Two holes were found and fixed before any
+  commit. STXP's two doublewords were compared and stored as a 64-bit
+  CAS plus a plain store, so another core's cmpxchg_double could
+  interleave. And a page that became code stayed writable in the other
+  cores' TLBs until their next boundary. With both fixed the armv8 run
+  reaches the shell under TSan. Every remaining report is one of the
+  races the design means to have, listed with the reason for each in
+  `tools/tsan-threads.supp`:
+  - the exit-request flag, set under the lock and read without it;
+  - the boundary's lock-free looks at pending interrupts and a device
+    timer's due time;
+  - the guest's own races on RAM;
+  - the code bit, read by a store.
+  With that file, 0 of 6513 (armv8), 6927 (armv7), 445 (rv32) and 234
+  (rv64) reports are left. The armv8 count is of the fixed build's run.
+  The others ran before the fixes, which touch neither their ARMv7 nor
+  their RISC-V paths, and their leftover reports were none.
+- *Tests:*
+  - tests/emu.zig: two RV32 harts under threads add 100,000 each to one
+    counter with amoadd.w. None of the 200,000 updates is lost, the
+    second to finish powers off, `notExact` holds and capture is
+    refused.
+  - mt.zig: the lock, re-entered, and a wake.
+  - space.zig: `revokeWrite` makes exactly the new code page read-only
+    in another view. `cmpxchg128` stores both doublewords or neither.
+  - interp.zig: `Tlb.recheck`.
+  - schedule.zig: `threads` is never a default and is refused on one
+    core.
+- *Gate* (this tree, Debug and ReleaseFast, against the brief's
+  ReleaseFast reference): unit, corpus 126/126, trace, trace-opt1 and
+  trace-defer 126 identical, determinism, snapshot 126, tracejoin 127,
+  jit 252, jit-a64 126, the arch group, the two-core consoles (a32,
+  rv32, a64, a64-gicv3) and fingerprints (a32, rv32, rv64, a64,
+  a64-gicv3; 20M instructions each). 0 failed, 0 skipped. The exact
+  schedule is unchanged.
+*Left under SP-6:*
+- The races the design accepts. A store already past its TLB check when
+  its page becomes code still lands unnoticed, as on QEMU. A core
+  switching privilege sets copies a saved set that `revokeWrite` may
+  have scanned the moment before, a narrower window of the same kind.
+- RISC-V page-table A/D updates are plain read-modify-writes.
+- The cross-core TLBI is asynchronous, though Linux's IPIs order it in
+  practice.
+- GICv3 and the a53 secure machine untried.
+- The 128-bit CAS falls back to the plain sequence on a baseline x86-64
+  build (no CMPXCHG16B; the release build should name x86-64-v2).
+- An arm64 host is unrun: its build, the futex and the CAS are compiled
+  but not run under threads.
+- `--max-insns` ends within one 64K claim per other core.
+- Speed past two cores is unmeasured: no machine here has more.
+
 **Exactness (EX-7), what EX-6 left.**
 - *The ESP32's second boot.* The fork's post-reset rounds have budgets
   of 2,173,476, halving (a deadline 34.8 ms on, the length of the warp

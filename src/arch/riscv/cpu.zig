@@ -439,7 +439,7 @@ pub fn Hart(comptime xlen: u8) type {
             /// The hart making the access now (the address space's core).
             fn running(self: *Cpu) *Cpu {
                 const p = self.peers orelse return self;
-                return p.harts[self.space.core];
+                return p.harts[self.space.accessor()];
             }
 
             /// Everything that changes as the guest runs, with no pointers: what a

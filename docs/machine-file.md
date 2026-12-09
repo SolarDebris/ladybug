@@ -176,6 +176,31 @@ ladybug knows needs a policy here, not a change to a core.
 - `esp-fork-kick-one`: the fork with the kicks M19-M25 had, which keep
   the ESP32's console nearest the fork's (PLAN.md M30 EX-4).
 
+- `threads`: not a reference's schedule. Each core runs on its own host
+  thread, as QEMU's MTTCG does, for fuzzing or rehosting where speed
+  matters more than repeating QEMU (PLAN.md M32 SP-6 item 3). The
+  table's decisions are all "no": no turns, no kicks. ARM A, AArch64
+  and RISC-V machines only, and never a default. Everything the cores
+  share sits behind one machine lock: the address space's devices, the
+  plugins (Lua runs on one thread at a time), the interrupt
+  controllers, and the helpers. A block runs without the lock. Exclusive
+  stores and AMOs become host compare-and-swaps. Each core has its own
+  view of the address space, with its own TLB. A broadcast TLB
+  invalidation is queued to the other cores, which apply it at their
+  next block boundary. The machine clock is the furthest core's, and
+  when every core sleeps it warps to the next deadline. A threads run
+  is **not exact**: which core reaches a lock first is the host's, so
+  two runs differ. It says so: `ladybug: schedule threads: ... not
+  exact` on stderr, and `"exact": false, "schedule": "threads"` in the
+  `--json` object. **Snapshots are refused** (capture and restore):
+  the cores' states are not of one instant, so a restore could not
+  continue the run it was taken from. Traces and the debuggers are
+  refused too. `--max-insns` counts every core's instructions together.
+  The cores claim the budget 65,536 instructions at a time, and the
+  run stops once all of it is claimed, so it may end short by up to one
+  claim per other core. `--schedule threads` asks for it without
+  editing the file.
+
 Without the key: one core `single`; `"cpu": "esp32"` `esp-fork-kick-one`;
 `"esp32s3"` `esp-fork`; any other `qemu-rr-icount` with a `timebase`,
 `qemu-rr` without. A schedule that does not fit the machine is refused

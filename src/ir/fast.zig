@@ -597,6 +597,31 @@ fn GuestStCond(comptime T: type, comptime AT: type) type {
             const env = r.env;
             const addr: u64 = rd(AT, x.a);
             const size = x.mem.size.bytes();
+            if (env.parallel) if (env.memory.cmpxchg) |cx| {
+                // Other cores on other host threads: one host
+                // compare-and-swap (as `interp.exec`'s).
+                const mon = env.monitor orelse {
+                    wr(T, x.d, 0);
+                    return go_next;
+                };
+                const hit = mon.valid and mon.addr == addr;
+                mon.clear();
+                var ok = false;
+                if (hit) {
+                    const old = (access: {
+                        if (misaligned(x.mem, env, addr, size)) break :access interp.MemError.Unaligned;
+                        break :access cx(env.memory.ctx, addr, .{ .pc = r.cur.pc, .mem = x.mem }, mon.val, rd(T, x.b));
+                    }) catch |e| {
+                        var at = r.cur;
+                        at.op = x.x;
+                        r.exit = .{ .mem_fault = .{ .at = at, .addr = addr, .kind = .write, .err = e } };
+                        return go_stop;
+                    };
+                    ok = mon.stillHolds(old, size);
+                }
+                wr(T, x.d, @intFromBool(ok));
+                return go_next;
+            };
             const ok = if (env.monitor) |mon| blk: {
                 var hit = mon.valid and mon.addr == addr;
                 mon.clear();

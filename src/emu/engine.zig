@@ -96,6 +96,7 @@ const mmio_infer = @import("modelling/mmio_infer.zig");
 const tbcache = @import("tbcache.zig");
 const chain_mod = @import("chain.zig");
 const contract = @import("contract.zig");
+const mt_mod = @import("mt.zig");
 
 /// Why the guest stopped. Shared by every architecture, so a harness can
 /// branch on it without knowing which one it is running.
@@ -624,6 +625,14 @@ pub fn Engine(comptime Arch: type) type {
         /// Which core this engine runs (several cores: its trace lines'
         /// `cpu=`).
         core_index: u8 = 0,
+        /// One host thread per core (`"schedule": "threads"`, PLAN.md M32
+        /// SP-6): the machine lock, held everywhere in the loop but while a
+        /// block runs and taken by every helper call; and what a core that
+        /// sleeps does instead of skipping its clock ahead (`mt_sleep`: wait
+        /// on the host; a stop if nothing can ever wake any core). Null on
+        /// every exact schedule.
+        mt: ?*mt_mod.Shared = null,
+        mt_sleep: ?MtSleep = null,
         /// Several cores: a timer armed in this turn came first, and the
         /// turn ends at the next boundary (QEMU's qemu_timer_notify_cb
         /// kicking the running vCPU).
@@ -650,6 +659,18 @@ pub fn Engine(comptime Arch: type) type {
         /// changes no longer flush it, so this is what bounds it: code
         /// from processes long gone would otherwise stay forever.
         max_blocks: u32 = 1 << 16,
+
+        pub const MtSleep = struct {
+            ctx: *anyopaque,
+            func: *const fn (ctx: *anyopaque, core: u8) ?Stop,
+        };
+
+        /// The core's helpers, each called under the machine lock
+        /// (`mt_mod.lockedHelpers`): what a threaded run calls instead.
+        const locked_helpers = if (@hasDecl(Arch, "helper_table"))
+            mt_mod.lockedHelpers(interp.Helper, &Arch.helper_table)
+        else
+            [0]interp.Helper{};
 
         pub fn init(gpa: Allocator, arch: *Arch, space: *AddressSpace) Self {
             return .{
@@ -1382,6 +1403,8 @@ pub fn Engine(comptime Arch: type) type {
 
         fn runLoop(self: *Self, max_insns: ?u64) RunError!Stop {
             self.env.helpers = self.arch.helpers();
+            self.env.parallel = self.mt != null;
+            if (self.mt != null and comptime @hasDecl(Arch, "helper_table")) self.env.helpers = &locked_helpers;
             self.env.trap_unaligned = self.arch.trapUnalignedPtr();
             if (comptime @hasDecl(Arch, "exitRequestPtr")) self.env.exit_request = self.arch.exitRequestPtr();
             // A trace calls this where a block boundary used to be.
@@ -1422,6 +1445,17 @@ pub fn Engine(comptime Arch: type) type {
             self.turn_over = false;
             var first_iter = true;
             while (true) {
+                // One host thread per core: the machine lock for the whole
+                // boundary; what the other threads asked of this core; its
+                // clock caught up with the machine's, or the machine's moved
+                // on to it (PLAN.md M32 SP-6).
+                if (self.mt) |m| {
+                    m.lock();
+                    self.space.mtService();
+                    self.sleep_offset +%= m.syncClock(self.env.retired +% self.sleep_offset);
+                }
+                defer if (self.mt) |m| m.unlock();
+                if (self.mt) |m| if (m.stopping.load(.acquire)) return .max_insns;
                 // Instructions the frontend's model of QEMU counts without
                 // running them (a RISC-V WFI's TB tail): their time.
                 if (comptime @hasDecl(Arch, "takeExtraTicks")) self.sleep_offset +%= self.arch.takeExtraTicks();
@@ -1519,6 +1553,12 @@ pub fn Engine(comptime Arch: type) type {
                         if (self.stop_requested) {
                             self.stop_requested = false;
                             return .{ .requested = self.arch.pc() };
+                        }
+                        // On its own host thread: it waits there, the
+                        // clock moving on with the other cores.
+                        if (self.mt_sleep) |h| {
+                            if (h.func(h.ctx, self.core_index)) |stop| return stop;
+                            continue;
                         }
                         // One of several cores: asleep, its turn is over;
                         // the scheduler moves the clock.
@@ -1705,12 +1745,17 @@ pub fn Engine(comptime Arch: type) type {
                 const block = if (use_opt) &tb.opt.?.block else &tb.raw;
                 self.env.chain_tb = null;
                 self.env.stop_retired = if (exact) self.deadlineInside(tb) else null;
-                const result = if (use_opt and tb.fast != null and tb.fast.?.state == self.env.state.ptr)
-                    try self.runCompact(tb, block)
+                // The block runs without the machine lock (its helpers and
+                // device accesses take it).
+                if (self.mt) |m| m.unlock();
+                const ran_or = if (use_opt and tb.fast != null and tb.fast.?.state == self.env.state.ptr)
+                    self.runCompact(tb, block)
                 else if (use_opt and tb.opt.?.scratch.len != 0)
-                    try interp.run(block, &self.env, tb.opt.?.scratch)
+                    interp.run(block, &self.env, tb.opt.?.scratch)
                 else
-                    try interp.run(block, &self.env, self.scratch.items);
+                    interp.run(block, &self.env, self.scratch.items);
+                if (self.mt) |m| m.lock();
+                const result = try ran_or;
                 self.env.stop_retired = null;
                 // Machine code may have chained on: the exit, or the stop,
                 // is the last block's.

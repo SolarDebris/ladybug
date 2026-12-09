@@ -11,6 +11,7 @@
 //!     zig build test --summary all
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ladybug = @import("ladybug");
 
 const machine = ladybug.machine;
@@ -24,8 +25,17 @@ const testing = std.testing;
 /// Where the long- and protected-mode test guests are loaded.
 const LOAD: u64 = 0x10_0000;
 
+/// The hypervisor runs x86-64 guests under the host's KVM: an x86-64
+/// Linux host. Elsewhere (an aarch64 build under qemu-user, PLAN.md M32
+/// SP-6) /dev/kvm, if it opens at all, is not the KVM these guests need.
+const kvm_host = builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux;
+
 /// Build a machine, or skip loudly if this host cannot run one.
 fn machineOrSkip(cfg: machine.Config) !Machine {
+    if (comptime !kvm_host) {
+        std.debug.print("\n    SKIPPED: the x86 hypervisor needs an x86-64 Linux host, not {t}-{t}.\n", .{ builtin.cpu.arch, builtin.os.tag });
+        return error.SkipZigTest;
+    }
     return Machine.init(testing.allocator, cfg) catch |e| switch (e) {
         error.KvmUnavailable, error.KvmPermissionDenied => {
             std.debug.print(
