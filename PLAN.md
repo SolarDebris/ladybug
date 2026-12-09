@@ -10381,6 +10381,16 @@ later "0 failed, 0 skipped" rests on it.
   2 and 3. By reading, `--mmio-report`, `--coverage` and `--trace-out`
   are not finalised on that path either. Fix: one way out of emuRun
   (ST-12).
+  *Done (2026-12-08).* A stop in `s.boot()` is the run's stop: the start
+  point, the round trip and the run are skipped, and everything after
+  the run happens as for any other stop -- the stop line, `--json`'s
+  run object (`retired` 0, `error` null), `--mmio-report`, `--coverage`
+  and the binary trace's stop record (all three were never written;
+  the trace ended without its stop). The text run's output is as it was
+  (one `stop:` line, exit 1) unless one of those options asks for more.
+  Test: agent_check.py `json` (a Cortex-M reset vector without the Thumb
+  bit: the object, the three files, the text run's stop line; failed
+  on cbd19c7). docs/json.md says it.
 - **BUG-7. Smaller.**
   - Ownership handed over before the last fallible step, on OOM only
     (read): tbcache.zig:549 (`cache.put`, then a resize fails: the

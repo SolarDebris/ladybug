@@ -1066,6 +1066,7 @@ fn emuRun(
     s.setJit(opts.jit, opts.jit_after, opts.jit_cache_mib);
     if (opts.no_jit_chain) s.setJitChain(false);
 
+    var boot_stop: ?ladybug.session.Stop = null;
     if (opts.from_kvm.len > 0) {
         // A KVM snapshot: the machine as a boot builds it, then the
         // snapshot's memory and registers over it.
@@ -1106,15 +1107,12 @@ fn emuRun(
             s.resumeFresh();
         }
         if (s.trace_rec) |r| r.stateChanged(s.stateBytes());
-    } else if (s.boot()) |stop| {
-        // Boot, reach the start point if any (without the input), then feed it.
-        out.flush() catch {};
-        try err.writeAll("stop: ");
-        try stop.describe(err);
-        try err.writeByte('\n');
-        return exitFor(stop);
-    }
-    if (restored == null) if (opts.start) |st| {
+    } else boot_stop = s.boot();
+    // Boot, reach the start point if any (without the input), then feed it.
+    // A guest that stops in its reset ends the run there, and goes out the
+    // same way as any other stop (PLAN.md M32 BUG-6): the stop line, the
+    // JSON object, the report, the coverage and the binary trace.
+    if (restored == null and boot_stop == null) if (opts.start) |st| {
         if (st == .pc and st.pc.addr == null and s.symbol(st.pc.name) == null) {
             try err.print("ladybug: --start pc={s}: not a number, and no such symbol in the image\n", .{st.pc.name});
             return EXIT_SETUP;
@@ -1130,7 +1128,7 @@ fn emuRun(
             return EXIT_SETUP;
         };
     };
-    if (restored == null and (input.len > 0 or opts.start != null)) {
+    if (restored == null and boot_stop == null and (input.len > 0 or opts.start != null)) {
         // Replaying a fuzz input: the fuzzer restores the snapshot before
         // every input, and a restore rebuilds Lua plugin state in its saved
         // layout (which fixes `pairs` order). Do the same round trip here so
@@ -1339,7 +1337,7 @@ fn emuRun(
         .stop, .output => {},
     };
     if (san) |p| p.armed = true;
-    const stop = if (opts.gdb.len > 0) blk: {
+    const stop = if (boot_stop) |b| b else if (opts.gdb.len > 0) blk: {
         const r = ladybug.emu_debug.runGdb(gpa, io, s, opts.gdb, opts.break_buf[0..opts.break_len], opts.max_insns, console, &gate, opts.keyframe_every, err) catch |e| {
             out.flush() catch {};
             try err.print("ladybug: gdb stub: {t}\n", .{e});
