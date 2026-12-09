@@ -31,6 +31,7 @@ const emu = @import("../emu.zig");
 const instrument = @import("../analysis/instrument.zig");
 const snaptree = @import("../core/snaptree.zig");
 const agent_json = @import("agent_json.zig");
+const emu_debug = @import("emu_debug.zig");
 const svd = @import("../analysis/svd.zig");
 const timeline_mod = @import("../core/timeline.zig");
 
@@ -1409,8 +1410,8 @@ fn watchHook(ctx: ?*anyopaque, a: emu.space.Access) ?u64 {
         // Where it was issued, or where it landed (an alias, a bit-band
         // window), as the debugger's watchpoints match.
         const n = @max(a.pa_size, 1);
-        const issued = a.addr < wt.addr + wt.len and wt.addr < a.addr + a.size;
-        const landed = a.pa < wt.addr + wt.len and wt.addr < a.pa + n;
+        const issued = emu_debug.overlaps(a.addr, a.size, wt.addr, wt.len);
+        const landed = emu_debug.overlaps(a.pa, n, wt.addr, wt.len);
         if (!issued and !landed) continue;
         m.hit = .{
             .pc = a.pc,
@@ -1458,7 +1459,9 @@ export fn lb_watchpoint_add(m_in: ?*Machine, addr: u64, len: u64, reads: c_int, 
         m.setError("lb_watchpoint_add: a watchpoint needs a length and reads, writes or both", .{});
         return .arg;
     }
-    const w = WatchPoint{ .id = m.next_watch_id, .addr = addr, .len = len, .reads = reads != 0, .writes = writes != 0 };
+    // Clamped as the debugger's are: a range past the top of the address
+    // space ends there (PLAN.md M32 BUG-3).
+    const w = WatchPoint{ .id = m.next_watch_id, .addr = addr, .len = emu_debug.clampLen(addr, len), .reads = reads != 0, .writes = writes != 0 };
     m.watches.append(m.gpa, w) catch return .nomem;
     m.next_watch_id += 1;
     rehookWatches(m) catch return .nomem;

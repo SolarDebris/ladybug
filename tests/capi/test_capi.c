@@ -219,6 +219,36 @@ static void agent_session(const char *machine, const char *image, const char *pl
     lb_close(m);
 }
 
+/* A watchpoint reaching to the top of the address space (PLAN.md M32
+ * BUG-3): every access in range compared addr + len, which overflowed (a
+ * panic in a safe build). A fresh machine, so the run makes writes. */
+static void top_watchpoint(const char *machine, const char *image, const char *plugin_dir) {
+    lb_open_options o = {0};
+    o.struct_size = sizeof o;
+    o.machine_file = machine;
+    o.image = image;
+    o.console = console;
+    if (plugin_dir) {
+        o.plugin_dirs = &plugin_dir;
+        o.plugin_dir_count = 1;
+    }
+    lb_machine *m = NULL;
+    CHECK(lb_open(&o, &m) == LB_OK, "lb_open: %s", lb_error(NULL));
+    if (!m) return;
+    uint32_t wid = 0;
+    lb_stop stop = {0};
+    stop.struct_size = sizeof stop;
+    /* gdb's `Z2,1,ffffffffffffffff`: from address 1 for 2^64 - 1 bytes,
+     * so every write is in range and the end wrapped. */
+    CHECK(lb_watchpoint_add(m, 1, UINT64_MAX, 0, 1, &wid) == LB_OK, "a top watchpoint: %s", lb_error(m));
+    lb_status st = lb_run(m, 2000, &stop);
+    CHECK(st == LB_OK && stop.kind == LB_STOP_WATCHPOINT,
+          "a watchpoint to the top missed the first write: status %d, kind %d (%s; %s)", (int)st,
+          (int)stop.kind, stop.text, lb_error(m));
+    CHECK(lb_watchpoint_remove(m, wid) == LB_OK, "lb_watchpoint_remove (top)");
+    lb_close(m);
+}
+
 /* API version 3: reverse execution and data-flow queries, on hello. */
 static void reverse_and_flow(const char *machine, const char *image, const char *plugin_dir) {
     lb_open_options o = {0};
@@ -518,6 +548,7 @@ int main(int argc, char **argv) {
 
     lb_close(m);
     agent_session(machine, image, plugin_dir);
+    top_watchpoint(machine, image, plugin_dir);
     reverse_and_flow(machine, image, plugin_dir);
     /* Leave nothing behind, here or in the source tree. */
     remove(snap_path);

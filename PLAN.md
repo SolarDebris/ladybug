@@ -10170,7 +10170,10 @@ later "0 failed, 0 skipped" rests on it.
   Not done: src/frontend/capi.zig's `watchHook` (capi.zig:1412) has the
   same `wt.addr + wt.len` for `lb_watchpoint_add` -- not this item's
   files; it should take `emu_debug.overlaps` and clamp in
-  `lb_watchpoint_add`.
+  `lb_watchpoint_add`. *Done after the merge:* it does both;
+  tests/capi/test_capi.c `top_watchpoint` adds gdb's shape (from 1 for
+  2^64 - 1 bytes) on a fresh machine and wants the first write -- an
+  integer-overflow panic before, a watchpoint stop after.
 - **BUG-4. The MCP server and the bindings** (python/ladybug).
   - `Hook.remove` (__init__.py:305) forgets the hook before the C call,
     which refuses from inside a hook (LB_ERR_REENTRANT, capi.zig:1083)
