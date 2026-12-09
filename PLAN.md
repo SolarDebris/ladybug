@@ -6089,7 +6089,8 @@ later "0 failed, 0 skipped" rests on it.
   69)" -- a pass, where the main tree runs 123. They should fail below
   the corpus size (tracecheck.runs() counts what exists; a run whose
   image is missing should count as missing, not be dropped). *Done:*
-  tests/firmware/trace_corpus.txt lists the 123 runs; the `corpus` check
+  tests/firmware/trace_corpus.txt lists the 123 runs (126 since EX-7's
+  proofreading, with t_lookup); the `corpus` check
   (`tracecheck.py --corpus`, in --quick too) fails when one is not built
   or a run exists unlisted, so a new run is added to the list with its
   change. Gate (Debug of this tree, its ReleaseFast as both the fast
@@ -7587,6 +7588,54 @@ MIPS's on malta-bare{,-el}-icount, in trace_corpus.txt. Also outside
 EX-7: QEMU's SFENCE.VMA does not end the TB, ladybug's `.end` does.
 *EX-7 merge gate (Debug of 3d64caa's tree against the ReleaseFast
 reference of 2758592's behaviour):* 0 failed, 0 skipped.
+
+*Done (2026-12-09), EX-7's proofreading.* Read in QEMU 11.1.1 and traced
+against it: a new block of mips t_lookup (eb and el, -icount, on
+malta-bare{,-el}-icount; expected UART QEMU's), each case failing on the
+base, plus two cpu.zig unit tests failing before.
+- (1) `fetchFaults` no longer counts a misaligned pc: the lookup
+  translates the page only (t_lookup run_mis: IP0 raised in the slot of
+  a JR to 1f+2, QEMU `sw irq epc` 1f+2 then AdEL). DISAS_EXIT: QEMU's
+  gen_mtc0 ends the TB by exit_tb after *every* MTC0 under -icount (the
+  oracle's and the kernels' time), EI always (DI is DISAS_STOP, a TLB op
+  does not end the TB); in a delay slot gen_branch's exit replaces it.
+  ladybug's MTC0 and EI outside a slot now set the clock ERET's DISAS_EXIT
+  set (`eret_clock`, name kept for the snapshot), so the interrupt comes
+  before the next page's refill (t_lookup run_exit: mtc0 Cause raising
+  IP0, mtc0 Status setting IE with IP0 pending, EI with IP0 pending, each
+  the last word of a mapped page; QEMU's EPC the unmapped pc, then the
+  refill). The MTC0 and cop0 helpers take the slot as an argument.
+- (2) IBE is uncounted (`fetchFaultCounted`: only error.Unaligned
+  counts): QEMU fetches from unassigned memory while translating its
+  one-insn TB (do_transaction_failed), and its lookup returns to the loop
+  there without a fault, so a pending interrupt comes first (t_lookup: a
+  KUSEG page mapped to physical 0x20000000, alone and with IP0 raised in
+  the JR's slot). Malta's QEMU has empty-slot regions (0x08000000-
+  0x0fffffff with -m 128, 0x14001000-0x1dffffff, ...) that read 0 and
+  run as NOPs; malta-bare has nothing there, so a fetch there is IBE on
+  ladybug only -- a finding, left (bare test board; t_lookup uses
+  0x20000000, unassigned on both).
+- (3) t_lookup is in the corpus: RISC-V on riscv-virt-bare, MIPS on the
+  icount machines (tracecheck.py's MIPS_ICOUNT; LOOKUP_ONLY gone). The
+  corpus is 126 runs (was 123). Against the base's ReleaseFast reference
+  trace/opt1/defer differ on mips/{eb,el}/t_lookup only (the fixes:
+  first at #50453, the misaligned case); riscv/t_lookup is identical.
+- (4) Not done: RISC-V SFENCE.VMA's `.end`. QEMU's trans_sfence_vma does
+  not end the TB, but ladybug's block ending is what makes the mapping
+  change (`mappingChanged`, the fast TLB) seen by the rest of the code;
+  continuing the block needs that flushed mid-block, and no test shows
+  the difference (only a remap of the running page would). Left as found.
+Also read, not changed: QEMU's MFC0 Count and RDHWR CC end the TB by
+exit_tb too (ladybug's go on: only the order against a next-page fault
+could show it); and an MTC0 Status in a direct branch's delay slot
+chains on (goto_tb) on QEMU with no exit to the loop.
+Gate (Debug of this tree, -j 4): against this commit's ReleaseFast,
+corpus 126/126, trace/trace-opt1/trace-defer 126 identical, snapshot
+126, tracejoin 127, jit 252, determinism 2; against e635bbc's, the same
+but trace/opt1/defer 124 of 126 (mips t_lookup, above). arch all
+suites (mips 12/12, mipsel 12/12, riscv 21/21, ...), mips(el)-disas,
+unit, and the malta, malta-le, riscv, riscv64, riscv64gc, riscv64h,
+rv32-smp and rv64-smp fingerprints and rv32-smp-console unchanged.
 
 **Coverage (CV-4), on demand only.** Listed so they are not rediscovered,
 taken up when an image in hand needs one, each then checked against
