@@ -224,8 +224,8 @@ pub fn build(b: *std.Build) void {
     const abi_check = b.option(
         bool,
         "abi-check",
-        "Verify src/kvm/abi.zig against linux/kvm.h (default: on if the headers are installed)",
-    ) orelse kernelHeadersPresent(b);
+        "Verify src/kvm/abi.zig against linux/kvm.h (default: on if the headers are installed and the target is x86-64 Linux)",
+    ) orelse (kernelHeadersPresent(b) and kvmTarget(target));
 
     if (abi_check) {
         const verify = b.addTest(.{
@@ -238,6 +238,13 @@ pub fn build(b: *std.Build) void {
         });
         test_step.dependOn(&b.addRunArtifact(verify).step);
     }
+}
+
+/// The hypervisor's ABI (src/kvm/abi.zig) is x86-64 KVM's: for another
+/// target linux/kvm.h declares that architecture's structs and the check
+/// cannot compile (PLAN.md M32 SP-6).
+fn kvmTarget(target: std.Build.ResolvedTarget) bool {
+    return target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux;
 }
 
 fn kernelHeadersPresent(b: *std.Build) bool {

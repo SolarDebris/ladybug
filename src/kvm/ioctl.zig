@@ -83,5 +83,13 @@ test "a call on a non-ioctl fd reports NotSupported rather than panicking" {
 }
 
 test "a bad file descriptor is an error, not a crash" {
+    // KVM's ioctls are an x86-64 Linux host's: elsewhere (qemu-user answers
+    // an ioctl it does not know with ENOTTY before it looks at the fd) the
+    // errno says nothing about this code (PLAN.md M32 SP-6).
+    const builtin = @import("builtin");
+    if (comptime !(builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux)) {
+        std.debug.print("\n    SKIPPED: KVM's ioctls need an x86-64 Linux host.\n", .{});
+        return error.SkipZigTest;
+    }
     try testing.expectError(Error.Unexpected, callNone(-1, 0xAE00));
 }
