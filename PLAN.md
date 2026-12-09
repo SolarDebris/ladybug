@@ -7452,6 +7452,21 @@ speed where ladybug is used:
 Not taken up: the register allocator for a block's temps (SP-5 item 3;
 the read-caching experiment found nothing to gain in reloads, and no
 profile since argues for the stores).
+*SP-6 item 2 proofreading (2026-12-09):* no defect in the emitter or the
+W^X code -- I-cache maintenance after every code write (a link/unlink
+writes only the literal pool past `br x16`), the per-engine data-only
+patch, the macOS MAP_JIT/write-protect order (unrun), AAPCS64 (x18
+unused, SP 16-aligned at every `blr`), ~70 hand encodings checked with
+llvm-mc, logical immediates exhaustively. The jit-a64 check had three
+gaps, fixed (the orchestrator): a run not built, or an --only matching
+none, passed with 0 runs (now a failure); it counted patched links, not
+runs through them (now required: 212,331 on the corpus); its docstring
+said the traced runs used the JIT, which a traced run never enters.
+Left: a block refused for an out-of-range branch is re-emitted every
+--jit-after runs (wasted work, jit.zig:163). *Merge gate (Debug of
+8b3c11a's tree against 28b4853's ReleaseFast):* 0 failed, 0 skipped;
+jit 252, jit-a64 126 (rerun with the fixed check: 126, 14,925 compiled,
+529,631 chained, 503 patched, 212,331 through them).
 
 *SP-6 item 1 results (2026-12-09).* Measured on 28b4853 built
 ReleaseFast, on this x86-64 host (24 threads, no other coder running; a
