@@ -439,40 +439,53 @@ pub const Cpu = struct {
         pc: pc_mod.State,
     };
 
+    /// The copies between `Cpu` and `Core` (src/emu/snapcopy.zig), and
+    /// every field that is not snapshot state, with why.
+    pub const snap = emu.snapcopy.Copy(Cpu, Core, .{
+        // fw_cfg's state (the device is the configuration's) and the
+        // chipset's (`chipset.st`).
+        .custom = &.{ "fw_cfg", "pc" },
+        .not_state = &.{
+            // Configuration and wiring, the same before and after.
+            "space",
+            "cfg",
+            "clock_hook",
+            "trace_events",
+            // Never set: x86 has no alignment faults the core checks.
+            "unalign_trap",
+            // Its state is `Core.pc` (custom); the rest is wiring.
+            "chipset",
+            // An engine poll: `afterRestore` sets it (`mappingChanged`).
+            "remap",
+            // Raised by a helper and consumed before the next block: the
+            // stop, the redirect, an exception's timing, the fault a
+            // translation failed with, the exception a `Fault` stands
+            // for, and the one being delivered (-1 between deliveries).
+            "stop",
+            "redirect",
+            "exc_timed",
+            "mmu_fault",
+            "pending",
+            "old_exception",
+        },
+    });
+
     pub fn saveCore(self: *const Cpu) Core {
-        return .{
-            .state = self.state,
-            .sys = self.sys,
-            .deferred_stop = self.deferred_stop,
-            .sleeping = self.sleeping,
-            .sleep_pc = self.sleep_pc,
-            .exit_request = self.exit_request,
-            .last_retired = self.last_retired,
-            .board = self.board,
-            .skew = self.skew,
-            .shadow_at = self.shadow_at,
-            .sleep_at = self.sleep_at,
-            .timer_due = self.timer_due,
-            .pit_due = self.pit_due,
-            .fw_cfg = if (self.cfg.fw_cfg) |f| f.st else .{},
-            .pc = self.chipset.st,
-        };
+        return snap.save(self);
+    }
+
+    pub fn saveCustom(self: *const Cpu, c: *Core) void {
+        c.fw_cfg = if (self.cfg.fw_cfg) |f| f.st else .{};
+        c.pc = self.chipset.st;
     }
 
     pub fn restoreCore(self: *Cpu, c: Core) void {
-        self.state = c.state;
-        self.sys = c.sys;
-        self.deferred_stop = c.deferred_stop;
-        self.sleeping = c.sleeping;
-        self.sleep_pc = c.sleep_pc;
-        self.exit_request = c.exit_request;
-        self.last_retired = c.last_retired;
-        self.board = c.board;
-        self.skew = c.skew;
-        self.shadow_at = c.shadow_at;
-        self.sleep_at = c.sleep_at;
-        self.timer_due = c.timer_due;
-        self.pit_due = c.pit_due;
+        snap.restore(self, &c);
+    }
+
+    /// What `restoreCore` derives once `Core`'s fields are back, and the
+    /// fw_cfg and chipset state.
+    pub fn afterRestore(self: *Cpu, c: *const Core) void {
         if (self.cfg.fw_cfg) |f| f.st = c.fw_cfg;
         if (self.cfg.pc != null) {
             self.chipset.st = c.pc;
@@ -2972,4 +2985,8 @@ test "a null SS with RPL 3 loads at CPL 0 in 64-bit code, as QEMU's helper_load_
     defer s.deinit();
     try t.expectEqual(Stop{ .wfi = 0x1007 }, s.stop);
     try t.expectEqual(@as(u16, 3), s.cpu.state.seg_sel[ss]);
+}
+
+test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
+    Cpu.snap.check();
 }

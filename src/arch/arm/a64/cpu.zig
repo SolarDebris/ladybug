@@ -468,57 +468,72 @@ pub const Cpu = struct {
         gic: ?[@sizeOf(gic_mod.Gic)]u8,
     };
 
+    /// The copies between `Cpu` and `Core` (src/emu/snapcopy.zig), and
+    /// every field that is not snapshot state, with why.
+    pub const snap = emu.snapcopy.Copy(Cpu, Core, .{
+        // The GIC's registers, as canonical bytes.
+        .custom = &.{"gic"},
+        .not_state = &.{
+            // Configuration and wiring, the same before and after.
+            "space",
+            "cfg",
+            "clock_hook",
+            "trace_events",
+            "peers",
+            // Re-derived by `afterRestore` (`regimeKey`).
+            "regime",
+            // An engine poll, set by `afterRestore`.
+            "tb_flush",
+            // The translation epochs and the lower half's contexts: what
+            // the engine's block checks are keyed by, not guest state (the
+            // session checks every block again after a restore).
+            "epochs",
+            "epochs_polled",
+            "epoch_next",
+            "lower_gen",
+            "lower_ctx",
+            "lower_ctx_next",
+            // The translation cache, flushed by `afterRestore`.
+            "mmu_tlb",
+            // Raised by a helper and consumed before the next block: the
+            // fault a translation failed with, the stop, the redirect, an
+            // exception's timing.
+            "mmu_fault",
+            "stop",
+            "redirect",
+            "exc_timed",
+            // LDXP's second doubleword, which STXP compares. Guest state
+            // between the two, and not in `Core`: a snapshot between them
+            // loses it (PLAN.md M32 ST-9, a layout change left for a
+            // decision; the test "snapshot: excl_hi ..." below).
+            "excl_hi",
+        },
+    });
+
     pub fn saveCore(self: *const Cpu) Core {
-        var gic_bytes: ?[@sizeOf(gic_mod.Gic)]u8 = null;
+        return snap.save(self);
+    }
+
+    pub fn saveCustom(self: *const Cpu, c: *Core) void {
+        c.gic = null;
         if (self.gic) |g| {
             var copy = g.*;
             @memset(std.mem.asBytes(&copy.notify), 0); // a pointer: not state, and not the same twice
             copy.peers = null;
             copy.space = null;
-            gic_bytes = emu.snapfile.canonicalBytes(gic_mod.Gic, &copy);
+            c.gic = emu.snapfile.canonicalBytes(gic_mod.Gic, &copy);
         }
-        return .{
-            .pending_on = self.pending_on,
-            .yielded = self.yielded,
-            .gic = gic_bytes,
-            .state = self.state,
-            .sys = self.sys,
-            .sp_el0 = self.sp_el0,
-            .sp_el1 = self.sp_el1,
-            .sp_el2 = self.sp_el2,
-            .sp_el3 = self.sp_el3,
-            .il = self.il,
-            .sleeping = self.sleeping,
-            .sleep_pc = self.sleep_pc,
-            .event_reg = self.event_reg,
-            .wfe_due = self.wfe_due,
-            .monitor = self.monitor,
-            .unalign_trap = self.unalign_trap,
-            .exit_request = self.exit_request,
-            .last_retired = self.last_retired,
-        };
     }
 
     pub fn restoreCore(self: *Cpu, c: Core) void {
-        self.state = c.state;
-        self.sys = c.sys;
-        self.sp_el0 = c.sp_el0;
-        self.sp_el1 = c.sp_el1;
-        self.sp_el2 = c.sp_el2;
-        self.sp_el3 = c.sp_el3;
-        self.il = c.il;
-        self.sleeping = c.sleeping;
-        self.sleep_pc = c.sleep_pc;
-        self.event_reg = c.event_reg;
-        self.wfe_due = c.wfe_due;
-        self.monitor = c.monitor;
-        self.unalign_trap = c.unalign_trap;
-        self.exit_request = c.exit_request;
-        self.last_retired = c.last_retired;
+        snap.restore(self, &c);
+    }
+
+    /// What `restoreCore` derives once `Core`'s fields are back, and the
+    /// GIC's registers under its own pointers.
+    pub fn afterRestore(self: *Cpu, c: *const Core) void {
         self.stop = null;
         self.redirect = false;
-        self.pending_on = c.pending_on;
-        self.yielded = c.yielded;
         if (self.gic) |g| if (c.gic) |bytes| {
             const notify = g.notify;
             const peers = g.peers;
@@ -3859,4 +3874,58 @@ test "the event stream's next event as QEMU 11's gt_recalc_one_evt computes it (
     try std.testing.expectEqual(@as(?u64, 16), Cpu.evtOne(0x4c, 0x10, 0));
     // Off without EVNTEN.
     try std.testing.expectEqual(@as(?u64, null), Cpu.evtOne(0x40, 0, 0));
+}
+
+test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
+    Cpu.snap.check();
+}
+
+test "snapshot: excl_hi, LDXP's second doubleword, is not in Core -- a restore between LDXP and STXP fails the STXP (PLAN.md M32 ST-9)" {
+    const code = [_]struct { u64, u32 }{
+        .{ 0x4000_0000, 0xc87f0c22 }, // ldxp x2, x3, [x1]
+        .{ 0x4000_0004, 0xc8240c22 }, // stxp w4, x2, x3, [x1]
+        .{ 0x4000_0008, 0xd4200000 }, // brk #0
+    };
+    const Run = struct {
+        fn setUp(t: *TestCore) !void {
+            try t.init(&code, true);
+            var pair: [16]u8 = undefined;
+            std.mem.writeInt(u64, pair[0..8], 0x1111, .little);
+            std.mem.writeInt(u64, pair[8..16], 0x2222, .little);
+            try t.space.writeBytes(0x4000_8000, &pair);
+            t.cpu.state.x[1] = 0x4000_8000;
+            t.cpu.state.x[4] = 0xff;
+        }
+    };
+    // Uninterrupted: the pair is unchanged, so the STXP succeeds (w4 0).
+    var whole: TestCore = undefined;
+    try Run.setUp(&whole);
+    defer whole.deinit();
+    try testing.expect(try whole.run(100) == .bkpt);
+    try testing.expectEqual(@as(u64, 0), whole.cpu.state.x[4]);
+    // Snapshot after the LDXP, restored into a fresh core with the same
+    // memory: the monitor comes back armed, excl_hi does not (0, not
+    // 0x2222), so the STXP's second compare clears the monitor and it
+    // fails (w4 1). When `Core` carries excl_hi this becomes 0.
+    var first: TestCore = undefined;
+    try Run.setUp(&first);
+    defer first.deinit();
+    _ = try first.run(1);
+    try testing.expectEqual(@as(u64, 0x4000_0004), first.cpu.state.pc);
+    const saved = first.cpu.saveCore();
+    var second: TestCore = undefined;
+    try Run.setUp(&second);
+    defer second.deinit();
+    second.cpu.restoreCore(saved);
+    try testing.expect(try second.run(100) == .bkpt);
+    try testing.expectEqual(@as(u64, 1), second.cpu.state.x[4]);
+    // excl_hi is all that is missing: put it back too and the STXP
+    // succeeds as in the uninterrupted run.
+    var third: TestCore = undefined;
+    try Run.setUp(&third);
+    defer third.deinit();
+    third.cpu.restoreCore(saved);
+    third.cpu.excl_hi = first.cpu.excl_hi;
+    try testing.expect(try third.run(100) == .bkpt);
+    try testing.expectEqual(@as(u64, 0), third.cpu.state.x[4]);
 }

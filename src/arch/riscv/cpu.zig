@@ -457,33 +457,57 @@ pub fn Hart(comptime xlen: u8) type {
                 last_retired: u64,
             };
 
+            /// The copies between `Cpu` and `Core` (src/emu/snapcopy.zig),
+            /// and every field that is not snapshot state, with why.
+            pub const snap = emu.snapcopy.Copy(Cpu, Core, .{ .not_state = &.{
+                // Configuration and wiring, the same before and after.
+                "space",
+                "cfg",
+                "clock_hook",
+                "trace_events",
+                "peers",
+                "self_ptr",
+                // Misalignment faults only where an access asks: always
+                // clear.
+                "unalign_trap",
+                // An engine poll: `afterRestore` sets it.
+                "remap",
+                // A cache of pmpcfg and pmpaddr, re-derived by
+                // `afterRestore` (`pmpSync`).
+                "pmp_on",
+                "pmp_n",
+                // A model of QEMU's softmmu TLB, flushed by
+                // `afterRestore` as QEMU's loadvm flushes the TLB.
+                "qtlb",
+                // Raised by a helper or a walk and consumed before the
+                // next block: the stop, the redirect, an exception's
+                // timing, the fault a translation failed with and its
+                // H-extension inputs, the last walk's permissions, the
+                // CSR write under way's mask, a WFI's uncounted tail.
+                "stop",
+                "redirect",
+                "exc_timed",
+                "mmu_fault",
+                "hfault",
+                "walk_prot",
+                "csr_wmask",
+                "extra_ticks",
+                // A WFI's end of turn with several harts, taken by the
+                // engine at the end of the WFI's block.
+                "yielded",
+            } });
+
             pub fn saveCore(self: *const Cpu) Core {
-                return .{
-                    .state = self.state,
-                    .csr = self.csr,
-                    .plic = self.plic,
-                    .esp = self.esp,
-                    .deferred_stop = self.deferred_stop,
-                    .sleeping = self.sleeping,
-                    .sleep_pc = self.sleep_pc,
-                    .monitor = self.monitor,
-                    .exit_request = self.exit_request,
-                    .last_retired = self.last_retired,
-                };
+                return snap.save(self);
             }
 
             pub fn restoreCore(self: *Cpu, c: Core) void {
+                snap.restore(self, &c);
+            }
+
+            /// What `restoreCore` derives once `Core`'s fields are back.
+            pub fn afterRestore(self: *Cpu, _: *const Core) void {
                 if (self.hasH()) self.qtlb.flush();
-                self.state = c.state;
-                self.csr = c.csr;
-                self.plic = c.plic;
-                self.esp = c.esp;
-                self.deferred_stop = c.deferred_stop;
-                self.sleeping = c.sleeping;
-                self.sleep_pc = c.sleep_pc;
-                self.monitor = c.monitor;
-                self.exit_request = c.exit_request;
-                self.last_retired = c.last_retired;
                 self.stop = null;
                 self.redirect = false;
                 self.remap = 3;
@@ -3604,4 +3628,9 @@ test "the lowest-numbered interrupt of a level first (PLAN.md M29 EX-3)" {
     try testing.expectEqual(@as(?u32, 3), cpu.pendingInterrupt());
     c.ip_hw = 0x880;
     try testing.expectEqual(@as(?u32, 7), cpu.pendingInterrupt());
+}
+
+test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
+    Rv32.Cpu.snap.check();
+    Rv64.Cpu.snap.check();
 }

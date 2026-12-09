@@ -154,32 +154,49 @@ pub fn Core(comptime cfg: Config) type {
                 last_retired: u64,
             };
 
+            /// The copies between `Cpu` and `Core` (src/emu/snapcopy.zig),
+            /// and every field that is not snapshot state, with why.
+            pub const snap = emu.snapcopy.Copy(Cpu, Cpu.Core, .{
+                // The shared SoC blocks' state, which core 0 carries.
+                .custom = &.{"soc"},
+                .not_state = &.{
+                    // Configuration and wiring, the same before and after.
+                    "space",
+                    "opts",
+                    "clock_hook",
+                    "trace_events",
+                    "primary",
+                    // Never set: every misaligned access is the lifter's.
+                    "unalign_trap",
+                    // An engine poll: `afterRestore` sets it.
+                    "remap",
+                    // Raised by a helper and consumed before the next
+                    // block: the stop, the redirect, an exception's timing.
+                    "stop",
+                    "redirect",
+                    "exc_timed",
+                    // Unused: the yield is `regs.yield_due` (PLAN.md M32
+                    // ST-9).
+                    "yielded",
+                },
+            });
+
             pub fn saveCore(self: *const Cpu) Cpu.Core {
-                return .{
-                    .state = self.state,
-                    .regs = self.regs,
-                    .mmu = self.mmu,
-                    .soc = if (self.primary == null) if (self.soc) |sc| sc.st else .{} else .{},
-                    .deferred_stop = self.deferred_stop,
-                    .sleeping = self.sleeping,
-                    .sleep_pc = self.sleep_pc,
-                    .monitor = self.monitor,
-                    .exit_request = self.exit_request,
-                    .last_retired = self.last_retired,
-                };
+                return snap.save(self);
+            }
+
+            pub fn saveCustom(self: *const Cpu, c: *Cpu.Core) void {
+                c.soc = if (self.primary == null) if (self.soc) |sc| sc.st else .{} else .{};
             }
 
             pub fn restoreCore(self: *Cpu, c: Cpu.Core) void {
-                self.state = c.state;
-                self.regs = c.regs;
-                self.mmu = c.mmu;
+                snap.restore(self, &c);
+            }
+
+            /// What `restoreCore` derives once `Core`'s fields are back,
+            /// and the SoC blocks' state (core 0's).
+            pub fn afterRestore(self: *Cpu, c: *const Cpu.Core) void {
                 if (self.primary == null) if (self.soc) |sc| sc.restoreState(c.soc);
-                self.deferred_stop = c.deferred_stop;
-                self.sleeping = c.sleeping;
-                self.sleep_pc = c.sleep_pc;
-                self.monitor = c.monitor;
-                self.exit_request = c.exit_request;
-                self.last_retired = c.last_retired;
                 self.stop = null;
                 self.redirect = false;
                 self.remap = 3;
@@ -1487,4 +1504,11 @@ pub fn Core(comptime cfg: Config) type {
             }
         };
     };
+}
+
+test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
+    Core(config.dc233c).Cpu.snap.check();
+    Core(config.lx106).Cpu.snap.check();
+    Core(config.esp32).Cpu.snap.check();
+    Core(config.esp32s3).Cpu.snap.check();
 }
