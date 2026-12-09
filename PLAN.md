@@ -7468,6 +7468,22 @@ Left: a block refused for an out-of-range branch is re-emitted every
 jit 252, jit-a64 126 (rerun with the fixed check: 126, 14,925 compiled,
 529,631 chained, 503 patched, 212,331 through them).
 
+*SP-6 item 3 merge gate (Debug of 68a43e6's tree against 1879f30's
+ReleaseFast):* 0 failed, 0 skipped. *Proofreading:* the exact schedule
+untouched (every new path behind a null/false test, a few branches per
+block boundary and slow-path access, none per instruction); no deadlock
+(one recursive mutex, queued remote work, the futex wait drops it), no
+lost wakeup, every thread joined on the first stop, no cache freed
+under another core. Threads mode's refusal was incomplete, a follow-up
+in hand: --script/--hle (and C API insn) hooks ran unlocked on both
+threads -- two cores in one lua_State, a crash 3 of 3; C API traces
+interleaved; the MMIO tools, the sanitizer and watchpoints attached
+after the per-core views were copied, silently dead; --state-hash,
+--coverage, --record-input, taint, dataflow, profile, lb_step and
+breakpoints accepted; the snapshot refusal named a peripheral; the stop
+recorded the first core to notice it, not the causing one; perhaps an
+AMO to MMIO reads the device twice.
+
 *SP-6 item 1 results (2026-12-09).* Measured on 28b4853 built
 ReleaseFast, on this x86-64 host (24 threads, no other coder running; a
 browser's media process at ~70% of one core throughout). Nothing in the
