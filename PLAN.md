@@ -10535,6 +10535,36 @@ next changed.
   fuzz_cli.zig:83 and triage.zig (953, 1519) again. One composition in
   src/frontend/ with one exit path (BUG-6), which is also ST-1's "main's
   dispatch" left undone.
+  *Done (2026-12-08).* `src/frontend/emu_run.zig` (`ladybug.emu_run`):
+  `command` (parse, `--json`'s wrapper), `run`, and `Run` -- every part
+  emuRun built is a field (set up in `setup`, in the old order), the
+  run's three ways (plain, debugger, GDB stub) are `go`, and `finish` is
+  the one way out of a stop; `deinit` takes down what `setup` got to,
+  in the old defers' order. The `hle_live` global is gone (the run holds
+  it). main.zig keeps the dispatch and the KVM commands (`run`, `info`,
+  `snapshot`, `kvmcheck`) and calls `emu_run.command`; 820 lines left it.
+  Shared with the other runs: `readSnapshot` and `startPcKnown` (fuzz_cli,
+  the same messages), `addMarkers` (fuzz_cli), `coverageModules` and
+  `coverageHook` (capi's `lb_coverage`: it had its own copy of both), and
+  `loadSvd` (capi's `lb_report_enable`, the same messages). capi.zig
+  regions changed: `lb_coverage`, `lb_report_enable`, its two coverage
+  callbacks removed, one import. Not shared, and why: triage.zig's
+  session (953) is a static lift with every output discarded and no run
+  (the 1519 one is a test); fuzz_cli's sanitizer setup keeps its own
+  `Extras` (it shares the calling convention with `--cmplog`); the C
+  API's run (`lb_run` and its hooks) is a driven session, not a
+  composition to share. The rest of "main's dispatch" (disas, trace,
+  snapshot, info, kvmcheck, run) stays in main.zig: each is one function
+  over the library and moving them is renames only, left for ST-14 (the
+  KVM ones go to src/kvm/ there). No behaviour change: text and JSON
+  byte for byte, every trace against cbd19c7's reference. Gate (Debug
+  against cbd19c7's ReleaseFast, -j 4): corpus 123/123; trace,
+  trace-opt1, trace-defer, snapshot, snapfile, reader, render, revcheck
+  122 of 122; tracejoin 124, jit 246; determinism, instr, replay,
+  memwatch, gdbstub 11, formats, hazard, run-c, run-lua, fuzz 17,
+  fuzz-boot 3, fuzz-bugs 16, agent 17, mcp 28, hle 19, identify 34,
+  triage 17, analysis 23, fork 15, python 148, arch every suite: 0
+  failed, 0 skipped.
 - **ST-13. Options from a table.** cli.zig's parseEmu, parseFuzz,
   parseDisas and parseRun are if-chains (94 string compares), the usage
   a 250-line literal in main.zig; nothing ties them or the docs

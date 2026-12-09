@@ -32,6 +32,7 @@ const instrument = @import("../analysis/instrument.zig");
 const snaptree = @import("../core/snaptree.zig");
 const agent_json = @import("agent_json.zig");
 const emu_debug = @import("emu_debug.zig");
+const emu_run = @import("emu_run.zig");
 const svd = @import("../analysis/svd.zig");
 const timeline_mod = @import("../core/timeline.zig");
 
@@ -1261,16 +1262,6 @@ export fn lb_trace_binary(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     return .ok;
 }
 
-fn coverageBlock(ctx: ?*anyopaque, _: instrument.Ctx, pc: u64) void {
-    const c: *emu.drcov.Coverage = @ptrCast(@alignCast(ctx.?));
-    c.visit(pc, pc);
-}
-
-fn coverageTranslate(ctx: ?*anyopaque, _: instrument.Ctx, pc: u64, pc_end: u64, _: u64) void {
-    const c: *emu.drcov.Coverage = @ptrCast(@alignCast(ctx.?));
-    c.sizes.put(c.gpa, pc, @intCast(@min(pc_end -| pc, 0xffff))) catch {};
-}
-
 export fn lb_coverage(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
     if (path == null) return .arg;
@@ -1280,21 +1271,11 @@ export fn lb_coverage(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     }
     m.cov = emu.drcov.Coverage.init(m.gpa);
     const c = &m.cov.?;
-    // A module per loaded code segment: a drcov address is an offset into
-    // its own module.
-    var any = false;
-    for (m.s.image.segments) |seg| {
-        if (!seg.executable and m.s.image.format != .flat) continue;
-        c.addModule(seg.addr, seg.addr + seg.data.len + seg.zero_len) catch return .nomem;
-        any = true;
-    }
-    if (!any) for (m.s.image.segments) |seg| {
-        c.addModule(seg.addr, seg.addr + seg.data.len + seg.zero_len) catch return .nomem;
-    };
-    c.entry = m.s.image.entry;
+    // A module per loaded code segment, as `emu --coverage` (emu_run.zig).
+    emu_run.coverageModules(c, &m.s.image) catch return .nomem;
     c.path = m.arena.allocator().dupe(u8, m.s.image_path) catch return .nomem;
     m.cov_path = m.arena.allocator().dupe(u8, span(path)) catch return .nomem;
-    m.instr.add(.{ .name = "coverage", .ctx = c, .on_block = coverageBlock, .on_translate = coverageTranslate }) catch return .nomem;
+    m.instr.add(emu_run.coverageHook(c)) catch return .nomem;
     m.instr.attach() catch return .nomem;
     return .ok;
 }
@@ -1549,14 +1530,14 @@ export fn lb_report_enable(m_in: ?*Machine, svd_path: ?[*:0]const u8) Status {
     }
     const path = span(svd_path);
     if (path.len > 0) {
-        const text = Io.Dir.cwd().readFileAlloc(m.io, path, m.gpa, .limited(64 << 20)) catch |e| {
-            m.setError("cannot read SVD '{s}': {t}", .{ path, e });
-            return .io;
-        };
-        defer m.gpa.free(text);
-        m.device = svd.parse(m.gpa, text) catch |e| {
-            m.setError("'{s}' is not a CMSIS-SVD file ladybug can read: {t}", .{ path, e });
-            return .arg;
+        var why_buf: [512]u8 = undefined;
+        var why = Io.Writer.fixed(&why_buf);
+        m.device = emu_run.loadSvd(m.gpa, m.io, path, &why) catch |e| {
+            m.setError("{s}", .{why.buffered()});
+            return switch (e) {
+                error.SvdUnreadable => .io,
+                error.SvdInvalid => .arg,
+            };
         };
         m.svd_path = own(m, svd_path) catch return .nomem;
     }

@@ -78,7 +78,7 @@ fn primed(
     /// feature wants them; freed by `Extras.deinit` after the fuzzer.
     extras: *Extras,
 ) !?*fuzz.Fuzzer {
-    for (opts.markers.items()) |m| watch.add(m.text, if (m.crash) .crash else .end) catch unreachable;
+    ladybug.emu_run.addMarkers(watch, opts.markers.items());
     var sdiag = session_mod.Diagnostic{};
     const s = session_mod.Session.create(gpa, io, .{
         .machine_path = opts.machine,
@@ -109,14 +109,7 @@ fn primed(
     // Start from a snapshot: the machine as it holds it, before priming.
     if (opts.start == .snapshot) {
         const path = opts.start.snapshot;
-        const bytes = Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| {
-            try err.print("ladybug: cannot read snapshot '{s}': {t}\n", .{ path, e });
-            s.destroy();
-            return null;
-        };
-        defer gpa.free(bytes);
-        var snap = ladybug.emu.snapfile.Snapshot.read(gpa, bytes) catch |e| {
-            try err.print("ladybug: '{s}' is not a usable snapshot: {t}\n", .{ path, e });
+        var snap = (try ladybug.emu_run.readSnapshot(gpa, io, path, err)) orelse {
             s.destroy();
             return null;
         };
@@ -132,8 +125,7 @@ fn primed(
         };
     }
 
-    if (opts.start == .pc and opts.start.pc.addr == null and s.symbol(opts.start.pc.name) == null) {
-        try err.print("ladybug: --start pc={s}: not a number, and no such symbol in the image\n", .{opts.start.pc.name});
+    if (!try ladybug.emu_run.startPcKnown(s, opts.start, err)) {
         s.destroy();
         return null;
     }
