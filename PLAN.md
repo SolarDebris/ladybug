@@ -10540,6 +10540,11 @@ next changed.
     field. The fix is one `excl_hi: u64` in A64's `Core` and dropping it
     from the not-state list; it moves `core_layout`, so old A64
     snapshots are refused: a decision for the format's owner.
+    *Fixed (2026-12-08, by the orchestrator):* `excl_hi: u64` is in A64's
+    `Core` and off the not-state list; the test now wants w4 = 0 after
+    the restore. A64's `Core` layout hash changes with it, so A64
+    snapshots written before are refused as written by another layout
+    (no file in the tree is one; nothing re-recorded).
   - MIPS `eret_clock` (the clock after an ERET, read by the next
     `beforeBlock`) looked like one, but a budget stop comes after that
     boundary's `beforeBlock` (`resume_at = after_before`), which forgets

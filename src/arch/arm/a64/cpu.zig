@@ -461,6 +461,10 @@ pub const Cpu = struct {
         event_reg: bool,
         wfe_due: ?u64,
         monitor: interp.Monitor,
+        /// LDXP's second doubleword, which STXP compares against memory
+        /// (PLAN.md M32 ST-9: without it a snapshot between the two failed
+        /// the STXP).
+        excl_hi: u64,
         unalign_trap: bool,
         exit_request: bool,
         last_retired: u64,
@@ -502,11 +506,6 @@ pub const Cpu = struct {
             "stop",
             "redirect",
             "exc_timed",
-            // LDXP's second doubleword, which STXP compares. Guest state
-            // between the two, and not in `Core`: a snapshot between them
-            // loses it (PLAN.md M32 ST-9, a layout change left for a
-            // decision; the test "snapshot: excl_hi ..." below).
-            "excl_hi",
         },
     });
 
@@ -3880,7 +3879,7 @@ test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M3
     Cpu.snap.check();
 }
 
-test "snapshot: excl_hi, LDXP's second doubleword, is not in Core -- a restore between LDXP and STXP fails the STXP (PLAN.md M32 ST-9)" {
+test "snapshot: excl_hi, LDXP's second doubleword, survives a restore between LDXP and STXP (PLAN.md M32 ST-9)" {
     const code = [_]struct { u64, u32 }{
         .{ 0x4000_0000, 0xc87f0c22 }, // ldxp x2, x3, [x1]
         .{ 0x4000_0004, 0xc8240c22 }, // stxp w4, x2, x3, [x1]
@@ -3904,9 +3903,9 @@ test "snapshot: excl_hi, LDXP's second doubleword, is not in Core -- a restore b
     try testing.expect(try whole.run(100) == .bkpt);
     try testing.expectEqual(@as(u64, 0), whole.cpu.state.x[4]);
     // Snapshot after the LDXP, restored into a fresh core with the same
-    // memory: the monitor comes back armed, excl_hi does not (0, not
-    // 0x2222), so the STXP's second compare clears the monitor and it
-    // fails (w4 1). When `Core` carries excl_hi this becomes 0.
+    // memory: the monitor and excl_hi both come back, so the STXP
+    // succeeds as in the uninterrupted run (before excl_hi was in `Core`
+    // it came back 0, the second compare cleared the monitor: w4 1).
     var first: TestCore = undefined;
     try Run.setUp(&first);
     defer first.deinit();
@@ -3918,14 +3917,5 @@ test "snapshot: excl_hi, LDXP's second doubleword, is not in Core -- a restore b
     defer second.deinit();
     second.cpu.restoreCore(saved);
     try testing.expect(try second.run(100) == .bkpt);
-    try testing.expectEqual(@as(u64, 1), second.cpu.state.x[4]);
-    // excl_hi is all that is missing: put it back too and the STXP
-    // succeeds as in the uninterrupted run.
-    var third: TestCore = undefined;
-    try Run.setUp(&third);
-    defer third.deinit();
-    third.cpu.restoreCore(saved);
-    third.cpu.excl_hi = first.cpu.excl_hi;
-    try testing.expect(try third.run(100) == .bkpt);
-    try testing.expectEqual(@as(u64, 0), third.cpu.state.x[4]);
+    try testing.expectEqual(@as(u64, 0), second.cpu.state.x[4]);
 }
