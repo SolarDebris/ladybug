@@ -108,7 +108,9 @@ worktree needs, before its first run:
 - the C test plugins: `python3 -c "import sys; sys.path.insert(0,'tests/firmware'); import bench; bench.build_plugins('include')"`
   (reference traces recorded without them differ);
 - `make` in each of `tests/firmware/arch/*`, `mips`, `riscv`, `xtensa`,
-  `x86` and `tests/firmware/fuzz/arch`;
+  `x86` and `tests/firmware/fuzz/arch`, and `tests/firmware/fuzz/build.sh`
+  (the fuzz images; without them the `corpus` check counts fewer than
+  every trace run);
 - `LADYBUG_PYTHON` set to a Python with the bindings' requirements (the
   repository's `.venv`) for the python check.
 
