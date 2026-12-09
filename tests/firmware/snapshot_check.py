@@ -92,7 +92,35 @@ def emu(lb, w, flags, trace=False, split=None, image=True, budget=None):
                 head=h[0].hexdigest(), tail=h[1].hexdigest())
 
 
-def check_run(lb, w, at, budget_mode, tmp):
+def private_tree(tmp, shared=HERE, name="fw"):
+    """A copy of `shared`'s machines/ and plugins/ (the test boards and the
+    C and Lua plugins they name as ../plugins/...) in `tmp`; returns its
+    root. A snapshot records its plugins' hashes and a restore refuses one
+    that changed, and the gate's instr-bench check runs bench.py, which
+    rebuilds tests/firmware/plugins/build/*.so against each build's
+    include/ while the gate runs -- the same source, but other bytes (gcc
+    records the -I path in the debug info). A rebuild between a take and
+    its restore refused the restore: the empty restores of netduinoplus2's
+    t_it and t_except (stm32's plugin) under the gate's load, M32 RW-1.
+    The runs use this copy, which nothing else rewrites."""
+    root = os.path.join(tmp, name)
+    for d in ("machines", "plugins"):
+        shutil.copytree(os.path.join(shared, d), os.path.join(root, d), dirs_exist_ok=True)
+    return root
+
+
+def isolated(w, root, shared=HERE):
+    """`w` with its machine file taken from the private tree when it is one
+    of `shared`'s test boards."""
+    sm = os.path.realpath(os.path.join(shared, "machines"))
+    if os.path.realpath(os.path.dirname(w["machine"])) != sm:
+        return w
+    return dict(w, machine=os.path.join(root, "machines", os.path.basename(w["machine"])))
+
+
+def check_run(lb, w, at, budget_mode, tmp, between=None):
+    """Full, take, restore and compare; `between()` runs after the take
+    (check_isolation's rebuild)."""
     ref = emu(lb, w, ["--state-hash"])
     if ref["retired"] is None:
         return f"no state line: {ref['log'][-3:]}"
@@ -104,6 +132,8 @@ def check_run(lb, w, at, budget_mode, tmp):
     take = emu(lb, w, ["--snapshot-at", f"insn={n}", "--snapshot-out", snap], trace=True)
     if not os.path.exists(snap):
         return f"no snapshot written (rc {take['rc']}): {take['log'][-3:]}"
+    if between:
+        between()
     rest = None
     if w["max_insns"] and budget_mode == "remaining":
         rest = w["max_insns"] - n
@@ -126,6 +156,41 @@ def check_run(lb, w, at, budget_mode, tmp):
         bad.append(f"the restore exited {back['rc']}: {back['log'][-3:]}")
     os.unlink(snap)
     return "; ".join(bad) if bad else None
+
+
+def check_isolation(lb, tmp):
+    """The runs are immune to a C plugin rebuilt mid-gate: netduinoplus2's
+    t_it on a scratch "shared" tree whose liblbt_stm32.so changes bytes
+    between the take and the restore (as bench.py's rebuild does). Run on
+    the shared tree's machine itself, the restore must refuse, naming the
+    plugin (the hazard is real and this case reaches it); on the private
+    copy, restore exactly. Returns findings, or None without the run."""
+    w = next((w for w in tracecheck.runs() if w["name"].endswith("netduinoplus2/t_it")), None)
+    if w is None or not os.path.exists(w["image"]):
+        return None
+    shared = private_tree(tmp, name="shared")
+    so = os.path.join(shared, "plugins", "build", "liblbt_stm32.so")
+    with open(so, "rb") as f:
+        orig = f.read()
+    n = [0]
+
+    def rebuild():
+        # Other bytes, the same code: an ELF loader ignores a tail.
+        n[0] += 1
+        with open(so + ".new", "wb") as f:
+            f.write(orig + b"\0rebuilt %d" % n[0])
+        os.replace(so + ".new", so)
+
+    out = []
+    bare = dict(w, machine=os.path.join(shared, "machines", os.path.basename(w["machine"])))
+    r = check_run(lb, bare, None, "total", tmp, between=rebuild)
+    if not r or "liblbt_stm32.so differs" not in r:
+        out.append(f"on the shared tree, a rebuilt plugin was not refused: {r}")
+    root = private_tree(tmp, shared=shared, name="private")
+    r = check_run(lb, isolated(bare, root, shared=shared), None, "total", tmp, between=rebuild)
+    if r:
+        out.append(f"on the private copy: {r}")
+    return out
 
 
 def check_refuse(lb, tmp):
@@ -244,21 +309,27 @@ def main(argv=None) -> int:
         ok = bad = 0
         try:
             if not a.skip_runs:
+                root = private_tree(tmp)
                 for w in tracecheck.runs():
                     if not wanted(a.only, w["name"]):
                         continue
                     if not os.path.exists(w["image"]):
                         continue
-                    r = check_run(lb, w, a.at, a.budget, tmp)
+                    r = check_run(lb, isolated(w, root), a.at, a.budget, tmp)
                     if r and not r.startswith("skip"):
                         bad += 1
                         print(f"{w['name']:<40} {r}")
                     else:
                         ok += 1
                 print(f"runs: {ok} restore exactly, {bad} differ")
-            for name, fn in (("refuse", check_refuse), ("diff", check_diff)):
+            for name, fn in (("refuse", check_refuse), ("diff", check_diff), ("isolation", check_isolation)):
                 r = fn(lb, tmp)
                 if r is None:
+                    if name == "isolation":
+                        # A missing test image is a missing prerequisite.
+                        print("isolation: no netduinoplus2/t_it image (make -C tests/firmware)")
+                        bad += 1
+                        continue
                     print(f"{name}: not built in this ladybug, skipped")
                     continue
                 print(f"{name}: " + ("ok" if not r else "\n  " + "\n  ".join(r)))

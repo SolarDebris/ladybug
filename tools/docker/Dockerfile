@@ -38,8 +38,8 @@ RUN echo "Server = https://archive.archlinux.org/repos/${ARCHIVE_DATE}/\$repo/os
         zig clang lld llvm gcc make git python python-pyelftools python-pytest \
         qemu-system-arm qemu-system-aarch64 qemu-system-mips qemu-system-riscv qemu-system-x86 \
         qemu-system-xtensa \
- && if [ "$WITH_ESP" = 1 ]; then pacman -S --noconfirm --needed meson ninja glib2 pixman libgcrypt libslirp \
-        curl xz cmake; fi \
+ && if [ "$WITH_ESP" = 1 ]; then pacman -S --noconfirm --needed meson ninja pkgconf diffutils glib2 pixman \
+        libgcrypt libslirp curl xz cmake; fi \
  && pacman -Scc --noconfirm \
  && rm -rf /var/cache/pacman/pkg/* /usr/share/man /usr/share/doc /usr/share/info
 

@@ -7224,6 +7224,99 @@ line a finding or a pass:
   the same commit). Settle `{ref}` for all of them -- the gate builds or
   is given a same-commit ReleaseFast for those checks -- and add it.
 
+*Done (2026-12-09), each line:*
+- *The Action on GitHub*: not run -- the user declined for now (it
+  creates a repository on their account). Its `uses:` wiring is still
+  only read.
+- *`usbip attach`*: not run -- declined (root and vhci-hcd). Documented,
+  never run.
+- *aarch64-linux release*: **pass**, executed under qemu-user 11.1.1
+  (`qemu-aarch64 -L` an arm64 Debian bookworm's files, pulled with
+  `docker pull --platform linux/arm64` and exported; no binfmt_misc for
+  arm64 on this host, so no arm64 container): `release.py build
+  --targets linux-aarch64`, then version and hello; all 132 arch-suite
+  programs traced byte-identical to the x86-64 build (300,000
+  instructions at most each; the test boards' C plugins cross-built with
+  `zig cc -target aarch64-linux-gnu.2.28`, as an x86 .so cannot load);
+  the wheel into an arm64 Python 3.12, its bindings running hello; the
+  tarball's `ladybug mcp` with that Python opening and running a machine.
+  Not on arm64 hardware. *macOS*: cannot be run here (no macOS machine
+  or hosted runner); still only cross-compiled and link-checked.
+- *Docker image, `WITH_ESP=1`*: **two findings, fixed**, then built and
+  every smoke test passed (3.9 GB). tools/docker/build.sh was committed
+  without its executable bit, so docs/packaging.md's command and
+  `setup.sh --docker` failed with `Permission denied`
+  (python/tests/test_setup_sh.py now checks the scripts' modes); the
+  ESP step's QEMU configure needed `pkgconf` (meson found no glib-2.0)
+  and `diffutils` (QEMU's meson wants `diff`), now installed with it.
+  *arm64 image*: cannot be built as written -- Arch Linux has no arm64
+  image or archive -- and not here (an arm64 RUN needs binfmt_misc,
+  i.e. root). Another base (Debian, QEMU 11.1.1 from source) is its own
+  item.
+- *The bdiff app's `qemu-m:lm3s6965evb` diff*: **cause found, fixed**.
+  Not the UART as such: oracle_qemu.py runs QEMU until its done marker
+  (`DONE ...`) or its timeout and cuts the log to --max-insns only
+  afterwards; the diff passed its own timeout (900 s) through, so a
+  program that never prints the marker -- the app waits for commands --
+  ran QEMU, logging every instruction, for the whole timeout, and the
+  log then took minutes to parse (105 s for 5000 instructions with a
+  60 s timeout). diff.py now streams the qemu-m reference itself
+  (oracle_qemu.py's log, parser and line) and stops QEMU at --max-insns,
+  the done marker, 10 s of quiet log (a WFI nothing wakes) or the
+  timeout, reporting what it traced and `reference.stop`; `--console-in`
+  feeds both sides' UART (emu --console-in, QEMU's chardev input-path).
+  The app: 5000 instructions in 0.4 s, no difference. Streamed and
+  whole-log traces agree on the lm3s6965evb programs but t_except, whose
+  SysTick varies from run to run in either (QEMU without -icount).
+  Tests: python/tests/test_diff.py (stops at max-insns not the clock; a
+  time limit reports; the app; console input), red before (179 s, 4
+  failed), green after (14 s).
+- *snapshot's empty restores*: **cause found, fixed**. The gate's
+  instr-bench check runs bench.py, which rebuilds
+  tests/firmware/plugins/build/*.so against each build's include/ while
+  the gate runs; the bytes differ from the prerequisite build's (gcc
+  records the -I path, `include` against `/abs/include`, in the debug
+  info), and a restore refuses a plugin whose hash moved: "plugin
+  liblbt_stm32.so differs from the snapshot's", exit 3, nothing traced
+  -- the gate's "restored trace (0 lines) ... stop ''" exactly,
+  reproduced by hand with bench.build_plugins between take and restore.
+  CPU load alone never did it (3,836 restores beside 10 busy loops and 6
+  copies). The runs now use a private copy of tests/firmware/machines
+  and plugins; a new `isolation` case rewrites a scratch tree's plugin
+  between take and restore (refused on the scratch tree, naming the
+  plugin; exact on the private copy).
+- *esp32-isa's t_smp*: **cause found; the fork reruns, not masked**. The
+  fork's lines differ only in CCOUNT, by the 100 ms (4,000,000 cycles)
+  of the eFuse read the APP_CPU's reset starts: that reset is QEMU's
+  reset request, carried out by the main loop, which under -icount
+  sleep=off also warps the clock to the next deadline when it finds
+  every vCPU idle -- before the reset or not, by host scheduling. 1 fork
+  run in ~20 alone, ~1 in 9 beside 10 busy loops. No -icount option pins
+  it: align=off changes nothing, align=on needs sleep=on, and sleep=on
+  makes CCOUNT the host's (every one of 130 runs another value). So
+  esp32_isa.py reruns the fork (4 runs at most) when the first
+  difference is one address register short of ladybug's by the warp
+  (+-64 cycles) and nothing else, and says so; a self-test of that rule
+  runs first. A ladybug regression still fails.
+- *Findings, not fixed*: bench.build_plugins should write reproducible
+  bytes (`-I` absolute, or no -g, or `-ffile-prefix-map`) and skip an
+  unchanged library, since any snapshot pair across a rebuild can meet
+  the refusal above. plugins/uart.lua's PL011 never sets FR.RXFF: QEMU
+  with the FIFO off sets it when a byte is held, so the bdiff app with
+  console input parts from QEMU at its first FR read (instruction 57,
+  0x80 against 0xc0) -- `ladybug diff --console-in` reports it. A Debug
+  `emu` of the bdiff app with console input takes ~10 s at its final
+  `b .` before stopping `halt` (not looked into).
+- *Gates*: `--only snapshot,esp32-isa,esp32s3-isa,bdiff,package,python,
+  corpus,trace -j 4` (Debug against the ReleaseFast reference of
+  820b482, which is also {fast}: no Zig source changed): 0 failed, 0
+  skipped; corpus 123 of 123, trace 123 identical, snapshot 123 restore
+  exactly, package, bdiff, python 153 passed, esp32-isa 4/4, esp32s3-isa
+  6/6. Under load, `--only snapshot,esp32-isa -j 4` three times, each
+  beside 10 busy loops: 0 failed, 0 skipped each time (snapshot 123
+  restore exactly with `isolation: ok`, t_smp ok; none of the three
+  needed the fork's rerun, which at ~1 in 9 is no surprise).
+
 **Speed (SP-6), retargeted.** "Every Linux boot at 3x QEMU" was missed by
 SP-3, SP-4 and SP-5, and SP-5's last experiments measured no gain; at or
 under 3x are armv7, the armv8 boots, xtensa and the ESP boards, the rest
@@ -7576,8 +7669,9 @@ mode may be restored in the other.
 
 **What has never run where it will be used** (M32 RW-1). The GitHub
 Action on GitHub (it creates a repository on the user's account: the
-user's go-ahead), the aarch64-linux and macOS builds executed, the arm64
-Docker image, `usbip attach` through the kernel's vhci-hcd (root and the
+user's go-ahead), the macOS builds executed (the aarch64-linux one ran
+under qemu-user, not hardware), the arm64 Docker image (no Arch Linux
+arm64 base), `usbip attach` through the kernel's vhci-hcd (root and the
 module: the user's call). Until each has run once its documentation is a
 claim, and the README should say which.
 
@@ -7614,10 +7708,10 @@ it is now.
   a check that compares the wrong thing still passes: new checks are
   shown failing once (a mutation, a wrong reference) before they count.
 - **A failure seen only under load.** snapshot's netduinoplus2 restore
-  has come back empty twice in full gates (t_it, t_except) and never
-  alone or under three parallel copies (M32 RW-1). The check now says how
-  the run ended; until it is caught, a gate failure there is reported,
-  not re-run away.
+  came back empty twice in full gates (t_it, t_except): another check
+  rebuilding a C plugin between the take and the restore (M32 RW-1,
+  fixed). The lesson stands: a gate check that rewrites shared files
+  makes its neighbours' failures look like load.
 - **Never run on real hardware or real hosts** (§6): what is only
   read can be wrong in ways the gate cannot see.
 - **Zig release churn** will break the build periodically.
