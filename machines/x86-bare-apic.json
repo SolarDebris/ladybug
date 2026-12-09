@@ -1,0 +1,25 @@
+{
+  "name": "x86-bare-apic",
+  "description": "machines/x86-bare.json with the microvm's interrupt controllers in the core (\"interrupt_controller\": microvm): the local APIC and its timer, which QEMU's microvm has with pic=off, pit=off, rtc=off. For tests/firmware/x86's t_lookup (PLAN.md M32 EX-7), which touches the local APIC alone.",
+  "arch": "x86_64",
+  "cpu": "qemu64",
+  "memory": [
+    { "name": "ram", "kind": "ram", "base": "0x0", "size": "128M" },
+    { "name": "rom", "kind": "rom", "base": "0xfffe0000", "size": "128K" }
+  ],
+  "flash": "rom",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/ns16550.lua",
+      "model": "ns16550",
+      "io": "0x3f8",
+      "size": "8",
+      "args": {}
+    }
+  ],
+  "unmapped": "log",
+  "interrupt_controller": { "kind": "microvm", "base": "0xfee00000" },
+  "timebase": { "tick_ns": 1, "count_hz": 1000000000, "boot_ticks": 24 },
+  "entry_state": "rax=0000000080000011 rcx=00000000c0000080 rip=00000000ffffe056 rflags=00000046 cpl=0 es=0010:0000000000000000:ffffffff:00cf9300 cs=0018:0000000000000000:ffffffff:00af9b00 ss=0010:0000000000000000:ffffffff:00cf9300 ds=0010:0000000000000000:ffffffff:00cf9300 fs=0010:0000000000000000:ffffffff:00cf9300 gs=0010:0000000000000000:ffffffff:00cf9300 ldtr=0000:0000000000000000:0000ffff:00008200 tr=0000:0000000000000000:0000ffff:00008b00 gdtr=00000000ffffe090:001f idtr=0000000000000000:ffff cr0=0000000080000011 cr2=0000000000000000 cr3=00000000fffe0000 cr4=0000000000000020 dr6=00000000ffff0ff0 dr7=0000000000000400 efer=0000000000000d00"
+}

@@ -16,7 +16,7 @@ ifeq ($(CORE),dc233c)
 CFLAGS := -DCORE_DC233C
 RAM := 0x00000000
 RESET := 0xfe000000
-TESTS := $(COMMON) t_window t_loop t_mmu t_mmu2
+TESTS := $(COMMON) t_window t_loop t_mmu t_mmu2 t_lookup
 OUT := build/dc233c
 else
 CFLAGS := -DCORE_LX106 -mabi=call0 -fno-branch-count-reg

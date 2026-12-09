@@ -7484,6 +7484,46 @@ the eFuse/cache blk_pread, memory_region_set_enabled and the UART's
 accept_input) is lost with its scratch, and today's console agreement
 above leaves nothing for it to explain on the second boot.
 
+*Done (2026-12-09), `lookup_probes_fetch`.* Read in QEMU 11.1.1 and the
+fork's 9.2 (the same in both): RISC-V looks up after JALR and a
+cross-page gen_goto_tb, MRET and SRET leave by exit_tb ("no chaining");
+MIPS after JR/JALR, a cross-page direct exit and DISAS_STOP, ERET and
+DERET by exit_tb (DISAS_EXIT); x86's gen_eob(DISAS_JUMP) looks up for
+RET, an indirect JMP/CALL and far JMP/CALL, but exits by exit_tb under
+TF or in an interrupt shadow, and its direct jumps chain only with
+jmp_opt (no TF, RF or shadow), else exit_tb; RETF, IRET and
+SYSCALL/SYSRET exit_tb. Xtensa never looks up (gen_jump_slot's slot -1
+is exit_tb(NULL,0)): no marker. The marker is now on MIPS, RISC-V and
+x86, and their lifters leave by exit_tb where QEMU does (riscv MRET/SRET
+and mips ERET were lookups; x86's jmp_opt and the shadow/TF rule for
+computed exits are new). Each has a new t_lookup, traced against QEMU
+under -icount: a NOP sled ending in a computed jump to a page that
+faults, entered k NOPs from its end with a timer armed the same distance
+ahead each time, so one k puts the interrupt due at the jump's block end.
+- riscv (S-mode Sv32, MTIMECMP): the reference build parts from QEMU at
+  #28031 (interrupt taken at 0x40000000 first); now 59,784 insns equal.
+- x86 (microvm with its LAPIC, machines/x86-bare-apic.json; one-shot
+  timer, vector 31): the reference build's "irq rip 40000000" first
+  parted at #29845; now 64,266 equal.
+- mips/mipsel (TLB refill at 0x00400000 against Count/Compare on
+  machines/malta-bare{,-el}-icount.json, the -icount time run_arch gives
+  the oracle; plus IP0 raised in JR's delay slot): the order was already
+  QEMU's (beforeBlock's deferral of a fetch that faults), but the trace
+  parted at #104 -- a TLB fetch fault was counted as an instruction with
+  a line. QEMU's tlb_fill raises it untranslated; a misaligned pc (AdEL)
+  it translates and counts, as t_cp0 has it. New `fetchFaultCounted`
+  (contract.zig) decides per fault; MIPS counts all but error.Translation.
+  51,347 insns equal, t_cp0 too.
+- xtensa (dc233c: CALLX8 to a no-access PTE page, CCOMPARE0): equal to
+  QEMU with no marker, on the reference build and this one (60,041) --
+  QEMU takes the interrupt (EPC1 0x20002000) and then the fault.
+*Not done:* two harts. ladybug's MIPS and x86 have no second core
+(no createSecondary), and the order the marker sets is the one-core
+order of fault, interrupt and turn end, which -icount's deadline shows
+on one core; a riscv two-hart turn list was not added. A known edge
+left: QEMU's MIPS DISAS_STOP looks up pc+4 at a `.end` exit, ladybug's
+lifter leaves by exit_tb there with beforeBlock's deferral standing in.
+
 **Coverage (CV-4), on demand only.** Listed so they are not rediscovered,
 taken up when an image in hand needs one, each then checked against
 QEMU as CV-1..3 were: AArch32 FP16 and the other v8.x additions of

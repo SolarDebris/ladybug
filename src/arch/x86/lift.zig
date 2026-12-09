@@ -434,8 +434,16 @@ pub fn translate(space: *AddressSpace, layout: Layout, start: u64, mode: u64, ma
         var l = L{ .b = b, .g = &g, .pc = pc, .mode = mode, .cs_base = cs_base };
         try l.stepTrap();
         try b.exitTb(0);
-    } else try gotoTb(b);
+    } else if (!jmpOpt(mode)) try b.exitTb(0) else try gotoTb(b);
     b.pc_end = pc;
+}
+
+/// QEMU's jmp_opt: a direct exit may chain (goto_tb, or the lookup of
+/// another page) unless the block began with TF, RF or the interrupt
+/// shadow -- then gen_jmp_rel ends it with DISAS_EOB_ONLY, an exit_tb
+/// whose next pc nothing looks up (PLAN.md M32 EX-7).
+fn jmpOpt(mode: u64) bool {
+    return mode & (M.tf | M.rf | M.shadow) == 0;
 }
 
 fn ipMask(mode: u64) u64 {
@@ -911,20 +919,33 @@ pub const L = struct {
             try self.stepTrap();
             return self.b.exitTb(0);
         }
+        if (!jmpOpt(self.mode)) return self.b.exitTb(0);
         try gotoTb(self.b);
     }
 
     /// Jump to the RIP in `v`.
     pub fn exitDyn(self: *L, v: TempRef) !void {
         try self.b.mov(.i64, self.g.rip, v);
+        return self.exitJump();
+    }
+
+    /// QEMU's gen_eob(DISAS_JUMP), RIP written: the lookup of the next
+    /// block (lookup_and_goto_ptr) -- unless TF traps first, or the block
+    /// began in an interrupt shadow, which it resets ("give irqs a
+    /// chance"): then exit_tb (PLAN.md M32 EX-7).
+    fn exitJump(self: *L) !void {
         if (self.mode & M.tf != 0) {
             try self.stepTrap();
             return self.b.exitTb(0);
         }
+        if (self.mode & M.shadow != 0) return self.b.exitTb(0);
         try self.b.emit(.{ .op = .lookup_and_goto_ptr });
     }
 
-    /// After a helper that set CS and RIP itself: leave the block.
+    /// After a helper that set CS and RIP itself: leave the block. A far
+    /// JMP or CALL is QEMU's DISAS_JUMP (gen_far_jmp, gen_far_call: the
+    /// lookup); RETF, IRET and the fast system calls end the block with
+    /// exit_tb (DISAS_EOB_ONLY, DISAS_EOB_RECHECK_TF).
     pub fn exitHelper(self: *L) !Flow {
         try self.stepTrap();
         try self.b.exitTb(0);
@@ -944,6 +965,10 @@ pub const L = struct {
         var packed_op = try self.k(op | @as(u64, self.i.osize / 8) << 8);
         if (sel) |s| packed_op = try self.bin(.bit_or, packed_op, try self.bini(.shl, try self.trunc(s, 2), 16));
         try self.call(.control, null, &.{ try self.k(self.pc), packed_op, v, try self.k(self.next) });
+        if (op == Ctl.jmp_far or op == Ctl.call_far) {
+            try self.exitJump();
+            return .jumped;
+        }
         return self.exitHelper();
     }
 

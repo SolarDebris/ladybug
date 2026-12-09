@@ -12,7 +12,7 @@ CC  := clang
 LD  := ld.lld
 CFLAGS := --target=$(TARGET_$(ENDIAN)) -march=mips32r2 -mno-abicalls -fno-pic -G0 \
           -msoft-float -ffreestanding -fno-builtin -nostdlib -O1 -g -Wall -Wextra
-TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_bitfield t_except t_cp0 t_timer t_tlb t_mips16
+TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_bitfield t_except t_cp0 t_timer t_tlb t_mips16 t_lookup
 OUT := build/$(ENDIAN)
 
 all: $(TESTS:%=$(OUT)/%.elf)

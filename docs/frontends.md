@@ -158,7 +158,8 @@ the default named. "Who" is the frontends that have it today.
 | `exactTime(*const Cpu) bool` | QEMU's `-icount`: a deadline inside a block stops it on that instruction | all but arm-m |
 | `exceptionTimed(*Cpu) bool` | with exact time: the exception just raised counts as an instruction (QEMU raised it without rewinding) | all but arm-m |
 | `fetch_fault_uncounted` (marker) | a fetch fault retires no instruction (QEMU's icount leaves it out) | arm-a64, riscv, xtensa, x86 |
-| `lookup_probes_fetch` (marker) | a block leaving through a lookup of its successor (a computed exit, or a direct one to another page) takes a fetch fault there at its end -- before the interrupts and the end of a turn -- as QEMU's helper_lookup_tb_ptr does (PLAN.md M31 EX-6) | arm-a, arm-a64 |
+| `fetchFaultCounted` | instead, per fault: one QEMU's tlb_fill raises retires none, one it translates into an exception (a misaligned pc) one (PLAN.md M32 EX-7) | mips |
+| `lookup_probes_fetch` (marker) | a block leaving through a lookup of its successor (a computed exit, or a direct one to another page) takes a fetch fault there at its end -- before the interrupts and the end of a turn -- as QEMU's helper_lookup_tb_ptr does (PLAN.md M31 EX-6); the lifter leaves by exit_tb where QEMU's does (a trap return, x86's shadow), which nothing probes. Not Xtensa: its translator never looks up (gen_jump_slot's exit_tb; M32 EX-7) | arm-a, arm-a64, mips, riscv, x86 |
 | `takeExtraTicks(*Cpu) u64` | instructions QEMU counts without running them (a RISC-V WFI's TB tail) | riscv |
 | `monitorPtr(*Cpu) *interp.Monitor` | the exclusive monitor for the IR's exclusive ops (LDREX, LL/SC, LR/SC) | all but x86 |
 | `exitRequestPtr(*Cpu) *bool` | a flag a device or another core sets to end the block before the next instruction (an interrupt became pending) | all |
