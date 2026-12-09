@@ -398,9 +398,12 @@ pub const NativeBackend = struct {
         const buf = try gpa.alloc(u8, need);
         errdefer gpa.free(buf);
         // A device whose state grew between the two calls is a plugin bug;
-        // take what fits rather than overrun.
+        // take what fits rather than overrun. One that wrote less gets a
+        // blob of what it wrote, reallocated: the caller frees what it is
+        // given, and a slice shorter than its allocation is freed wrong.
         const got = f(self.dev, buf.ptr, buf.len);
-        return buf[0..@min(got, buf.len)];
+        if (got >= buf.len) return buf;
+        return try gpa.realloc(buf, got);
     }
 
     fn restore(ctx: *anyopaque, blob: []const u8) device.RestoreError!void {
@@ -642,6 +645,51 @@ test "a UART told to receive from the console reads --console-in" {
     // Running out of console data returns 0 but does NOT latch exhausted.
     try testing.expectEqual(0, dev.read(dev.ctx, 0, 4));
     try testing.expect(!console.exhausted);
+}
+
+test "a save that writes less than it asked for gives a blob its own length" {
+    // PLAN.md M32 BUG-5: the blob was a shorter slice of its allocation,
+    // which the caller then freed with the wrong length.
+    const Fake = struct {
+        var dummy: u8 = 0;
+        fn create(_: *const HostApi, _: [*:0]const u8) callconv(.c) ?*anyopaque {
+            return &dummy;
+        }
+        fn read(_: ?*anyopaque, _: u64, _: u32) callconv(.c) u64 {
+            return 0;
+        }
+        fn write(_: ?*anyopaque, _: u64, _: u32, _: u64) callconv(.c) void {}
+        fn save(_: ?*anyopaque, buf: ?*anyopaque, cap: usize) callconv(.c) usize {
+            const b: [*]u8 = @ptrCast(buf orelse return 16);
+            @memset(b[0..@min(cap, 4)], 0xab);
+            return 4;
+        }
+    };
+    const periph = Peripheral{
+        .struct_size = @offsetOf(Peripheral, "restore"),
+        .name = "fake",
+        .create = Fake.create,
+        .destroy = null,
+        .reset = null,
+        .read = Fake.read,
+        .write = Fake.write,
+        .save = Fake.save,
+        .restore = null,
+        .tick = null,
+        .read2 = null,
+        .write2 = null,
+        .tick_keyed = null,
+        .rom_write = null,
+        .flags = 0,
+        .reset2 = null,
+    };
+    var sink = IrqSink{};
+    var input = InputStream{};
+    const inst = try createInstance(testing.allocator, &periph, .{ .irq = &sink, .input = &input }, "{}");
+    defer inst.destroy(testing.allocator);
+    const blob = (try inst.backend.vtable.save(inst.backend.ctx, testing.allocator)).?;
+    defer testing.allocator.free(blob);
+    try testing.expectEqualSlices(u8, &.{ 0xab, 0xab, 0xab, 0xab }, blob);
 }
 
 test "a missing file is an open failure with dlerror's text" {
