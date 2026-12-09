@@ -35,6 +35,12 @@ pub const Schedule = enum {
     /// M29 EX-1, M30 EX-4: kick-all left its console further from the
     /// fork's), and a reset restarts the clock.
     esp_fork_kick_one,
+    /// Not a reproduction (PLAN.md M32 SP-6 item 3): each core on its own
+    /// host thread, as QEMU's MTTCG, for fuzzing and rehosting on several
+    /// cores. No turns: every decision above is false and the session's
+    /// `Threads` runs the cores (src/emu/mt.zig); a run under it is not
+    /// exact and says so. Never a default.
+    threads,
 
     /// The machine file's spelling (`"qemu-rr-icount"`, ...).
     pub fn name(self: Schedule) []const u8 {
@@ -44,6 +50,7 @@ pub const Schedule = enum {
             .qemu_rr => "qemu-rr",
             .esp_fork => "esp-fork",
             .esp_fork_kick_one => "esp-fork-kick-one",
+            .threads => "threads",
         };
     }
 
@@ -85,7 +92,14 @@ pub const Schedule = enum {
     /// scheduler. (WFE halts and SEV reaches every core on one core too:
     /// QEMU's helpers do not ask; PLAN.md M31 EX-6.)
     pub fn takesTurns(self: Schedule) bool {
-        return self != .single;
+        return self != .single and self != .threads;
+    }
+
+    /// Each core on its own host thread (`threads`): the address space,
+    /// the devices and the cores' shared state go behind the machine's
+    /// lock, exclusive stores and AMOs are host atomics.
+    pub fn parallel(self: Schedule) bool {
+        return self == .threads;
     }
 
     /// An Inner Shareable TLBI kicks every core: QEMU 11's
@@ -98,7 +112,7 @@ pub const Schedule = enum {
     /// interrupt wakes it at once: helper_wfi's EXCP_HLT, the core going on
     /// in its next turn (cpu_has_work).
     pub fn wfiEndsTurn(self: Schedule) bool {
-        return self != .single;
+        return self.takesTurns();
     }
 
     /// A qemu_cpu_kick (PSCI CPU_ON, a core released from RunStall) kicks
@@ -170,7 +184,7 @@ pub const Schedule = enum {
 };
 
 const testing = std.testing;
-const all = [_]Schedule{ .single, .qemu_rr_icount, .qemu_rr, .esp_fork, .esp_fork_kick_one };
+const all = [_]Schedule{ .single, .qemu_rr_icount, .qemu_rr, .esp_fork, .esp_fork_kick_one, .threads };
 
 /// `decide` over every policy, against `want` in `all`'s order.
 fn expectEach(comptime decide: fn (Schedule) bool, want: [all.len]bool) !void {
@@ -203,59 +217,69 @@ test "schedule refusal: single with one core, the rest with several, -icount wit
     try testing.expect(Schedule.qemu_rr_icount.refusal(2, false) != null);
     try testing.expect(Schedule.qemu_rr_icount.refusal(2, true) == null);
     try testing.expect(Schedule.esp_fork.refusal(2, true) == null);
+    try testing.expect(Schedule.threads.refusal(1, true) != null);
+    try testing.expect(Schedule.threads.refusal(2, false) == null);
+    try testing.expect(Schedule.threads.refusal(2, true) == null);
+}
+
+test "schedule parallel: threads alone, never a default (PLAN.md M32 SP-6)" {
+    try expectEach(Schedule.parallel, .{ false, false, false, false, false, true });
+    for ([_]u8{ 1, 2, 4 }) |n| for ([_]bool{ false, true }) |tb| {
+        try testing.expect(Schedule.default(n, "rv64imac", "rv64", tb) != .threads);
+    };
 }
 
 // One test per decision; the order is single, qemu-rr-icount, qemu-rr,
-// esp-fork, esp-fork-kick-one.
+// esp-fork, esp-fork-kick-one, threads.
 
 test "schedule takesTurns: every policy of several cores" {
-    try expectEach(Schedule.takesTurns, .{ false, true, true, true, true });
+    try expectEach(Schedule.takesTurns, .{ false, true, true, true, true, false });
 }
 
 test "schedule kickOnBroadcastTlbi: QEMU 11 under -icount alone (M30 EX-4, M29 SP-3)" {
-    try expectEach(Schedule.kickOnBroadcastTlbi, .{ false, true, false, false, false });
+    try expectEach(Schedule.kickOnBroadcastTlbi, .{ false, true, false, false, false, false });
 }
 
 test "schedule wfiEndsTurn: helper_wfi's EXCP_HLT on every round-robin" {
-    try expectEach(Schedule.wfiEndsTurn, .{ false, true, true, true, true });
+    try expectEach(Schedule.wfiEndsTurn, .{ false, true, true, true, true, false });
 }
 
 test "schedule kickWakesAll: QEMU 11's rr_kick_vcpu_thread, not the fork's" {
-    try expectEach(Schedule.kickWakesAll, .{ false, true, true, false, false });
+    try expectEach(Schedule.kickWakesAll, .{ false, true, true, false, false, false });
 }
 
 test "schedule kickedKeepsExitRequest: QEMU 11.1.1's cpu_handle_interrupt" {
-    try expectEach(Schedule.kickedKeepsExitRequest, .{ false, true, true, false, false });
+    try expectEach(Schedule.kickedKeepsExitRequest, .{ false, true, true, false, false, false });
 }
 
 test "schedule serviceFiresCoreTimers: qemu_clock_run_timers on QEMU 11" {
-    try expectEach(Schedule.serviceFiresCoreTimers, .{ false, true, true, false, false });
+    try expectEach(Schedule.serviceFiresCoreTimers, .{ false, true, true, false, false, false });
 }
 
 test "schedule emptyTurnKicksAll: icount_notify_aio_contexts on QEMU 11" {
-    try expectEach(Schedule.emptyTurnKicksAll, .{ false, true, true, false, false });
+    try expectEach(Schedule.emptyTurnKicksAll, .{ false, true, true, false, false, false });
 }
 
 test "schedule deadlineKicksAll: every schedule but M19-M25's kick-one" {
-    try expectEach(Schedule.deadlineKicksAll, .{ false, true, true, true, false });
+    try expectEach(Schedule.deadlineKicksAll, .{ false, true, true, true, false, false });
 }
 
 test "schedule dueAtTopKicksAll: every schedule but M19-M25's kick-one" {
-    try expectEach(Schedule.dueAtTopKicksAll, .{ false, true, true, true, false });
+    try expectEach(Schedule.dueAtTopKicksAll, .{ false, true, true, true, false, false });
 }
 
 test "schedule idleTopKicksAll: QEMU 11's notify bottom half at an idle top (M31 EX-6)" {
-    try expectEach(Schedule.idleTopKicksAll, .{ false, true, true, false, false });
+    try expectEach(Schedule.idleTopKicksAll, .{ false, true, true, false, false, false });
 }
 
 test "schedule resetKeepsClock: the fork's S3 alone" {
-    try expectEach(Schedule.resetKeepsClock, .{ false, false, false, true, false });
+    try expectEach(Schedule.resetKeepsClock, .{ false, false, false, true, false, false });
 }
 
 test "schedule freshTurnShort: the fork's" {
-    try expectEach(Schedule.freshTurnShort, .{ false, false, false, true, true });
+    try expectEach(Schedule.freshTurnShort, .{ false, false, false, true, true, false });
 }
 
 test "schedule traceByArrival: the fork's oracle" {
-    try expectEach(Schedule.traceByArrival, .{ false, false, false, true, true });
+    try expectEach(Schedule.traceByArrival, .{ false, false, false, true, true, false });
 }

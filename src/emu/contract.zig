@@ -112,6 +112,7 @@ pub const engine_optional = [_]Entry{
     .{ .name = "direct_exit_mode_fixed", .kind = .marker, .by = "chain.zig", .what = "the mode at a direct exit is fixed by its block (as the pc is), so the exit may be patched to its target once" },
     .{ .name = "monitorPtr", .kind = .func, .by = "engine.zig", .sig = m(&.{.self}, .{ .is = *interp.Monitor }), .what = "the exclusive monitor the IR's exclusive ops use" },
     .{ .name = "exitRequestPtr", .kind = .func, .by = "engine.zig, session.zig", .sig = m(&.{.self}, .{ .is = *bool }), .what = "a flag a device or another core sets mid-block to end the block before the next instruction" },
+    .{ .name = "helper_table", .kind = .value, .by = "engine.zig", .what = "the helpers by index, comptime: a run with a host thread per core wraps each in the machine lock (src/emu/mt.zig)" },
     .{ .name = "setClockHook", .kind = .func, .by = "engine.zig", .sig = m(&.{ .self, .{ .is = engine.ClockHook } }, .{ .is = void }), .what = "the engine's clock, for helpers that read time mid-block (a timer register read)" },
     .{ .name = "clockSyncHelper", .kind = .func, .by = "chain.zig", .sig = m(&.{}, .{ .is = u64 }), .what = "the helper index a joined trace calls where a block boundary was, to keep the clock exact" },
     .{ .name = "nextDue", .kind = .func, .by = "engine.zig, chain.zig, session.zig", .sig = m(&.{.self}, .{ .is = u64 }), .what = "the clock at which the core's own timer is next due (maxInt: never): a trace or chained jump must not run past it" },

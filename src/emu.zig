@@ -16,6 +16,7 @@ pub const lua_plugin = @import("emu/plugins/lua_plugin.zig");
 pub const machine_file = @import("core/machine_file.zig");
 pub const system = @import("emu/system.zig");
 pub const schedule = @import("emu/schedule.zig");
+pub const mt = @import("emu/mt.zig");
 pub const inject = @import("emu/modelling/inject.zig");
 pub const mmio_stats = @import("emu/modelling/mmio_stats.zig");
 pub const native_mmio = @import("emu/plugins/native_mmio.zig");
@@ -58,6 +59,7 @@ test {
     _ = machine_file;
     _ = system;
     _ = schedule;
+    _ = mt;
     _ = fuzz;
     _ = snapcopy;
     _ = cpumixin;

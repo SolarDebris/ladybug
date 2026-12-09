@@ -6,6 +6,9 @@ pub fn build(b: *std.Build) void {
     // Release builds (tools/release.py, PLAN.md M28 PK-1): no debug info in
     // the binary and libladybug. Default: as the optimize mode has it.
     const strip = b.option(bool, "strip", "Strip debug info from ladybug and libladybug (release builds)");
+    // The thread sanitizer over ladybug's own code, for a run with a host
+    // thread per core (`"schedule": "threads"`, PLAN.md M32 SP-6 item 3).
+    const tsan = b.option(bool, "tsan", "Build ladybug with the thread sanitizer") orelse false;
 
     // Peripheral plugins: shared objects built from C against the public
     // header, installed to zig-out/lib.
@@ -53,6 +56,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .link_libc = true,
+        .sanitize_thread = if (tsan) true else null,
     });
     mod.addImport("build_options", build_options_mod);
     // Lua, vendored (deps/lua, see deps/lua/VERSION), for peripheral plugins
@@ -112,6 +116,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .strip = strip,
             .link_libc = true,
+            .sanitize_thread = if (tsan) true else null,
             .imports = &.{.{ .name = "ladybug", .module = mod }},
         }),
     });

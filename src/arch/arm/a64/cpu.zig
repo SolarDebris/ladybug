@@ -640,8 +640,26 @@ pub const Cpu = struct {
 
     fn hExclHiCheck(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
+        if (args.len == 4) return self.exclPairCas(args[1], args[2], args[3]);
         if (args[0] != self.excl_hi) self.monitor.clear();
         return 0;
+    }
+
+    /// STXP of two X registers as one host 128-bit compare-and-swap,
+    /// against what LDXP read (`"schedule": "threads"`, the lifter's
+    /// `exclusivePair128`): 1 stored, 0 not, 2 when it cannot be one
+    /// atomic (a fault, not RAM): the plain sequence then
+    /// runs.
+    fn exclPairCas(self: *Cpu, addr: u64, lo: u64, hi: u64) u64 {
+        const m = &self.monitor;
+        if (!m.valid or m.addr != addr) {
+            m.clear();
+            return 0;
+        }
+        const want = (@as(u128, self.excl_hi) << 64) | m.val;
+        const ok = self.space.cmpxchg128(addr, want, (@as(u128, hi) << 64) | lo) orelse return 2;
+        m.clear();
+        return @intFromBool(ok);
     }
 
     /// The hints (args: pc of the next instruction, the hint): YIELD ends
@@ -2223,7 +2241,13 @@ pub const Cpu = struct {
         // Several cores: an Inner Shareable form (CRm 3: VMALLE1IS,
         // VAE1IS, ...) reaches every core's TLB, as QEMU's *_all_cpus does.
         if (self.peers) |p| if (crm == 3) {
-            for (p.cpus[0..p.n]) |c| if (c != self) c.tlbiLocal(op1, crm, op2, xt);
+            for (p.cpus[0..p.n]) |c| if (c != self) {
+                // Under threads each other core does it on its own thread,
+                // at its next block boundary (PLAN.md M32 SP-6).
+                if (self.space.mt) |m| {
+                    m.runOn(c.cfg.index, .{ .func = remoteTlbi, .ctx = c, .args = .{ op1, crm, op2, xt } });
+                } else c.tlbiLocal(op1, crm, op2, xt);
+            };
             // ... through async_run_on_cpu on the others and
             // async_safe_run_on_cpu on this one (tlb_flush_*_all_cpus_synced),
             // whose cpu_exit kicks every vCPU on QEMU 11 (PLAN.md M29 EX-1),
@@ -2231,6 +2255,11 @@ pub const Cpu = struct {
             if (self.space.schedule.kickOnBroadcastTlbi()) self.space.kickRunning(null);
         };
         self.tlbiLocal(op1, crm, op2, xt);
+    }
+
+    fn remoteTlbi(ctx: *anyopaque, args: [4]u64) void {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        self.tlbiLocal(@intCast(args[0]), @intCast(args[1]), @intCast(args[2]), args[3]);
     }
 
     fn tlbiLocal(self: *Cpu, op1: u32, crm: u32, op2: u32, xt: u64) void {

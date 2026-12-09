@@ -1899,7 +1899,13 @@ pub const Cpu = struct {
                 // host time, and a kick per page made armv7-smp2 take 600 s
                 // to its prompt (PLAN.md M29 SP-3).
                 if (self.peers) |p| if (crm == 3) {
-                    for (p.cpus[0..p.n]) |o| if (o != self) o.tlbMaint(op2, v);
+                    // Under threads each other core does it on its own
+                    // thread, at its next block boundary (PLAN.md M32 SP-6).
+                    for (p.cpus[0..p.n]) |o| if (o != self) {
+                        if (self.space.mt) |m| {
+                            m.runOn(o.cfg.index, .{ .func = remoteTlbMaint, .ctx = o, .args = .{ op2, v, 0, 0 } });
+                        } else o.tlbMaint(op2, v);
+                    };
                     if (self.space.schedule.kickOnBroadcastTlbi()) self.space.kickRunning(null);
                 };
                 self.tlbMaint(op2, v);
@@ -1941,6 +1947,11 @@ pub const Cpu = struct {
             },
             else => {},
         }
+    }
+
+    fn remoteTlbMaint(ctx: *anyopaque, args: [4]u64) void {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        self.tlbMaint(@intCast(args[0]), @intCast(args[1]));
     }
 
     fn tlbMaint(self: *Cpu, op2: u32, v: u32) void {

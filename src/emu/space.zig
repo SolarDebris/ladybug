@@ -20,6 +20,7 @@ const MemOp = @import("../ir/op.zig").MemOp;
 const mmio_model = @import("modelling/mmio_model.zig");
 const input_log = @import("io/input_log.zig");
 const Schedule = @import("schedule.zig").Schedule;
+const mt = @import("mt.zig");
 
 /// Pages for dirty tracking and code invalidation. 4 KiB matches the host and
 /// is fine-grained enough that a fuzz input dirties a handful, not thousands.
@@ -470,6 +471,11 @@ pub const AddressSpace = struct {
     /// (PLAN.md M31 ST-3).
     schedule: Schedule = .single,
     peer_written: [max_cores]PeerWritten = @splat(.{}),
+    /// One host thread per core (`"schedule": "threads"`, src/emu/mt.zig):
+    /// the cores' shared state and the machine lock, on the machine's space
+    /// (the hub, the devices') and on each core's view of it (`makeView`).
+    /// Null on every exact schedule: nothing below that tests it runs.
+    mt: ?*mt.Shared = null,
     /// Set (when not null) by every write to a code page: an architecture
     /// whose code is written as it runs (x86, which has no flush
     /// instruction) points it at its exit request, so the running block
@@ -567,6 +573,13 @@ pub const AddressSpace = struct {
             .read = can_read,
             .write = can_write and r.kind == .ram and !r.code.isSet(page),
         };
+    }
+
+    /// `Tlb.recheck` for a core's view: is the page at `addr` still one a
+    /// store may write straight (not code)?
+    fn tlbRecheck(ctx: *anyopaque, addr: u64) bool {
+        const e = tlbFill(ctx, addr) orelse return false;
+        return e.write;
     }
 
     pub fn deinit(self: *AddressSpace) void {
@@ -944,6 +957,8 @@ pub const AddressSpace = struct {
                 if (kind == .write) {
                     if (r.kind == .rom) {
                         const w = r.rom_writer orelse return AccessError.ReadOnly;
+                        if (self.mt) |m| m.lock();
+                        defer if (self.mt) |m| m.unlock();
                         try w.write(w.ctx, a, size, value & sizeMask(size));
                         return value;
                     }
@@ -954,6 +969,9 @@ pub const AddressSpace = struct {
                 return readValue(bytes, endian);
             },
             .mmio => |dev| {
+                // A device is the machine's: one thread at a time.
+                if (self.mt) |m| m.lock();
+                defer if (self.mt) |m| m.unlock();
                 if (kind == .write) {
                     if (dev.write_checked) |f| {
                         try f(dev.ctx, off, size, value & sizeMask(size));
@@ -968,6 +986,8 @@ pub const AddressSpace = struct {
     }
 
     fn unmapped(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, pc: u64, value: u64) AccessError!u64 {
+        if (self.mt) |m| m.lock();
+        defer if (self.mt) |m| m.unlock();
         if (kind == .write) self.stats.unmapped_writes += 1 else self.stats.unmapped_reads += 1;
         // Fetching from nowhere is never survivable: there is no instruction to
         // run, and inventing one would send the guest somewhere meaningless.
@@ -1032,7 +1052,22 @@ pub const AddressSpace = struct {
                 while (p <= r.pageOf(last)) : (p += 1) {
                     // A page that now holds code: its fast-path entry, if
                     // any, was writable.
-                    if (!r.code.isSet(p)) self.tlb.flush();
+                    if (!r.code.isSet(p)) {
+                        self.tlb.flush();
+                        // Every other core's entry for the page stops
+                        // taking stores now, not at its next boundary:
+                        // a store it made after this fetch would
+                        // otherwise go unnoticed (QEMU's tlb_reset_dirty
+                        // on every vCPU). The bit first, with a full
+                        // barrier: a core installing an entry meanwhile
+                        // looks at it again after (`Tlb.recheck`).
+                        if (self.mt) |m| if (r.bytes()) |b| {
+                            const w = &r.code.masks[p / @bitSizeOf(usize)];
+                            _ = @atomicRmw(usize, w, .Or, @as(usize, 1) << @intCast(p % @bitSizeOf(usize)), .seq_cst);
+                            const host = b[@intCast(@as(u64, p) << PAGE_SHIFT)..].ptr;
+                            for (m.views[0..m.n], 0..) |view, c| if (c != self.core) if (view) |x| x.revokeWrite(host);
+                        };
+                    }
                     r.code.set(p);
                     if (r.code_core) |cc| if (cc[self.core].bit_length != 0) cc[self.core].set(p);
                     self.recordFetchPage(r, p);
@@ -1114,7 +1149,12 @@ pub const AddressSpace = struct {
     pub fn switchCore(self: *AddressSpace, i: u8) void {
         self.core = i;
         self.tlb.flush();
-        const p = &self.peer_written[i];
+        self.importPeerWritten(&self.peer_written[i]);
+    }
+
+    /// The code pages other cores' engines wrote (`p`), as written now: this
+    /// core's engine drops those blocks at its next boundary.
+    fn importPeerWritten(self: *AddressSpace, p: *PeerWritten) void {
         defer p.* = .{};
         if (!p.all and p.n == 0) return;
         self.code_written = true;
@@ -1155,6 +1195,18 @@ pub const AddressSpace = struct {
 
     /// A write landed on a page holding code: remember which.
     fn noteCodeWrite(self: *AddressSpace, r: *const Region, page: usize) void {
+        // The machine's own space under threads (a device's DMA, a host
+        // write): no core runs on it, so every core's engine is told.
+        if (self.mt) |m| if (m.hub == self) {
+            m.lock();
+            defer m.unlock();
+            const key = codeKey(self.regionIndex(r), page);
+            for (0..m.n) |c| {
+                self.peer_written[c].add(key);
+                m.request(@intCast(c), mt.Req.peer_written);
+            }
+            return;
+        };
         self.code_written = true;
         if (self.smc_exit) |p| p.* = true;
         if (self.written_all) {
@@ -1187,10 +1239,13 @@ pub const AddressSpace = struct {
         if (self.cores > 1) {
             const own = &self.own_written;
             defer own.* = .{};
+            // Under threads the lists are the hub's, the lock held.
+            const peers = if (self.mt) |m| &m.hub.peer_written else &self.peer_written;
             for (0..self.cores) |c| {
                 if (c == self.core) continue;
-                const p = &self.peer_written[c];
+                const p = &peers[c];
                 if (own.all) p.all = true else for (own.keys[0..own.n]) |k| p.add(k);
+                if (self.mt) |m| if (own.all or own.n != 0) m.request(@intCast(c), mt.Req.peer_written);
             }
         }
         if (self.written_all) return null;
@@ -1279,8 +1334,90 @@ pub const AddressSpace = struct {
 
     /// The interpreter's view of this space.
     pub fn memory(self: *AddressSpace) interp.Memory {
-        return .{ .ctx = self, .load = memLoad, .store = memStore };
+        return .{ .ctx = self, .load = memLoad, .store = memStore, .cmpxchg = memCmpxchg };
     }
+
+    /// A compare-and-swap that is one to every other core's thread
+    /// (`Env.parallel`): on RAM a host atomic on the bytes; elsewhere (a
+    /// device, ROM, a misaligned one) a load and a store under the machine
+    /// lock. The value read (zero-extended), as `cmpxchg` returns it.
+    fn memCmpxchg(ctx: *anyopaque, addr: u64, info: interp.AccessInfo, expected: u64, new: u64) AccessError!u64 {
+        const self: *AddressSpace = @ptrCast(@alignCast(ctx));
+        const size = info.mem.size.bytes();
+        const mask = sizeMask(size);
+        if (size <= 8 and addr % size == 0 and self.hooks.items.len == 0) host: {
+            const pa = self.translate(.write, addr, info.mem.unpriv) catch |e| {
+                self.last_fault = .{ .kind = .write, .va = addr, .pa = null, .err = e };
+                return e;
+            };
+            if (size > 1) if (self.mmu) |m| if (m.check) |c| c(m.ctx, pa, size, .write, info.mem.unpriv) catch |e| {
+                self.last_fault = .{ .kind = .write, .va = addr, .pa = null, .err = e };
+                return e;
+            };
+            const found = self.resolve(pa) orelse break :host;
+            const r = found[0];
+            if (r.kind != .ram) break :host;
+            const off = found[1] - r.base;
+            if (size > r.size - off) break :host;
+            const b = r.kind.ram;
+            r.materialize(off, size);
+            const p = b[@intCast(off)..].ptr;
+            const swap = info.mem.endian != builtin.cpu.arch.endian();
+            switch (size) {
+                inline 1, 2, 4, 8 => |n| {
+                    const T = std.meta.Int(.unsigned, n * 8);
+                    const want: T = @truncate(expected & mask);
+                    const put: T = @truncate(new & mask);
+                    const ptr: *T = @ptrCast(@alignCast(p));
+                    const e = if (swap) @byteSwap(want) else want;
+                    const got = @cmpxchgStrong(T, ptr, e, if (swap) @byteSwap(put) else put, .seq_cst, .seq_cst) orelse {
+                        self.noteWrite(r, found[1], size);
+                        return want;
+                    };
+                    return if (swap) @byteSwap(got) else got;
+                },
+                else => unreachable,
+            }
+        }
+        if (self.mt) |m| m.lock();
+        defer if (self.mt) |m| m.unlock();
+        const old = try memLoad(ctx, addr, info);
+        if (old == expected & mask) try memStore(ctx, addr, info, new);
+        return old;
+    }
+
+    /// A 128-bit host compare-and-swap at virtual `addr` (16-byte aligned,
+    /// little-endian RAM): AArch64's STXP under `"schedule": "threads"`.
+    /// True if it stored, false if memory held something else, null if it
+    /// cannot be one host atomic (a translation fault, not RAM, a hook) --
+    /// the caller then takes the ordinary path, which raises what is due.
+    pub fn cmpxchg128(self: *AddressSpace, addr: u64, expected: u128, new: u128) ?bool {
+        if (comptime !host_cas128) return null;
+        if (addr % 16 != 0 or self.hooks.items.len != 0) return null;
+        const pa = self.translate(.write, addr, false) catch return null;
+        if (self.mmu) |m| if (m.check) |c| c(m.ctx, pa, 16, .write, false) catch return null;
+        const found = self.resolve(pa) orelse return null;
+        const r = found[0];
+        if (r.kind != .ram) return null;
+        const off = found[1] - r.base;
+        if (16 > r.size - off) return null;
+        r.materialize(off, 16);
+        const p: *u128 = @ptrCast(@alignCast(r.kind.ram[@intCast(off)..].ptr));
+        const e = std.mem.nativeToLittle(u128, expected);
+        if (@cmpxchgStrong(u128, p, e, std.mem.nativeToLittle(u128, new), .seq_cst, .seq_cst) != null) return false;
+        self.noteWrite(r, found[1], 16);
+        return true;
+    }
+
+    /// The host has a 128-bit compare-and-swap Zig's builtin will emit:
+    /// AArch64 (LDXP/STXP or CASP), x86-64 with CMPXCHG16B (every x86-64
+    /// CPU since 2008, but not the baseline target, which a release build
+    /// may name -- there STXP takes the plain sequence).
+    pub const host_cas128 = switch (builtin.cpu.arch) {
+        .aarch64 => true,
+        .x86_64 => std.Target.x86.featureSetHas(builtin.cpu.features, .cx16),
+        else => false,
+    };
 
     fn memLoad(ctx: *anyopaque, addr: u64, info: interp.AccessInfo) AccessError!u64 {
         const self: *AddressSpace = @ptrCast(@alignCast(ctx));
@@ -1309,10 +1446,92 @@ pub const AddressSpace = struct {
         var p = r.pageOf(addr);
         const end_page = r.pageOf(last);
         while (p <= end_page) : (p += 1) {
-            r.dirty.set(p);
-            r.touched.set(p);
+            if (self.mt != null) {
+                // Other cores' threads set bits in the same words.
+                setAtomic(&r.dirty, p);
+                setAtomic(&r.touched, p);
+            } else {
+                r.dirty.set(p);
+                r.touched.set(p);
+            }
             if (r.code.isSet(p)) self.noteCodeWrite(r, p);
         }
+    }
+
+    fn setAtomic(b: *std.DynamicBitSetUnmanaged, p: usize) void {
+        const mask = @as(usize, 1) << @intCast(p % @bitSizeOf(usize));
+        const w = &b.masks[p / @bitSizeOf(usize)];
+        if (@atomicLoad(usize, w, .monotonic) & mask == 0) _ = @atomicRmw(usize, w, .Or, mask, .monotonic);
+    }
+
+    // -- one host thread per core (PLAN.md M32 SP-6 item 3) -----------------------
+
+    /// Core `core`'s view of this space, for its own thread: the same
+    /// regions, devices and hooks, its own TLB, MMU, fault and code-write
+    /// records. Freed with `destroyView`, never `deinit` (the regions are
+    /// this space's).
+    pub fn makeView(self: *AddressSpace, gpa: Allocator, core: u8) Allocator.Error!*AddressSpace {
+        const v = try gpa.create(AddressSpace);
+        v.* = self.*;
+        v.core = core;
+        v.mmu = null;
+        v.last_fault = null;
+        v.code_written = false;
+        v.written_n = 0;
+        v.written_all = false;
+        v.written_mine = true;
+        v.own_written = .{};
+        v.peer_written = @splat(.{});
+        v.fetch_n = 0;
+        v.fetch_many = false;
+        v.fetch_map_n = 0;
+        v.fetch_map_many = false;
+        v.fetch_recording = false;
+        v.last = 0;
+        v.in_access_pc = null;
+        v.last_phys = null;
+        v.tlb = .{ .fill = tlbFill, .ctx = v, .recheck = tlbRecheck };
+        v.stats = .{};
+        return v;
+    }
+
+    pub fn destroyView(v: *AddressSpace, gpa: Allocator) void {
+        gpa.destroy(v);
+    }
+
+    /// Every region filled now, not as each page is first touched: a fill
+    /// racing a store from another core's thread would undo it.
+    pub fn materializeAll(self: *AddressSpace) void {
+        for (self.regions.items) |*r| r.materialize(0, r.size);
+    }
+
+    /// At a block boundary, on the core's own thread with the machine lock
+    /// held: what other threads asked of this view (`mt.Req`).
+    pub fn mtService(self: *AddressSpace) void {
+        const m = self.mt orelse return;
+        const r = m.takeRequests(self.core);
+        if (r == 0) return;
+        if (r & mt.Req.tlb_flush != 0) self.tlb.flush();
+        if (r & mt.Req.peer_written != 0) self.importPeerWritten(&m.hub.peer_written[self.core]);
+        if (r & mt.Req.remote != 0) m.drainRemote(self.core);
+    }
+
+    /// No entry of this view's TLB (any privilege set) stores straight to
+    /// the host page `host` any longer: it has become code. Called from
+    /// another core's thread, so each flag is cleared with an atomic store
+    /// the fast path's byte load sees (a store already past it completes,
+    /// as on QEMU).
+    pub fn revokeWrite(self: *AddressSpace, host: [*]u8) void {
+        const t = &self.tlb;
+        for (&t.entries) |*e| if (e.tag != interp.Tlb.no_tag and e.host == host) @atomicStore(bool, &e.write, false, .release);
+        for (&t.saved) |*s| for (&s.entries) |*e| if (e.tag != interp.Tlb.no_tag and e.host == host) @atomicStore(bool, &e.write, false, .release);
+    }
+
+    /// The core making this access: this view's, or -- on the hub, which
+    /// the devices hold -- the one holding the machine lock.
+    pub fn accessor(self: *const AddressSpace) u8 {
+        if (self.mt) |m| return m.hub.core;
+        return self.core;
     }
 
     /// Forget which pages were written: from here on `touched` is what
@@ -2054,6 +2273,56 @@ test "a snapshot refuses a space whose layout changed" {
     defer snap.deinit();
     try s.addRam("b", 0x1000, 0x1000);
     try testing.expectError(AddressSpace.RestoreError.LayoutChanged, s.restore(&snap));
+}
+
+test "threads: a page fetched as code stops taking stores through another core's TLB at once (PLAN.md M32 SP-6)" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x4000);
+    s.cores = 2;
+    var sh = mt.Shared.init(testing.io, testing.allocator, 2, &s);
+    defer sh.deinit();
+    s.materializeAll();
+    s.mt = &sh;
+    defer s.mt = null;
+    const v0 = try s.makeView(testing.allocator, 0);
+    defer v0.destroyView(testing.allocator);
+    const v1 = try s.makeView(testing.allocator, 1);
+    defer v1.destroyView(testing.allocator);
+    sh.views[0] = v0;
+    sh.views[1] = v1;
+    v1.tlb.miss(0x1000);
+    v1.tlb.miss(0x2000);
+    try testing.expect(v1.tlb.slot(0x1000).write);
+    // Core 0 translates code at 0x1000: core 1's entry for that page (and
+    // only that page) goes read-only, before core 1's next boundary.
+    _ = try v0.fetch(0x1000, 4, .little);
+    try testing.expect(!v1.tlb.slot(0x1000).write);
+    try testing.expect(v1.tlb.slot(0x1000).read);
+    try testing.expect(v1.tlb.slot(0x2000).write);
+}
+
+test "threads: STXP's 128-bit compare-and-swap stores both doublewords or neither" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    try s.writeBytes(0x100, &.{ 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0 });
+    var b: [16]u8 = undefined;
+    if (comptime !AddressSpace.host_cas128) {
+        try testing.expect(s.cmpxchg128(0x100, 0, 0) == null);
+        return;
+    }
+    // The high doubleword differs: nothing stored.
+    try testing.expectEqual(false, s.cmpxchg128(0x100, (@as(u128, 3) << 64) | 1, 7).?);
+    try s.readBytes(0x100, &b);
+    try testing.expectEqual(2, b[8]);
+    try testing.expectEqual(true, s.cmpxchg128(0x100, (@as(u128, 2) << 64) | 1, (@as(u128, 9) << 64) | 8).?);
+    try s.readBytes(0x100, &b);
+    try testing.expectEqual(8, b[0]);
+    try testing.expectEqual(9, b[8]);
+    // Misaligned, or not RAM: not one host atomic.
+    try testing.expect(s.cmpxchg128(0x108, 0, 0) == null);
+    try testing.expect(s.cmpxchg128(0x2000, 0, 0) == null);
 }
 
 test "a region larger than the cap is refused, not allocated" {
