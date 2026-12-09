@@ -6551,6 +6551,12 @@ alone 4/4 on this build and the one before. Everything else passes:
 corpus and trace 123, snapshot 123, library 21, agent_bench 18 (with
 RE-4's first-round goals), fork 15, every disas diff.
 
+*RE-5, RE-6, RE-7, RW-1 merge gate (2026-12-09, Debug of 4598830's
+tree, the PL011 fix in, against the ReleaseFast reference of 820b482):*
+0 failed, 0 skipped. corpus, trace and snapshot 123, library 29 (the
+RP2040 examples), agent_bench 21, agent_bench_long 9, model-draft 28,
+esp32-isa 4/4 under the gate's load.
+
 **Structure (ST-8..15), what the audit found repeated.** As M31's: no
 behaviour change, every trace, snapshot and fingerprint the same against
 a ReleaseFast build of the code before. The first five are small and
@@ -7180,6 +7186,21 @@ next changed.
     engine (`cpus` on arm-m), `dev:core()` for Lua models, and the
     family's `"machine"` keys in the manifest came with core 1. The nRF
     part is left, as above.
+  *Proofreading (2026-12-09), not yet acted on:* single-core M runs
+  unchanged (16 arch images and three 3M-instruction firmware traces
+  identical to the base's), two-core RP2040 snapshots exact at 17 points.
+  Open: (1) the event register is set only by SEV -- an exception return
+  and the other wake-up events also set it (ARMv7-M's WFE), and SEVONPEND
+  is not modelled, so a `while (!cond) __wfe();` whose IRQ lands between
+  the check and the WFE sleeps where hardware falls through (read, not
+  reproduced; cpu.zig hYield/exceptionReturn); (2) TIMER INTR and the
+  UART's ICR are not in a `w1c` table, so a CLR-alias write clears
+  nothing (the SDK writes them directly); (3) rp2040_usb.lua is
+  aligned32, so a narrow write to SIE_STATUS/BUFF_STATUS clears every
+  pending bit where hardware replicates the byte; (4) the DMA reaches the
+  SIO, which on the RP2040 is on the cores' IOPORT only; (5) a stop asleep
+  in WFE reports the pc after it (WFI's is its own); (6) rp2040_usb.lua's
+  header still says idle_cost.
 - **RE-7. `ladybug model` beyond replay.** RE-2's draft replays what it
   cannot explain. Recognise, from a recording alone: a countdown a
   write loads (the I2C NBYTES, its TXIS/TC/STOPF then derived, not
