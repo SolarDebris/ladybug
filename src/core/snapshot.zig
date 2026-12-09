@@ -141,7 +141,7 @@ pub const Snapshot = struct {
 
     /// Parse the on-disk representation. The result owns its memory.
     pub fn fromBytes(gpa: Allocator, data: []const u8) !Snapshot {
-        var r = Reader{ .data = data };
+        var r = Reader.init(data);
 
         if (!std.mem.eql(u8, try r.take(MAGIC.len), MAGIC)) return Error.BadMagic;
         const version = try r.int(u32);
@@ -284,21 +284,21 @@ const Writer = struct {
     }
 };
 
+/// The file read through the one checked cursor (cursor.zig; PLAN.md M32
+/// BUG-3 made this reader's `take` the model for every parser's).
 const Reader = struct {
-    data: []const u8,
-    pos: usize = 0,
+    c: @import("cursor.zig").Bytes(Error.Truncated),
+
+    fn init(data: []const u8) Reader {
+        return .{ .c = .init(data) };
+    }
 
     fn take(self: *Reader, n: usize) Error![]const u8 {
-        const end = std.math.add(usize, self.pos, n) catch return Error.Truncated;
-        if (end > self.data.len) return Error.Truncated;
-        defer self.pos = end;
-        return self.data[self.pos..end];
+        return self.c.take(n);
     }
 
     fn int(self: *Reader, comptime T: type) Error!T {
-        const n = @divExact(@typeInfo(T).int.bits, 8);
-        const slice = try self.take(n);
-        return std.mem.readInt(T, slice[0..n], .little);
+        return self.c.takeInt(T, .little);
     }
 
     fn segment(self: *Reader) Error!abi.kvm_segment {

@@ -10101,6 +10101,60 @@ later "0 failed, 0 skipped" rests on it.
   mutator found the deflate panic in about 200 inputs; 1,560 mutated
   snapshots otherwise held, as did 24 hostile machine files and some 30
   malformed GDB packets).
+  *Done (2026-12-08).* Every bullet, each first as a unit test with a
+  crafted input that panicked in a Debug test binary, then the fix:
+  - **One cursor**, src/core/cursor.zig: `Bytes(err)` with a checked
+    `at(off, len)`, `int`, `structAt`, `cstr` and the sequential
+    `take` (core/snapshot.zig's Reader is now a wrapper over it), and
+    `entry(base, i, stride)` for table offsets. The FDT reader (header,
+    tokens, properties, `withChosen`'s reservation block), the ELF symbol
+    walk (section headers, string and symbol tables, the program headers'
+    segment bytes) and FIT's `data-offset`/`data-position` read through
+    it; svd.zig uses `entry` for `dim` offsets.
+  - **One inflate()**, src/core/inflate.zig, used by image_formats'
+    `gunzip` and snapfile's MEM section. The Zig 0.16 bug: Decompress's
+    `tossBitsShort` (Decompress.zig:581) tests `bufferedLen()*8 +
+    consumed_bits < n` where it means `-`, so near the end of a cut input
+    it takes a symbol longer than what is left: `Reader.toss`'s assertion
+    (from :548) or, a call later, `0*8 - consumed_bits` (:540). It is
+    reached only when the input says EndOfStream with under four bytes
+    buffered. The workaround: the inflater reads through a reader that
+    serves the stream, then 4 zero bytes, then ReadFailed -- never
+    EndOfStream -- and a stream that consumed any padding was cut short
+    (`error.Corrupt`). A valid stream never reads past its end, so its
+    output is unchanged. Chosen over validating the framing first (a
+    second inflater) and a pinned copy of Decompress.zig (1,200 lines).
+    For the upstream report: the one-character fix and the reproduction
+    (a few KiB of gzip cut at every length) are in inflate.zig's header
+    and tests.
+  - snapdiff's region and page ends are printed in u65 (a region may end
+    at 2^64; text unchanged otherwise). trace.zig's Reader frees the
+    parked per-core states on a second `arch` record (a core switched to
+    later starts from zeros, as the first switch does) and empties each
+    buffer before allocating its replacement (no double free on OOM).
+  - svd.zig: sizes and interrupt numbers that do not fit are the default
+    (an interrupt past u32 is skipped); `off + size`, `msb - lsb + 1`,
+    register ends, `dimIndex` ranges saturate; a `dim` address past 2^64
+    drops that instance; a budget of 2^18 registers and cluster
+    instances per device (`error.TooManyRegisters`).
+  - identify.zig: a signature's strong bytes are its size minus the
+    *union* of its mask runs (equal for the non-overlapping runs
+    tools/sigs writes).
+  - emu_debug.zig: `Watch.make` clamps a watchpoint's length to [1,
+    2^64 - addr] where it is made (the `w`/`rw` command, gdb's Z2/Z3/Z4,
+    and z looks up the clamped one); `overlaps(a, alen, b, blen)` with
+    inclusive ends is the one range test (the watch hook, `lw`, the gdb
+    stop reply's watchpoint); range ends print in u65.
+  Mutation tests in `zig build test`, deterministic seeds, a few hundred
+  mutants each, asserting no panic: fdt (v16 and v17 headers), the ELF
+  symbol and program-header walks (32 and 64), gzip streams and FIT
+  data offsets, inflate (gzip, zlib, raw), snapfile files, traces
+  (render text/tenet, summarize; and every OOM point), SVD, `--sigs`
+  files; `overlaps` against u128 arithmetic.
+  Not done: src/frontend/capi.zig's `watchHook` (capi.zig:1412) has the
+  same `wt.addr + wt.len` for `lb_watchpoint_add` -- not this item's
+  files; it should take `emu_debug.overlaps` and clamp in
+  `lb_watchpoint_add`.
 - **BUG-4. The MCP server and the bindings** (python/ladybug).
   - `Hook.remove` (__init__.py:305) forgets the hook before the C call,
     which refuses from inside a hook (LB_ERR_REENTRANT, capi.zig:1083)

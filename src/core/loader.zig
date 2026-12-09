@@ -17,6 +17,9 @@ const elf = std.elf;
 const Allocator = std.mem.Allocator;
 const GuestMemory = @import("mem.zig").GuestMemory;
 const formats = @import("image_formats.zig");
+const cursor = @import("cursor.zig");
+/// The file's bytes, every read bounds-checked.
+const Cur = cursor.Bytes(Error.TruncatedElf);
 pub const FormatDiagnostic = formats.Diagnostic;
 
 pub const Error = error{
@@ -151,84 +154,72 @@ pub const Image = struct {
         if (!big and b[elf.EI.DATA] != elf.ELFDATA2LSB) return;
         const endian: std.builtin.Endian = if (big) .big else .little;
         const is64 = self.format == .elf64;
-        var shoff: usize = 0;
-        var shentsize: usize = 0;
-        var shnum: usize = 0;
+        // Every offset and size below is the file's: read through the
+        // checked cursor, sums and products checked (PLAN.md M32 BUG-3).
+        const c = Cur.init(b);
+        var shoff: u64 = 0;
+        var shentsize: u64 = 0;
+        var shnum: u64 = 0;
         if (is64) {
-            const eh = readStructEndian(elf.Elf64_Ehdr, b, 0, "", endian) catch return;
-            shoff = @intCast(eh.e_shoff);
+            const eh = c.structAt(elf.Elf64_Ehdr, 0, endian) catch return;
+            shoff = eh.e_shoff;
             shentsize = eh.e_shentsize;
             shnum = eh.e_shnum;
         } else {
-            const eh = readStructEndian(elf.Elf32_Ehdr, b, 0, "", endian) catch return;
+            const eh = c.structAt(elf.Elf32_Ehdr, 0, endian) catch return;
             shoff = eh.e_shoff;
             shentsize = eh.e_shentsize;
             shnum = eh.e_shnum;
         }
         if (shoff == 0 or shnum == 0) return;
         for (0..shnum) |i| {
-            const off = shoff + i * shentsize;
-            var stype: u32 = 0;
-            var sh_off: usize = 0;
-            var sh_size: usize = 0;
-            var sh_link: usize = 0;
-            var sh_entsize: usize = 0;
-            if (is64) {
-                const sh = readStructEndian(elf.Elf64_Shdr, b, off, "", endian) catch return;
-                stype = sh.sh_type;
-                sh_off = @intCast(sh.sh_offset);
-                sh_size = @intCast(sh.sh_size);
-                sh_link = sh.sh_link;
-                sh_entsize = @intCast(sh.sh_entsize);
-            } else {
-                const sh = readStructEndian(elf.Elf32_Shdr, b, off, "", endian) catch return;
-                stype = sh.sh_type;
-                sh_off = sh.sh_offset;
-                sh_size = sh.sh_size;
-                sh_link = sh.sh_link;
-                sh_entsize = sh.sh_entsize;
-            }
+            const sh = sectionAt(c, is64, cursor.entry(shoff, i, shentsize) orelse return, endian) orelse return;
             // SHT_SYMTAB.
-            if (stype != 2 or sh_entsize == 0) continue;
+            if (sh.type != 2 or sh.entsize == 0) continue;
             // The string table this symbol table names.
             var str: []const u8 = &.{};
-            if (sh_link < shnum) {
-                const loff = shoff + sh_link * shentsize;
-                if (is64) {
-                    if (readStructEndian(elf.Elf64_Shdr, b, loff, "", endian)) |lh| {
-                        const o: usize = @intCast(lh.sh_offset);
-                        const n: usize = @intCast(lh.sh_size);
-                        if (o + n <= b.len) str = b[o..][0..n];
-                    } else |_| {}
-                } else {
-                    if (readStructEndian(elf.Elf32_Shdr, b, loff, "", endian)) |lh| {
-                        if (lh.sh_offset + lh.sh_size <= b.len) str = b[lh.sh_offset..][0..lh.sh_size];
-                    } else |_| {}
-                }
+            if (sh.link < shnum) {
+                if (cursor.entry(shoff, sh.link, shentsize)) |loff| if (sectionAt(c, is64, loff, endian)) |lh| {
+                    str = c.at(lh.offset, lh.size) catch &.{};
+                };
             }
             if (str.len == 0) continue;
-            var k: usize = 0;
-            while (k + sh_entsize <= sh_size) : (k += sh_entsize) {
-                var nameoff: usize = 0;
+            var k: u64 = 0;
+            while (sh.size - k >= sh.entsize) : (k += sh.entsize) {
+                const at = std.math.add(u64, sh.offset, k) catch break;
+                var nameoff: u64 = 0;
                 var value: u64 = 0;
                 var size: u64 = 0;
                 if (is64) {
-                    const sym = readStructEndian(elf.Elf64_Sym, b, sh_off + k, "", endian) catch break;
+                    const sym = c.structAt(elf.Elf64_Sym, at, endian) catch break;
                     nameoff = sym.st_name;
                     value = sym.st_value;
                     size = sym.st_size;
                 } else {
-                    const sym = readStructEndian(elf.Elf32_Sym, b, sh_off + k, "", endian) catch break;
+                    const sym = c.structAt(elf.Elf32_Sym, at, endian) catch break;
                     nameoff = sym.st_name;
                     value = sym.st_value;
                     size = sym.st_size;
                 }
-                if (nameoff == 0 or nameoff >= str.len or value == 0) continue;
-                const nul = std.mem.indexOfScalarPos(u8, str, nameoff, 0) orelse continue;
-                if (nul == nameoff) continue;
-                each(ctx, .{ .name = str[nameoff..nul], .addr = value, .size = size });
+                if (nameoff == 0 or value == 0) continue;
+                const name = Cur.init(str).cstr(nameoff) catch continue;
+                if (name.len == 0) continue;
+                each(ctx, .{ .name = name, .addr = value, .size = size });
             }
         }
+    }
+
+    /// The fields of a section header the symbol walk reads, of either
+    /// class; null if the header is not all in the file.
+    const Section = struct { type: u32, offset: u64, size: u64, link: u64, entsize: u64 };
+
+    fn sectionAt(c: Cur, is64: bool, off: u64, endian: std.builtin.Endian) ?Section {
+        if (is64) {
+            const sh = c.structAt(elf.Elf64_Shdr, off, endian) catch return null;
+            return .{ .type = sh.sh_type, .offset = sh.sh_offset, .size = sh.sh_size, .link = sh.sh_link, .entsize = sh.sh_entsize };
+        }
+        const sh = c.structAt(elf.Elf32_Shdr, off, endian) catch return null;
+        return .{ .type = sh.sh_type, .offset = sh.sh_offset, .size = sh.sh_size, .link = sh.sh_link, .entsize = sh.sh_entsize };
     }
 
     /// The address of the symbol named `name`, if the image has one.
@@ -391,11 +382,7 @@ fn readStruct(comptime T: type, bytes: []const u8, off: usize, what: []const u8)
 /// As `readStruct`, from an image of the given byte order (big-endian MIPS).
 fn readStructEndian(comptime T: type, bytes: []const u8, off: usize, what: []const u8, endian: std.builtin.Endian) Error!T {
     _ = what;
-    const end = std.math.add(usize, off, @sizeOf(T)) catch return Error.TruncatedElf;
-    if (end > bytes.len) return Error.TruncatedElf;
-    var v = std.mem.bytesToValue(T, bytes[off..end]);
-    if (endian != builtin.cpu.arch.endian()) std.mem.byteSwapAllFields(T, &v);
-    return v;
+    return Cur.init(bytes).structAt(T, off, endian);
 }
 
 /// Parse a little-endian x86 ELF32 or ELF64 image, taking its `PT_LOAD`
@@ -506,13 +493,9 @@ pub fn parseElfFor(gpa: Allocator, bytes: []u8, arch: ElfArch) !Image {
         const seg_end = std.math.add(u64, p_paddr, p_memsz) catch return Error.SegmentOutOfRange;
         if (!is64 and seg_end > (1 << 32)) return Error.SegmentOutOfRange;
 
-        const filesz: usize = std.math.cast(usize, p_filesz) orelse return Error.TruncatedElf;
-        const end = std.math.add(usize, p_offset, filesz) catch return Error.TruncatedElf;
-        if (end > bytes.len) return Error.TruncatedElf;
-
         try segments.append(gpa, .{
             .addr = p_paddr,
-            .data = bytes[p_offset..end],
+            .data = try Cur.init(bytes).at(p_offset, p_filesz),
             .zero_len = p_memsz - p_filesz,
             .readable = p_flags & elf.PF_R != 0,
             .writable = p_flags & elf.PF_W != 0,
@@ -783,49 +766,57 @@ test "a segment that runs off the top of the address space is refused" {
     try testing.expectError(Error.SegmentOutOfRange, parseElf(testing.allocator, bytes));
 }
 
-test "symbols come out of an ELF's symbol table" {
-    // An ELF64 with a PT_LOAD, a symbol table and its strings.
-    const base = try buildElf64(testing.allocator, 0x1000, 0x1000, &.{0x90}, 1);
-    defer testing.allocator.free(base);
+/// An ELF (32- or 64-bit) with a PT_LOAD, a symbol table and its
+/// strings: section 0 null, 1 the symbol table (linking 2), 2 the strings.
+/// The caller owns it.
+fn symbolElf(gpa: Allocator, comptime is64: bool) ![]u8 {
+    const Sym = if (is64) elf.Elf64_Sym else elf.Elf32_Sym;
+    const Shdr = if (is64) elf.Elf64_Shdr else elf.Elf32_Shdr;
+    const Ehdr = if (is64) elf.Elf64_Ehdr else elf.Elf32_Ehdr;
+    const Word = if (is64) u64 else u32;
+    const base = if (is64) try buildElf64(gpa, 0x1000, 0x1000, &.{0x90}, 1) else try buildElf32(gpa, 0x1000, 0x1000, &.{0x90});
+    defer gpa.free(base);
     const strs = "\x00scribble\x00after_scribble\x00";
     const nsym = 3;
     const symoff = base.len;
-    const stroff = symoff + nsym * @sizeOf(elf.Elf64_Sym);
+    const stroff = symoff + nsym * @sizeOf(Sym);
     const shoff = stroff + strs.len;
-    const buf = try testing.allocator.alloc(u8, shoff + 3 * @sizeOf(elf.Elf64_Shdr));
-    defer testing.allocator.free(buf);
+    const buf = try gpa.alloc(u8, shoff + 3 * @sizeOf(Shdr));
     @memset(buf, 0);
     @memcpy(buf[0..base.len], base);
     // Symbol 0 is the reserved null entry; then two functions, the first
     // Thumb (low bit set in the table).
-    var sym = std.mem.zeroes(elf.Elf64_Sym);
+    var sym = std.mem.zeroes(Sym);
     sym.st_name = 1; // "scribble"
     sym.st_value = 0x1235;
     sym.st_size = 0x20;
-    @memcpy(buf[symoff + @sizeOf(elf.Elf64_Sym) ..][0..@sizeOf(elf.Elf64_Sym)], std.mem.asBytes(&sym));
+    @memcpy(buf[symoff + @sizeOf(Sym) ..][0..@sizeOf(Sym)], std.mem.asBytes(&sym));
     sym.st_name = 10; // "after_scribble"
     sym.st_value = 0x1260;
     sym.st_size = 4;
-    @memcpy(buf[symoff + 2 * @sizeOf(elf.Elf64_Sym) ..][0..@sizeOf(elf.Elf64_Sym)], std.mem.asBytes(&sym));
+    @memcpy(buf[symoff + 2 * @sizeOf(Sym) ..][0..@sizeOf(Sym)], std.mem.asBytes(&sym));
     @memcpy(buf[stroff..][0..strs.len], strs);
-    // Section 0 null, 1 the symbol table (linking 2), 2 the strings.
-    var sh = std.mem.zeroes(elf.Elf64_Shdr);
+    var sh = std.mem.zeroes(Shdr);
     sh.sh_type = 2; // SHT_SYMTAB
-    sh.sh_offset = symoff;
-    sh.sh_size = nsym * @sizeOf(elf.Elf64_Sym);
+    sh.sh_offset = @intCast(symoff);
+    sh.sh_size = nsym * @sizeOf(Sym);
     sh.sh_link = 2;
-    sh.sh_entsize = @sizeOf(elf.Elf64_Sym);
-    @memcpy(buf[shoff + @sizeOf(elf.Elf64_Shdr) ..][0..@sizeOf(elf.Elf64_Shdr)], std.mem.asBytes(&sh));
-    sh = std.mem.zeroes(elf.Elf64_Shdr);
+    sh.sh_entsize = @sizeOf(Sym);
+    @memcpy(buf[shoff + @sizeOf(Shdr) ..][0..@sizeOf(Shdr)], std.mem.asBytes(&sh));
+    sh = std.mem.zeroes(Shdr);
     sh.sh_type = 3; // SHT_STRTAB
-    sh.sh_offset = stroff;
+    sh.sh_offset = @intCast(stroff);
     sh.sh_size = strs.len;
-    @memcpy(buf[shoff + 2 * @sizeOf(elf.Elf64_Shdr) ..][0..@sizeOf(elf.Elf64_Shdr)], std.mem.asBytes(&sh));
-    const eh_shoff = @offsetOf(elf.Elf64_Ehdr, "e_shoff");
-    std.mem.writeInt(u64, buf[eh_shoff..][0..8], shoff, .little);
-    std.mem.writeInt(u16, buf[@offsetOf(elf.Elf64_Ehdr, "e_shentsize")..][0..2], @sizeOf(elf.Elf64_Shdr), .little);
-    std.mem.writeInt(u16, buf[@offsetOf(elf.Elf64_Ehdr, "e_shnum")..][0..2], 3, .little);
+    @memcpy(buf[shoff + 2 * @sizeOf(Shdr) ..][0..@sizeOf(Shdr)], std.mem.asBytes(&sh));
+    std.mem.writeInt(Word, buf[@offsetOf(Ehdr, "e_shoff")..][0..@sizeOf(Word)], @intCast(shoff), .little);
+    std.mem.writeInt(u16, buf[@offsetOf(Ehdr, "e_shentsize")..][0..2], @sizeOf(Shdr), .little);
+    std.mem.writeInt(u16, buf[@offsetOf(Ehdr, "e_shnum")..][0..2], 3, .little);
+    return buf;
+}
 
+test "symbols come out of an ELF's symbol table" {
+    const buf = try symbolElf(testing.allocator, true);
+    defer testing.allocator.free(buf);
     var img = try parseElf(testing.allocator, try testing.allocator.dupe(u8, buf));
     defer img.deinit();
     // On x86 an odd address is an address (M28 RH-2: the bit was cleared
@@ -847,4 +838,92 @@ test "symbols come out of an ELF's symbol table" {
     var c = Count{};
     img.eachSymbol(&c, Count.each);
     try testing.expectEqual(2, c.n);
+}
+
+/// Every symbol, for the tests: how many, so the walk is exercised.
+fn countSymbols(img: Image) usize {
+    const Count = struct {
+        n: usize = 0,
+        fn each(c: *@This(), _: Image.Symbol) void {
+            c.n += 1;
+        }
+    };
+    var c = Count{};
+    img.eachSymbol(&c, Count.each);
+    _ = img.symbolAddr("scribble");
+    return c.n;
+}
+
+/// An Image over `bytes`, without segments (the symbol walk reads only
+/// the bytes).
+fn symbolImage(bytes: []u8, format: Format) Image {
+    return .{ .entry = 0, .segments = &.{}, .format = format, .bytes = bytes, .gpa = testing.allocator };
+}
+
+test "section headers whose offset plus size overflows are skipped, not a panic (M32 BUG-3)" {
+    // ELF32: the string table at 0xfffffff0 with 0x20 bytes: a u32 sum
+    // that wraps.
+    {
+        const b = try symbolElf(testing.allocator, false);
+        defer testing.allocator.free(b);
+        try testing.expectEqual(2, countSymbols(symbolImage(b, .elf32)));
+        const shoff = std.mem.readInt(u32, b[@offsetOf(elf.Elf32_Ehdr, "e_shoff")..][0..4], .little);
+        const str = shoff + 2 * @sizeOf(elf.Elf32_Shdr);
+        std.mem.writeInt(u32, b[str + @offsetOf(elf.Elf32_Shdr, "sh_offset") ..][0..4], 0xffff_fff0, .little);
+        std.mem.writeInt(u32, b[str + @offsetOf(elf.Elf32_Shdr, "sh_size") ..][0..4], 0x20, .little);
+        try testing.expectEqual(0, countSymbols(symbolImage(b, .elf32)));
+    }
+    // ELF64: the same with u64s; and a symbol table whose entry size and
+    // size are both 2^64-1.
+    {
+        const b = try symbolElf(testing.allocator, true);
+        defer testing.allocator.free(b);
+        const shoff: usize = @intCast(std.mem.readInt(u64, b[@offsetOf(elf.Elf64_Ehdr, "e_shoff")..][0..8], .little));
+        const sym = shoff + @sizeOf(elf.Elf64_Shdr);
+        const str = shoff + 2 * @sizeOf(elf.Elf64_Shdr);
+        const saved = try testing.allocator.dupe(u8, b);
+        defer testing.allocator.free(saved);
+        std.mem.writeInt(u64, b[str + @offsetOf(elf.Elf64_Shdr, "sh_offset") ..][0..8], std.math.maxInt(u64) - 4, .little);
+        std.mem.writeInt(u64, b[str + @offsetOf(elf.Elf64_Shdr, "sh_size") ..][0..8], 8, .little);
+        try testing.expectEqual(0, countSymbols(symbolImage(b, .elf64)));
+        @memcpy(b, saved);
+        std.mem.writeInt(u64, b[sym + @offsetOf(elf.Elf64_Shdr, "sh_entsize") ..][0..8], std.math.maxInt(u64), .little);
+        std.mem.writeInt(u64, b[sym + @offsetOf(elf.Elf64_Shdr, "sh_size") ..][0..8], std.math.maxInt(u64), .little);
+        try testing.expectEqual(0, countSymbols(symbolImage(b, .elf64)));
+    }
+}
+
+test "mutated section headers: the symbol walk never panics" {
+    var prng = std.Random.DefaultPrng.init(0x5ec7);
+    const rand = prng.random();
+    inline for (.{ false, true }) |is64| {
+        const b = try symbolElf(testing.allocator, is64);
+        defer testing.allocator.free(b);
+        const saved = try testing.allocator.dupe(u8, b);
+        defer testing.allocator.free(saved);
+        const Ehdr = if (is64) elf.Elf64_Ehdr else elf.Elf32_Ehdr;
+        const Shdr = if (is64) elf.Elf64_Shdr else elf.Elf32_Shdr;
+        const W = if (is64) u64 else u32;
+        const shoff: usize = @intCast(std.mem.readInt(W, b[@offsetOf(Ehdr, "e_shoff")..][0..@sizeOf(W)], .little));
+        for (0..400) |_| {
+            @memcpy(b, saved);
+            for (0..1 + rand.uintLessThan(usize, 3)) |_| {
+                // A word of the ELF header's section fields or of a section
+                // header, set to something hostile.
+                const hostile = [_]u64{ 0, 1, std.math.maxInt(W), std.math.maxInt(W) - 3, b.len, b.len - 1, rand.int(u64) };
+                const v: W = @truncate(hostile[rand.uintLessThan(usize, hostile.len)]);
+                const where: usize = switch (rand.uintLessThan(u8, 5)) {
+                    0 => @offsetOf(Ehdr, "e_shoff"),
+                    // The program header (right after the ELF header).
+                    1 => @sizeOf(Ehdr) + 4 * rand.uintLessThan(usize, 8),
+                    else => shoff + rand.uintLessThan(usize, 3) * @sizeOf(Shdr) + 4 * rand.uintLessThan(usize, @sizeOf(Shdr) / 4),
+                };
+                if (where + @sizeOf(W) <= b.len) std.mem.writeInt(W, b[where..][0..@sizeOf(W)], v, .little);
+                std.mem.writeInt(u16, b[@offsetOf(Ehdr, "e_shentsize")..][0..2], if (rand.boolean()) @sizeOf(Shdr) else rand.int(u16), .little);
+            }
+            _ = countSymbols(symbolImage(b, if (is64) .elf64 else .elf32));
+            // The program header walk too (the image borrows `b`).
+            if (parseElfFor(testing.allocator, b, .x86)) |img| testing.allocator.free(img.segments) else |_| {}
+        }
+    }
 }

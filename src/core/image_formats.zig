@@ -29,6 +29,8 @@ const Allocator = std.mem.Allocator;
 const loader = @import("loader.zig");
 const fdt = @import("fdt.zig");
 const flate = std.compress.flate;
+const inflate = @import("inflate.zig");
+const cursor = @import("cursor.zig");
 
 pub const Error = error{
     /// A line that is not a record of the format (bad characters, a length
@@ -318,25 +320,11 @@ pub fn parseSrec(gpa: Allocator, text: []const u8, diag: ?*Diagnostic) !loader.I
 /// Decompress a gzip stream (its trailer CRC checked), at most
 /// `MAX_DECOMPRESSED` bytes. The caller owns the result.
 pub fn gunzip(gpa: Allocator, data: []const u8) ![]u8 {
-    var in: std.Io.Reader = .fixed(data);
-    var aw: std.Io.Writer.Allocating = .init(gpa);
-    errdefer aw.deinit();
-    var d: flate.Decompress = .init(&in, .gzip, &.{});
-    while (true) {
-        _ = d.reader.stream(&aw.writer, .limited(1 << 20)) catch |e| switch (e) {
-            error.EndOfStream => break,
-            error.ReadFailed => return Error.BadGzip,
-            error.WriteFailed => return error.OutOfMemory,
-        };
-        if (aw.written().len > MAX_DECOMPRESSED) return Error.TooLarge;
-    }
-    // The decompressor reads the trailer but leaves checking it to us.
-    const out = aw.written();
-    switch (d.container_metadata) {
-        .gzip => |g| if (g.crc != std.hash.Crc32.hash(out) or g.count != @as(u32, @truncate(out.len))) return Error.BadGzip,
-        else => unreachable,
-    }
-    return aw.toOwnedSlice();
+    return inflate.inflate(gpa, data, .gzip, .{ .at_most = MAX_DECOMPRESSED }) catch |e| switch (e) {
+        error.Corrupt => Error.BadGzip,
+        error.TooLarge => Error.TooLarge,
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 fn isGzip(data: []const u8) bool {
@@ -544,11 +532,10 @@ pub const FitImage = struct {
             const start: u64 = if (try f.prop(node, "data-position")) |v|
                 fdt.cells(v) orelse return Error.BadFit
             else if (try f.prop(node, "data-offset")) |v|
-                ((f.totalSize() + 3) & ~@as(u64, 3)) + (fdt.cells(v) orelse return Error.BadFit)
+                std.math.add(u64, (f.totalSize() + 3) & ~@as(u64, 3), fdt.cells(v) orelse return Error.BadFit) catch return Error.TruncatedImage
             else
                 return Error.BadFit;
-            if (start > file.len or size > file.len - start) return Error.TruncatedImage;
-            img.data = file[@intCast(start)..][0..@intCast(size)];
+            img.data = try cursor.Bytes(Error.TruncatedImage).init(file).at(start, size);
         }
         // Hash nodes ("hash-1", "hash@1"): checked over the stored bytes.
         var it = f.items(node);
@@ -1138,4 +1125,92 @@ test "fuzz: the parsers survive corrupt input" {
             _ = detect(f);
         }
     }
+}
+
+test "a gzip payload cut short is an error, not a panic in the inflater (M32 BUG-3)" {
+    // Zig 0.16's std.compress.flate panics on some truncated streams
+    // (inflate.zig says where): a uImage with good CRCs over a cut
+    // payload reached it.
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x6a1f);
+    const rand = prng.random();
+    const raw = try gpa.alloc(u8, 3000);
+    defer gpa.free(raw);
+    for (raw, 0..) |*b, i| b.* = if (i % 7 == 0) rand.int(u8) else "the kernel"[i % 10];
+    const gz = try gzipBytes(gpa, raw);
+    defer gpa.free(gz);
+    for (1..gz.len) |cut| {
+        try testing.expectError(Error.BadGzip, gunzip(gpa, gz[0..cut]));
+        const u = try buildUimage(gpa, gz[0..cut], 0x8000, 0x8000, 2, 2, 1);
+        defer gpa.free(u);
+        try testing.expectError(Error.BadGzip, parseUimage(gpa, u, 0, null, null));
+    }
+    const whole = try gunzip(gpa, gz);
+    defer gpa.free(whole);
+    try testing.expectEqualSlices(u8, raw, whole);
+}
+
+test "a FIT data-offset past the end of the address space is an error (M32 BUG-3)" {
+    const gpa = testing.allocator;
+    var w = fdt.TestWriter{ .gpa = gpa };
+    defer w.deinit();
+    try w.begin("");
+    try w.begin("images");
+    try w.begin("kernel-1");
+    try w.prop("data-offset", &[_]u8{0xff} ** 8);
+    try w.propU32("data-size", 4);
+    try w.propStr("type", "kernel");
+    try w.propU32("load", 0x4000_0000);
+    try w.end();
+    try w.end();
+    try w.end();
+    const fit = try w.finish();
+    defer gpa.free(fit);
+    try testing.expectError(Error.TruncatedImage, parseFit(gpa, fit, null, null));
+}
+
+test "mutated gzip streams and FIT data offsets: an error or bytes, never a panic" {
+    const gpa = testing.allocator;
+    const k = "kernel bytes " ** 30;
+    const gz = try gzipBytes(gpa, k);
+    defer gpa.free(gz);
+    const copy = try gpa.dupe(u8, gz);
+    defer gpa.free(copy);
+    var prng = std.Random.DefaultPrng.init(0x9219);
+    const rand = prng.random();
+    for (0..600) |round| {
+        @memcpy(copy, gz);
+        for (0..1 + rand.uintLessThan(usize, 3)) |_| {
+            const i = rand.uintLessThan(usize, copy.len);
+            copy[i] = if (rand.boolean()) rand.int(u8) else copy[i] ^ (@as(u8, 1) << rand.int(u3));
+        }
+        const len = if (round % 2 == 0) rand.uintLessThan(usize, copy.len + 1) else copy.len;
+        if (gunzip(gpa, copy[0..len])) |out| gpa.free(out) else |_| {}
+    }
+    // External data at hostile offsets and sizes.
+    const hostile = [_]u64{ 0, 1, 3, 0xffff_fffc, 0xffff_ffff, std.math.maxInt(u64), std.math.maxInt(u64) - 3, 1 << 32 };
+    for (hostile) |off| for (hostile) |size| for ([_][]const u8{ "data-offset", "data-position" }) |which| {
+        var w = fdt.TestWriter{ .gpa = gpa };
+        defer w.deinit();
+        try w.begin("");
+        try w.begin("images");
+        try w.begin("kernel-1");
+        var ob: [8]u8 = undefined;
+        std.mem.writeInt(u64, &ob, off, .big);
+        try w.prop(which, &ob);
+        var sb: [8]u8 = undefined;
+        std.mem.writeInt(u64, &sb, size, .big);
+        try w.prop("data-size", &sb);
+        try w.propStr("type", "kernel");
+        try w.propU32("load", 0x4000_0000);
+        try w.end();
+        try w.end();
+        try w.end();
+        const fit = try w.finish();
+        defer gpa.free(fit);
+        if (parseFit(gpa, fit, null, null)) |img| {
+            var m = img;
+            m.deinit();
+        } else |_| {}
+    };
 }

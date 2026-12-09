@@ -28,6 +28,9 @@ const END: u32 = 9;
 /// Deeper than any real tree; a hostile one stops here.
 const MAX_DEPTH = 64;
 
+/// Every read of the blob goes through the one checked cursor.
+const Cur = @import("cursor.zig").Bytes(Error.TruncatedFdt);
+
 pub const Fdt = struct {
     /// The blob, cut to its `totalsize`.
     blob: []const u8,
@@ -43,19 +46,17 @@ pub const Fdt = struct {
         if (bytes.len < 40) return Error.TruncatedFdt;
         const total = be32(bytes, 4);
         if (total < 40) return Error.BadFdt;
-        if (total > bytes.len) return Error.TruncatedFdt;
-        const blob = bytes[0..total];
+        const blob = try Cur.init(bytes).at(0, total);
         const s_off = be32(blob, 8);
         const t_off = be32(blob, 12);
         const version = be32(blob, 20);
+        const c = Cur.init(blob);
         // Before version 17 the structure block's size is not recorded;
         // it runs to the strings (or the end).
         const t_size: usize = be32(blob, 32);
-        const s_size: usize = if (version >= 17) be32(blob, 36) else (if (t_off > s_off) t_off - s_off else total - s_off);
-        if (s_off > total or s_size > total - s_off) return Error.TruncatedFdt;
-        if (t_off > total or t_size > total - t_off) return Error.TruncatedFdt;
+        const s_size: usize = if (version >= 17) be32(blob, 36) else if (t_off > s_off) t_off - s_off else (try c.from(s_off)).len;
         if (s_off % 4 != 0) return Error.BadFdt;
-        return .{ .blob = blob, .structs = blob[s_off..][0..s_size], .strings = blob[t_off..][0..t_size] };
+        return .{ .blob = blob, .structs = try c.at(s_off, s_size), .strings = try c.at(t_off, t_size) };
     }
 
     /// The size the header claims: where a FIT's external data starts
@@ -137,15 +138,10 @@ pub const Fdt = struct {
                         return null;
                     },
                     PROP => {
-                        if (it.off + 8 > f.structs.len) return Error.TruncatedFdt;
-                        const len = be32(f.structs, it.off);
-                        const nameoff = be32(f.structs, it.off + 4);
-                        it.off += 8;
-                        if (len > f.structs.len - it.off) return Error.TruncatedFdt;
-                        const value = f.structs[it.off..][0..len];
-                        it.off = align4(it.off + len);
-                        if (nameoff >= f.strings.len) return Error.BadFdt;
-                        return .{ .prop = .{ .name = try f.cstr(f.strings, nameoff), .value = value } };
+                        const p = try f.propAt(it.off);
+                        it.off = p.next;
+                        if (p.nameoff >= f.strings.len) return Error.BadFdt;
+                        return .{ .prop = .{ .name = try f.cstr(f.strings, p.nameoff), .value = p.value } };
                     },
                     BEGIN_NODE => {
                         const name = try f.cstr(f.structs, it.off);
@@ -175,13 +171,7 @@ pub const Fdt = struct {
                     const name = try self.cstr(self.structs, off);
                     off = align4(off + name.len + 1);
                 },
-                PROP => {
-                    if (off + 8 > self.structs.len) return Error.TruncatedFdt;
-                    const len = be32(self.structs, off);
-                    off += 8;
-                    if (len > self.structs.len - off) return Error.TruncatedFdt;
-                    off = align4(off + len);
-                },
+                PROP => off = (try self.propAt(off)).next,
                 else => return Error.BadFdt,
             }
         }
@@ -189,18 +179,27 @@ pub const Fdt = struct {
     }
 
     fn token(self: Fdt, off: usize) Error!u32 {
-        if (off > self.structs.len or self.structs.len - off < 4) return Error.TruncatedFdt;
-        const t = be32(self.structs, off);
+        const t = try Cur.init(self.structs).int(u32, off, .big);
         if (t == END) return Error.BadFdt; // the tree ended inside a node
         return t;
+    }
+
+    /// A property's body, just past its PROP token: its value, its name's
+    /// offset in the strings, and where the next token is.
+    const Prop = struct { value: []const u8, nameoff: u32, next: usize };
+
+    fn propAt(self: Fdt, off: usize) Error!Prop {
+        const c = Cur.init(self.structs);
+        const head = try c.at(off, 8);
+        const len = be32(head, 0);
+        const value = try c.at(off + 8, len);
+        return .{ .value = value, .nameoff = be32(head, 4), .next = align4(off + 8 + value.len) };
     }
 
     /// The NUL-terminated string at `off` in `block`, without the NUL.
     fn cstr(self: Fdt, block: []const u8, off: usize) Error![]const u8 {
         _ = self;
-        if (off >= block.len) return Error.TruncatedFdt;
-        const nul = std.mem.indexOfScalarPos(u8, block, off, 0) orelse return Error.TruncatedFdt;
-        return block[off..nul];
+        return Cur.init(block).cstr(off);
     }
 };
 
@@ -271,14 +270,11 @@ pub fn withChosen(gpa: std.mem.Allocator, bytes: []const u8, props: []const NewP
                 continue;
             }
             if (tok != PROP) break;
-            if (at + 12 > f.structs.len) return Error.TruncatedFdt;
-            const len = be32(f.structs, at + 4);
-            const nameoff = be32(f.structs, at + 8);
-            if (nameoff >= f.strings.len) return Error.BadFdt;
-            const name = try f.cstr(f.strings, nameoff);
-            for (props) |p| if (std.mem.eql(u8, p.name, name)) return Error.BadFdt;
-            if (len > f.structs.len - at - 12) return Error.TruncatedFdt;
-            at = align4(at + 12 + len);
+            const p = try f.propAt(at + 4);
+            if (p.nameoff >= f.strings.len) return Error.BadFdt;
+            const name = try f.cstr(f.strings, p.nameoff);
+            for (props) |q| if (std.mem.eql(u8, q.name, name)) return Error.BadFdt;
+            at = p.next;
         }
     } else {
         at = (try f.skipNode(root_node.off)) - 4;
@@ -320,8 +316,7 @@ pub fn withChosen(gpa: std.mem.Allocator, bytes: []const u8, props: []const NewP
     const rsv_off = be32(f.blob, 16);
     var rsv_end: usize = rsv_off;
     while (true) {
-        if (rsv_end > f.blob.len or f.blob.len - rsv_end < 16) return Error.TruncatedFdt;
-        const done = std.mem.allEqual(u8, f.blob[rsv_end..][0..16], 0);
+        const done = std.mem.allEqual(u8, try Cur.init(f.blob).at(rsv_end, 16), 0);
         rsv_end += 16;
         if (done) break;
     }
@@ -494,6 +489,36 @@ test "a malformed tree is an error, never a panic" {
         const k = f.path("/images/kernel") catch continue;
         if (k) |n| _ = f.prop(n, "data") catch {};
         _ = f.path("/configurations/x") catch {};
+    }
+}
+
+test "a v16 header whose structure block starts past the end is an error (M32 BUG-3)" {
+    // 48 bytes: the magic, version 16 (no structure size: it runs to the
+    // strings or the end), off_dt_struct past the end, the strings at 0.
+    var b: [48]u8 = @splat(0);
+    for ([_]u32{ MAGIC, 48, 100, 0, 40, 16, 16 }, 0..) |v, i| std.mem.writeInt(u32, b[i * 4 ..][0..4], v, .big);
+    try testing.expectError(Error.TruncatedFdt, Fdt.init(&b));
+}
+
+test "mutated headers and blocks, v16 and v17: an error or a tree, never a panic" {
+    const blob = try sampleTree(testing.allocator);
+    defer testing.allocator.free(blob);
+    const copy = try testing.allocator.dupe(u8, blob);
+    defer testing.allocator.free(copy);
+    var prng = std.Random.DefaultPrng.init(0xfd7);
+    const rand = prng.random();
+    for (0..600) |n| {
+        @memcpy(copy, blob);
+        if (n % 2 == 0) std.mem.writeInt(u32, copy[20..24], 16, .big);
+        // A header word set to something hostile, then a byte or two.
+        const word = rand.uintLessThan(usize, 10);
+        const hostile = [_]u32{ 0, 1, 0xffff_fffc, 0xffff_ffff, @intCast(copy.len), @intCast(copy.len + 4), rand.int(u32) };
+        std.mem.writeInt(u32, copy[word * 4 ..][0..4], hostile[rand.uintLessThan(usize, hostile.len)], .big);
+        for (0..rand.uintLessThan(usize, 3)) |_| copy[rand.uintLessThan(usize, copy.len)] = rand.int(u8);
+        const f = Fdt.init(copy) catch continue;
+        _ = f.path("/images/kernel") catch {};
+        _ = f.path("/configurations") catch {};
+        if (withChosen(testing.allocator, copy, &.{.{ .name = "x", .value = "y" }})) |out| testing.allocator.free(out) else |_| {}
     }
 }
 

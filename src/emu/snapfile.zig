@@ -35,6 +35,8 @@ const Io = std.Io;
 const trace = @import("trace.zig");
 const device = @import("plugins/device.zig");
 const system = @import("system.zig");
+/// Every deflate stream goes through the one inflater (PLAN.md M32 BUG-3).
+const inflate = @import("../core/inflate.zig");
 
 pub const magic = "LBSNAP\x00\x00";
 pub const version: u16 = 2;
@@ -385,12 +387,10 @@ pub const Snapshot = struct {
                 if (raw_len != total) return error.BadSection;
                 const zlen = try r.int(u64);
                 const zbytes = try r.take(std.math.cast(usize, zlen) orelse return error.BadSection);
-                const raw = try a.alloc(u8, std.math.cast(usize, raw_len) orelse return error.BadSection);
-                var in: Io.Reader = .fixed(zbytes);
-                const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
-                defer gpa.free(window);
-                var d: std.compress.flate.Decompress = .init(&in, .raw, window);
-                d.reader.readSliceAll(raw) catch return error.BadCompression;
+                const raw = inflate.inflate(a, zbytes, .raw, .{ .exactly = std.math.cast(usize, raw_len) orelse return error.BadSection }) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Corrupt, error.TooLarge => return error.BadCompression,
+                };
                 var off: usize = 0;
                 for (pages) |*p| {
                     p.data = raw[off..][0..p.data.len];
@@ -955,6 +955,101 @@ test "a hostile snapshot is refused without allocating what it claims" {
         var f = try fileWith(.{ .cpus = d.b.items });
         defer f.deinit(a);
         try testing.expectError(error.BadSection, Snapshot.read(a, f.items));
+    }
+}
+
+/// A MEM section with one 8 KiB region and its page 0, whose bytes are
+/// the deflate stream `z` (of 4096 bytes).
+fn memWithStream(z: []const u8) !std.ArrayList(u8) {
+    var m = Build{};
+    errdefer m.b.deinit(testing.allocator);
+    try m.put(u32, 1);
+    try m.str16("sram");
+    try m.put(u64, 0x2000_0000);
+    try m.put(u64, 0x2000);
+    try m.put(u8, 0);
+    try m.put(u32, 1);
+    try m.put(u32, 0);
+    try m.put(u32, 0);
+    try m.put(u32, 4096);
+    try m.put(u64, 4096);
+    try m.put(u64, z.len);
+    try m.b.appendSlice(testing.allocator, z);
+    return m.b;
+}
+
+test "a MEM section's deflate stream cut short is BadCompression, not a panic (M32 BUG-3)" {
+    const a = testing.allocator;
+    var page: [4096]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x5a9);
+    for (&page, 0..) |*b, i| b.* = if (i % 3 == 0) prng.random().int(u8) else @truncate(i);
+    var zw: Io.Writer.Allocating = try .initCapacity(a, 64);
+    defer zw.deinit();
+    const window = try a.alloc(u8, std.compress.flate.max_window_len);
+    defer a.free(window);
+    var c = try std.compress.flate.Compress.init(&zw.writer, window, .raw, .default);
+    try c.writer.writeAll(&page);
+    try c.finish();
+    const z = zw.written();
+    {
+        var m = try memWithStream(z);
+        defer m.deinit(a);
+        var f = try fileWith(.{ .mem = m.items });
+        defer f.deinit(a);
+        var s = try Snapshot.read(a, f.items);
+        defer s.deinit();
+        try testing.expectEqualSlices(u8, &page, s.page(0, 0).?);
+    }
+    for (0..z.len) |cut| {
+        var m = try memWithStream(z[0..cut]);
+        defer m.deinit(a);
+        var f = try fileWith(.{ .mem = m.items });
+        defer f.deinit(a);
+        if (Snapshot.read(a, f.items)) |s| {
+            // Every byte of the page was there (the cut took only the
+            // final block's end): the same page.
+            var t = s;
+            defer t.deinit();
+            try testing.expectEqualSlices(u8, &page, t.page(0, 0).?);
+        } else |e| try testing.expectEqual(error.BadCompression, e);
+    }
+}
+
+test "mutated snapshot files: an error or a snapshot, never a panic" {
+    const a = testing.allocator;
+    var s = Snapshot.init(a);
+    defer s.deinit();
+    const sa = s.allocator();
+    const St = extern struct { r: [2]u32 = .{ 7, 9 } };
+    const st = St{};
+    s.prov = .{ .ladybug = "x", .arch = "arm-m", .cpu = "cortex-m3", .image_path = "fw.elf", .plugins = &.{} };
+    s.schema = comptime trace.schemaOf(St);
+    s.state = std.mem.asBytes(&st);
+    s.core = "core";
+    s.regions = &.{.{ .name = "sram", .base = 0x2000_0000, .size = 0x2000, .kind = 0 }};
+    const pg = try sa.alloc(u8, 4096);
+    for (pg, 0..) |*b, i| b.* = @truncate(i *% 7);
+    s.pages = try sa.dupe(Page, &.{.{ .region = 0, .index = 1, .data = pg }});
+    s.devices = &.{.{ .name = "uart0", .blob = "self", .timers = .{ .plain = 5 } }};
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try s.write(a, &out.writer);
+    const good = out.written();
+    const copy = try a.dupe(u8, good);
+    defer a.free(copy);
+    var prng = std.Random.DefaultPrng.init(0x5aa);
+    const rand = prng.random();
+    for (0..500) |round| {
+        @memcpy(copy, good);
+        for (0..1 + rand.uintLessThan(usize, 3)) |_| {
+            const i = rand.uintLessThan(usize, copy.len);
+            copy[i] = if (rand.boolean()) rand.int(u8) else copy[i] ^ (@as(u8, 1) << rand.int(u3));
+        }
+        const len = if (round % 4 == 0) rand.uintLessThan(usize, copy.len + 1) else copy.len;
+        if (Snapshot.read(a, copy[0..len])) |r| {
+            var t = r;
+            t.deinit();
+        } else |_| {}
     }
 }
 
