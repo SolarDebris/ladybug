@@ -182,9 +182,10 @@ def t_report(lb, plc, nrf, tmp):
 
 
 def t_scaffold(lb, plc, nrf, c3, tmp):
-    # PLC: a machine from the ELF, its report, models from the report.
+    # PLC: a machine from the ELF, its report, models from the report
+    # (the reach loop: --reached-only, no family models up front, M32 RE-4).
     r1, r2 = os.path.join(tmp, "plc-r1"), os.path.join(tmp, "plc-r2")
-    rc, j, _ = jrun(lb, ["scaffold", PLC, "--out", r1])
+    rc, j, _ = jrun(lb, ["scaffold", PLC, "--out", r1, "--reached-only"])
     check(rc == 0 and j.get("schema") == "ladybug.scaffold/1" and j.get("arch") == "armv7m"
           and j.get("flash") == {"base": "0x08000000", "size": "0x00010000"}
           and j.get("ram") == {"base": "0x20000000", "size": "0x00040000"} and j.get("vector_table") == "0x08000000",

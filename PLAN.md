@@ -6929,6 +6929,65 @@ next changed.
     accepted as the cores they are, the canonical name in `--json`.
   Judged by the agent bench: the RP2040 and nRF52840 tasks again, rounds
   to the console against RE-3's (six; scaffold, run, scaffold, run).
+
+  *Done (2026-12-09).* Three commits, each with its tests; the agent
+  bench itself (tokens) not run -- the effect shown without agents below.
+  - *Scaffold's first round.* A new machine (no `--machine`) of a known
+    family gets every instance of every library model of the family, at
+    its base with the manifest's interrupt and args (the manifest's
+    first where two claim an address: an nRF52's TWIM before TWI);
+    `--triage` runs triage's static device map in-process and wires only
+    the instances a touched register falls in; `--reached-only` is the
+    old first round (memory only). Each peripheral in machine.json has
+    `"wired": "reach" | "family" | "triage"` (ignored by loading, like
+    `comment`; docs/machine-file.md), and scaffold's JSON a per-plugin
+    `wired` (still `ladybug.scaffold/1`). Found on the way: "costs
+    nothing" was false for the USB and Ethernet controllers -- nrf_usbd,
+    stm32_otg, stm32_eth, lan9118 poll their host port every 2000-20000
+    instructions from create, touched or not: the nRF52's USBD made the
+    bench's Zephyr run 3.5 times slower (7.1 s against 2.0 s for 20M
+    instructions). The manifest marks them `idle_cost` and the first
+    round leaves them out unless triage says the code touches them (a
+    report that sees them wires them). Measured (ReleaseFast, the bench
+    images' first-round machines against the same machine with only the
+    devices the run touched, --mmio-stats; the binary trace's records
+    hashed with each mem record's region index read as the region's
+    name, since the arch record's map lists the extra devices by design):
+    Zephyr, 21 wired / 8 touched: 3M-instruction trace identical, 20M
+    instructions in 2.036 s against 2.035 s (median of 7); RP2040, 22 /
+    12: 40M-instruction trace identical, 100M in 0.417 s against 0.418
+    s. Rounds to the goal (agent_bench_check's scaffold loop, the
+    RP2040's ROM file given as its note says): Zephyr 2 -> 1 (the first
+    round now has CLOCK, UARTE0, RTC1, GPIOTE, NVMC, PPI, UICR, GPIO --
+    RE-3's round 2 -- plus 13 never touched), RP2040 6 -> 1 (RESETS, SIO,
+    CLOCKS, XOSC, WATCHDOG, TBMAN, both PLLs, IO/PADS_BANK0, UART0, TIMER,
+    which RE-3's reach loop added over rounds 2-6); each reaches `tick 3
+    at 300 ms` at the same instruction as before (29,174; 37,565,132).
+    library_check's five targets from the family's first round: PLC, CNC,
+    G474, FE310 in 1 round (the reach loop: 3, 3, 4, 4), MicroPython in
+    2 (6). Tests: scaffold.zig "a new machine gets every library model
+    of its family, or with --triage the ones its code touches";
+    agent_bench (both RE-3 goals on round 1), library (a family row per
+    target). The checks that test the reach loop itself (agent's PLC,
+    agent_trial's first poll, hle, library's stub/library loops, fork's
+    stalling machine) now scaffold `--reached-only`.
+  - *disas labels.* An ELF's symbols as objdump-style `ADDR <name>:`
+    lines before the first instruction at or past each (Thumb bit aside,
+    `$t`/`$d`/`.L` left out); `--json` objects get `label` (still
+    `ladybug.disas/1`); `--no-labels`. Instruction lines unchanged, a
+    label line never has their `ADDR:` form, so the *-disas diffs (flat
+    files) and readers of instruction lines are unaffected. Tests:
+    disas_labels.zig's two, agent_json's, cli's. The C API's
+    `lb_disas_json` gives `label: null` (not done: symbols there).
+  - *CPU names.* machine_file.zig's `cpu_aliases`: `cortex-m4f/m7f/
+    m33f/m55f`, an SVD's `CM4`..., and parts by prefix (STM32 families,
+    nRF51/52/53/91, RP2040/RP2350, SAMD21/51, LM3S, LPC11/17/55, GD32,
+    i.MX RT10xx) become the core's own name at parse (M profile only),
+    so `--json`, traces and snapshots name the core; an FPU-less part
+    (nRF52805/810/811, STM32WL) also gets `"fpu": "none"`. An unknown
+    name is still refused, the message listing these too. Test:
+    machine_file.zig "a core named with its FPU, by an SVD or by the
+    part is the core".
 - **RE-5. A bench task that measures the MCP loop.** No agent has used
   an MCP tool in a bench run: the boots take seconds, so a round is
   cheap. Add a task where a round is expensive -- a long boot (a Linux

@@ -49,6 +49,24 @@ hex, or carry a `K`/`M`/`G` suffix (`"0x20000000"`, `"64K"`, `1048576`).
 | `cortex-m33` | ARMv8-M Mainline (DSP) | 0x410FD213 | Security Extension, FPv5-SP |
 | `cortex-m55` | ARMv8.1-M Mainline (DSP) | 0x410FD221 | Security Extension, FPv5-D16; no MVE |
 
+Other names for these cores are accepted (case aside) and become the
+core's own name, which is what `--json`, traces and snapshots say
+(PLAN.md M32 RE-4): the core with its FPU spelled out (`cortex-m4f`,
+`cortex-m7f`, `cortex-m33f`, `cortex-m55f`), an SVD's `<cpu>` (`CM0`,
+`CM0+`, `CM3`, `CM4`, `CM7`, `CM23`, `CM33`, `CM55`), and a part, by the
+start of its part number: `STM32F0` (M0), `STM32F1`/`F2`/`L1` (M3),
+`STM32F3`/`F4`/`G4`/`L4`/`WB`/`WL` (M4), `STM32F7`/`H7` (M7),
+`STM32G0`/`L0`/`C0` (M0+), `STM32L5`/`U5`/`H5` (M33), `nRF51` (M0),
+`nRF52` (M4), `nRF53`/`nRF91` (M33), `RP2040` (M0+), `RP2350` (M33),
+`ATSAMD21`/`SAMD21` (M0+), `ATSAMD51`/`SAMD51` (M4), `LM3S` (M3),
+`LPC11` (M0), `LPC17` (M3), `LPC55` (M33), `GD32F1` (M3), `GD32F3`/`F4`
+(M4), `MIMXRT10` (M7) -- so `"cpu": "STM32F407VG"` is a Cortex-M4 and
+`"nRF52840"` one too. A part whose core has no FPU (`STM32WL`, `nRF52805`,
+`nRF52810`, `nRF52811`) also gets `"fpu": "none"` unless the file names an
+FPU. Any other name is refused, with the accepted ones in the message:
+an unknown core never runs as another. The table is
+`src/core/machine_file.zig`'s `cpu_aliases`.
+
 ARMv8-M cores (`machines/mps2-an505.json`, `mps2-an519.json`,
 `mps3-an547.json`, `cortex-m33-generic.json`) boot in Secure state and model
 the Security Extension: the SAU and the `idau`, the banked registers and
@@ -372,6 +390,7 @@ Each entry in `peripherals` maps a device into the address space:
 | `args` | An object passed to the plugin's `create`. |
 | `files` | Host files the model may read and write by name: `{ "eeprom": "ee.bin", "fb": { "path": "fb.png", "write": true, "size": "4K", "fill": "0xff" } }`, relative to the machine file (PLAN.md M28 IO-2, [`docs/devices.md`](devices.md)). |
 | `net` | An Ethernet port for the model: `{ "socket": PATH \| "pcap_in": FILE \| "tap": IFNAME \| "fuzz": true, "pcap": FILE }` ([`docs/devices.md`](devices.md)). |
+| `comment`, `wired` | For the reader; loading ignores them. `ladybug scaffold` writes them: `comment` says which model library entry a device is and what it leaves out, `wired` how it got into the machine -- `"reach"` (a run's MMIO report saw the firmware touch it), `"family"` (every library model of the part's family, wired on scaffold's first round whether reached or not) or `"triage"` (the ones `ladybug triage`'s static device map says the code touches; `scaffold --triage`). A device nothing touches costs nothing at run time; delete the `"family"` ones you do not want (PLAN.md M32 RE-4). |
 | `usb` | A USB port for a device controller model: `{ "usbip": "@NAME" \| PATH \| "HOST:PORT" \| "fuzz": true, "record": FILE, "timeout": N, "grace": N, "exit_on_detach": true }` -- a USB/IP server, or URBs from the fuzz input (PLAN.md M28 IO-3, [`docs/devices.md`](devices.md)). |
 
 ### Built-in models

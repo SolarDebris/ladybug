@@ -10,6 +10,9 @@ the next round, until scaffold adds nothing -- once with `--no-library`
 (a stub per device, the M27 AG-3 behaviour) and once with the library.
 "Further" is the report's own measure (`summary`): more distinct device-
 access sites reached, no more stuck polls, and the firmware's console.
+The first machine is `--reached-only`'s; a third loop starts from
+scaffold's own first round, every library model of the family wired
+(PLAN.md M32 RE-4), and must get as far in no more rounds.
 
   plc     P2IM PLC (STM32F429, HAL, no SVD): the library's PWR answers
           HAL_PWREx_EnableOverDrive; it reaches its Modbus loop
@@ -95,7 +98,9 @@ def target(lb, name, tmp, rounds):
     image, svd, budget, want, want_sym = TARGETS[name]
     out = os.path.join(tmp, name)
     t0 = time.time()
-    rc, j, err = jrun(lb, ["scaffold", image, "--out", os.path.join(out, "r0"), "--force"]
+    # The same first machine for both loops: the memory map only
+    # (--reached-only: no family models up front, M32 RE-4).
+    rc, j, err = jrun(lb, ["scaffold", image, "--out", os.path.join(out, "r0"), "--force", "--reached-only"]
                       + (["--svd", svd] if svd else []))
     if rc != 0:
         return name, [(False, f"{name}: the first scaffold failed: exit {rc} {err.strip()[-300:]}")], 0
@@ -120,6 +125,19 @@ def target(lb, name, tmp, rounds):
         res.append((want_sym in (l["symbol"] or ""), f"{name}: the library's run is in {l['symbol']} (want {want_sym})"))
     libs = sorted({a for r in lib for a in r["added"] if "." in a and not a.endswith(".lua")})
     res.append((bool(libs), f"{name}: library models wired: {', '.join(libs)}"))
+    # M32 RE-4: scaffold's first round without --reached-only wires every
+    # library model of the family; the loop from there gets as far, in as
+    # many rounds at most.
+    rc, fj, err = jrun(lb, ["scaffold", image, "--out", os.path.join(out, "f0"), "--force"]
+                       + (["--svd", svd] if svd else []))
+    fam_n = sum(1 for p in fj.get("plugins", []) if p.get("wired") == "family")
+    fam = loop(lb, name, image, svd, budget, os.path.join(out, "f0", "machine.json"), os.path.join(out, "family"), True, rounds)
+    f = fam[-1]
+    ok = (rc == 0 and fam_n > 0 and len(fam) <= len(lib) and not f.get("error")
+          and (not want or want in f["console"]) and (not want_sym or want_sym in (f["symbol"] or "")))
+    res.append((ok, f"{name}: the first round with the family's {fam_n} library models: {len(fam)} round(s) "
+                    f"(library loop: {len(lib)}), console {len(f['console'])} B, stop {f['stop']} at {f['symbol']}"
+                    f"{', ' + f['error'] if f.get('error') else ''}"))
     return name, res, time.time() - t0
 
 

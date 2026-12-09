@@ -88,7 +88,7 @@ IMAGE [@@]` (docs/json.md has `--json`'s object).
 
 ## disas
 
-`ladybug disas [--arch ARCH] [--base ADDR] [--stride N] [--json] FILE`.
+`ladybug disas [--arch ARCH] [--base ADDR] [--stride N] [--json] [--no-labels] FILE`.
 
 | Option | What it does |
 |---|---|
@@ -96,6 +96,16 @@ IMAGE [@@]` (docs/json.md has `--json`'s object).
 | `--base ADDR` | the address of a flat file's first byte |
 | `--stride N` | x86: one instruction at the start of each N-byte slot |
 | `--json` | JSON lines, one per instruction (docs/json.md) |
+| `--no-labels` | leave out an ELF's symbols |
+
+An ELF's symbols are labels, as objdump writes them: a line
+`08000188 <main>:` (after a blank one) before the first instruction at or
+past the symbol's address -- a Thumb symbol's low bit aside, the
+assembler's `$t`/`$d`/`.L` symbols left out (PLAN.md M32 RE-4) -- so
+`grep -A20 '<uart_poll_out>:'` finds a function. Instruction lines are as
+before; a label line never has an instruction line's `ADDR:` form. With
+`--json` each instruction's object has the symbol that starts there as
+its `label`.
 
 ## run
 

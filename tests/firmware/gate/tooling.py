@@ -31,8 +31,10 @@ M31 ST-6).
                  loop from the same first machine on the P2IM PLC and CNC,
                  MicroPython, AG-7's STM32G474 and FE310 firmware; the
                  library's boots get further by the report's summary and
-                 reach each firmware's console or main loop (skipped
-                 without the images; ~25 s)
+                 reach each firmware's console or main loop, and from
+                 scaffold's first round with the family's models (M32
+                 RE-4) as far in no more rounds (skipped without the
+                 images; ~25 s)
   hle            hle_check.py: high-level emulation of functions (PLAN.md
                  M28 RH-2) -- the STM32G474 HAL firmware to its ticks with
                  no peripheral modelled, the library's machine without its
@@ -74,7 +76,9 @@ M31 ST-6).
   agent_bench    agent_bench_check.py: the rehosting benchmark's scoring
                  and fixtures (PLAN.md M28 AG-9; never an agent) -- the task
                  file, score.py on every task's reference machine (reached)
-                 and on scaffold's stubs (not), run.py's stream parser on a
+                 and on scaffold's stubs (not), scaffold's first round with
+                 the family's library models (reached: M32 RE-4), run.py's
+                 stream parser on a
                  recorded transcript, its prompts in both modes (skipped
                  without the images; ~25 s)
   package        package_check.py: the release packaging (PLAN.md M28

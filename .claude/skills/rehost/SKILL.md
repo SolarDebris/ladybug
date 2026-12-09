@@ -100,9 +100,13 @@ guess (the core, the sizes, an STM32's flash alias at 0) to confirm against
 the datasheet. `family` (in the JSON) is the part's family as the model
 library sees it (from the SVD, else the image's strings): if it is wrong or
 `null`, pass `--family stm32f4` (or `stm32g4`, `nrf51`, `esp32c3`, `fe310`,
-...; docs/model-library.md) to every scaffold call. `"unmapped": "log"` makes every access to a device nobody
+...; docs/model-library.md) to every scaffold call. With a family, this
+first machine already has every library model of the family wired
+(`"wired": "family"` on each peripheral; `--triage` for only the ones the
+code touches): run it before writing any model. `"unmapped": "log"` makes every access to a device nobody
 models read 0 and print an `unmapped ...` line, which is what the next
-step needs.
+step needs. `"cpu"` may name the part or `cortex-m4f`; it is the core.
+`ladybug disas IMAGE.elf` labels functions (`<main>:`), so grep it.
 
 - An SVD's reset values are its author's: cmsis-svd-data's are
   generated, and now and then another part's (its STM32G474 gives RCC_CR

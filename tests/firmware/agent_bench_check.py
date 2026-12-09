@@ -9,6 +9,9 @@ never an agent (tests/agent-bench/run.py spends tokens; this does not).
   reference  score.py on each task's reference machine: the goal reached
   negative   score.py on scaffold's first round with stubs only (no model
              library) for the console tasks: not reached
+  library    scaffold's first round (every library model of the family,
+             PLAN.md M32 RE-4) reaches the nRF52840's and the RP2040's
+             goals, with the RP2040's boot ROM given as its note says
   parser     run.py's stream parser on a recorded transcript
              (tests/agent-bench/fixtures/stream.jsonl): tool calls, rounds,
              scaffold calls, errors, MCP tools, cost, the agent's last line
@@ -130,8 +133,10 @@ def main():
         # RE-3's follow-ups: scaffold's rounds with the model library alone
         # (the nRF PPI and UICR, the RP2040 family) reach both RTOS goals;
         # the RP2040's boot ROM is the one thing given by hand, as the
-        # family's note says.
-        for tid, most in (("zephyr-nrf52840", 2), ("freertos-rp2040", 8)):
+        # family's note says. Since M32 RE-4 on the first round, every
+        # library model of the family wired at once (RE-3's reach loop took
+        # 2 rounds and 6).
+        for tid, most in (("zephyr-nrf52840", 1), ("freertos-rp2040", 1)):
             t = tasks[tid]
             rounds, ok, r = library_rounds(lb, t, os.path.join(tmp, f"lib-{tid}"), most)
             check(ok, f"library: {tid} reaches {t['goal']['text']} on scaffold's round {rounds} with the model "

@@ -248,17 +248,13 @@ fn cmdDisas(
 ) !u8 {
     var diag = cli.Diagnostic{};
     const opts = cli.parseDisas(args, &diag) catch |e| return usageError(err, e, diag);
-    if (!opts.json) return disasTo(gpa, io, opts, out, err);
-    // `--json`: JSON lines, one per instruction (`ladybug.disas/1`), from
-    // the listing the disassemblers print.
-    var listing: Io.Writer.Allocating = .init(gpa);
-    defer listing.deinit();
-    const code = try disasTo(gpa, io, opts, &listing.writer, err);
-    var lines = std.mem.splitScalar(u8, listing.written(), '\n');
-    while (lines.next()) |l| try AgentJson.writeListingLine(out, l);
-    return code;
+    return disasTo(gpa, io, opts, out, err);
 }
 
+/// The listing of each code segment; an ELF's symbols as labels
+/// (src/frontend/disas_labels.zig), and under `--json` JSON lines, one per
+/// instruction (`ladybug.disas/1`), from the listing the disassemblers
+/// print.
 fn disasTo(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -281,75 +277,66 @@ fn disasTo(
         return 1;
     };
     defer image.deinit();
+    const DisasLabels = ladybug.disas_labels;
+    var labels: DisasLabels.Labels = .{};
+    defer labels.deinit(gpa);
+    if (opts.labels and image.format != .flat) labels = try DisasLabels.Labels.fromImage(gpa, image, elf_arch == .arm);
 
-    const arm_m = ladybug.arm_m;
     for (image.segments) |seg| {
         // An ELF's data segments are not code; a flat file is all code.
         if (image.format != .flat and !seg.executable) continue;
-        if (opts.arch == .armv8a) {
-            try ladybug.arm.a64.disas.listing(out, seg.data, seg.addr);
+        const here = labels.within(seg.addr, seg.addr + seg.data.len);
+        if (!opts.json and here.items.len == 0) {
+            try disasSegment(opts, out, seg);
             continue;
         }
-        if (opts.arch == .mips32r2 or opts.arch == .mips32r2el) {
-            try ladybug.mips.disas.listing(out, seg.data, @truncate(seg.addr), if (opts.arch == .mips32r2) .big else .little);
-            continue;
-        }
-        if (opts.arch == .rv32imac) {
-            try ladybug.riscv.disas.listing(out, seg.data, @truncate(seg.addr));
-            continue;
-        }
-        if (opts.arch == .rv64imac) {
-            try ladybug.riscv.disas.listing64(out, seg.data, seg.addr);
-            continue;
-        }
-        if (opts.arch == .rv32gc or opts.arch == .rv64gc) {
+        var listing: Io.Writer.Allocating = .init(gpa);
+        defer listing.deinit();
+        try disasSegment(opts, &listing.writer, seg);
+        try DisasLabels.annotate(out, listing.written(), here, opts.json);
+    }
+    return 0;
+}
+
+fn disasSegment(opts: cli.DisasOptions, out: *Io.Writer, seg: loader.Segment) !void {
+    const arm_m = ladybug.arm_m;
+    switch (opts.arch) {
+        .armv8a => return ladybug.arm.a64.disas.listing(out, seg.data, seg.addr),
+        .mips32r2, .mips32r2el => return ladybug.mips.disas.listing(out, seg.data, @truncate(seg.addr), if (opts.arch == .mips32r2) .big else .little),
+        .rv32imac => return ladybug.riscv.disas.listing(out, seg.data, @truncate(seg.addr)),
+        .rv64imac => return ladybug.riscv.disas.listing64(out, seg.data, seg.addr),
+        .rv32gc, .rv64gc => {
             const d = ladybug.riscv.disas;
             const ext: d.Ext = .{ .f = true, .d = true, .zba = true, .zbb = true, .zbc = true, .zbs = true, .zicond = true };
-            if (opts.arch == .rv32gc) {
-                try d.listingExt(32, ext, out, seg.data, seg.addr);
-            } else try d.listingExt(64, ext, out, seg.data, seg.addr);
-            continue;
-        }
-        if (opts.arch == .xtensa_dc233c) {
-            try ladybug.xtensa.disas.listing(ladybug.xtensa.config.dc233c, out, seg.data, @truncate(seg.addr));
-            continue;
-        }
-        if (opts.arch == .xtensa_lx106) {
-            try ladybug.xtensa.disas.listing(ladybug.xtensa.config.lx106, out, seg.data, @truncate(seg.addr));
-            continue;
-        }
-        if (opts.arch == .xtensa_esp32) {
-            try ladybug.xtensa.disas.listing(ladybug.xtensa.config.esp32, out, seg.data, @truncate(seg.addr));
-            continue;
-        }
-        if (opts.arch == .xtensa_esp32s3) {
-            try ladybug.xtensa.disas.listing(ladybug.xtensa.config.esp32s3, out, seg.data, @truncate(seg.addr));
-            continue;
-        }
-        if (opts.arch == .x86_16 or opts.arch == .x86_32 or opts.arch == .x86_64) {
+            if (opts.arch == .rv32gc) return d.listingExt(32, ext, out, seg.data, seg.addr);
+            return d.listingExt(64, ext, out, seg.data, seg.addr);
+        },
+        .xtensa_dc233c => return ladybug.xtensa.disas.listing(ladybug.xtensa.config.dc233c, out, seg.data, @truncate(seg.addr)),
+        .xtensa_lx106 => return ladybug.xtensa.disas.listing(ladybug.xtensa.config.lx106, out, seg.data, @truncate(seg.addr)),
+        .xtensa_esp32 => return ladybug.xtensa.disas.listing(ladybug.xtensa.config.esp32, out, seg.data, @truncate(seg.addr)),
+        .xtensa_esp32s3 => return ladybug.xtensa.disas.listing(ladybug.xtensa.config.esp32s3, out, seg.data, @truncate(seg.addr)),
+        .x86_16, .x86_32, .x86_64 => {
             const x86 = ladybug.x86;
             const mode: x86.decode.Mode = switch (opts.arch) {
                 .x86_16 => .m16,
                 .x86_32 => .m32,
                 else => .m64,
             };
-            if (opts.stride != 0) {
-                try x86.disas.listingStride(out, seg.data, seg.addr, mode, opts.stride);
-            } else try x86.disas.listing(out, seg.data, seg.addr, mode);
-            continue;
-        }
-        const profile: arm_m.decode.Profile = switch (opts.arch) {
-            .armv7m => .v7m,
-            .armv7em => .v7em,
-            .armv6m => .v6m,
-            .armv8m_base => .v8m_base,
-            .armv8m_main => .v8m_main,
-            .armv81m_main => .v81m_main,
-            .armv8a, .mips32r2, .mips32r2el, .rv32imac, .rv64imac, .rv32gc, .rv64gc, .x86_16, .x86_32, .x86_64, .xtensa_dc233c, .xtensa_lx106, .xtensa_esp32, .xtensa_esp32s3 => unreachable,
-        };
-        try arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
+            if (opts.stride != 0) return x86.disas.listingStride(out, seg.data, seg.addr, mode, opts.stride);
+            return x86.disas.listing(out, seg.data, seg.addr, mode);
+        },
+        .armv7m, .armv7em, .armv6m, .armv8m_base, .armv8m_main, .armv81m_main => {
+            const profile: arm_m.decode.Profile = switch (opts.arch) {
+                .armv7m => .v7m,
+                .armv7em => .v7em,
+                .armv6m => .v6m,
+                .armv8m_base => .v8m_base,
+                .armv8m_main => .v8m_main,
+                else => .v81m_main,
+            };
+            return arm_m.disas.listingFor(out, profile, seg.data, @truncate(seg.addr));
+        },
     }
-    return 0;
 }
 
 const AgentJson = ladybug.agent_json;

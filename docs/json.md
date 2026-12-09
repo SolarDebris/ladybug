@@ -104,7 +104,7 @@ else stderr's last line; `null` when the run reached its stop.
 |---|---|
 | `exit_code` | What the process exits with (above). |
 | `image`, `machine` | As given (the image as a snapshot recorded it, for `--restore`). |
-| `arch`, `cpu` | The frontend (`arm-m`, `arm-a`, `arm-a64`, `mips32`, `riscv32`, `riscv64`, `xtensa_*`, `x86`) and the machine file's `cpu`. |
+| `arch`, `cpu` | The frontend (`arm-m`, `arm-a`, `arm-a64`, `mips32`, `riscv32`, `riscv64`, `xtensa_*`, `x86`) and the machine file's `cpu`, by the core's own name (`"cortex-m4f"` and `"nRF52840"` are `"cortex-m4"`: docs/machine-file.md, CPU models). |
 | `retired` | Instructions retired at the stop (all cores). |
 | `stop` | Why it stopped (below). |
 | `console` | What the guest printed (UART, semihosting), the first 1 MiB. |
@@ -270,11 +270,15 @@ Android). `elf_arch` is the ELF's architecture (`arm`, `aarch64`, `mips`,
 One object per line, one per instruction:
 
 ```json
-{"schema":"ladybug.disas/1","addr":"0x0800359c","bytes":"f042 0201","text":"orr r2, r2, #0x1"}
+{"schema":"ladybug.disas/1","addr":"0x0800359c","bytes":"f042 0201","text":"orr r2, r2, #0x1","label":null}
 ```
 
 `bytes` is the encoding as the listing shows it (halfwords for Thumb,
-bytes for x86).
+bytes for x86). `label` is the ELF symbol that starts at the instruction
+(`"main"`; a sized symbol before an unsized one at the same address),
+else `null` -- always `null` for a flat file, under `--no-labels`, and
+from the C API's `lb_disas_json`. Added in M32 RE-4 without a new version
+(a new field is not one: see Conventions); `ladybug.disas/1` still.
 
 ## `ladybug.fuzz/1`
 
@@ -380,7 +384,14 @@ written for it), `matched_by` is `svd` (the SVD's peripheral name) or
 what it models. A library entry that sets machine-file keys (the FE310's
 CLINT: `interrupt_controller`, `timebase`) has `file` `null`. An entry with
 `library` `null` is a stub scaffold wrote, with `registers` the report's
-registers in it.
+registers in it. `wired` (PLAN.md M32 RE-4; a new field, so still
+`ladybug.scaffold/1`) is how the entry got into the machine, as its
+peripheral's `"wired"` in machine.json says too: `reach` (the report saw
+the firmware touch it: every stub, and a library model matched to a report
+window), `family` (a new machine's library models of the part's family,
+reached or not) or `triage` (with `--triage`, the family's models the
+static device map says the code touches); `matched_by` is then `family`
+or `triage` as well.
 
 ## `ladybug.diff/1`
 
