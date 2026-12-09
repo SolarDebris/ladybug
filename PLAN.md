@@ -10038,7 +10038,12 @@ later "0 failed, 0 skipped" rests on it.
   Not done: partial skips inside a passing check (fuzz_boot_check with
   one target's images missing, snapshot's "not built in this ladybug,
   skipped" parts) still pass; ST-11's verdict file is where they get
-  counted. Gate (Debug of this tree, its ReleaseFast as both the fast
+  counted. Nor a floor on the corpus checks: BUG-3's coder ran trace,
+  snapfile, reader, render, revcheck and snapshot in a worktree whose
+  test programs were only partly built and got "69 ... 0 differ (of
+  69)" -- a pass, where the main tree runs 123. They should fail below
+  the corpus size (tracecheck.runs() counts what exists; a run whose
+  image is missing should count as missing, not be dropped). Gate (Debug of this tree, its ReleaseFast as both the fast
   build and the reference: no emulator code changed): **0 failed, 0
   skipped**, 142 jobs, 1850 s wall -- after one correction found by that
   run: the first `verdict()` also demanded exit 0 where an area's
