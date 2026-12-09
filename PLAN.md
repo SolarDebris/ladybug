@@ -10444,6 +10444,14 @@ later "0 failed, 0 skipped" rests on it.
   - `--console-input`, `--state-dump`, `--no-defer` and `--teleport`
     are parsed (cli.zig) and appear in no usage text or doc; main.zig:16
     still calls ladybug "a hypervisor".
+    *Done (2026-12-08), with ST-13.* `--state-dump` and `--no-defer` have
+    usage lines; `--console-input` (fuzz's) was in `fuzz --help` already
+    and is now in docs/cli.md with every other option; `--teleport` is
+    not an option -- cli.zig's tests use it as the unknown one, and it is
+    refused. The first line says "a firmware emulator (and an x86 KVM
+    hypervisor)", and `--jit-cache`'s line says "at most 2047". ST-13's
+    tests keep the class closed: an option parsed and missing from the
+    help or docs/*.md fails `zig build test`.
 
 Looked at and found sound, so the next audit starts elsewhere: snapfile
 parsing; the optimiser's folds against `evalScalar`; the JIT's inline ops
@@ -10570,6 +10578,29 @@ next changed.
   a 250-line literal in main.zig; nothing ties them or the docs
   together (BUG-7's four options). A table per subcommand that gives
   the parser, the help (text unchanged) and a docs check.
+  *Done (2026-12-08).* cli.zig: `emu_table`, `fuzz_table`,
+  `disas_table`, `run_table`, each row an option's spellings, whether it
+  takes a value, its setter (most from `Set`: a switch, a string, a
+  number, a list) and its usage lines; `take` is the parser's one loop,
+  `helpText` the help. `parseEmu`/`parseFuzz`/`parseDisas`/`parseRun`
+  keep their positional and cross-option rules (and `run`'s `-` as an
+  image), so every error and diagnostic is the one it was. `disas
+  --arch`'s words are a table too. main.zig's usage is its command list
+  plus `cli.options_usage`; `fuzz --help` is `cli.fuzz_usage`. Both
+  texts are byte for byte the old ones (diffed against cbd19c7's
+  binary) but for BUG-7's lines (below) and `disas --json`, which the
+  help never listed. Tests in cli.zig: every name a table parses is in
+  its help, and in docs/*.md (read at test time; the new docs/cli.md is
+  the page that lists them all, with where each is said in full); the
+  tables parse as the chains did (`-d`, `--jit`/`--no-jit`, `--no-defer`,
+  the disas words, `run`'s `-`). The other commands' few options
+  (`trace`, `kvmcheck`, `info`, scaffold's, triage's, ...) are not in
+  tables: their parsers are small and in their own files. Gate (Debug
+  against cbd19c7's ReleaseFast, -j 4): corpus 123/123; trace,
+  trace-defer, snapshot, render, revcheck 123 of 123; tracejoin 124, jit
+  246; instr, replay, gdbstub 11, formats, fuzz 17, fuzz-boot 3,
+  fuzz-bugs 16, agent 17, mcp 28, hle 19, analysis 23, fork 15, python
+  148, a64-disas, x86-disas: 0 failed, 0 skipped.
 - **ST-14. The KVM half under its own name.** core/{machine, snapshot,
   devices, mem}.zig, core/devices/, arch/x86_64.zig and
   frontend/debugger.zig (about 4k lines) are M1-M4's hypervisor behind
