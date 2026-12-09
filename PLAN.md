@@ -6544,6 +6544,13 @@ ReleaseFast as {fast}):* 0 failed, 0 skipped -- with the new `fmt` and
 `proc` checks; corpus 123 of 123, trace 123, snapshot 123, tracejoin
 124, jit 246, every fuzz and disas diff, every kernel fingerprint.
 
+*DOC-1, RE-4 merge gate (2026-12-09, Debug of 6350021's tree against
+the ReleaseFast reference of 52bec4c's behaviour):* 1 failed, 0 skipped
+-- esp32-isa's t_smp, the fork's CCOUNT under load (RW-1, above); rerun
+alone 4/4 on this build and the one before. Everything else passes:
+corpus and trace 123, snapshot 123, library 21, agent_bench 18 (with
+RE-4's first-round goals), fork 15, every disas diff.
+
 **Structure (ST-8..15), what the audit found repeated.** As M31's: no
 behaviour change, every trace, snapshot and fingerprint the same against
 a ReleaseFast build of the code before. The first five are small and
@@ -7039,6 +7046,15 @@ line a finding or a pass:
   No timeout in snapshot_check's runs, so not a kill. The check now
   appends the restored run's exit code and last log lines when it has no
   state, so the next one names its cause.
+- esp32-isa's t_smp under the gate's load (2026-12-09, the RE-4 merge
+  gate; seen once before, M24's gate): first difference at line 723 of
+  200,000, `rsr.ccount a9` -- the fork read 0xe7, ladybug 0x3d09df. Kept
+  traces of a passing run have 0x3d09df on both sides, and the check
+  alone passed 4/4 on this build and the one before: the oracle moved,
+  not ladybug. The fork under -icount still lets host timing reach
+  CCOUNT on a two-core run (§7's host races). To do: the fork run with
+  `-icount ...,sleep=off` or a fixed align if that pins it; else
+  t_smp's CCOUNT reads masked out of the comparison with why.
 - a64-smp-console as a gate check (EX-6 left it by hand: the `{ref}`
   checks judge the code under test only against a ReleaseFast build of
   the same commit). Settle `{ref}` for all of them -- the gate builds or
