@@ -238,29 +238,42 @@ pub const Cpu = struct {
         last_retired: u64,
     };
 
+    /// The copies between `Cpu` and `Core` (src/emu/snapcopy.zig), and
+    /// every field that is not snapshot state, with why.
+    pub const snap = emu.snapcopy.Copy(Cpu, Core, .{ .not_state = &.{
+        // Configuration and wiring, the same before and after.
+        "space",
+        "cfg",
+        "clock_hook",
+        "trace_events",
+        // Always true (the lifter marks misaligned accesses).
+        "unalign_trap",
+        // An engine poll: `afterRestore` sets it.
+        "remap",
+        // Raised by a helper and consumed before the next block: the
+        // fault a translation failed with, the stop, the redirect, an
+        // exception's timing.
+        "mmu_fault",
+        "stop",
+        "redirect",
+        "exc_timed",
+        // The clock after an ERET, which the next `beforeBlock` reads
+        // and forgets -- before a budget stop at that boundary (the test
+        // "snapshot: eret_clock ..."; PLAN.md M32 ST-9).
+        "eret_clock",
+    } });
+
     pub fn saveCore(self: *const Cpu) Core {
-        return .{
-            .state = self.state,
-            .cp0 = self.cp0,
-            .tlb = self.tlb,
-            .sleeping = self.sleeping,
-            .sleep_pc = self.sleep_pc,
-            .monitor = self.monitor,
-            .exit_request = self.exit_request,
-            .last_retired = self.last_retired,
-        };
+        return snap.save(self);
     }
 
     pub fn restoreCore(self: *Cpu, c: Core) void {
-        self.state = c.state;
-        self.cp0 = c.cp0;
-        self.tlb = c.tlb;
+        snap.restore(self, &c);
+    }
+
+    /// What `restoreCore` derives once `Core`'s fields are back.
+    pub fn afterRestore(self: *Cpu, _: *const Core) void {
         self.remap = 3;
-        self.sleeping = c.sleeping;
-        self.sleep_pc = c.sleep_pc;
-        self.monitor = c.monitor;
-        self.exit_request = c.exit_request;
-        self.last_retired = c.last_retired;
         self.stop = null;
         self.redirect = false;
         self.space.tlb.flush();
@@ -1129,3 +1142,35 @@ pub const Cpu = struct {
         return &helper_table;
     }
 };
+
+test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
+    Cpu.snap.check();
+}
+
+test "snapshot: eret_clock is forgotten by the boundary after the ERET, before a budget stop there (PLAN.md M32 ST-9)" {
+    // In an exception (EXL) with interrupts on, IP0 unmasked and pending,
+    // an ERET to kuseg, whose fetch the empty TLB faults: the boundary
+    // after it takes the interrupt first, as QEMU's loop does after an
+    // ERET. A run of one instruction stops after that boundary, so a
+    // snapshot there never holds an eret_clock.
+    const testing = std.testing;
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0, 0x10000);
+    var w: [4]u8 = undefined;
+    std.mem.writeInt(u32, &w, 0x4200_0018, .little); // eret
+    try space.writeBytes(0x400, &w);
+    const cpu = try Cpu.create(testing.allocator, &space, .{ .model = Model.named("24kc").?, .endian = .little });
+    defer cpu.destroy(testing.allocator);
+    cpu.cp0.status = ST.ie | ST.exl | 1 << 8;
+    cpu.cp0.cause = 1 << 8;
+    cpu.cp0.epc = 0x0010_0000;
+    cpu.state.pc = 0x8000_0400;
+    var e = emu.engine.Engine(Cpu).init(testing.allocator, cpu, &space);
+    defer e.deinit();
+    _ = try e.run(1);
+    try testing.expectEqual(@as(u32, 0x8000_0180), cpu.state.pc);
+    try testing.expectEqual(Exc.int, (cpu.cp0.cause >> 2) & 0x1f);
+    try testing.expectEqual(std.math.maxInt(u64), cpu.eret_clock);
+}
+

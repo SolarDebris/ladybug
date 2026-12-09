@@ -387,20 +387,33 @@ pub const Cpu = struct {
         v8: V8,
     };
 
+    /// The copies between `Cpu` and `Core` (src/emu/snapcopy.zig), and
+    /// every field that is not snapshot state, with why.
+    pub const snap = emu.snapcopy.Copy(Cpu, Core, .{ .not_state = &.{
+        // Configuration and wiring, the same before and after.
+        "space",
+        "cfg",
+        "trace_events",
+        "clock_hook",
+        // `cfg.irq_trigger`, copied at create.
+        "trigger",
+        // Raised by a helper and read by the engine before the next block.
+        "redirect",
+        // CCR.UNALIGN_TRP, re-derived by `afterRestore` (`syncUnalign`).
+        "unalign_trap",
+        // An engine poll: `afterRestore` sets it (the SAU may differ).
+        "tb_flush",
+        // Set only inside one access (`as_secure`) or one exception
+        // entry's stacking (`derived`).
+        "as_secure",
+        "derived",
+        // An interrupt may have become takeable mid-block: cleared, the
+        // restored core looks at its next boundary anyway.
+        "exit_request",
+    } });
+
     pub fn saveCore(self: *const Cpu) Core {
-        return .{
-            .state = self.state,
-            .nvic = self.nvic,
-            .stop = self.stop,
-            .deferred_stop = self.deferred_stop,
-            .sleeping = self.sleeping,
-            .sleep_pc = self.sleep_pc,
-            .last_retired = self.last_retired,
-            .monitor = self.monitor,
-            .trigger_next = self.trigger_next,
-            .trigger_cursor = self.trigger_cursor,
-            .v8 = self.v8,
-        };
+        return snap.save(self);
     }
 
     /// Did the last helper deliver an exception rather than stop? Cleared by
@@ -411,22 +424,16 @@ pub const Cpu = struct {
     }
 
     pub fn restoreCore(self: *Cpu, core: Core) void {
+        snap.restore(self, &core);
+    }
+
+    /// What `restoreCore` derives once `Core`'s fields are back.
+    pub fn afterRestore(self: *Cpu, _: *const Core) void {
         // The fast path's permissions were the old machine's.
         self.space.tlb.flush();
-        self.state = core.state;
-        self.nvic = core.nvic;
         // The bytes may come from a snapshot file: make the NVIC
         // self-consistent before anything looks at it.
         self.nvic.sanitize();
-        self.stop = core.stop;
-        self.deferred_stop = core.deferred_stop;
-        self.sleeping = core.sleeping;
-        self.sleep_pc = core.sleep_pc;
-        self.last_retired = core.last_retired;
-        self.monitor = core.monitor;
-        self.trigger_next = core.trigger_next;
-        self.trigger_cursor = core.trigger_cursor;
-        self.v8 = core.v8;
         self.exit_request = false;
         // The NVIC was just replaced wholesale, so any state cached out of it
         // must be re-derived, or a restored run diverges from a fresh one.
@@ -2347,3 +2354,7 @@ pub const Cpu = struct {
         if (level) self.exit_request = true;
     }
 };
+
+test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
+    Cpu.snap.check();
+}

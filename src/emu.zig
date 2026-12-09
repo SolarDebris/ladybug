@@ -28,6 +28,7 @@ pub const sanitizer = @import("fuzz/sanitizer.zig");
 pub const crashes = @import("fuzz/crashes.zig");
 pub const trace = @import("emu/trace.zig");
 pub const snapfile = @import("emu/snapfile.zig");
+pub const snapcopy = @import("emu/snapcopy.zig");
 pub const input_log = @import("emu/io/input_log.zig");
 pub const output_watch = @import("emu/io/output_watch.zig");
 pub const snapdiff = @import("emu/snapdiff.zig");
@@ -57,6 +58,7 @@ test {
     _ = system;
     _ = schedule;
     _ = fuzz;
+    _ = snapcopy;
     _ = i2s;
     _ = sanitizer;
     _ = crashes;

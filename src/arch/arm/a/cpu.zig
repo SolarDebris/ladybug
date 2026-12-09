@@ -358,25 +358,41 @@ pub const Cpu = struct {
         gic: ?[@sizeOf(gic_mod.Gic)]u8,
     };
 
+    /// The copies between `Cpu` and `Core` (src/emu/snapcopy.zig), and
+    /// every field that is not snapshot state, with why.
+    pub const snap = emu.snapcopy.Copy(Cpu, Core, .{
+        // The interrupt controllers' registers, as canonical bytes.
+        .custom = &.{ "vic", "gic" },
+        .not_state = &.{
+            // Configuration and wiring, the same before and after.
+            "space",
+            "cfg",
+            "clock_hook",
+            "trace_events",
+            "peers",
+            // Engine polls: set by a write inside a block, read at its end
+            // (the session checks every block again after a restore).
+            "tb_flush",
+            "remap",
+            // The translation cache, flushed by `afterRestore`.
+            "mmu_tlb",
+            // Raised by a helper and consumed before the next block (see
+            // `Core`): the fault a translation failed with, the stop, the
+            // redirect, an exception's timing.
+            "mmu_fault",
+            "stop",
+            "redirect",
+            "exc_timed",
+        },
+    });
+
     pub fn saveCore(self: *const Cpu) Core {
-        var c = Core{
-            .pending_on = self.pending_on,
-            .yielded = self.yielded,
-            .state = self.state,
-            .bank = self.bank,
-            .sctlr = self.sctlr,
-            .cp15 = self.cp15,
-            .sleeping = self.sleeping,
-            .sleep_pc = self.sleep_pc,
-            .monitor = self.monitor,
-            .unalign_trap = self.unalign_trap,
-            .exit_request = self.exit_request,
-            .last_retired = self.last_retired,
-            .event_reg = self.event_reg,
-            .wfe_due = self.wfe_due,
-            .vic = null,
-            .gic = null,
-        };
+        return snap.save(self);
+    }
+
+    pub fn saveCustom(self: *const Cpu, c: *Core) void {
+        c.vic = null;
+        c.gic = null;
         // The pointers are not state (and not the same twice): zero, and
         // the bytes canonical (no padding garbage; PLAN.md M22, D1).
         if (self.vic) |v| {
@@ -391,31 +407,22 @@ pub const Cpu = struct {
             copy.space = null;
             c.gic = emu.snapfile.canonicalBytes(gic_mod.Gic, &copy);
         }
-        return c;
     }
 
     pub fn restoreCore(self: *Cpu, c: Core) void {
-        self.state = c.state;
-        self.bank = c.bank;
-        self.sctlr = c.sctlr;
-        self.cp15 = c.cp15;
+        snap.restore(self, &c);
+    }
+
+    /// What `restoreCore` derives once `Core`'s fields are back, and the
+    /// interrupt controllers' registers under their own pointers.
+    pub fn afterRestore(self: *Cpu, c: *const Core) void {
         self.space.tlb.flush();
         // The translation cache is a cache: whatever it held described the
         // machine before this one.
         self.mmu_tlb.flush();
         self.syncMmu();
-        self.sleeping = c.sleeping;
-        self.sleep_pc = c.sleep_pc;
-        self.monitor = c.monitor;
-        self.unalign_trap = c.unalign_trap;
-        self.exit_request = c.exit_request;
-        self.last_retired = c.last_retired;
-        self.event_reg = c.event_reg;
-        self.wfe_due = c.wfe_due;
         self.stop = null;
         self.redirect = false;
-        self.pending_on = c.pending_on;
-        self.yielded = c.yielded;
         if (self.vic) |v| if (c.vic) |bytes| {
             const notify = v.notify;
             v.* = std.mem.bytesToValue(vic_mod.Vic, &bytes);
@@ -2379,4 +2386,8 @@ test "the Cortex-A15's identification registers and ACTLR are QEMU's (PLAN.md M3
     try std.testing.expectEqual(@as(u64, 0x711f_e07a), c.cp15Read(1, 0, 0, 0)); // CCSIDR, L2
     c.cp15Write(0, 1, 0, 1, 0x40, 0); // ACTLR.SMP: ignored
     try std.testing.expectEqual(@as(u64, 0), c.cp15Read(0, 1, 0, 1));
+}
+
+test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
+    Cpu.snap.check();
 }

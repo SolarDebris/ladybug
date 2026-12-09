@@ -10508,6 +10508,52 @@ next changed.
   copy with a per-core `afterRestore`, and a comptime test that every
   `Cpu` field is in `Core` or in a named not-state list. `Core`'s layout
   unchanged, so the snapshots are.
+  *Done (2026-12-08).* src/emu/snapcopy.zig: `Copy(Cpu, Core, spec)`
+  copies each `Core` field to and from the `Cpu` field of its name and
+  type; `spec.custom` names the `Core` fields the core's `saveCustom`
+  and `afterRestore` handle (A's VIC and GIC bytes, A64's GIC, x86's
+  fw_cfg and chipset state, Xtensa's SoC), and `afterRestore` runs after
+  the copy for what is derived (caches flushed, `stop`/`redirect`
+  cleared, flags re-derived) -- each core's former restore tail,
+  unchanged. `check` fails the build, naming every offender, unless
+  each `Cpu` field is in `Core` or in `spec.not_state` (each entry
+  commented with why: configuration, a cache, an engine poll, a flag
+  raised and consumed inside one block), no name is stale, and each
+  plain `Core` field has a `Cpu` field of its type. It runs wherever
+  `saveCore`/`restoreCore` is compiled and in a test per core ("Core:
+  every Cpu field is in the snapshot or named as not state"); the
+  helper's own test is in snapcopy.zig. No `Core` declaration changed:
+  layout hashes and snapshot bytes are the reference build's: against a
+  ReleaseFast build of cbd19c7, unit, corpus (123), trace, determinism,
+  snapshot, snapfile, snaptree, revcheck, mcp, fork and arch pass on
+  Debug; snapboot (8 identical) and eight kernel fingerprints (Malta
+  both orders, RV32, RV64, x86, Xtensa, A64 secure chain, A32 SMP) on
+  ReleaseFast. Classifying found:
+  - **A64 `excl_hi` is guest state not in `Core`** (a real bug, not
+    fixed: it changes `Core`'s layout and hash). LDXP keeps its second
+    doubleword there for STXP's compare (`hExclHiCheck`); a snapshot
+    between the two restores the monitor armed but `excl_hi` as the
+    restoring core had it, so the STXP fails where the uninterrupted run
+    succeeds. Test: a64/cpu.zig "snapshot: excl_hi ... fails the STXP"
+    (uninterrupted w4 = 0; restored w4 = 1; restored plus `excl_hi` w4 =
+    0) -- it pins today's behaviour and flips when `Core` gains the
+    field. The fix is one `excl_hi: u64` in A64's `Core` and dropping it
+    from the not-state list; it moves `core_layout`, so old A64
+    snapshots are refused: a decision for the format's owner.
+  - MIPS `eret_clock` (the clock after an ERET, read by the next
+    `beforeBlock`) looked like one, but a budget stop comes after that
+    boundary's `beforeBlock` (`resume_at = after_before`), which forgets
+    it: no snapshot holds one (test: mips/cpu.zig "snapshot: eret_clock
+    is forgotten ..."). A run that ends at the block's end before the
+    next `beforeBlock` (input exhausted) could still lose it; not shown.
+  - RISC-V `qtlb` (the model of QEMU's softmmu TLB that decides when
+    `gpa_fault` is cleared) is flushed by a restore, as before, as QEMU's
+    loadvm flushes its TLB; an uninterrupted run keeps it. A difference
+    in htval/mtval2 after a restore would need a TLB hit on an access
+    that still faults; not shown, left as it was.
+  - Xtensa `Cpu.yielded` is never read or written (the yield is
+    `regs.yield_due`): dead, listed as not state; remove when the file is
+    next changed.
 - **ST-10. One predicate for who must see a boundary.** `chain_quiet`,
   `traceUsable`, `needsExact` and `ir.trace.touches` are four lists kept
   by hand (BUG-2 is one of them missing an entry); and five cores mirror
