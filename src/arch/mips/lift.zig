@@ -58,11 +58,11 @@ pub const HelperId = enum(u32) {
     exception,
     /// (sel, pc) -> value: MFC0 of CP0 register `sel` (rd << 3 | sel).
     mfc0,
-    /// (sel, value, pc): MTC0.
+    /// (sel, value, pc, slot): MTC0 (`slot` nonzero in a delay slot).
     mtc0,
-    /// (op, pc): a CP0 operation: TLBR, TLBWI, TLBWR, TLBP, ERET, WAIT,
-    /// DI/EI (`op` is the funct, or 0x100 | rt-and-sc for DI/EI; the
-    /// helper returns the old Status for DI/EI).
+    /// (op, pc, slot): a CP0 operation: TLBR, TLBWI, TLBWR, TLBP, ERET,
+    /// WAIT, DI/EI (`op` is the funct, or 0x100 | rt-and-sc for DI/EI; the
+    /// helper returns the old Status for DI/EI; `slot` as MTC0's).
     cop0,
     /// (): a block boundary a superblock trace swallowed. Touches no guest
     /// state.
@@ -894,7 +894,7 @@ const L = struct {
                 // translation or let an interrupt in.
                 if (bits(x, 10, 3) != 0) return self.reserved();
                 try self.b.movi(.i32, self.g.pc, self.pc);
-                try self.call(.mtc0, null, &.{ try self.k(sel), try self.reg(self.rt()), try self.k(self.pc) });
+                try self.call(.mtc0, null, &.{ try self.k(sel), try self.reg(self.rt()), try self.k(self.pc), try self.k(self.slot) });
                 return .end;
             },
             11 => {
@@ -902,7 +902,7 @@ const L = struct {
                 if (self.rd() != 12 or bits(x, 10, 6) != 0 or x & 0x1f != 0) return self.reserved();
                 const d = try self.tmp();
                 try self.b.movi(.i32, self.g.pc, self.pc);
-                try self.call(.cop0, d, &.{ try self.k(0x100 | bit5(x)), try self.k(self.pc) });
+                try self.call(.cop0, d, &.{ try self.k(0x100 | bit5(x)), try self.k(self.pc), try self.k(self.slot) });
                 try self.setReg(self.rt(), d);
                 return .end;
             },
@@ -914,7 +914,7 @@ const L = struct {
                     else => return self.reserved(),
                 }
                 try self.b.movi(.i32, self.g.pc, self.pc);
-                try self.call(.cop0, null, &.{ try self.k(funct), try self.k(self.pc) });
+                try self.call(.cop0, null, &.{ try self.k(funct), try self.k(self.pc), try self.k(self.slot) });
                 // ERET and WAIT set PC themselves; the TLB ones change what
                 // addresses mean. ERET leaves by exit_tb, as QEMU's
                 // DISAS_EXIT: no lookup of the pc it returns to (PLAN.md

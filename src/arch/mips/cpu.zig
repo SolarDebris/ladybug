@@ -221,8 +221,11 @@ pub const Cpu = struct {
     unalign_trap: bool = true,
     exit_request: bool = false,
     last_retired: u64 = 0,
-    /// The clock just after the last ERET, which `beforeBlock` tells apart
-    /// from other block boundaries.
+    /// The clock just after the last instruction QEMU ends its TB with by
+    /// exit_tb (DISAS_EXIT: ERET, and outside a delay slot MTC0 -- the
+    /// oracle's -icount -- and EI), which `beforeBlock` tells apart from
+    /// other block boundaries. (Named for ERET, its first: the snapshot's
+    /// field name.)
     eret_clock: u64 = std.math.maxInt(u64),
 
     /// Everything that changes as the guest runs, with no pointers: what a
@@ -578,10 +581,12 @@ pub const Cpu = struct {
             // so a fetch that faults there is taken first, and the
             // interrupt waits for the handler's ERET; the engine's probe
             // (`lookup_probes_fetch`) has taken that fault by now. What is
-            // left here is a block that ended otherwise (DISAS_STOP's
-            // lookup of the next pc, a cop0 write's `.end`). After an ERET
-            // (which returns to the loop) or in a delay slot, the
-            // interrupt is first.
+            // left here is a block that ended otherwise (DI's DISAS_STOP
+            // lookup of the next pc, a TLB operation's `.end`). After a
+            // block QEMU leaves by exit_tb (ERET; MTC0 and EI outside a
+            // delay slot: DISAS_EXIT, back to the loop, which looks at the
+            // interrupt before it looks the next block up) or in a delay
+            // slot, the interrupt is first (mips t_lookup, PLAN.md M32).
             if (!after_eret and self.sleeping == .awake and self.state.ds == 0 and self.fetchFaults()) return null;
             settle.run();
             self.sleeping = .awake;
@@ -638,19 +643,23 @@ pub const Cpu = struct {
     /// tlb_fill raises it before any translation, its icount leaves it
     /// out, and the line of the instruction before (oracle_mips.py's)
     /// shows it taken -- no register a line shows changes (mips t_lookup,
-    /// PLAN.md M32 EX-7). A misaligned pc or a bus error is an exception
-    /// QEMU translates (decode_opc's AdEL): a line, as t_cp0 has it.
+    /// PLAN.md M32 EX-7). Nor a bus error (IBE): QEMU raises it fetching
+    /// the instruction to translate it (do_transaction_failed), uncounted
+    /// too (mips t_lookup, PLAN.md M32). Only a misaligned pc is an
+    /// exception QEMU translates (decode_opc's AdEL): a line, as t_cp0 has
+    /// it.
     pub fn fetchFaultCounted(self: *const Cpu, err: emu.space.AccessError) bool {
         _ = self;
-        return err != error.Translation;
+        return err == error.Unaligned;
     }
 
-    /// Would fetching the instruction at the pc fault (a misaligned
-    /// MIPS32 pc, a segment the mode may not use, a TLB miss)?
+    /// Would looking the next block up fault -- QEMU's
+    /// get_page_addr_code translating the pc's page (a segment the mode
+    /// may not use, a TLB miss)? Not a misaligned MIPS32 pc: the page is
+    /// all the lookup translates, the address error comes at decode
+    /// (mips t_lookup, PLAN.md M32).
     fn fetchFaults(self: *const Cpu) bool {
-        const at = self.state.pc;
-        if (at & 1 == 0 and at & 2 != 0) return true;
-        return self.mapVa(at & ~@as(u32, 1), false) == .fault;
+        return self.mapVa(self.state.pc & ~@as(u32, 1), false) == .fault;
     }
 
     pub fn clockSyncHelper() u64 {
@@ -967,9 +976,15 @@ pub const Cpu = struct {
         return self.cp0Read(@truncate(args[0]));
     }
 
+    /// MTC0. QEMU's gen_mtc0 under -icount (the oracle's time, and the
+    /// kernels') ends the TB by exit_tb after every write, so the loop
+    /// looks at the interrupts before the next pc is translated -- except
+    /// in a delay slot, where the branch's exit replaces it.
     fn hMtc0(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
-        if (args[0] == 9 << 3 or args[0] == 11 << 3) self.syncClock();
+        const exits = args[3] == 0;
+        if (exits or args[0] == 9 << 3 or args[0] == 11 << 3) self.syncClock();
+        if (exits) self.eret_clock = self.last_retired + 1;
         self.cp0Write(@truncate(args[0]), @truncate(args[1]));
         return 0;
     }
@@ -1035,7 +1050,12 @@ pub const Cpu = struct {
                 return 0;
             },
             0x100, 0x101 => {
-                // DI, EI: the old Status.
+                // DI, EI: the old Status. QEMU's EI leaves by exit_tb
+                // (DISAS_EXIT), DI by a lookup (DISAS_STOP).
+                if (op == 0x101 and args[2] == 0) {
+                    self.syncClock();
+                    self.eret_clock = self.last_retired + 1;
+                }
                 const old = c.status;
                 if (op == 0x101) c.status |= ST.ie else c.status &= ~ST.ie;
                 return old;
@@ -1121,4 +1141,54 @@ test "snapshot: eret_clock is forgotten by the boundary after the ERET, before a
     try testing.expectEqual(@as(u32, 0x8000_0180), cpu.state.pc);
     try testing.expectEqual(Exc.int, (cpu.cp0.cause >> 2) & 0x1f);
     try testing.expectEqual(std.math.maxInt(u64), cpu.eret_clock);
+}
+
+test "an interrupt pending at a jump to a misaligned pc is taken first, the address error after (PLAN.md M32 EX-7 proofreading)" {
+    // QEMU's lookup translates only the page; the AdEL comes at decode,
+    // after the loop has taken the interrupt (mips t_lookup's run_mis).
+    const testing = std.testing;
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0, 0x10000);
+    const cpu = try Cpu.create(testing.allocator, &space, .{ .model = Model.named("24kc").?, .endian = .little });
+    defer cpu.destroy(testing.allocator);
+    cpu.cp0.status = ST.ie | 1 << 8;
+    cpu.cp0.cause = 1 << 8;
+    cpu.state.pc = 0x8000_0402;
+    var e = emu.engine.Engine(Cpu).init(testing.allocator, cpu, &space);
+    defer e.deinit();
+    _ = try e.run(1);
+    try testing.expectEqual(Exc.int, (cpu.cp0.cause >> 2) & 0x1f);
+    try testing.expectEqual(@as(u32, 0x8000_0402), cpu.cp0.epc);
+}
+
+test "after an MTC0 (QEMU's DISAS_EXIT) the interrupt it raises is taken before the next page's refill (PLAN.md M32 EX-7 proofreading)" {
+    // KUSEG 0x00400000-0x00401fff mapped (global) to physical 0x1000;
+    // `mtc0 $t3, Cause` raising IP0 is the pair's last word, and
+    // 0x00402000 has no entry. QEMU's loop takes the interrupt (EPC the
+    // unmapped pc); the refill comes after the handler's ERET.
+    const testing = std.testing;
+    var space = AddressSpace.init(testing.allocator);
+    defer space.deinit();
+    try space.addRam("ram", 0, 0x10000);
+    var w: [4]u8 = undefined;
+    std.mem.writeInt(u32, &w, 0x408b_6800, .little); // mtc0 $t3, $13
+    try space.writeBytes(0x2ffc, &w);
+    const cpu = try Cpu.create(testing.allocator, &space, .{ .model = Model.named("24kc").?, .endian = .little });
+    defer cpu.destroy(testing.allocator);
+    const lo = struct {
+        fn f(pfn: u32) u32 {
+            return pfn << 6 | 2 << 3 | 1 << 2 | 1 << 1 | 1;
+        }
+    }.f;
+    _ = cpu.tlb.writeIndexed(0, 0x0040_0000, lo(1), lo(2), 0);
+    cpu.cp0.status = ST.ie | 1 << 8;
+    cpu.state.r[11] = 1 << 8;
+    cpu.state.pc = 0x0040_1ffc;
+    var e = emu.engine.Engine(Cpu).init(testing.allocator, cpu, &space);
+    defer e.deinit();
+    _ = try e.run(1);
+    try testing.expectEqual(@as(u32, 0x8000_0180), cpu.state.pc);
+    try testing.expectEqual(Exc.int, (cpu.cp0.cause >> 2) & 0x1f);
+    try testing.expectEqual(@as(u32, 0x0040_2000), cpu.cp0.epc);
 }

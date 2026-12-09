@@ -84,10 +84,11 @@ def corpus_check() -> int:
     return 1 if missing or extra else 0
 
 
-# t_lookup is an -icount test of a fetch fault against a timer at one
-# instruction (PLAN.md M32 EX-7): run_arch.py traces it against QEMU on
-# its icount machines; on the corpus's it shows nothing of its own.
-LOOKUP_ONLY = {"t_lookup.elf"}
+# MIPS t_lookup is an -icount test of a fetch fault against an interrupt
+# at one instruction (PLAN.md M32 EX-7): run on the icount machines
+# run_arch.py traces it on against QEMU. RISC-V's runs on the corpus's own
+# riscv-virt-bare, which is run_arch's.
+MIPS_ICOUNT = {"t_lookup"}
 
 
 def runs():
@@ -106,16 +107,14 @@ def runs():
             r.append(dict(name=name, machine=mach, image=elf, max_insns=300_000))
     # MIPS32r2, both byte orders: the delay-slot machinery gets every
     # budget, JIT and snapshot check the ARM runs do.
-    for e, mach in (("eb", RM("malta-bare.json")), ("el", RM("malta-bare-el.json"))):
+    for e, mach, imach in (("eb", RM("malta-bare.json"), RM("malta-bare-icount.json")),
+                           ("el", RM("malta-bare-el.json"), RM("malta-bare-el-icount.json"))):
         for elf in sorted(glob.glob(os.path.join(HERE, "mips", "build", e, "*.elf"))):
-            if os.path.basename(elf) in LOOKUP_ONLY:
-                continue
-            r.append(dict(name=f"mips/{e}/{os.path.basename(elf)[:-4]}", machine=mach, image=elf,
+            t = os.path.basename(elf)[:-4]
+            r.append(dict(name=f"mips/{e}/{t}", machine=imach if t in MIPS_ICOUNT else mach, image=elf,
                           max_insns=300_000))
     # RV32IMAC (PLAN.md M13, RV-1).
     for elf in sorted(glob.glob(os.path.join(HERE, "riscv", "build", "*.elf"))):
-        if os.path.basename(elf) in LOOKUP_ONLY:
-            continue
         r.append(dict(name=f"riscv/{os.path.basename(elf)[:-4]}", machine=RM("riscv-virt-bare.json"),
                       image=elf, max_insns=300_000))
     # x86-64 from the 64-bit entry (PLAN.md M14, X86-2), and X86-3's tests

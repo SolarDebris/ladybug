@@ -128,7 +128,32 @@ t_lookup: fault epc 00400000
 t_lookup: fault badvaddr 00400000
 t_lookup: sw irq epc 8010055c
 t_lookup: sw irq bd 00000000
-t_lookup: irqs 0000002b
-t_lookup: faults 0000002b
-t_lookup: refills 0000002b
-DONE 6eb1edb4
+t_lookup: sw irq epc 8010059a
+t_lookup: sw irq bd 00000000
+t_lookup: fault code 00000004
+t_lookup: fault epc 8010059a
+t_lookup: fault badvaddr 8010059a
+t_lookup: sw irq epc 00402000
+t_lookup: sw irq bd 00000000
+t_lookup: fault epc 00402000
+t_lookup: fault badvaddr 00402000
+t_lookup: sw irq epc 00402000
+t_lookup: sw irq bd 00000000
+t_lookup: fault epc 00402000
+t_lookup: fault badvaddr 00402000
+t_lookup: sw irq epc 00402000
+t_lookup: sw irq bd 00000000
+t_lookup: fault epc 00402000
+t_lookup: fault badvaddr 00402000
+t_lookup: fault code 00000006
+t_lookup: fault epc 00600000
+t_lookup: fault badvaddr 00402000
+t_lookup: sw irq epc 00600000
+t_lookup: sw irq bd 00000000
+t_lookup: fault code 00000006
+t_lookup: fault epc 00600000
+t_lookup: fault badvaddr 00402000
+t_lookup: irqs 00000030
+t_lookup: faults 00000031
+t_lookup: refills 0000002e
+DONE 8504247f

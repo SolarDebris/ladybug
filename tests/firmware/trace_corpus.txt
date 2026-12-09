@@ -33,6 +33,7 @@ mips/eb/t_cp0
 mips/eb/t_except
 mips/eb/t_hello
 mips/eb/t_ldst
+mips/eb/t_lookup
 mips/eb/t_mips16
 mips/eb/t_muldiv
 mips/eb/t_timer
@@ -44,6 +45,7 @@ mips/el/t_cp0
 mips/el/t_except
 mips/el/t_hello
 mips/el/t_ldst
+mips/el/t_lookup
 mips/el/t_mips16
 mips/el/t_muldiv
 mips/el/t_timer
@@ -57,6 +59,7 @@ riscv/t_fp
 riscv/t_fszero
 riscv/t_hello
 riscv/t_ldst
+riscv/t_lookup
 riscv/t_lrtrap
 riscv/t_muldiv
 riscv/t_plic
