@@ -227,6 +227,29 @@ fn hexNibble(c: u8) ?u8 {
     };
 }
 
+/// How many bytes the mask runs (`off`, `len`, each inside the function)
+/// cover, a byte under two runs counted once (M32 BUG-3: subtracting
+/// each run's length underflowed on overlapping runs).
+fn maskedBytes(a: Allocator, runs: []const [2]u32) Allocator.Error!u32 {
+    const sorted = try a.dupe([2]u32, runs);
+    defer a.free(sorted);
+    std.mem.sort([2]u32, sorted, {}, struct {
+        fn lt(_: void, x: [2]u32, y: [2]u32) bool {
+            return x[0] < y[0];
+        }
+    }.lt);
+    var total: u32 = 0;
+    var end: u32 = 0; // one past the last byte counted
+    for (sorted) |r| {
+        const lo = @max(r[0], end);
+        const hi = r[0] + r[1]; // within the function: checked by the caller
+        if (hi <= lo) continue;
+        total += hi - lo;
+        end = hi;
+    }
+    return total;
+}
+
 fn parseLine(a: Allocator, l: []const u8, isa: Isa, lib: u16) ParseError!Sig {
     var f = std.mem.tokenizeScalar(u8, l, ' ');
     var name = f.next() orelse return error.BadSignature;
@@ -275,9 +298,9 @@ fn parseLine(a: Allocator, l: []const u8, isa: Isa, lib: u16) ParseError!Sig {
             const len = std.fmt.parseInt(u32, r[plus + 1 ..], 16) catch return error.BadSignature;
             if (off >= size or len > size - off) return error.BadSignature;
             try runs.append(a, .{ off, len });
-            s.strong -= len;
         }
         s.masks = try runs.toOwnedSlice(a);
+        s.strong = size - try maskedBytes(a, s.masks);
     }
     if (!std.mem.eql(u8, refs_s, "-")) {
         var refs: std.ArrayList(Ref) = .empty;
@@ -1244,6 +1267,47 @@ fn sigLine(a: Allocator, name: []const u8, body: []const u8, masked: []const [2]
     for (masked, 0..) |r, i| try w.writer.print("{s}{x}+{x}", .{ if (i > 0) "," else "", r[0], r[1] });
     try w.writer.print(" {s}", .{refs});
     return w.toOwnedSlice();
+}
+
+test "overlapping mask runs count their bytes once, not a panic (M32 BUG-3)" {
+    var db = Db.init(testing.allocator);
+    defer db.deinit();
+    var line: usize = 0;
+    // A 8-byte function with runs 0+8, 0+8 and 2+4: before, strong went
+    // 8 - 8 - 8 and underflowed.
+    try db.load(
+        \\@arch thumb
+        \\@lib l
+        \\f 8 00000000 0102030405060708 0+8,0+8,2+4 -
+        \\g 10 00000000 000102030405060708090a0b0c0d0e0f 6+2,0+4,3+2 -
+    , &line);
+    try testing.expectEqual(@as(u32, 0), db.sigs.items[0].strong);
+    // g: bytes 0..5 and 6..8 masked: 16 - 7.
+    try testing.expectEqual(@as(u32, 16 - 7), db.sigs.items[1].strong);
+}
+
+test "mutated signature files: an error or a database, never a panic" {
+    const good =
+        \\@arch thumb
+        \\@lib newlib-nano 4.4.0 test
+        \\printf 24 44f1c688 0fb407b5064904ab086853f8042b81680193........03b05df804eb04b07047 12+4,20+4 12:t:_vfprintf_r
+        \\*local 8 00000000 ....00bf00bf7047 0+2 -
+        \\
+    ;
+    const a = testing.allocator;
+    const copy = try a.dupe(u8, good);
+    defer a.free(copy);
+    var prng = std.Random.DefaultPrng.init(0x1de);
+    const rand = prng.random();
+    for (0..500) |_| {
+        @memcpy(copy, good);
+        for (0..1 + rand.uintLessThan(usize, 3)) |_| copy[rand.uintLessThan(usize, copy.len)] = "0123456789abcdef+,:. f"[rand.uintLessThan(usize, 22)];
+        var db = Db.init(a);
+        defer db.deinit();
+        var line: usize = 0;
+        db.load(copy, &line) catch continue;
+        db.build() catch {};
+    }
 }
 
 test "a signature line parses: prefix, masks, refs, anchor" {

@@ -589,17 +589,18 @@ const Stub = struct {
             },
             // Write, read, access: an access watchpoint is both.
             '2', '3', '4' => {
-                const len = @max(al.len, 1);
                 const kinds: []const bool = switch (kind) {
                     '2' => &.{true},
                     '3' => &.{false},
                     else => &.{ true, false },
                 };
                 for (kinds) |write| {
+                    // Clamped as it is made, so `z` finds what `Z` made.
+                    const want = emu_debug.Watch.make(addr, al.len, write);
                     if (insert) {
-                        try d.watches.append(d.gpa, .{ .addr = addr, .len = len, .write = write });
+                        try d.watches.append(d.gpa, want);
                     } else for (d.watches.items, 0..) |wt, i| {
-                        if (wt.addr == addr and wt.len == len and wt.write == write) {
+                        if (wt.addr == want.addr and wt.len == want.len and wt.write == write) {
                             _ = d.watches.orderedRemove(i);
                             break;
                         }
@@ -730,7 +731,7 @@ const Stub = struct {
                 var kind: []const u8 = if (h.write) "watch" else "rwatch";
                 var addr = h.addr;
                 for (d.watches.items) |wt| {
-                    if (h.addr < wt.addr + wt.len and wt.addr < h.addr + h.size) {
+                    if (emu_debug.overlaps(h.addr, h.size, wt.addr, wt.len)) {
                         addr = @max(wt.addr, h.addr);
                         // Both kinds on the range: gdb set an access one.
                         for (d.watches.items) |o| if (o.addr == wt.addr and o.len == wt.len and o.write != wt.write) {

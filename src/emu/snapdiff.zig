@@ -51,7 +51,7 @@ pub fn info(s: *const Snapshot, w: *Io.Writer) Io.Writer.Error!void {
             3 => "alias",
             else => "other",
         };
-        try w.print("  {s:<16} {s:<5} {x:0>8}..{x:0>8}  {d} page(s)\n", .{ r.name, kind, r.base, r.base + r.size, n });
+        try w.print("  {s:<16} {s:<5} {x:0>8}..{x:0>8}  {d} page(s)\n", .{ r.name, kind, r.base, @as(u65, r.base) + r.size, n });
     }
     try w.writeAll("\ndevices:\n");
     for (s.devices) |d| {
@@ -108,7 +108,8 @@ pub fn diff(gpa: Allocator, a: *const Snapshot, b: *const Snapshot, w: *Io.Write
             const region: u32 = @intCast(k >> 32);
             const index: u32 = @truncate(k);
             const r = a.regions[region];
-            const base = r.base + @as(u64, index) * PAGE;
+            // u65: a region may end at 2^64 (M32 BUG-3).
+            const base = @as(u65, r.base) + @as(u64, index) * PAGE;
             const pa = pageOf(a, region, index);
             const pb = pageOf(b, region, index);
             if (pa == null or pb == null) {
@@ -168,4 +169,40 @@ pub fn diff(gpa: Allocator, a: *const Snapshot, b: *const Snapshot, w: *Io.Write
     } else try w.writeAll("  (the peripherals differ)\n");
     if (!any) try w.writeAll("  (none changed)\n");
     try w.flush();
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "a region whose base plus size reaches 2^64 is described, not a panic (M32 BUG-3)" {
+    const a = testing.allocator;
+    var s = Snapshot.init(a);
+    defer s.deinit();
+    const sa = s.allocator();
+    const St = extern struct { r: [1]u32 = .{7} };
+    const st = St{};
+    s.prov = .{ .ladybug = "x", .arch = "arm-m", .cpu = "c", .image_path = "fw", .plugins = &.{} };
+    s.schema = comptime @import("trace.zig").schemaOf(St);
+    s.state = std.mem.asBytes(&st);
+    s.regions = &.{.{ .name = "top", .base = 0xffff_ffff_ffff_e000, .size = 0x2000, .kind = 0 }};
+    const pg = try sa.alloc(u8, 4096);
+    @memset(pg, 1);
+    s.pages = try sa.dupe(snapfile.Page, &.{.{ .region = 0, .index = 1, .data = pg }});
+    var t = Snapshot.init(a);
+    defer t.deinit();
+    t.prov = s.prov;
+    t.schema = s.schema;
+    t.state = s.state;
+    t.regions = s.regions;
+    const pg2 = try t.allocator().dupe(u8, pg);
+    pg2[4095] = 2;
+    t.pages = try t.allocator().dupe(snapfile.Page, &.{.{ .region = 0, .index = 1, .data = pg2 }});
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try info(&s, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "ffffffffffffe000..10000000000000000") != null);
+    out.clearRetainingCapacity();
+    try diff(a, &s, &t, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "top ffffffffffffffff..10000000000000000 (1 bytes)") != null);
 }

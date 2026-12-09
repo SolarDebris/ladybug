@@ -30,7 +30,48 @@ const snaptree = @import("../core/snaptree.zig");
 const hexdump = @import("../core/dump.zig").hexdump;
 const gdbstub = @import("gdbstub.zig");
 
-pub const Watch = struct { addr: u64, len: u64, write: bool };
+pub const Watch = struct {
+    addr: u64,
+    len: u64,
+    write: bool,
+
+    /// A watchpoint as a debugger asked for it, its length clamped (M32
+    /// BUG-3): at least one byte, and none past the top of the address
+    /// space, so `addr + len - 1` never wraps. Every place that makes or
+    /// looks one up by its range (the `w` command, gdb's Z2/Z3/Z4 and z)
+    /// goes through here, so a removal finds what an insertion made.
+    pub fn make(addr: u64, len: u64, write: bool) Watch {
+        return .{ .addr = addr, .len = clampLen(addr, len), .write = write };
+    }
+
+    /// One past the last byte, as text shows it: 2^64 for a range that
+    /// reaches the top.
+    pub fn end(self: Watch) u65 {
+        return rangeEnd(self.addr, self.len);
+    }
+};
+
+/// `len` clamped to [1, 2^64 - addr].
+pub fn clampLen(addr: u64, len: u64) u64 {
+    const room = std.math.maxInt(u64) - addr; // bytes after addr
+    return @min(@max(len, 1) - 1, room) + 1;
+}
+
+/// One past the last byte of `[addr, addr + len)`, without wrapping.
+pub fn rangeEnd(addr: u64, len: u64) u65 {
+    return @as(u65, addr) + len;
+}
+
+/// Do `[a, a + alen)` and `[b, b + blen)` share a byte? Compared by their
+/// inclusive last bytes, so a range reaching the top of the address space
+/// does not wrap to 0 (M32 BUG-3); an empty range overlaps nothing, and
+/// one running past the top is cut there.
+pub fn overlaps(a: u64, alen: u64, b: u64, blen: u64) bool {
+    if (alen == 0 or blen == 0) return false;
+    const a_last = a + (clampLen(a, alen) - 1);
+    const b_last = b + (clampLen(b, blen) - 1);
+    return a <= b_last and b <= a_last;
+}
 
 pub const Why = enum { start, step, breakpoint, watchpoint, budget, stop, restored };
 
@@ -496,8 +537,8 @@ pub const EmuDebug = struct {
             // Match where the access lands (through an alias or a
             // bit-band window) as well as where it was issued.
             const n = @max(a.pa_size, 1);
-            const issued = a.addr < wt.addr + wt.len and wt.addr < a.addr + a.size;
-            const landed = a.pa < wt.addr + wt.len and wt.addr < a.pa + n;
+            const issued = overlaps(a.addr, a.size, wt.addr, wt.len);
+            const landed = overlaps(a.pa, n, wt.addr, wt.len);
             if (issued or landed) {
                 self.hit = .{
                     .addr = if (landed) a.pa else a.addr,
@@ -773,13 +814,13 @@ pub const EmuDebug = struct {
                     i -= 1;
                     const st = self.stores.at(i);
                     if (st.at > now) continue;
-                    if (st.addr < lw.addr + lw.len and lw.addr < st.addr + st.size) {
+                    if (overlaps(st.addr, st.size, lw.addr, lw.len)) {
                         found = st;
                         break;
                     }
                 }
                 if (found) |st| {
-                    try w.print("0x{x}..0x{x}: last written by ", .{ lw.addr, lw.addr + lw.len });
+                    try w.print("0x{x}..0x{x}: last written by ", .{ lw.addr, rangeEnd(lw.addr, lw.len) });
                     if (st.host) {
                         if (st.pc != 0) {
                             try w.print("instruction {d}, pc=0x{x:0>8}, through a peripheral", .{ st.at, st.pc });
@@ -790,11 +831,12 @@ pub const EmuDebug = struct {
                     try w.print(" ({d} byte(s) at 0x{x}, value 0x{x}); `goto {d}` to be just after it", .{ st.size, st.addr, st.value, st.at });
                     if (self.stores.dropped) try w.writeAll("; the log is full, so an older write to it may have been dropped");
                     try w.writeByte('\n');
-                } else try w.print("0x{x}..0x{x}: not written since the debugger started{s}\n", .{ lw.addr, lw.addr + lw.len, if (self.stores.dropped) " (the store log is full: the oldest writes were dropped)" else "" });
+                } else try w.print("0x{x}..0x{x}: not written since the debugger started{s}\n", .{ lw.addr, rangeEnd(lw.addr, lw.len), if (self.stores.dropped) " (the store log is full: the oldest writes were dropped)" else "" });
             },
-            .watch => |wt| {
-                try self.watches.append(self.gpa, .{ .addr = wt.addr, .len = wt.len, .write = wt.write });
-                try w.print("watching {s} of 0x{x}..0x{x}\n", .{ if (wt.write) "writes" else "reads", wt.addr, wt.addr + wt.len });
+            .watch => |wc| {
+                const wt = Watch.make(wc.addr, wc.len, wc.write);
+                try self.watches.append(self.gpa, wt);
+                try w.print("watching {s} of 0x{x}..0x{x}\n", .{ if (wt.write) "writes" else "reads", wt.addr, wt.end() });
             },
             .del_watch => |addr| {
                 var removed = false;
@@ -809,7 +851,7 @@ pub const EmuDebug = struct {
             },
             .list_watches => {
                 if (self.watches.items.len == 0) try w.writeAll("no watchpoints\n");
-                for (self.watches.items) |wt| try w.print("  {s} 0x{x}..0x{x}\n", .{ if (wt.write) "write" else "read ", wt.addr, wt.addr + wt.len });
+                for (self.watches.items) |wt| try w.print("  {s} 0x{x}..0x{x}\n", .{ if (wt.write) "write" else "read ", wt.addr, wt.end() });
             },
             .gdb => |where| {
                 if (self.serving) {
@@ -908,6 +950,39 @@ pub fn runGdb(gpa: Allocator, io: Io, s: *Session, where: []const u8, breaks: []
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "a watchpoint to the top of the address space matches without wrapping (M32 BUG-3)" {
+    // gdb's `Z2,1,ffffffffffffffff`: before, `addr + len` overflowed at
+    // the guest's next access and ended the emulator.
+    const w = Watch.make(1, std.math.maxInt(u64), true);
+    try testing.expectEqual(std.math.maxInt(u64), w.len); // 1 .. 2^64-1
+    try testing.expectEqual(@as(u65, 1) << 64, w.end());
+    try testing.expect(overlaps(0x2000_0000, 4, w.addr, w.len));
+    try testing.expect(overlaps(std.math.maxInt(u64), 1, w.addr, w.len));
+    try testing.expect(!overlaps(0, 1, w.addr, w.len));
+    // An access that itself runs off the top.
+    try testing.expect(overlaps(std.math.maxInt(u64) - 1, 8, std.math.maxInt(u64), 1));
+    try testing.expect(!overlaps(std.math.maxInt(u64) - 1, 1, std.math.maxInt(u64), 1));
+    try testing.expectEqual(1, Watch.make(std.math.maxInt(u64), 16, false).len);
+    try testing.expectEqual(1, Watch.make(5, 0, false).len);
+    try testing.expect(!overlaps(5, 0, 5, 4));
+}
+
+test "overlaps agrees with exact arithmetic on hostile ranges" {
+    var prng = std.Random.DefaultPrng.init(0x0e1a);
+    const rand = prng.random();
+    const edge = [_]u64{ 0, 1, 2, 0x7fff_ffff_ffff_ffff, std.math.maxInt(u64) - 1, std.math.maxInt(u64) };
+    for (0..2000) |_| {
+        var v: [4]u64 = undefined;
+        for (&v) |*x| x.* = if (rand.boolean()) edge[rand.uintLessThan(usize, edge.len)] else rand.int(u64) >> rand.int(u6);
+        // The reference: ranges in u128, each cut at 2^64.
+        const top: u128 = @as(u128, 1) << 64;
+        const a_end = @min(@as(u128, v[0]) + v[1], top);
+        const b_end = @min(@as(u128, v[2]) + v[3], top);
+        const want = v[1] != 0 and v[3] != 0 and v[0] < b_end and v[2] < a_end;
+        try testing.expectEqual(want, overlaps(v[0], v[1], v[2], v[3]));
+    }
+}
 
 test "the store log is a ring, and stays in order" {
     var log = StoreLog{ .gpa = testing.allocator, .cap = 8 };

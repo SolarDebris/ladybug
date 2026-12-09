@@ -688,7 +688,10 @@ pub const Reader = struct {
                     if (r.size == 0 or r.size > 8 or @as(u64, r.offset) + r.size > n) return error.BadRecord;
                 }
                 const nreg = try self.int(u16);
+                // Each buffer let go before its replacement is made: on
+                // OOM, deinit must not free it a second time (M32 BUG-3).
                 self.gpa.free(self.regions);
+                self.regions = &.{};
                 self.regions = try self.gpa.alloc(Region, nreg);
                 for (self.regions) |*r| {
                     r.kind = try self.int(u8);
@@ -697,7 +700,15 @@ pub const Reader = struct {
                     r.name = try self.str8();
                 }
                 const st = try self.take(n);
+                // A new state for every core: the ones parked under the
+                // last arch record are of its size, not this one's (M32
+                // BUG-3). A core switched to later starts from zeros.
+                for (&self.states) |*s| if (s.*) |old| {
+                    self.gpa.free(old);
+                    s.* = null;
+                };
                 self.gpa.free(self.state);
+                self.state = &.{};
                 self.state = try self.gpa.alloc(u8, (n + 3) & ~@as(usize, 3));
                 @memset(self.state, 0);
                 @memcpy(self.state[0..n], st);
@@ -878,6 +889,7 @@ pub fn renderTenet(gpa: Allocator, trace: []const u8, out: *Io.Writer) RenderErr
     while (try r.next()) |rec| switch (rec) {
         .arch => |a| {
             gpa.free(last);
+            last = &.{}; // freed once, even when the dupe fails
             last = try gpa.dupe(u8, r.stateBytes());
             first = true;
             regions = a.regions;
@@ -1183,6 +1195,23 @@ test "hostile traces are refused, not rendered out of bounds (proofreader round 
     try H.header(&b);
     try b.appendSlice(a, "\x02\xff\xff\x00\x00");
     try H.both(b.items);
+    // A second arch record with a larger state, then a switch back to a
+    // core parked under the first (M32 BUG-3: the parked state kept the
+    // old size, and rendering read 4096 bytes of a 4-byte buffer).
+    {
+        b.clearRetainingCapacity();
+        try H.header(&b);
+        try H.arch(&b, "x", 4, 0, 4);
+        try H.rec(&b, 0x0b, "\x01");
+        try H.arch(&b, "x", 4096, 0, 4);
+        try H.rec(&b, 0x0b, "\x00");
+        try H.insn(&b);
+        out.clearRetainingCapacity();
+        try renderTenet(a, b.items, &out.writer);
+        var r2 = try Reader.init(a, b.items);
+        defer r2.deinit();
+        while (try r2.next()) |_| try testing.expectEqual(r2.state_len, r2.stateBytes().len);
+    }
     // An unknown record is skipped.
     b.clearRetainingCapacity();
     try H.header(&b);
@@ -1190,4 +1219,93 @@ test "hostile traces are refused, not rendered out of bounds (proofreader round 
     var r = try Reader.init(a, b.items);
     defer r.deinit();
     try testing.expect((try r.next()) == null);
+}
+
+/// A recorded trace for the tests below: two arch records, a core switch,
+/// instructions, memory, a log and a stop. The caller owns it.
+fn sampleTrace(gpa: Allocator) ![]u8 {
+    var buf: std.Io.Writer.Allocating = .init(gpa);
+    defer buf.deinit();
+    var rec = Recorder.init(gpa, &buf.writer);
+    defer rec.deinit();
+    var sp = AddressSpace.init(gpa);
+    defer sp.deinit();
+    try sp.addRam("ram", 0x2000_0000, 0x1000);
+    const S = extern struct { r: [16]u32 = @splat(0) };
+    var st = S{};
+    try rec.begin(.{ .arch = "test", .cpu = "t", .flags = 0, .schema = comptime schemaOf(S) }, std.mem.asBytes(&st), &sp);
+    try sp.addHook(rec.memHook());
+    for (0..6) |i| {
+        st.r[i % 16] +%= 3;
+        try sp.store(0x2000_0010, 4, .little, i);
+        rec.insn(0x100 + 2 * i, 0, std.mem.asBytes(&st));
+    }
+    rec.log("fault: x\n");
+    rec.event(.{ .kind = .exception_entry, .number = 3, .from = 0x102, .to = 0x200 });
+    rec.stop(6, "wfi");
+    rec.end();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, buf.written());
+    // A core switch and a second, larger arch record, by hand.
+    try out.appendSlice(gpa, &.{ 0x0b, 1, 0, 0, 0, 1 });
+    var second: std.Io.Writer.Allocating = .init(gpa);
+    defer second.deinit();
+    var rec2 = Recorder.init(gpa, &second.writer);
+    defer rec2.deinit();
+    const S2 = extern struct { r: [32]u32 = @splat(1) };
+    var st2 = S2{};
+    try rec2.begin(.{ .arch = "test", .cpu = "t", .flags = 0, .schema = comptime schemaOf(S2) }, std.mem.asBytes(&st2), &sp);
+    rec2.insn(0x300, 0, std.mem.asBytes(&st2));
+    rec2.end();
+    try out.appendSlice(gpa, second.written()[12..]);
+    try out.appendSlice(gpa, &.{ 0x0b, 1, 0, 0, 0, 0 });
+    return out.toOwnedSlice(gpa);
+}
+
+test "a reader that runs out of memory frees each buffer once (M32 BUG-3)" {
+    const t = try sampleTrace(testing.allocator);
+    defer testing.allocator.free(t);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try renderTenet(testing.allocator, t, &out.writer);
+    for (0..64) |fail| {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail });
+        out.clearRetainingCapacity();
+        renderTenet(fa.allocator(), t, &out.writer) catch |e| try testing.expectEqual(error.OutOfMemory, e);
+    }
+}
+
+test "mutated traces: an error or a rendering, never a panic" {
+    const a = testing.allocator;
+    const t = try sampleTrace(a);
+    defer a.free(t);
+    const copy = try a.dupe(u8, t);
+    defer a.free(copy);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var prng = std.Random.DefaultPrng.init(0x7ace);
+    const rand = prng.random();
+    const F = struct {
+        fn line(_: []const u8, _: u32, w: *Io.Writer, pc: u64) Io.Writer.Error!void {
+            try w.print("{x}\n", .{pc});
+        }
+        fn pick(_: []const u8) ?Formatter {
+            return .{ .func = line, .state_size = 64 };
+        }
+    };
+    for (0..500) |round| {
+        @memcpy(copy, t);
+        for (0..1 + rand.uintLessThan(usize, 3)) |_| {
+            const i = 12 + rand.uintLessThan(usize, copy.len - 12);
+            copy[i] = if (rand.boolean()) rand.int(u8) else copy[i] ^ (@as(u8, 1) << rand.int(u3));
+        }
+        const f = if (round % 4 == 0) copy[0 .. 12 + rand.uintLessThan(usize, copy.len - 11)] else copy;
+        out.clearRetainingCapacity();
+        renderTenet(a, f, &out.writer) catch {};
+        out.clearRetainingCapacity();
+        renderText(a, f, &out.writer, F.pick) catch {};
+        out.clearRetainingCapacity();
+        summarize(a, f, &out.writer) catch {};
+    }
 }

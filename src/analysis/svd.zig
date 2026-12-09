@@ -22,6 +22,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// `base + i * stride`, or null past 2^64.
+const entryAt = @import("../core/cursor.zig").entry;
+
 // -- XML ------------------------------------------------------------------------
 
 pub const Node = struct {
@@ -227,7 +230,7 @@ pub const Peripheral = struct {
 
     /// The register at `offset`, if any.
     pub fn register(self: *const Peripheral, offset: u64) ?*const Register {
-        for (self.registers) |*r| if (offset >= r.offset and offset < r.offset + r.bytes()) return r;
+        for (self.registers) |*r| if (offset >= r.offset and offset - r.offset < r.bytes()) return r;
         return null;
     }
 };
@@ -305,7 +308,26 @@ pub const Device = struct {
     }
 };
 
-pub const Error = error{ BadXml, NotSvd, OutOfMemory };
+pub const Error = error{
+    BadXml,
+    NotSvd,
+    /// `dim` arrays (nested clusters multiply) expanding past
+    /// `MAX_INSTANCES` registers and cluster instances.
+    TooManyRegisters,
+    OutOfMemory,
+};
+
+/// The most registers and cluster instances one SVD may expand to: far
+/// past any real part's (tens of thousands), and a bound on what three
+/// nested `dim` 1024 clusters (a 582-byte file asking for 2^30) can cost.
+pub const MAX_INSTANCES: usize = 1 << 18;
+
+/// A number from the file as a register size in bits, or `default` when it
+/// is missing, unparseable or does not fit.
+fn sizeOr(text: ?[]const u8, default: u32) u32 {
+    const t = text orelse return default;
+    return std.math.cast(u32, parseNumber(t) orelse return default) orelse default;
+}
 
 /// A number as SVD writes one: decimal, `0x` hex, or `#` binary (an `x`
 /// in a binary number, "don't care", reads as 0).
@@ -344,14 +366,15 @@ pub fn parse(gpa: Allocator, text: []const u8) Error!Device {
         };
     }
     const defaults = Defaults{
-        .size = if (root.get("size")) |s| @intCast(parseNumber(s) orelse 32) else 32,
+        .size = sizeOr(root.get("size"), 32),
         .reset = if (root.get("resetValue")) |s| parseNumber(s) orelse 0 else 0,
     };
     const periphs = root.child("peripherals") orelse return error.NotSvd;
     var list: std.ArrayList(Peripheral) = .empty;
+    var budget: usize = MAX_INSTANCES;
     for (periphs.children) |*pn| {
         if (!std.mem.eql(u8, pn.name, "peripheral")) continue;
-        try list.append(a, try readPeripheral(a, pn, defaults));
+        try list.append(a, try readPeripheral(a, pn, defaults, &budget));
     }
     // derivedFrom: the base's registers (and size and group) where the
     // derived one gives none.
@@ -368,7 +391,7 @@ pub fn parse(gpa: Allocator, text: []const u8) Error!Device {
     for (list.items) |*p| if (p.size == 0) {
         // No address block: as far as the registers reach, at least 1 KiB.
         var end: u64 = 0x400;
-        for (p.registers) |r| end = @max(end, r.offset + r.bytes());
+        for (p.registers) |r| end = @max(end, r.offset +| r.bytes());
         p.size = end;
     };
     std.mem.sort(Peripheral, list.items, {}, struct {
@@ -382,7 +405,7 @@ pub fn parse(gpa: Allocator, text: []const u8) Error!Device {
 
 const Defaults = struct { size: u32, reset: u64 };
 
-fn readPeripheral(a: Allocator, pn: *const Node, d: Defaults) !Peripheral {
+fn readPeripheral(a: Allocator, pn: *const Node, d: Defaults, budget: *usize) Error!Peripheral {
     var p = Peripheral{
         .name = pn.get("name") orelse "",
         .group = pn.get("groupName"),
@@ -391,7 +414,7 @@ fn readPeripheral(a: Allocator, pn: *const Node, d: Defaults) !Peripheral {
         .derived_from = pn.attr("derivedFrom"),
     };
     const pd = Defaults{
-        .size = if (pn.get("size")) |s| @intCast(parseNumber(s) orelse d.size) else d.size,
+        .size = sizeOr(pn.get("size"), d.size),
         .reset = if (pn.get("resetValue")) |s| parseNumber(s) orelse d.reset else d.reset,
     };
     var ints: std.ArrayList(Interrupt) = .empty;
@@ -399,15 +422,17 @@ fn readPeripheral(a: Allocator, pn: *const Node, d: Defaults) !Peripheral {
         if (std.mem.eql(u8, c.name, "addressBlock")) {
             const off = parseNumber(c.get("offset") orelse "0") orelse 0;
             const size = parseNumber(c.get("size") orelse "0") orelse 0;
-            p.size = @max(p.size, off + size);
+            p.size = @max(p.size, off +| size);
         } else if (std.mem.eql(u8, c.name, "interrupt")) {
-            try ints.append(a, .{ .name = c.get("name") orelse "", .value = @intCast(parseNumber(c.get("value") orelse "0") orelse 0) });
+            // An interrupt number past 32 bits is no interrupt: skipped.
+            const value = std.math.cast(u32, parseNumber(c.get("value") orelse "0") orelse 0) orelse continue;
+            try ints.append(a, .{ .name = c.get("name") orelse "", .value = value });
         }
     }
     p.interrupts = try ints.toOwnedSlice(a);
     if (pn.child("registers")) |rs| {
         var regs: std.ArrayList(Register) = .empty;
-        try readRegisters(a, rs, "", 0, pd, &regs);
+        try readRegisters(a, rs, "", 0, pd, &regs, budget);
         std.mem.sort(Register, regs.items, {}, struct {
             fn lt(_: void, x: Register, y: Register) bool {
                 return x.offset < y.offset;
@@ -420,7 +445,9 @@ fn readPeripheral(a: Allocator, pn: *const Node, d: Defaults) !Peripheral {
 
 /// The registers under `parent` (a `<registers>` or a `<cluster>`), each
 /// `dim` array expanded, at `base` plus their own offsets.
-fn readRegisters(a: Allocator, parent: *const Node, prefix: []const u8, base: u64, d: Defaults, out: *std.ArrayList(Register)) !void {
+/// `budget` is what is left of `MAX_INSTANCES`: every register and every
+/// cluster instance takes one.
+fn readRegisters(a: Allocator, parent: *const Node, prefix: []const u8, base: u64, d: Defaults, out: *std.ArrayList(Register), budget: *usize) Error!void {
     for (parent.children) |*n| {
         const is_reg = std.mem.eql(u8, n.name, "register");
         const is_cluster = std.mem.eql(u8, n.name, "cluster");
@@ -431,17 +458,20 @@ fn readRegisters(a: Allocator, parent: *const Node, prefix: []const u8, base: u6
         const inc: u64 = if (n.get("dimIncrement")) |x| parseNumber(x) orelse 0 else 0;
         var idx = DimIndex.init(n.get("dimIndex"));
         const cd = Defaults{
-            .size = if (n.get("size")) |s| @intCast(parseNumber(s) orelse d.size) else d.size,
+            .size = sizeOr(n.get("size"), d.size),
             .reset = if (n.get("resetValue")) |s| parseNumber(s) orelse d.reset else d.reset,
         };
         for (0..@intCast(dim)) |k| {
+            if (budget.* == 0) return error.TooManyRegisters;
+            budget.* -= 1;
             var ibuf: [24]u8 = undefined;
             const index = idx.next(k, &ibuf);
             const one = try expandName(a, prefix, name, if (dim > 1 or std.mem.indexOf(u8, name, "%s") != null) index else null);
-            const at = base + off + k * inc;
+            // An address past 2^64 is not one: that instance is dropped.
+            const at = std.math.add(u64, base, entryAt(off, k, inc) orelse continue) catch continue;
             if (is_cluster) {
                 const pre = try std.fmt.allocPrint(a, "{s}_", .{one});
-                try readRegisters(a, n, pre, at, cd, out);
+                try readRegisters(a, n, pre, at, cd, out, budget);
             } else {
                 try out.append(a, .{
                     .name = one,
@@ -477,7 +507,7 @@ const DimIndex = struct {
             var i: usize = 0;
             while (it.next()) |w| : (i += 1) if (i == k) return std.mem.trim(u8, w, " \t\r\n");
         }
-        return std.fmt.bufPrint(buf, "{d}", .{(self.range_lo orelse 0) + k}) catch "";
+        return std.fmt.bufPrint(buf, "{d}", .{(self.range_lo orelse 0) +| k}) catch "";
     }
 };
 
@@ -507,14 +537,14 @@ fn readFields(a: Allocator, fs: *const Node) ![]Field {
         } else if (f.get("lsb")) |l| {
             lsb = parseNumber(l) orelse 0;
             const msb = parseNumber(f.get("msb") orelse l) orelse lsb;
-            width = if (msb >= lsb) msb - lsb + 1 else 1;
+            width = if (msb >= lsb) (msb - lsb) +| 1 else 1;
         } else if (f.get("bitRange")) |r| {
             // [msb:lsb]
             const t = std.mem.trim(u8, r, "[] \t\r\n");
             const colon = std.mem.indexOfScalar(u8, t, ':') orelse continue;
             const msb = parseNumber(t[0..colon]) orelse continue;
             lsb = parseNumber(t[colon + 1 ..]) orelse continue;
-            width = if (msb >= lsb) msb - lsb + 1 else 1;
+            width = if (msb >= lsb) (msb - lsb) +| 1 else 1;
         }
         if (lsb >= 64 or width == 0 or width > 64) continue;
         try out.append(a, .{ .name = name, .lsb = @intCast(lsb), .width = @intCast(width) });
@@ -637,6 +667,79 @@ test "SVD numbers and malformed XML" {
     try testing.expectError(error.BadXml, parse(testing.allocator, "<device><name>x</nam></device>"));
     try testing.expectError(error.BadXml, parse(testing.allocator, "<device><name>x"));
     try testing.expectError(error.NotSvd, parse(testing.allocator, "<html></html>"));
+}
+
+fn wrapPeripheral(comptime body: []const u8) []const u8 {
+    return "<device><name>D</name><peripherals><peripheral><name>P</name><baseAddress>0x40000000</baseAddress>" ++ body ++ "</peripheral></peripherals></device>";
+}
+
+test "numbers too large for their field are not a panic (M32 BUG-3)" {
+    const max = "0xffffffffffffffff";
+    const cases = [_][]const u8{
+        "<device><name>D</name><size>0x100000000</size><peripherals><peripheral><name>P</name></peripheral></peripherals></device>",
+        wrapPeripheral("<size>0x100000000</size><registers><register><name>R</name></register></registers>"),
+        wrapPeripheral("<registers><register><name>R</name><size>" ++ max ++ "</size></register></registers>"),
+        wrapPeripheral("<interrupt><name>I</name><value>0x100000000</value></interrupt>"),
+        wrapPeripheral("<addressBlock><offset>" ++ max ++ "</offset><size>0x10</size></addressBlock>"),
+        wrapPeripheral("<registers><register><name>R</name><addressOffset>" ++ max ++ "</addressOffset></register></registers>"),
+        wrapPeripheral("<registers><register><name>R</name><dim>4</dim><dimIncrement>" ++ max ++ "</dimIncrement><dimIndex>" ++ max ++ "-3</dimIndex></register></registers>"),
+        wrapPeripheral("<registers><register><name>R</name><fields><field><name>F</name><lsb>0</lsb><msb>" ++ max ++ "</msb></field></fields></register></registers>"),
+        wrapPeripheral("<registers><register><name>R</name><fields><field><name>F</name><bitRange>[" ++ max ++ ":0]</bitRange></field></fields></register></registers>"),
+    };
+    for (cases) |text| {
+        var d = try parse(testing.allocator, text);
+        defer d.deinit();
+        _ = d.find(0x4000_0000);
+        _ = d.find(std.math.maxInt(u64));
+    }
+}
+
+test "nested dim clusters stop at the expansion budget (M32 BUG-3)" {
+    // Three clusters of 1024, one register: 2^30 registers from 400 bytes.
+    const c = "<dim>1024</dim><dimIncrement>4</dimIncrement>";
+    const text = wrapPeripheral("<registers><cluster><name>A%s</name>" ++ c ++ "<cluster><name>B%s</name>" ++ c ++
+        "<cluster><name>C%s</name>" ++ c ++ "<register><name>R</name></register></cluster></cluster></cluster></registers>");
+    try testing.expectError(error.TooManyRegisters, parse(testing.allocator, text));
+}
+
+test "mutated SVD files: an error or a device, never a panic" {
+    const a = testing.allocator;
+    const copy = try a.dupe(u8, sample);
+    defer a.free(copy);
+    var prng = std.Random.DefaultPrng.init(0x5fd);
+    const rand = prng.random();
+    const hostile = [_][]const u8{ "0xffffffffffffffff", "18446744073709551615", "4294967296", "1024", "0", "#1111", "64", "65" };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    for (0..400) |_| {
+        @memcpy(copy, sample);
+        for (0..1 + rand.uintLessThan(usize, 2)) |_| copy[rand.uintLessThan(usize, copy.len)] = "0123456789xX#<>/-[]:%s"[rand.uintLessThan(usize, 22)];
+        // A number (the text of a leaf element) replaced by a hostile one.
+        buf.clearRetainingCapacity();
+        var i: usize = 0;
+        var n: usize = 0;
+        const pick = rand.uintLessThan(usize, 40);
+        while (i < copy.len) {
+            if (copy[i] == '>' and i + 1 < copy.len and std.ascii.isDigit(copy[i + 1])) {
+                try buf.append(a, '>');
+                i += 1;
+                if (n == pick) {
+                    try buf.appendSlice(a, hostile[rand.uintLessThan(usize, hostile.len)]);
+                    while (i < copy.len and copy[i] != '<') i += 1;
+                }
+                n += 1;
+                continue;
+            }
+            try buf.append(a, copy[i]);
+            i += 1;
+        }
+        var d = parse(a, buf.items) catch continue;
+        defer d.deinit();
+        for ([_]u64{ 0, 0x4001_1000, 0x4002_6010, std.math.maxInt(u64) }) |addr| if (d.find(addr)) |h| if (h.register) |r| {
+            var nb: [64]u8 = undefined;
+            _ = fieldNames(r, std.math.maxInt(u64), &nb);
+        };
+    }
 }
 
 test "xml entities, attributes, comments" {
