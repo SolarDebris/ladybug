@@ -63,6 +63,27 @@ def v4t_machine() -> str:
     return path
 
 
+CORPUS = os.path.join(HERE, "trace_corpus.txt")
+
+
+def corpus_check() -> int:
+    """The checks that walk runs() count what is built: a tree whose test
+    programs were only partly built reads "69 identical (of 69)". This is
+    their floor: every listed run built, and no run unlisted."""
+    want = {l.strip() for l in open(CORPUS) if l.strip() and not l.startswith("#")}
+    ws = runs()
+    built = {w["name"] for w in ws if os.path.exists(w["image"])}
+    known = {w["name"] for w in ws}
+    missing = sorted(want - built)
+    extra = sorted(known - want)
+    for n in missing:
+        print(f"missing  {n}" + ("" if n in known else " (no longer in runs())"))
+    for n in extra:
+        print(f"unlisted {n} (add it to trace_corpus.txt)")
+    print(f"corpus: {len(want & built)} of {len(want)} runs built, {len(missing)} missing, {len(extra)} unlisted")
+    return 1 if missing or extra else 0
+
+
 def runs():
     r = []
     arch = [("v6m", "build/*.elf", M("nrf51-microbit.json")),
@@ -173,6 +194,8 @@ def main(argv=None) -> int:
     g.add_argument("--record")
     g.add_argument("--compare")
     g.add_argument("--determinism", action="store_true")
+    g.add_argument("--corpus", action="store_true",
+                   help="check that every run trace_corpus.txt lists exists and is built, and no other")
     ap.add_argument("--ref-ladybug", help="baseline binary, to locate the first diverging instruction")
     ap.add_argument("--repeat", type=int, default=5, help="--determinism: runs per replay")
     ap.add_argument("--only", help="substring filter on run names")
@@ -182,6 +205,8 @@ def main(argv=None) -> int:
     FLAGS = a.flags.split()
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug)
+    if a.corpus:
+        return corpus_check()
     ws = [w for w in runs() if (not a.only or a.only in w["name"]) and os.path.exists(w["image"])]
 
     if a.determinism:

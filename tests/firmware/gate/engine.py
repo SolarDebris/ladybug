@@ -13,7 +13,10 @@ instrumentation, the debugger stub, image formats and the firmware tests
                  without an input: capstone, unicorn, LLVM, or the ESP
                  QEMU fork's source tarball firmware/build_esp32c3.sh
                  fetches; ~15-40 s)
-  trace          tracecheck.py: all 71 runs' traces against a reference
+  corpus         tracecheck.py --corpus: every run trace_corpus.txt lists is
+                 built and no other exists -- the floor for the checks
+                 below that walk the corpus (PLAN.md M32 BUG-1)
+  trace          tracecheck.py: every corpus run's trace against a reference
   trace-opt1     ... with --opt-after 1 (optimise every block at once)
   trace-defer    ... with --defer (deferred global writes)
   determinism    tracecheck.py --determinism: the same run twice, bit for bit
@@ -68,6 +71,7 @@ CHECKS = [
     C("unit", ["zig", "build", "test"], script=False, cpu=4, mem=2, est=30),
     # PLAN.md M31 ST-4: the generated tables against their generators.
     C("gen-tables", [f"{HERE}/gen_tables_check.py"], est=15),
+    C("corpus", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--corpus"], est=2),
     C("trace", TRACE, est=130),
     C("trace-opt1", TRACE + ["--flags=--opt-after 1"], est=155),
     C("trace-defer", TRACE + ["--flags=--defer"], est=130),
@@ -106,7 +110,7 @@ CHECKS = [
       est=90),
 ]
 
-QUICK_TIER = ("unit", "trace", "determinism", "snapshot")
+QUICK_TIER = ("unit", "corpus", "trace", "determinism", "snapshot")
 
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in

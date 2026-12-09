@@ -10043,7 +10043,11 @@ later "0 failed, 0 skipped" rests on it.
   test programs were only partly built and got "69 ... 0 differ (of
   69)" -- a pass, where the main tree runs 123. They should fail below
   the corpus size (tracecheck.runs() counts what exists; a run whose
-  image is missing should count as missing, not be dropped). Gate (Debug of this tree, its ReleaseFast as both the fast
+  image is missing should count as missing, not be dropped). *Done:*
+  tests/firmware/trace_corpus.txt lists the 123 runs; the `corpus` check
+  (`tracecheck.py --corpus`, in --quick too) fails when one is not built
+  or a run exists unlisted, so a new run is added to the list with its
+  change. Gate (Debug of this tree, its ReleaseFast as both the fast
   build and the reference: no emulator code changed): **0 failed, 0
   skipped**, 142 jobs, 1850 s wall -- after one correction found by that
   run: the first `verdict()` also demanded exit 0 where an area's
