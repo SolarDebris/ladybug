@@ -1,11 +1,14 @@
 """The ctypes declarations of include/ladybug.h, and finding the library.
 
 Nothing here is part of the public interface: `ladybug/__init__.py` is.
-Everything is declared against LB_API_VERSION 2, and every struct carries
+Everything is declared against LB_API_VERSION 3, and every struct carries
 its own `struct_size`, so this module keeps working against a newer
-library that only appends. Version 2's functions are declared only where
-the library has them: against a version-1 library they are missing, and
-the methods that need them raise `Unsupported`.
+library that only appends. Version 2's and 3's functions are declared
+only where the library has them: against an older library they are
+missing, and the methods that need them raise `Unsupported`.
+
+Kept by hand; the gate's gen-tables check holds every declaration here
+to the header (tests/firmware/capi_py_check.py).
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ import ctypes.util
 import os
 import sys
 
-LB_API_VERSION = 2
+LB_API_VERSION = 3
 
 # -- the enums, as plain ints (ladybug/__init__.py wraps them) --------------
 
