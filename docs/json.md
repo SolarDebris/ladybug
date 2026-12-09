@@ -270,11 +270,15 @@ Android). `elf_arch` is the ELF's architecture (`arm`, `aarch64`, `mips`,
 One object per line, one per instruction:
 
 ```json
-{"schema":"ladybug.disas/1","addr":"0x0800359c","bytes":"f042 0201","text":"orr r2, r2, #0x1"}
+{"schema":"ladybug.disas/1","addr":"0x0800359c","bytes":"f042 0201","text":"orr r2, r2, #0x1","label":null}
 ```
 
 `bytes` is the encoding as the listing shows it (halfwords for Thumb,
-bytes for x86).
+bytes for x86). `label` is the ELF symbol that starts at the instruction
+(`"main"`; a sized symbol before an unsized one at the same address),
+else `null` -- always `null` for a flat file, under `--no-labels`, and
+from the C API's `lb_disas_json`. Added in M32 RE-4 without a new version
+(a new field is not one: see Conventions); `ladybug.disas/1` still.
 
 ## `ladybug.fuzz/1`
 

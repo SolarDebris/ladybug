@@ -681,6 +681,12 @@ pub const Keep = struct {
 /// disassembler's form) as a `ladybug.disas/1` JSON line. Lines that are
 /// not an instruction (a blank, a label) are skipped.
 pub fn writeListingLine(w: *Io.Writer, line: []const u8) !void {
+    return writeListingLineLabel(w, line, null);
+}
+
+/// The same with the instruction's `label`: the symbol that starts at it,
+/// or null (PLAN.md M32 RE-4; src/frontend/disas_labels.zig).
+pub fn writeListingLineLabel(w: *Io.Writer, line: []const u8, label: ?[]const u8) !void {
     const colon = std.mem.indexOf(u8, line, ": ") orelse return;
     const addr = std.fmt.parseInt(u64, std.mem.trim(u8, line[0..colon], " "), 16) catch return;
     const rest = std.mem.trimStart(u8, line[colon + 1 ..], " ");
@@ -697,6 +703,8 @@ pub fn writeListingLine(w: *Io.Writer, line: []const u8) !void {
     try jw.write(bytes);
     try jw.objectField("text");
     try jw.write(text);
+    try jw.objectField("label");
+    try jw.write(label);
     try jw.endObject();
     try w.writeByte('\n');
 }
@@ -801,8 +809,8 @@ test "a listing line becomes a disas JSON line" {
     try writeListingLine(&out.writer, "");
     try writeListingLine(&out.writer, "0000000000000004:  00000000   .inst 0x00000000");
     try testing.expectEqualStrings(
-        \\{"schema":"ladybug.disas/1","addr":"0x0800359c","bytes":"f042 0201","text":"orr r2, r2, #0x1"}
-        \\{"schema":"ladybug.disas/1","addr":"0x00000004","bytes":"00000000","text":".inst 0x00000000"}
+        \\{"schema":"ladybug.disas/1","addr":"0x0800359c","bytes":"f042 0201","text":"orr r2, r2, #0x1","label":null}
+        \\{"schema":"ladybug.disas/1","addr":"0x00000004","bytes":"00000000","text":".inst 0x00000000","label":null}
         \\
     , out.written());
 }

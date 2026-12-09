@@ -1227,6 +1227,8 @@ pub const DisasOptions = struct {
     stride: u32 = 0,
     /// `--json`: JSON lines, one per instruction (`ladybug.disas/1`).
     json: bool = false,
+    /// An ELF's symbols as labels (PLAN.md M32 RE-4); `--no-labels` off.
+    labels: bool = true,
 };
 
 /// `disas --arch`'s words: the profile names, and the names people actually
@@ -1293,6 +1295,11 @@ pub const disas_table = [_]Row(DisasOptions){
     },
     .{ .names = &.{"--json"}, .set = D.on("json"), .help =
     \\      --json             JSON lines, one per instruction (docs/json.md)
+    },
+    .{ .names = &.{"--no-labels"}, .set = D.to("labels", false), .help =
+    \\      --no-labels        an ELF's symbols are not shown as labels (a
+    \\                         `08000188 <main>:` line before the
+    \\                         instruction, `label` under --json)
     },
 };
 
@@ -1930,6 +1937,8 @@ test "disas parses an architecture and a base" {
     try testing.expectEqual(DisasArch.x86_64, x.arch);
     try testing.expectEqual(16, x.stride);
     try testing.expect((try parseDisas(&.{ "--json", "c.bin" }, &diag)).json);
+    try testing.expect((try parseDisas(&.{"c.elf"}, &diag)).labels);
+    try testing.expect(!(try parseDisas(&.{ "--no-labels", "c.elf" }, &diag)).labels);
 }
 
 test "emu parses the agent options (PLAN.md M27)" {

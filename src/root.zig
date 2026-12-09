@@ -59,6 +59,8 @@ pub const kvm_cli = @import("frontend/kvm_cli.zig");
 pub const cli = @import("frontend/cli.zig");
 /// `--json` output (PLAN.md M27 AG-1).
 pub const agent_json = @import("frontend/agent_json.zig");
+/// `ladybug disas`'s labels from an ELF's symbols (PLAN.md M32 RE-4).
+pub const disas_labels = @import("frontend/disas_labels.zig");
 /// One `ladybug emu` run, composed, and the parts other runs share (PLAN.md M32 ST-12).
 pub const emu_run = @import("frontend/emu_run.zig");
 /// The calling conventions the fuzzer needs (PLAN.md M28 FZ-3..5).
@@ -116,6 +118,7 @@ test {
     _ = kvm_cli;
     _ = cli;
     _ = agent_json;
+    _ = disas_labels;
     _ = emu_run;
     _ = svd;
     _ = scaffold;
