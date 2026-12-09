@@ -10487,8 +10487,12 @@ next changed.
   `saveCore`/`restoreCore` is compiled and in a test per core ("Core:
   every Cpu field is in the snapshot or named as not state"); the
   helper's own test is in snapcopy.zig. No `Core` declaration changed:
-  layout hashes and snapshot bytes are the reference build's (the gate's
-  snapshot checks below). Classifying found:
+  layout hashes and snapshot bytes are the reference build's: against a
+  ReleaseFast build of cbd19c7, unit, corpus (123), trace, determinism,
+  snapshot, snapfile, snaptree, revcheck, mcp, fork and arch pass on
+  Debug; snapboot (8 identical) and eight kernel fingerprints (Malta
+  both orders, RV32, RV64, x86, Xtensa, A64 secure chain, A32 SMP) on
+  ReleaseFast. Classifying found:
   - **A64 `excl_hi` is guest state not in `Core`** (a real bug, not
     fixed: it changes `Core`'s layout and hash). LDXP keeps its second
     doubleword there for STXP's compare (`hExclHiCheck`); a snapshot
