@@ -140,10 +140,11 @@ pub fn concat(gpa: Allocator, head: *const Block, tail: *const Block, slot: u64,
 }
 
 /// Could any of `insts` reach a device, a hook or the address space's
-/// code tracking: a guest access, or a helper other than the clock sync?
+/// code tracking: a guest access (a compare-and-swap among them), or a
+/// helper other than the clock sync?
 fn touches(insts: []const op.Inst, clock_helper: u64) bool {
     for (insts) |inst| switch (inst.op) {
-        .guest_ld, .guest_st, .guest_ld_excl, .guest_st_cond => return true,
+        .guest_ld, .guest_st, .guest_ld_excl, .guest_st_cond, .cmpxchg => return true,
         .call => if (inst.imm != clock_helper) return true,
         else => {},
     };
@@ -310,6 +311,42 @@ test "a join tells the engine about the boundary only where something could noti
     var abcab = try concat(gpa, &abca, &b, 0, clock);
     defer abcab.deinit();
     try testing.expectEqual(2, syncs(&abcab));
+}
+
+test "a compare-and-swap is an access a join tells the engine about (PLAN.md M32 BUG-2)" {
+    const gpa = testing.allocator;
+    const clock: u64 = 7;
+    var a = try straightBlock(gpa, 0x100, 3, 0x104);
+    defer a.deinit();
+    // A tail whose only access is a CAS (RISC-V's SC, x86's CMPXCHG): it
+    // could reach a device, or write the code that follows.
+    var c = Block.init(gpa);
+    defer c.deinit();
+    {
+        const r0 = try c.addGlobal("r0", .i32, 0);
+        const r15 = try c.addGlobal("pc", .i32, 4);
+        try c.insnStart(0x104, 0);
+        const old = try c.newTemp(.i32);
+        try c.emit(.{ .op = .cmpxchg, .ty = .i32, .dst = old, .args = .{ try c.constant(.i32, 0x4000_0000), try c.constant(.i32, 0), r0, .none }, .mem = .{ .size = .l } });
+        try c.mov(.i32, r0, old);
+        try c.mov(.i32, r15, try c.constant(.i32, 0x108));
+        try c.gotoTbSlot(0);
+        c.pc = 0x104;
+        c.pc_end = 0x108;
+        try c.verify();
+    }
+    try testing.expect(touches(c.insts.items, clock));
+    var ac = try concat(gpa, &a, &c, 0, clock);
+    defer ac.deinit();
+    var n: usize = 0;
+    for (ac.insts.items) |inst| {
+        if (inst.op == .call and inst.imm == clock) n += 1;
+    }
+    try testing.expectEqual(1, n);
+    // And as the head: what it did is told before a tail of arithmetic.
+    var ca = try concat(gpa, &c, &a, 0, clock);
+    defer ca.deinit();
+    try testing.expect(sinceSync(&c, clock));
 }
 
 test "the optimiser sees across the join" {

@@ -21,9 +21,12 @@ Exit 0 if every run matches, 1 otherwise, 2 if the build has no
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import struct
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -45,6 +48,51 @@ def one(lb, run, extra, timeout):
     return state, stop, p.stdout
 
 
+def injection_run(d):
+    """A Thumb loop that calls a function 300,000 times, with an injection
+    (`r0 = 1`) at the callee's entry, which a direct call reaches: the
+    callee's entry is inside the caller's trace (PLAN.md M32 BUG-2, where a
+    trace swallowed the `on_pc` hook). The callee returns r0, the loop sums
+    it and ends at `bkpt 0x00` if every call saw the injection, else at
+    `bkpt 0x01`."""
+    code, f, pool, n = 0x40, 0x68, 0x70, 300_000
+    off = (f - (0x46 + 4)) >> 1  # bl f, at 0x46
+    prog = [
+        (0x40, 0x2500),                                       # movs r5, #0
+        (0x42, 0x4C00 | (pool - ((0x42 + 4) & ~3)) // 4),     # ldr r4, =n
+        (0x44, 0x2000),                                       # loop: movs r0, #0
+        (0x46, 0xF000 | (off >> 11) & 0x3ff),                 # bl f
+        (0x48, 0xF800 | off & 0x7ff),
+        (0x4a, 0x182D),                                       # adds r5, r5, r0
+        (0x4c, 0x3C01),                                       # subs r4, #1
+        (0x4e, 0xD100 | ((0x44 - (0x4e + 4)) // 2) & 0xff),   # bne loop
+        (0x50, 0x4900 | (pool - ((0x50 + 4) & ~3)) // 4),     # ldr r1, =n
+        (0x52, 0x428D),                                       # cmp r5, r1
+        (0x54, 0xD000 | ((0x58 - (0x54 + 4)) // 2) & 0xff),   # beq ok
+        (0x56, 0xBE01),                                       # bkpt 1
+        (0x58, 0xBE00),                                       # ok: bkpt 0
+        (f, 0x0000),                                          # f: movs r0, r0
+        (f + 2, 0x4770),                                      # bx lr
+    ]
+    img = bytearray(pool + 4)
+    struct.pack_into("<II", img, 0, 0x20004000, code | 1)
+    for at, hw in prog:
+        struct.pack_into("<H", img, at, hw)
+    struct.pack_into("<I", img, pool, n)
+    image = os.path.join(d, "inject.bin")
+    with open(image, "wb") as fh:
+        fh.write(img)
+    with open(os.path.join(REPO, "machines", "microbit.json")) as fh:
+        m = json.load(fh)
+    m["injections"] = [{"pc": hex(f), "set": [{"reg": 0, "value": "0x1"}]}]
+    m["unmapped"] = "fault"
+    machine = os.path.join(d, "inject.json")
+    with open(machine, "w") as fh:
+        json.dump(m, fh)
+    return dict(name="inject/hot-callee", machine=machine, image=image, max_insns=None,
+                expect_stop="stop: bkpt 0x00 at pc=0x00000058")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("ladybug")
@@ -53,7 +101,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     lb = os.path.abspath(a.ladybug)
 
-    runs = tracecheck.runs()
+    tmp = tempfile.TemporaryDirectory()
+    runs = tracecheck.runs() + [injection_run(tmp.name)]
     if a.only:
         parts = [p for p in a.only.split(",") if p]
         runs = [r for r in runs if any(p in r["name"] for p in parts)]
@@ -65,8 +114,13 @@ def main(argv=None) -> int:
         if on is None or off is None:
             print("this build has no --no-trace-opt")
             return 77  # skipped (percommit.py)
-        if on == off:
+        want = r.get("expect_stop")
+        if on == off and (want is None or on[1] == want):
             same += 1
+            continue
+        if on == off:
+            bad.append(r["name"])
+            print(f"WRONG {r['name']}: {on[1]}, not {want}")
             continue
         bad.append(r["name"])
         print(f"DIFFER {r['name']}")

@@ -62,11 +62,18 @@ pub const Cache = struct {
 
     pub const Error = error{ Unsupported, OutOfMemory };
 
+    /// The largest cache: a jump patched from one block to another
+    /// (`link`) is rel32, so every block must be within 2 GiB of every
+    /// other (PLAN.md M32 BUG-7; `--jit-cache` stops at 2047 MiB).
+    pub const max_size: usize = 2047 << 20;
+
     /// A memory file of `size` bytes (rounded up to pages), none of it
-    /// backed until written, and its two views.
+    /// backed until written, and its two views. Past `max_size`: no
+    /// cache (`OutOfMemory`), so the engine runs without one.
     pub fn init(size: usize) Error!Cache {
         if (!supported) return error.Unsupported;
         const linux = std.os.linux;
+        if (size > max_size) return error.OutOfMemory;
         const len = std.mem.alignForward(usize, @max(size, page), page);
         const fd_rc = linux.memfd_create("ladybug-jit", linux.MFD.CLOEXEC);
         if (linux.errno(fd_rc) != .SUCCESS) return error.OutOfMemory;
@@ -1317,6 +1324,7 @@ test "machine code runs a block as the threaded form does" {
 test "a full cache resets, and stale code is not used" {
     if (!supported) return error.SkipZigTest;
     // One page: a handful of blocks fill it.
+    try testing.expectError(error.OutOfMemory, Cache.init(Cache.max_size + 1));
     var cache = try Cache.init(page);
     defer cache.deinit(testing.allocator);
     try fast.checkAgainst(testing.allocator, 200, 0x7e5e7, JitRunner{ .cache = &cache });

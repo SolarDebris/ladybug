@@ -366,6 +366,8 @@ pub fn Engine(comptime Arch: type) type {
         pub const clearIndex = cache_ops.clearIndex;
         pub const freeTb = cache_ops.freeTb;
         pub const freeDeferred = cache_ops.freeDeferred;
+        pub const freeOpt = cache_ops.freeOpt;
+        pub const freeEpis = cache_ops.freeEpis;
         pub const codeHalf = cache_ops.codeHalf;
         pub const current = cache_ops.current;
         pub const recheck = cache_ops.recheck;
@@ -863,12 +865,38 @@ pub fn Engine(comptime Arch: type) type {
             }
         }
 
+        /// Who must see a boundary (PLAN.md M32 ST-10): the one list of
+        /// what attached to a run wants the engine at every instruction
+        /// boundary, or at every block boundary, which `needsExact`,
+        /// `traceUsable` and `chain_quiet` (`runLoop`) each read rather
+        /// than keep a list of their own -- BUG-2 was one of three lists
+        /// missing `on_pc`.
+        ///
+        /// Every instruction: tracing (and a retire observer, which
+        /// `on_retire` carries), taint, comparison logging, breakpoints,
+        /// the debugger. An `on_insn` hook is per pc: `needsExact` asks
+        /// whether it is in the block (`blockHasHook`), `chain_quiet`
+        /// whether there is one at all (`watchers(true)`).
+        ///
+        /// Every block: coverage, which counts them; the block hook and the
+        /// pc hook (a machine file's injections, the sanitizer, the shadow
+        /// stack), which run at each; `stop_at`, tested at each.
+        pub const Watch = struct { insns: bool, blocks: bool };
+
+        pub fn watchers(self: *const Self, any_insn_hook: bool) Watch {
+            return .{
+                .insns = self.env.on_retire != null or self.env.taint != null or self.env.cmplog != null or
+                    self.env.breaks != null or self.debug_exact or (any_insn_hook and self.env.on_insn != null),
+                .blocks = self.coverage != null or self.on_block != null or self.on_pc != null or self.stop_at != null,
+            };
+        }
+
         /// Does anything need every instruction boundary of this block
-        /// exact? Tracing, taint, a breakpoint, the debugger, an
-        /// instruction hook inside it, or a budget that ends inside it.
+        /// exact? What watches every instruction (`watchers`), an
+        /// instruction hook inside it, or a budget or (with exact time) a
+        /// deadline that ends inside it.
         pub fn needsExact(self: *Self, tb: *Tb) bool {
-            return self.env.taint != null or self.env.on_retire != null or self.env.cmplog != null or
-                self.env.breaks != null or self.blockHasHook(tb) or self.debug_exact or
+            return self.watchers(false).insns or self.blockHasHook(tb) or
                 (if (self.env.budget) |left| left < tb.insns else false) or
                 self.deadlineInside(tb) != null;
         }
@@ -956,10 +984,7 @@ pub fn Engine(comptime Arch: type) type {
             if (self.pending) |p| if (p.tb == tb) self.settle();
             if (self.last_exit == .direct and self.last_exit.direct.tb == tb) self.last_exit = .none;
             if (tb.opt) |o| {
-                self.freeDeferred(&o.deferred);
-                o.block.deinit();
-                self.gpa.free(o.scratch);
-                self.gpa.destroy(o);
+                self.freeOpt(o);
                 tb.opt = null;
             }
             if (tb.fast) |*f| f.deinit(self.gpa);
@@ -993,6 +1018,7 @@ pub fn Engine(comptime Arch: type) type {
             // keeps running.
             o.block.verify() catch {
                 if (std.debug.runtime_safety) @panic("ir.opt produced a block that does not verify");
+                o.deinit(self.gpa);
                 return;
             };
             if (o.block.temps.items.len > self.scratch.items.len) try self.scratch.resize(self.gpa, o.block.temps.items.len);
@@ -1010,59 +1036,64 @@ pub fn Engine(comptime Arch: type) type {
                     for (e.writes) |wr| w.print(" -> env+{x} ({d} bytes)\n", .{ wr.offset, wr.size }) catch {};
                 }
             };
-            // Move the block and the epilogues into the Tb.
+            // Move the block and the epilogues into an optimised form of
+            // its own, and give it to the Tb only once nothing more can
+            // fail (PLAN.md M32 BUG-7: the Tb held it, and its compact
+            // form, when a later step failed and freed them).
             const ob = try self.gpa.create(Opt);
-            errdefer self.gpa.destroy(ob);
             ob.* = .{ .block = o.block, .deferred = .{ .epis = &.{}, .stops = o.stops, .stop_epi = &.{}, .stop_of = &.{} } };
-            const d = &ob.deferred;
             o.stops = &.{};
             o.block = ir.Block.init(self.gpa);
+            var fast: ?ir.fast.Code = null;
+            errdefer {
+                if (fast) |*f| f.deinit(self.gpa);
+                self.freeOpt(ob);
+            }
+            const d = &ob.deferred;
             const opt_block = &ob.block;
             if (self.compact) {
-                tb.fast = try ir.fast.compile(self.gpa, opt_block, self.env.state);
+                fast = try ir.fast.compile(self.gpa, opt_block, self.env.state);
             } else {
                 ob.scratch = try self.gpa.alloc(u64, opt_block.temps.items.len);
                 @memset(ob.scratch, 0);
             }
-            const epis = try self.gpa.alloc(Epi, o.epis.len);
-            var built: usize = 0;
-            errdefer {
-                for (epis[0..built]) |*e| {
-                    if (e.fast) |*f| f.deinit(self.gpa);
-                    e.block.deinit();
+            {
+                const epis = try self.gpa.alloc(Epi, o.epis.len);
+                var built: usize = 0;
+                errdefer {
+                    self.freeEpis(epis[0..built]);
+                    self.gpa.free(epis);
                 }
-                self.gpa.free(epis);
-            }
-            for (o.epis, 0..) |*src_e, i| {
-                var eb = ir.Block.init(self.gpa);
-                errdefer eb.deinit();
-                // The temps are the optimised block's own table, aliased (a
-                // zero-capacity list frees nothing), not copied: an
-                // epilogue reads that block's temps by index.
-                eb.temps = .{ .items = opt_block.temps.items, .capacity = 0 };
-                try eb.insts.appendSlice(self.gpa, src_e.insts);
-                try eb.insts.append(self.gpa, .{ .op = .exit_tb, .imm = 0 });
-                eb.pc = opt_block.pc;
-                eb.pc_end = opt_block.pc_end;
-                // It reads temps the block wrote: not something verify
-                // would pass, and not something it needs to; marked so the
-                // interpreter keeps the scratch it runs on.
-                eb.verified = true;
-                epis[i] = .{ .key = src_e.key, .block = eb, .writes = src_e.writes, .wbits = src_e.wbits };
-                src_e.writes = &.{};
-                src_e.wbits = .{};
-                var ww: std.ArrayList(WordBits) = .empty;
-                errdefer ww.deinit(self.gpa);
-                const nw = (epis[i].wbits.bit_length + @bitSizeOf(usize) - 1) / @bitSizeOf(usize);
-                for (epis[i].wbits.masks[0..nw], 0..) |m, wi| {
-                    if (m != 0) try ww.append(self.gpa, .{ .index = wi, .bits = m });
+                for (o.epis, 0..) |*src_e, i| {
+                    var eb = ir.Block.init(self.gpa);
+                    errdefer eb.deinit();
+                    // The temps are the optimised block's own table, aliased (a
+                    // zero-capacity list frees nothing), not copied: an
+                    // epilogue reads that block's temps by index.
+                    eb.temps = .{ .items = opt_block.temps.items, .capacity = 0 };
+                    try eb.insts.appendSlice(self.gpa, src_e.insts);
+                    try eb.insts.append(self.gpa, .{ .op = .exit_tb, .imm = 0 });
+                    eb.pc = opt_block.pc;
+                    eb.pc_end = opt_block.pc_end;
+                    // It reads temps the block wrote: not something verify
+                    // would pass, and not something it needs to; marked so the
+                    // interpreter keeps the scratch it runs on.
+                    eb.verified = true;
+                    var ww: std.ArrayList(WordBits) = .empty;
+                    errdefer ww.deinit(self.gpa);
+                    const nw = (src_e.wbits.bit_length + @bitSizeOf(usize) - 1) / @bitSizeOf(usize);
+                    for (src_e.wbits.masks[0..nw], 0..) |m, wi| {
+                        if (m != 0) try ww.append(self.gpa, .{ .index = wi, .bits = m });
+                    }
+                    const wwords = try ww.toOwnedSlice(self.gpa);
+                    epis[i] = .{ .key = src_e.key, .block = eb, .writes = src_e.writes, .wbits = src_e.wbits, .wwords = wwords };
+                    src_e.writes = &.{};
+                    src_e.wbits = .{};
+                    built += 1;
                 }
-                epis[i].wwords = try ww.toOwnedSlice(self.gpa);
-                built += 1;
+                d.epis = epis;
             }
-            d.epis = epis;
-            tb.opt = ob;
-            if (epis.len != 0) {
+            if (d.epis.len != 0) {
                 try self.buildStops(ob, opt_block);
                 for (0..2) |n| {
                     if (d.exit_epi[n] != null) if (succ[n]) |t| {
@@ -1070,6 +1101,8 @@ pub fn Engine(comptime Arch: type) type {
                     };
                 }
             }
+            tb.fast = fast;
+            tb.opt = ob;
             o.deinit(self.gpa);
         }
 
@@ -1079,28 +1112,42 @@ pub fn Engine(comptime Arch: type) type {
         /// (`ensureStops`).
         fn buildStops(self: *Self, ob: *Opt, opt_block: *const ir.Block) Allocator.Error!void {
             const d = &ob.deferred;
+            // (The stops are the block's either way, freed with it.)
             if (d.stops.len == 0) d.stops = try ir.opt.stopsOf(self.gpa, opt_block, self.env.state.len);
-            d.stop_of = try self.gpa.alloc(?u32, opt_block.insts.items.len);
-            @memset(d.stop_of, null);
-            d.stop_epi = try self.gpa.alloc(?u32, d.stops.len);
+            // Built aside, and filled in only whole: a failure leaves the
+            // table not ready, to be built again (PLAN.md M32 BUG-7).
+            const stop_of = try self.gpa.alloc(?u32, opt_block.insts.items.len);
+            errdefer self.gpa.free(stop_of);
+            @memset(stop_of, null);
+            const stop_epi = try self.gpa.alloc(?u32, d.stops.len);
+            errdefer self.gpa.free(stop_epi);
+            var other_must: @TypeOf(d.other_must) = null;
+            errdefer if (other_must) |*m| m.deinit(self.gpa);
+            var exit_must = d.exit_must;
+            var exit_epi = d.exit_epi;
             for (d.stops, 0..) |st, si| {
-                d.stop_of[st.index] = @intCast(si);
-                d.stop_epi[si] = null;
+                stop_of[st.index] = @intCast(si);
+                stop_epi[si] = null;
                 for (d.epis, 0..) |e, ei| if (e.key.eql(st.key)) {
-                    d.stop_epi[si] = @intCast(ei);
+                    stop_epi[si] = @intCast(ei);
                 };
                 switch (st.key.kind) {
                     .exit0, .exit1 => {
                         const n: usize = if (st.key.kind == .exit0) 0 else 1;
-                        d.exit_must[n] = &d.stops[si].must;
-                        d.exit_epi[n] = d.stop_epi[si];
+                        exit_must[n] = &d.stops[si].must;
+                        exit_epi[n] = stop_epi[si];
                     },
                     .exit_other => {
-                        if (d.other_must) |*m| m.setIntersection(st.must) else d.other_must = try st.must.clone(self.gpa);
+                        if (other_must) |*m| m.setIntersection(st.must) else other_must = try st.must.clone(self.gpa);
                     },
                     else => {},
                 }
             }
+            d.stop_of = stop_of;
+            d.stop_epi = stop_epi;
+            d.other_must = other_must;
+            d.exit_must = exit_must;
+            d.exit_epi = exit_epi;
             d.ready = true;
         }
 
@@ -1342,11 +1389,11 @@ pub fn Engine(comptime Arch: type) type {
             self.env.on_retire = if (self.tracing()) .{ .ctx = self, .func = onRetire } else self.retire_observer;
             // Direct chaining skips the loop between blocks: only when
             // nothing attached wants to see each boundary or instruction
-            // (the test `needsExact` and `traceUsable` make per block).
-            self.chain_quiet = self.jit_chain and self.chain and
-                self.env.on_retire == null and self.env.taint == null and self.env.cmplog == null and self.env.breaks == null and
-                self.env.on_insn == null and !self.debug_exact and self.coverage == null and
-                self.on_block == null and self.on_pc == null and self.stop_at == null and
+            // (`watchers`, which `needsExact` and `traceUsable` read per
+            // block) -- nor the MMIO models, whose sites the loop infers
+            // after each block from the block that ran (a trace is one).
+            const watch = self.watchers(true);
+            self.chain_quiet = self.jit_chain and self.chain and !watch.insns and !watch.blocks and
                 self.space.models == null;
             if (self.chain_quiet and self.jump_links == null) {
                 if (self.gpa.create([jump_cache_size]chain_mod.Link)) |j| {
@@ -2356,6 +2403,102 @@ test "a code write on a trace's page drops the trace and the blocks there" {
     _ = try e.run(40);
     // 10 iterations of A (+1) and the new B (+5).
     try testing.expectEqual(r0 + 60, toy.state.r0);
+}
+
+test "a pc hook inside a trace still runs at every entry of its block (PLAN.md M32 BUG-2)" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    // A (0): r0 += 1 ; jump B   B (4): r0 += 2 ; jump A -- hot, so A + B
+    // becomes a trace, and B's entry is inside it.
+    try toyProgram(&s, &.{ 0x0101, 0x0202, 0x0102, 0x0200 });
+    var toy = Toy{};
+    var e = Engine(Toy).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    e.hot = 2;
+    e.trace_warmup = 0;
+    _ = try e.run(400);
+    try testing.expect(e.cache.get(.{ .pc = 0, .mode = 0, .pa = 0 }).?.trace != null);
+
+    // An injection at B's entry, as a machine file's `injections` makes:
+    // r0 = 100 there, every time.
+    const Inject = struct {
+        var n: u32 = 0;
+        fn hook(ctx: ?*anyopaque, at: u64) void {
+            if (at != 4) return;
+            const t: *Toy = @ptrCast(@alignCast(ctx.?));
+            t.state.r0 = 100;
+            n += 1;
+        }
+    };
+    Inject.n = 0;
+    e.on_pc = .{ .ctx = &toy, .func = Inject.hook };
+    toy.state.pc = 0;
+    toy.state.r0 = 0;
+    // 10 iterations of A and B: B's entry 10 times, each ending r0 = 102.
+    _ = try e.run(40);
+    try testing.expectEqual(10, Inject.n);
+    try testing.expectEqual(102, toy.state.r0);
+}
+
+/// Everything the cache can reach is a live block (not one given back to
+/// the free list), and the page index is whole.
+fn checkSound(e: anytype) !void {
+    var c = e.cache.valueIterator();
+    while (c.next()) |p| for ([_]?*Engine(Toy).Tb{ p.*, p.*.trace }) |m| {
+        const tb = m orelse continue;
+        try testing.expect(tb.serial != 0);
+        try testing.expect(std.mem.indexOfScalar(*Engine(Toy).Tb, e.tb_free.items, tb) == null);
+        if (tb.opt) |o| if (o.deferred.ready) try testing.expectEqual(o.block.insts.items.len, o.deferred.stop_of.len);
+    };
+    try checkIndex(e);
+}
+
+/// Translate, optimise (plainly and with deferred writes), join a trace
+/// and drop blocks on written code, all through `gpa`: under
+/// `checkAllAllocationFailures`, a failure at any allocation has to leave
+/// the engine sound and leak nothing (PLAN.md M32 BUG-7).
+fn translateOptimiseInvalidate(gpa: Allocator) !void {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x2000);
+    // A (0): r0 += 1 ; f = (r0 & 1) ^ 1 ; jump B
+    // B (6): f = (r0 & 2) ^ 2 ; r0 += f ; jump A
+    // C (0x1000): r0 += 7 ; jump A
+    try toyProgram(&s, &.{ 0x0101, 0x0601, 0x0203, 0x0602, 0x0700, 0x0200 });
+    try toyProgramAt(&s, 0x1000, &.{ 0x0107, 0x0200 });
+    var toy = Toy{};
+    var e = Engine(Toy).init(gpa, &toy, &s);
+    defer e.deinit();
+    errdefer checkSound(&e) catch @panic("the engine is not sound after a failed allocation");
+    e.opt_options.deferral = true;
+    const a = try e.lookup(0, 0);
+    const b = try e.lookup(6, 0);
+    const c = try e.lookup(0x1000, 0);
+    _ = c;
+    a.next[0] = tbcache.TbRef.of(b);
+    b.next[0] = tbcache.TbRef.of(a);
+    try e.optimizeTb(a, false);
+    e.dropOpt(a);
+    try e.optimizeTb(a, true);
+    try e.optimizeTb(b, true);
+    try testing.expect(a.opt.?.deferred.ready);
+    try e.joinTrace(a, b, 0);
+    try testing.expect(a.trace != null);
+    try checkSound(&e);
+    // A code write on C's page, then on A's and B's.
+    try s.store(0x1000, 2, .little, 0x0109);
+    try e.invalidateWritten();
+    try testing.expect(e.cache.get(.{ .pc = 0x1000, .mode = 0, .pa = 0x1000 }) == null);
+    try checkSound(&e);
+    try s.store(6, 2, .little, 0x0603);
+    try e.invalidateWritten();
+    try testing.expectEqual(0, e.cache.count());
+    try checkSound(&e);
+}
+
+test "a failed allocation leaves the block cache sound: translate, optimise, trace, invalidate (PLAN.md M32 BUG-7)" {
+    try testing.checkAllAllocationFailures(testing.allocator, translateOptimiseInvalidate, .{});
 }
 
 /// Every block and trace the page index lists is alive and on that page,

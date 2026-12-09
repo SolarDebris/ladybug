@@ -67,12 +67,10 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
         pub fn traceUsable(self: *Self, tr: *Tb) bool {
             // Everything that wants an exact instruction boundary.
             if (self.needsExact(tr)) return false;
-            // Coverage counts blocks, and a block hook runs per block:
-            // inside a trace only the head would be seen.
-            if (self.coverage != null or self.on_block != null) return false;
-            // `stop_at` is tested between blocks, so a pc inside the trace
-            // would be run past.
-            if (self.stop_at != null) return false;
+            // Everything that wants every block boundary (`watchers`):
+            // inside a trace only the head's would be seen, and a `stop_at`
+            // pc inside it run past.
+            if (self.watchers(false).blocks) return false;
             // A device deadline, or something the core itself does on the
             // clock (SysTick, the interrupt trigger), must be serviced at
             // the boundary it falls on. The trace advances the clock by at
@@ -147,10 +145,13 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             const owner = if (head.trace_blocks == 0) head else (head.trace_owner orelse return);
             const clock_helper: ?u64 = if (comptime @hasDecl(Arch, "clockSyncHelper")) Arch.clockSyncHelper() else null;
             var joined = try ir.trace.concat(self.gpa, &head.raw, &tail.raw, slot, clock_helper);
-            errdefer joined.deinit();
+            // Once the trace's Tb holds the joined block, a failure frees
+            // that Tb whole: its optimised form too (PLAN.md M32 BUG-7).
+            var handed = false;
+            errdefer if (!handed) joined.deinit();
             try joined.verify();
             const tr = try self.newTb(.{ .raw = undefined });
-            errdefer self.releaseTb(tr);
+            errdefer if (!handed) self.releaseTb(tr);
             const serial = tr.serial;
             var pages: [4]u64 = undefined;
             var np: u8 = 0;
@@ -210,8 +211,9 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
                 .trace_owner = owner,
                 .serial = serial,
             };
+            handed = true;
+            errdefer self.freeTb(tr);
             if (self.optimize) try self.optimizeTb(tr, false);
-            errdefer self.unindexTb(tr);
             try self.indexTb(tr);
             // Replacing a trace: nothing may still owe it an epilogue, and
             // nothing else can be holding a pointer -- a trace is never in

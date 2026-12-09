@@ -10068,6 +10068,14 @@ later "0 failed, 0 skipped" rests on it.
   `ir.trace.touches` (src/ir/trace.zig:144) does not count `.cmpxchg`
   (RISC-V's SC, x86, Xtensa), so a head whose only access is one that
   writes the tail's code or stops the run goes on into the tail.
+  *Done (2026-12-08).* `traceUsable` refuses a trace while `on_pc` is
+  set; `touches` counts `.cmpxchg`. Tests: tracejoin_check's new case
+  `inject/hot-callee` (the Thumb loop above, built at run time on
+  microbit.json with an injection at the callee, which must stop at
+  `bkpt 0x00` with traces as without -- it read `bkpt 0x01` before);
+  engine.zig "a pc hook inside a trace still runs at every entry of its
+  block" (2 hook calls of 10 before); trace.zig "a compare-and-swap is an
+  access a join tells the engine about". ST-10's predicate below.
 - **BUG-3. Input that panics** where docs/json.md promises exit 1 or 3
   and an object, and image_formats.zig's header "never a panic". On a
   ReleaseFast build the same lines wrap or read out of bounds.
@@ -10364,6 +10372,24 @@ later "0 failed, 0 skipped" rests on it.
     `std.testing.checkAllAllocationFailures`.
   - ir/jit.zig:149: a patched jump is rel32 and `--jit-cache` accepts
     4096 MiB (cli.zig:600). Cap it at 2047.
+  *Done (2026-12-08), these two bullets.* tbcache `lookup` reserves the
+  scratch, the hash table's room and the page index before the cache
+  takes the block (and tells `on_translate` after); `optimizeTb` builds
+  the optimised form, its compact form and its epilogues aside and gives
+  them to the Tb last (the 1064 and 1022 cases; an epilogue's writes and
+  word masks are freed on failure too, which leaked); `buildStops` fills
+  its table only whole, so `ensureStops` can retry; `joinTrace` frees the
+  trace Tb whole when optimising or indexing it fails;
+  `invalidateWritten` reserves the SMC counts and the dead lists before
+  marking anything, and flushes the whole cache if that fails (the
+  written pages are already taken from the address space). Test:
+  engine.zig "a failed allocation leaves the block cache sound" under
+  `checkAllAllocationFailures` (translate, optimise plain and deferred,
+  join, invalidate two pages; it panicked on the old `lookup`).
+  `--jit-cache` above 2047 is refused with its own message
+  (`JitCacheTooLarge`), and `ir.jit.Cache.init` refuses more than
+  `max_size` (a guard for any other caller); tests in cli.zig
+  and jit.zig. The usage line in main.zig does not state the bound.
   - ci.py's finish: a pull request from a fork has a read-only token,
     the comment's POST is refused, exit 3 with every check passing; the
     comment it edits is any that holds the marker, whoever wrote it.
@@ -10425,6 +10451,38 @@ next changed.
   tests, in the same order" (mips/cpu.zig:582 and 612, riscv/cpu.zig:1115
   and 1156) -- one `pendingWork(now)` per core that both come from.
   Trace-critical: alone, behind the full gate.
+  *Done (2026-12-08).* Engine: `watchers(any_insn_hook)` is the one list
+  of what wants every instruction boundary (tracing and the retire
+  observer, taint, cmplog, breakpoints, the debugger; an `on_insn` hook
+  at all when asked) and every block boundary (coverage, the block hook,
+  the pc hook, `stop_at`); `needsExact` (with the per-block hook test,
+  the budget and the exact-time deadline), `traceUsable` (with the
+  device and core deadlines) and `chain_quiet` (with the MMIO models,
+  which only the loop's per-block inference needs) read it. Cores:
+  mips, riscv and x86 have one `pendingWork(now)`; `quietBoundary` is
+  its negation (noting the time), and `beforeBlock` returns at once,
+  having noted the time, when it is false -- so a test missing from it
+  is missed on every run, where the gate sees it, rather than only where
+  machine code chains. (Each was checked to be a no-op path in the old
+  `beforeBlock` under the same conditions.) Not done, and why: the
+  ARM A and A64 `quietBoundary` answer a narrower question, valid only
+  at a direct exit (an interrupt cannot have become deliverable there,
+  since MSR, CPS and exception returns end their block otherwise), and
+  do not test the IRQ/FIQ lines or `wfe_due` at all, so `beforeBlock`
+  cannot return early on them without changing what it does after an
+  `exit_tb`; they keep their own test. The ARM M, Xtensa cores have no
+  `quietBoundary` (they do not chain). `ir.trace.touches` is not the
+  same question (which IR ops could reach a device or code tracking, not
+  what is attached to the run) and stays its own list, with BUG-2's
+  `.cmpxchg`. Finding, not fixed: ARM A's and A64's `beforeBlock` clear
+  a passed `wfe_due` even while awake, which a chained boundary does not
+  (`quietBoundary` does not test it, and `quietUntil` drops a passed
+  one), so a core woken early from WFE that then runs chained past the
+  deadline still holds it; a later WFE with no event stream (which does
+  not set `wfe_due` anew) would then see it at its next boundary and
+  wake at once, where the loop alone would have cleared it. By reading,
+  not run. No trace, snapshot or fingerprint moved (checks in the
+  commit).
 - **ST-11. The gate's process runner.** 43 scripts in tests/firmware
   make 141 direct subprocess calls, about 20 with their own `run`;
   agent_check, hle_check, library_check and agent_trial_check carry

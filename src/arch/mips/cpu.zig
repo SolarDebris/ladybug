@@ -582,6 +582,10 @@ pub const Cpu = struct {
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
         self.last_retired = now;
+        // Nothing but the time to note: what `pendingWork` says, which
+        // `quietBoundary` reads too -- so a test it lacks is missed here
+        // as well, on every run, not only where machine code chains.
+        if (!self.pendingWork(now)) return null;
         self.timerUpdate(now);
         const after_eret = now == self.eret_clock;
         self.eret_clock = std.math.maxInt(u64);
@@ -602,16 +606,22 @@ pub const Cpu = struct {
     }
 
     /// Would `beforeBlock` at `now` do anything but note the time (PLAN.md
-    /// M26, M29 SP-3)? Not with the timer due, an interrupt it would take,
-    /// an ERET's clock still to forget, the core asleep, translation to
-    /// check again (`remap`), or a device having asked to be looked at
-    /// (`exit_request`): then machine code may jump straight on into the
-    /// next block. The same tests as beforeBlock's.
+    /// M26, M29 SP-3, M32 ST-10)? Yes with the timer due, an interrupt it
+    /// would take, an ERET's clock still to forget, the core asleep,
+    /// translation to check again (`remap`), or a device having asked to
+    /// be looked at (`exit_request`). The one list both `beforeBlock`
+    /// (which returns at once without) and `quietBoundary` read.
+    fn pendingWork(self: *const Cpu, now: u64) bool {
+        if (self.exit_request or self.remap != 0 or self.sleeping != .awake) return true;
+        if (self.eret_clock != std.math.maxInt(u64)) return true;
+        if (now >= self.cp0.timer_due) return true;
+        return self.pendingIp() & self.cp0.status & 0xff00 != 0 and self.interruptsEnabled();
+    }
+
+    /// Nothing pending (`pendingWork`): machine code may jump straight on
+    /// into the next block, noting the time as `beforeBlock` would.
     pub fn quietBoundary(self: *Cpu, now: u64) bool {
-        if (self.exit_request or self.remap != 0 or self.sleeping != .awake) return false;
-        if (self.eret_clock != std.math.maxInt(u64)) return false;
-        if (now >= self.cp0.timer_due) return false;
-        if (self.pendingIp() & self.cp0.status & 0xff00 != 0 and self.interruptsEnabled()) return false;
+        if (self.pendingWork(now)) return false;
         self.last_retired = now;
         return true;
     }

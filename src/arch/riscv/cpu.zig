@@ -1114,6 +1114,13 @@ pub fn Hart(comptime xlen: u8) type {
             /// enabled one wakes WFI whether or not it is taken.
             pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
                 _ = space;
+                // Nothing but the time to note: what `pendingWork` says,
+                // which `quietBoundary` reads too -- so a test it lacks is
+                // missed here as well, on every run.
+                if (!self.pendingWork(now)) {
+                    self.last_retired = now;
+                    return null;
+                }
                 if (self.deferred_stop) |s| {
                     self.deferred_stop = null;
                     return s;
@@ -1147,18 +1154,25 @@ pub fn Hart(comptime xlen: u8) type {
             }
 
             /// Would `beforeBlock` at `now` do anything but note the time
-            /// (PLAN.md M26)? Not with a stop or an ESP32-C3 reset owed, the
-            /// timer due, an interrupt to take, the hart asleep, translation
-            /// to check again (`remap`), or a device or another hart having
-            /// asked to be looked at (`exit_request`): then machine code may
-            /// jump straight on into the next block. The same tests, in the
-            /// same order, as beforeBlock's.
+            /// (PLAN.md M26, M32 ST-10)? Yes with a stop or an ESP32-C3
+            /// reset owed, the timer due, an interrupt to take, the hart
+            /// asleep (an interrupt pending and enabled wakes it whether
+            /// or not it is taken), translation to check again (`remap`),
+            /// or a device or another hart having asked to be looked at
+            /// (`exit_request`). The one list both `beforeBlock` (which
+            /// returns at once without) and `quietBoundary` read.
+            fn pendingWork(self: *const Cpu, now: u64) bool {
+                if (self.exit_request or self.remap != 0 or self.sleeping != .awake) return true;
+                if (self.deferred_stop != null or self.esp.reset_pending != 0) return true;
+                if (now >= self.csr.timer_due) return true;
+                return self.pendingInterrupt() != null;
+            }
+
+            /// Nothing pending (`pendingWork`): machine code may jump
+            /// straight on into the next block, noting the time as
+            /// `beforeBlock` would.
             pub fn quietBoundary(self: *Cpu, now: u64) bool {
-                if (self.exit_request or self.remap != 0 or self.sleeping != .awake) return false;
-                if (self.deferred_stop != null or self.esp.reset_pending != 0) return false;
-                const c = &self.csr;
-                if (now >= c.timer_due) return false;
-                if (self.mip() & c.mie != 0 and self.pendingInterrupt() != null) return false;
+                if (self.pendingWork(now)) return false;
                 self.last_retired = now;
                 return true;
             }
