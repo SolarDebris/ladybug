@@ -425,7 +425,7 @@ instruction where ladybug's trace and a reference's differ.
 
 | Field | |
 |---|---|
-| `reference` | `spec` as given; `kind` `qemu`, `oracle` or `trace`; `preset`, `oracle`, `path`, `command` where they apply; `insns`, the lines it traced |
+| `reference` | `spec` as given; `kind` `qemu`, `oracle` or `trace`; `preset`, `oracle`, `path`, `command` where they apply; `insns`, the lines it traced; for a `qemu-m:` board, `stop`: why QEMU stopped -- `max-insns`, `done-marker`, `idle` (its log quiet 10 s), `timeout` or `qemu-exited N` |
 | `ladybug` | the instructions it traced, its stop line, its command |
 | `compared` | the instructions compared: up to and including the divergence, else as far as both go |
 | `divergence` | `null` when they agree. `index`: the instruction (0 is the first traced), the line both traces' formats share (docs/trace-format.md: the instruction and the state it left). `pc`/`symbol`: ladybug's pc there. `differing`: the fields of the line that differ (`pc` among them when the two went different ways). `registers` are the line's fields as `"0x..."`. `mmio`: ladybug's device accesses (MMIO, or unmapped space that completed) by instructions `index - window` .. `index`, oldest first -- `index` is the instruction that made each; `reference_mmio` the same from a binary-trace reference. `previous`: the `last` instructions before it |

@@ -263,7 +263,7 @@ produced no trace (`error` says why).
 | `--ref` | The reference |
 |---|---|
 | `qemu:PRESET` | QEMU through the arch suites' oracles, configured as `tests/firmware/arch/run_arch.py` does: `v6m`, `dspvfp`, `v8m`, `v8m23`, `v81m`, `a32`, `v7a`, `a64`, `mips`, `mipsel`, `riscv`, `riscv64`, `xtensa`, `xtensa-lx106`, `x86`. Without `-M`, the preset's machine file. For `a32`, `v7a` and `a64` ladybug's two lines for a prefetch abort are folded into the oracle's one |
-| `qemu-m:BOARD` | any Cortex-M board QEMU has (`oracle_qemu.py --machine BOARD`); `tools/qemu_trace_diff.py` is this |
+| `qemu-m:BOARD` | any Cortex-M board QEMU has (`oracle_qemu.py`'s log and format, `tools/qemu_trace_diff.py` is this), read as QEMU writes it: QEMU stops at `--max-insns`, at the done marker, after 10 s of quiet log (asleep in a WFI nothing wakes) or at `--timeout`, and `reference.stop` says which |
 | `esp32c3`, `esp32` | Espressif's QEMU fork (`oracle_esp32c3.py`, `oracle_esp32.py`) |
 | `oracle:SCRIPT` | any `tests/firmware/oracle_*.py`, with `--oracle-args` |
 | `trace:FILE` | a recorded trace: text (`emu --trace`'s stderr, an oracle's `--trace-file`) or binary (`emu --trace-out`). The reference for a target only hardware runs |
@@ -275,6 +275,10 @@ the state it left. QEMU is run first, for `--max-insns`; ladybug then for
 as many instructions as QEMU traced. The oracles come from
 `$LADYBUG_SRC/tests/firmware` (`ladybug diff` sets it to the tree it was
 built from).
+
+`--console-in FILE` gives both sides' UART the file's bytes from the
+start (`emu --console-in`; a `qemu-m:` board's serial input), for a
+program that waits for input. The MCP `diff` tool does not take it yet.
 
 The MCP `diff` tool runs the open machine's files from reset; it is the
 same function.
