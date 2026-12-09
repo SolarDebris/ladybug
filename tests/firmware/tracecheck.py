@@ -77,7 +77,7 @@ def corpus_check() -> int:
     missing = sorted(want - built)
     extra = sorted(known - want)
     for n in missing:
-        print(f"missing  {n}" + ("" if n in known else " (no longer in runs())"))
+        print(f"missing  {n}" + ("" if n in known else " (not built, or no longer in runs())"))
     for n in extra:
         print(f"unlisted {n} (add it to trace_corpus.txt)")
     print(f"corpus: {len(want & built)} of {len(want)} runs built, {len(missing)} missing, {len(extra)} unlisted")
