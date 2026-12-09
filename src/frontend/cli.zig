@@ -8,6 +8,7 @@ const std = @import("std");
 const arch = @import("../kvm/x86_64.zig");
 const HwBreakpoint = arch.HwBreakpoint;
 const loader = @import("../core/loader.zig");
+const Schedule = @import("../emu/schedule.zig").Schedule;
 
 pub const Command = enum {
     run,
@@ -128,6 +129,8 @@ pub const ParseError = error{
     BadFormat,
     /// `--stop-on` names no stop condition ladybug knows.
     BadStopOn,
+    /// `--schedule` names no schedule ladybug knows.
+    BadSchedule,
 };
 
 /// The most `--break` addresses a single command line may declare. Past this,
@@ -374,6 +377,10 @@ pub const EmuOptions = struct {
     /// `--jit` / `--no-jit`: compile hot compact blocks to machine code, or
     /// run them threaded (M12.P S4). Null: the engine's default (on).
     jit: ?bool = null,
+    /// `--schedule NAME`: the machine file's `"schedule"` overridden --
+    /// `threads` runs each core on its own host thread, not exactly
+    /// (PLAN.md M32 SP-6 item 3).
+    schedule: ?Schedule = null,
     /// `--jit-after N`: compact runs before a block is compiled to machine
     /// code (default 64; 1: at once).
     jit_after: ?u32 = null,
@@ -705,6 +712,14 @@ pub const emu_table = [_]Row(EmuOptions){
     \\      --jit, --no-jit    compile hot blocks to machine code (the default), or never
     },
     .{ .names = &.{"--no-jit"}, .set = E.to("jit", false) },
+    .{ .names = &.{"--schedule"}, .value = true, .set = struct {
+        fn s(o: *EmuOptions, v: []const u8) ParseError!void {
+            o.schedule = Schedule.parse(v) orelse return ParseError.BadSchedule;
+        }
+    }.s, .help =
+    \\      --schedule NAME    how several cores run, over the machine file's: threads
+    \\                         puts each on its own host thread (fast, not exact)
+    },
     .{ .names = &.{"--jit-after"}, .value = true, .set = struct {
         fn s(o: *EmuOptions, v: []const u8) ParseError!void {
             const n = try parseAddr(v);
@@ -1605,6 +1620,7 @@ pub fn explain(err: ParseError) []const u8 {
         ParseError.BadDumpItem => "-d takes a list of op, op_opt",
         ParseError.BadFormat => "--format takes elf, bin, ihex, srec, uimage, fit or android",
         ParseError.BadStopOn => "--stop-on takes unmodelled",
+        ParseError.BadSchedule => "--schedule takes qemu-rr-icount, qemu-rr, esp-fork, esp-fork-kick-one, single or threads",
     };
 }
 

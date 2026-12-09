@@ -448,6 +448,14 @@ pub fn writeEmu(w: *Io.Writer, s: anytype, f: EmuFields) !void {
     try jw.write(info.cpu);
     try jw.objectField("retired");
     try jw.write(s.retired());
+    // Each core on its own host thread: not QEMU's schedule, not repeatable
+    // (PLAN.md M32 SP-6 item 3). Absent on every exact run.
+    if (s.notExact()) {
+        try jw.objectField("exact");
+        try jw.write(false);
+        try jw.objectField("schedule");
+        try jw.write("threads");
+    }
     try jw.objectField("stop");
     try writeStop(&jw, f.stop, f.cause, syms, pc_now);
     try jw.objectField("console");

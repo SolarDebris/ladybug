@@ -1,0 +1,45 @@
+# ThreadSanitizer suppressions for a run with "schedule": "threads"
+# (PLAN.md M32 SP-6 item 3): the races that design has on purpose. Use with
+# a `zig build -Dtsan=true` build:
+#   TSAN_OPTIONS="suppressions=tools/tsan-threads.supp" ladybug emu --schedule threads ...
+# Each entry matches only the racing access's own function (race_top).
+
+# A core's exit request, set by another core or a device under the machine
+# lock and read without it at every instruction start and chained boundary.
+# A stale read ends the block one boundary later; the loop's top then
+# reads the interrupt state under the lock.
+race_top:ir.fast.sInsnStart
+race_top:ir.interp.run
+race_top:gicNotify
+race_top:vicLines
+race_top:aclintWrite
+race_top:plicOutputsFrom
+# The same lock-free look at a boundary: is anything pending, is a device
+# timer due? A stale answer only means the next boundary asks again.
+race_top:quietBoundary
+race_top:pendingWork
+race_top:pendingInterrupt
+race_top:emu.engine.TimerSource.dueNow
+race_top:emu.system.System.serviceTimers
+
+# Guest memory: two cores' plain accesses to the same RAM, or one core's
+# plain access against another's host compare-and-swap. These are the guest's
+# own races. A real board has them too.
+race_top:emu.space.readValue
+race_top:emu.space.writeValue
+race_top:emu.space.AddressSpace.memCmpxchg
+race_top:mem.readInt
+race_top:mem.writeInt
+race_top:ir.fast.GuestSt
+race_top:ir.fast.GuestLd
+
+# Code-page bits: set and cleared under the machine lock, tested without it
+# by a store. A page that becomes code is made read-only in every core's
+# TLB at once (AddressSpace.revokeWrite). A store already past that check
+# lands, as on QEMU.
+race_top:bit_set.DynamicBitSetUnmanaged.isSet
+# The scan that makes a new code page read-only in the other cores' TLBs
+# reads their entries while they fill them: the bit is set first, with a
+# full barrier, and a core that installs a writable entry looks at it again
+# after (Tlb.recheck), so one of the two sees the other.
+race_top:emu.space.AddressSpace.revokeWrite

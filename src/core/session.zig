@@ -125,6 +125,10 @@ pub const Options = struct {
     /// then only names it): a machine made in memory, as `ladybug triage`
     /// makes one to lift code with (PLAN.md M28 RH-4).
     machine_text: ?[]const u8 = null,
+    /// Override the machine file's `"schedule"` (`--schedule`): `threads`
+    /// runs each core on its own host thread, not exactly (PLAN.md M32
+    /// SP-6 item 3).
+    schedule: ?emu.schedule.Schedule = null,
 };
 
 /// Why setup failed, as one line for the user.
@@ -290,6 +294,9 @@ pub const Session = struct {
     /// they take turns (`runSmp`).
     extra: []Core = &.{},
     smp: ?*Smp = null,
+    /// Each core on its own host thread (`"schedule": "threads"`), in
+    /// place of `smp`'s turns: not exact (`Threads`).
+    threads: ?*Threads = null,
     /// The core the inspecting calls (the pc, the registers, a
     /// disassembly) and the debugger mean.
     focus: u8 = 0,
@@ -421,6 +428,13 @@ pub const Session = struct {
             diag.set("{s}: architecture '{s}' is not supported yet ({s} are)", .{ opts.machine_path, self.desc.arch, supported });
             return Error.SetupFailed;
         }
+        if (opts.schedule) |sched| {
+            if (sched.refusal(self.desc.cpus, self.desc.timebase != null)) |why| {
+                diag.set("{s}: schedule {s}: {s}", .{ opts.machine_path, sched.name(), why });
+                return Error.SetupFailed;
+            }
+            self.desc.schedule = sched;
+        }
         const flash = self.desc.flashRegion() orelse {
             diag.set("{s}: no flash region to load a flat image into", .{opts.machine_path});
             return Error.SetupFailed;
@@ -537,6 +551,8 @@ pub const Session = struct {
         if (comptime !@hasDecl(F, "createSecondary")) {
             return setup.fail("{s}: \"cpus\": {d}, but ladybug's {s} has one core", .{ setup.opts.machine_path, n, F.name });
         } else {
+            if (self.desc.schedule.parallel() and !threadable(F.name))
+                return setup.fail("{s}: schedule threads: not on ladybug's {s} (ARM A, AArch64 and RISC-V have it)", .{ setup.opts.machine_path, F.name });
             const gpa = self.gpa;
             self.smp = try gpa.create(Smp);
             self.smp.?.* = .{ .n = n, .tick_ns = if (self.desc.timebase) |t| t.tick_ns else 1, .schedule = self.desc.schedule };
@@ -562,6 +578,14 @@ pub const Session = struct {
             }
             try self.sys.space.setCores(n);
         }
+    }
+
+    /// The frontends whose shared state (the GIC, the ACLINT and PLIC, a
+    /// broadcast TLB invalidation) a host thread per core has been made
+    /// safe for (PLAN.md M32 SP-6 item 3).
+    fn threadable(comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "arm-a") or std.mem.eql(u8, name, "arm-a64") or
+            std.mem.eql(u8, name, "riscv32") or std.mem.eql(u8, name, "riscv64");
     }
 
     /// Undo `addCores` (before the engines exist).
@@ -642,6 +666,7 @@ pub const Session = struct {
             self.sys.space.kick_hook = .{ .ctx = self, .func = kickRunning };
             self.bindCore(0);
         }
+        if (self.desc.schedule.parallel()) try self.setupThreads(io);
         // The machine is built and the image loaded: a snapshot holds what
         // is written from here on.
         self.markLoaded();
@@ -1074,6 +1099,10 @@ pub const Session = struct {
     /// snapshot tree keeps memory its own way, and never leaves the
     /// process).
     pub fn captureWith(self: *Session, full: bool) CaptureError!Snapshot {
+        // Under threads the cores' states are of no one instant, and the
+        // run that follows a restore could not be the run that followed
+        // the capture: refused (PLAN.md M32 SP-6, docs/snapshot-format.md).
+        if (self.threads != null) return error.Unsavable;
         var snap = Snapshot.init(self.gpa);
         errdefer snap.deinit();
         const a = snap.allocator();
@@ -1262,6 +1291,10 @@ pub const Session = struct {
     /// snapshot of another machine (`checkSnapshot`). The memory map,
     /// peripherals and CPU layout must match even when forced.
     pub fn apply(self: *Session, snap: *const Snapshot, force: bool) ApplyError!void {
+        if (self.threads != null) {
+            self.snap_diag.set("schedule threads: a snapshot is not restored into a run that is not exact", .{});
+            return error.Refused;
+        }
         if (try self.checkSnapshot(snap)) |_| {
             const d = self.snap_diag.message();
             const structural = std.mem.indexOf(u8, d, "layout") != null or std.mem.indexOf(u8, d, "memory map") != null or
@@ -1507,6 +1540,12 @@ pub const Session = struct {
         }
         if (self.extra.len > 0) gpa.free(self.extra);
         if (self.smp) |p| gpa.destroy(p);
+        if (self.threads) |t| {
+            for (t.views[0..t.shared.n]) |v| if (v) |x| x.destroyView(gpa);
+            t.shared.deinit();
+            self.sys.space.mt = null;
+            gpa.destroy(t);
+        }
         self.image.deinit();
         self.sys.destroy();
         self.desc.deinit();
@@ -1551,6 +1590,7 @@ pub const Session = struct {
     }
 
     pub fn run(self: *Session, max_insns: ?u64) RunError!Stop {
+        if (self.threads != null) return self.runThreads(max_insns);
         if (self.smp != null) return self.runSmp(max_insns);
         return switch (self.core) {
             inline else => |*c| c.engine.run(max_insns),
@@ -2227,6 +2267,269 @@ pub const Session = struct {
                 },
             }
         }
+    }
+
+    // -- one host thread per core (PLAN.md M32 SP-6 item 3) -------------------
+
+    /// Each core on its own host thread, as QEMU's MTTCG: for fuzzing and
+    /// rehosting on several cores, where QEMU's schedule is not wanted.
+    /// Not exact -- which core reaches a lock first, and so everything after,
+    /// is the host's -- and said so (`notExact`, the --json object, a line on
+    /// stderr); snapshots are refused. What the cores share is behind the
+    /// machine lock or owned by one thread (src/emu/mt.zig).
+    pub const Threads = struct {
+        shared: emu.mt.Shared,
+        /// Each core's view of the address space (`AddressSpace.makeView`).
+        views: [emu.mt.max_cores]?*emu.space.AddressSpace = @splat(null),
+        /// The first stop a core met, and the first error.
+        stop: ?Stop = null,
+        err: ?RunError = null,
+        /// Instructions the run may still retire, all cores together.
+        left: std.atomic.Value(u64) = .init(0),
+        budgeted: bool = false,
+        /// Warps with no core finding work since (`mtWarp`).
+        spins: u32 = 0,
+
+        /// A core's run between looks at the stop flag and the budget:
+        /// small, so a budget is shared out, not taken whole by the first
+        /// core to ask.
+        const chunk: u64 = 1 << 16;
+    };
+
+    /// Not QEMU's schedule: the run's result is the host's (`Threads`).
+    pub fn notExact(self: *const Session) bool {
+        return self.threads != null;
+    }
+
+    fn setupThreads(self: *Session, io: Io) Error!void {
+        const gpa = self.gpa;
+        const n: u8 = @intCast(self.coreCount());
+        const t = try gpa.create(Threads);
+        t.* = .{ .shared = emu.mt.Shared.init(io, gpa, n, &self.sys.space) };
+        self.threads = t;
+        const hub = &self.sys.space;
+        hub.materializeAll();
+        hub.mt = &t.shared;
+        hub.deadline_hook = .{ .ctx = self, .func = mtDeadlineArmed };
+        hub.kick_hook = .{ .ctx = self, .func = mtKick };
+        // The devices' accesses are physical; the cores translate in their
+        // own views.
+        hub.mmu = null;
+        hub.tlb.flush();
+        for (0..n) |i| {
+            const v = try hub.makeView(gpa, @intCast(i));
+            t.views[i] = v;
+            t.shared.views[i] = v;
+            switch (self.coreAt(i).*) {
+                inline else => |*c| {
+                    if (comptime @hasField(@TypeOf(c.cpu.*), "space")) c.cpu.space = v;
+                    c.engine.space = v;
+                    c.engine.env.memory = v.memory();
+                    c.engine.mt = &t.shared;
+                    c.engine.mt_sleep = .{ .ctx = self, .func = mtSleep };
+                    c.engine.smp = false;
+                    if (comptime @hasDecl(@TypeOf(c.cpu.*), "bindSpace")) c.cpu.bindSpace();
+                    if (comptime @hasDecl(@TypeOf(c.cpu.*), "exitRequestPtr")) t.shared.exit_req[i] = c.cpu.exitRequestPtr();
+                },
+            }
+        }
+        // The devices read the machine clock.
+        self.sys.setClock(&t.shared.clock);
+        self.sys.clock.sync = null;
+    }
+
+    /// `run` under threads: every core's engine on its own host thread (core
+    /// 0's on this one) until one stops -- the others stop at their next
+    /// boundary -- or the cores together retire `max_insns`.
+    fn runThreads(self: *Session, max_insns: ?u64) RunError!Stop {
+        const t = self.threads.?;
+        const sh = &t.shared;
+        const hub = &self.sys.space;
+        hub.mmu = null;
+        sh.stopping.store(false, .release);
+        t.stop = null;
+        t.err = null;
+        t.spins = 0;
+        t.budgeted = max_insns != null;
+        t.left.store(max_insns orelse std.math.maxInt(u64), .release);
+        if (max_insns) |m| if (m == 0) return .max_insns;
+        // Where the machine clock stands: the furthest core's.
+        for (0..sh.n) |i| switch (self.coreAt(i).*) {
+            inline else => |*c| sh.clock = @max(sh.clock, c.engine.env.retired +% c.engine.sleep_offset),
+        };
+        var handles: [emu.mt.max_cores]?std.Thread = @splat(null);
+        var spawned: usize = 1;
+        for (1..sh.n) |i| {
+            handles[i] = std.Thread.spawn(.{}, threadMain, .{ self, @as(u8, @intCast(i)) }) catch {
+                t.err = error.OutOfMemory;
+                sh.stopAll();
+                break;
+            };
+            spawned += 1;
+        }
+        if (t.err == null) self.threadMain(0);
+        for (handles[1..spawned]) |h| if (h) |x| x.join();
+        // The core in focus translates for the inspecting calls (the pc's
+        // disassembly, a backtrace) until the next run.
+        if (t.views[self.focus]) |v| hub.mmu = v.mmu;
+        hub.tlb.flush();
+        if (t.err) |e| return e;
+        return t.stop orelse .max_insns;
+    }
+
+    fn threadMain(self: *Session, i: u8) void {
+        const t = self.threads.?;
+        const sh = &t.shared;
+        sh.enterThread(i);
+        defer emu.mt.Shared.leaveThread();
+        while (!sh.stopping.load(.acquire)) {
+            var want = Threads.chunk;
+            if (t.budgeted) {
+                var have = t.left.load(.acquire);
+                while (true) {
+                    if (have == 0) {
+                        self.threadStop(i, .max_insns);
+                        return;
+                    }
+                    want = @min(Threads.chunk, have);
+                    have = t.left.cmpxchgWeak(have, have - want, .acq_rel, .acquire) orelse break;
+                }
+            }
+            var ran: u64 = 0;
+            const r = switch (self.coreAt(i).*) {
+                inline else => |*c| blk: {
+                    const before = c.engine.env.retired;
+                    const x = c.engine.run(want);
+                    ran = c.engine.env.retired -% before;
+                    break :blk x;
+                },
+            };
+            if (t.budgeted and ran < want) _ = t.left.fetchAdd(want - ran, .acq_rel);
+            const stop = r catch |e| {
+                sh.lock();
+                if (t.err == null) t.err = e;
+                sh.unlock();
+                sh.stopAll();
+                return;
+            };
+            if (stop == .max_insns) continue;
+            self.threadStop(i, stop);
+            return;
+        }
+    }
+
+    /// Core `i` met `stop`: the first is the run's, and every core stops.
+    fn threadStop(self: *Session, i: u8, stop: Stop) void {
+        const t = self.threads.?;
+        const sh = &t.shared;
+        sh.lock();
+        if (t.stop == null) {
+            t.stop = stop;
+            self.focus = i;
+        }
+        sh.unlock();
+        sh.stopAll();
+    }
+
+    /// Core `i` asleep, on its own thread with the machine lock held once:
+    /// wait until it has something to do at the machine clock (an interrupt,
+    /// a CPU_ON), its own deadline comes, or the run stops. With every other
+    /// core asleep too, warp the clock instead (`mtWarp`).
+    fn mtSleep(ctx: *anyopaque, i: u8) ?Stop {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const t = self.threads.?;
+        const sh = &t.shared;
+        while (true) {
+            if (sh.stopping.load(.acquire)) return null;
+            const now = sh.clock;
+            if (self.coreHasWorkAt(i, now)) {
+                switch (self.coreAt(i).*) {
+                    inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "runQueuedWork")) c.cpu.runQueuedWork(),
+                }
+                t.spins = 0;
+                return null;
+            }
+            // An interrupt for it is noticed from here on (`Shared.release`).
+            if (sh.exit_req[i]) |p| p.* = false;
+            const wake = self.coreWake(i, now) orelse std.math.maxInt(u64);
+            if (wake <= now) return null;
+            if (sh.sleepers + 1 >= sh.n) {
+                if (self.mtWarp(i)) |stop| return stop;
+                continue;
+            }
+            sh.sleep(i, wake);
+        }
+    }
+
+    /// Every core asleep: the machine clock warps to the soonest deadline
+    /// (a core's own, a device's, a host poll's), the devices' timers due
+    /// there fire, and the cores that now have work are woken -- the exact
+    /// scheduler's top of the loop (`roundTop`). A stop if nothing can ever
+    /// wake a core.
+    fn mtWarp(self: *Session, i: u8) ?Stop {
+        const t = self.threads.?;
+        const sh = &t.shared;
+        var d: ?u64 = self.sys.nextDeadline();
+        for (0..sh.n) |k| {
+            if (k != i and !sh.asleep[k]) continue;
+            if (self.coreWake(@intCast(k), sh.clock)) |w| d = if (d) |x| @min(x, w) else w;
+        }
+        const to = d orelse return switch (self.coreAt(i).*) {
+            inline else => |c| c.cpu.sleepStop(),
+        };
+        if (to > sh.clock) sh.clock = to;
+        self.sys.serviceTimers(sh.clock);
+        t.spins += 1;
+        if (t.spins >= 1 << 20) {
+            if (!self.sys.space.console_in.awaiting()) return switch (self.coreAt(i).*) {
+                inline else => |c| c.cpu.sleepStop(),
+            };
+            t.spins = 0;
+        }
+        // Whoever has work now is marked awake, so this core does not warp
+        // again past them.
+        for (0..sh.n) |k| {
+            if (k == i or !sh.asleep[k]) continue;
+            if (self.coreHasWorkAt(@intCast(k), sh.clock) or sh.clock >= sh.wake_at[k]) {
+                sh.asleep[k] = false;
+                sh.sleepers -= 1;
+                sh.wakeAll();
+            }
+        }
+        return null;
+    }
+
+    fn coreHasWorkAt(self: *Session, i: u8, now: u64) bool {
+        return switch (self.coreAt(i).*) {
+            inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "hasWork")) c.cpu.hasWork(now) else !c.cpu.isSleeping(),
+        };
+    }
+
+    /// When core `i`'s own timers wake it, from `now`.
+    fn coreWake(self: *Session, i: u8, now: u64) ?u64 {
+        return switch (self.coreAt(i).*) {
+            inline else => |c| c.cpu.wakeDeadline(now),
+        };
+    }
+
+    /// A timer armed: a core's own for another core asleep (a RISC-V hart's
+    /// mtimecmp written by another) has that core look at its deadline
+    /// again. A device's needs nothing: the cores awake service it, and
+    /// `mtWarp` sees it.
+    fn mtDeadlineArmed(ctx: *anyopaque, at: u64, core: ?u8) void {
+        _ = at;
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const sh = &self.threads.?.shared;
+        if (core) |c| if (c != sh.hub.core) sh.kickSleepers();
+    }
+
+    /// A core released (PSCI CPU_ON) or a reset asked for: every core asleep
+    /// looks again.
+    fn mtKick(ctx: *anyopaque, at: u64, core: ?u8) void {
+        _ = at;
+        _ = core;
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        self.threads.?.shared.kickSleepers();
     }
 
     pub const StartError = error{StartUnreached} || RunError;
