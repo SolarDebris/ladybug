@@ -24,8 +24,39 @@ scaffold's own first round, every library model of the family wired
   fe310   AG-7's FE310 trial firmware (freedom-e-sdk, no SVD): the family's
           memory map, the CLINT, "hello world!"
 
-Exit 2 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
-images in firmware/images/agent-trial/).
+Then the SDK examples that check the models the bench parts' firmware
+uses beyond the five (PLAN.md M32 RE-6; firmware/build_library.sh pins and
+builds them): neither part has a QEMU board, so the reference is the
+console each example's source prints. Each runs on scaffold's first round
+of its family (with the SVD), the boot ROM's file given as the family's
+note says, to its console:
+
+  rp2040-multicore   pico-examples' multicore_runner: both cores start in
+                     the boot ROM, core 0's flash boot runs boot2 through
+                     XIP_SSI, the SDK launches core 1 over the SIO FIFOs and
+                     hands it functions to run
+  rp2040-fifo-irqs   multicore_fifo_irqs: each core takes its own SIO FIFO
+                     interrupt, sleep_ms on the TIMER's alarms
+  rp2040-dma         hello_dma: a memory-to-memory DMA copy
+  rp2040-dma-chain   dma/control_blocks: a control channel reprograms a
+                     data channel through its AL3 trigger (a ring on the
+                     write address, CHAIN_TO, IRQ_QUIET's null trigger) and
+                     the data channel writes the UART on its TX DREQ
+  rp2040-dma-sniff   dma/sniff_crc: the sniffer's bit-reversed CRC-32 over
+                     data and its CRC is 0
+  rp2040-pio         pio/addition: a PIO state machine adds two numbers
+                     by counting down (PULL, MOV with invert, JMP X--/Y--,
+                     PUSH)
+  rp2040-usb         usb/device/dev_lowlevel: the SDK's own driver for the
+                     USB controller, enumerated by a USB/IP client (port
+                     resets, SET_ADDRESS, the descriptors, SET_CONFIGURATION)
+                     and two packets echoed through its bulk endpoints
+  rp2040-pio-spi     pio/spi/spi_loopback: SPI in its four modes on PIO
+                     programs, side-set clock, autopush/autopull at 8
+                     bits, MOSI read back as MISO
+
+Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
+images in firmware/images/agent-trial/; firmware/build_library.sh's).
 """
 from __future__ import annotations
 
@@ -55,6 +86,80 @@ TARGETS = {
     "g474": (os.path.join(TRIAL, "stm32g474/app.elf"), os.path.join(TRIAL, "stm32g474/STM32G474xx.svd"),
              3_000_000, "SYSCLK 170000000 Hz", None),
     "fe310": (os.path.join(TRIAL, "fe310/hello.elf"), None, 3_000_000, "hello world!", None),
+}
+
+
+LIB = os.path.join(IMG, "library")
+
+# name: (family's image, svd, boot ROM file or None, budget, lines the
+#        console must hold)
+EXAMPLES = {
+    "rp2040-multicore": (os.path.join(LIB, "rp2040/multicore_runner.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                         os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000,
+                         ["Hello, multicore_runner!", "Factorial 10 is 3628800", "Fibonacci 10 is 55"]),
+    "rp2040-fifo-irqs": (os.path.join(LIB, "rp2040/multicore_fifo_irqs.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                         os.path.join(LIB, "rp2040/bootrom.bin"), 20_000_000,
+                         ["Hello, multicore_fifo_irqs!", "core 0 got 123, core 1 got 321!"]),
+    "rp2040-dma": (os.path.join(LIB, "rp2040/hello_dma.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                   os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000, ["Hello, world! (from DMA)"]),
+    "rp2040-dma-chain": (os.path.join(LIB, "rp2040/dma_control_blocks.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                         os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000,
+                         ["DMA control block example:", "Transferring one word at a time.\nDMA finished."]),
+    "rp2040-dma-sniff": (os.path.join(LIB, "rp2040/sniff_crc.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                         os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000,
+                         ["DMA sniff accumulator value: 0x0\r\n", "CRC32 check is good"]),
+    "rp2040-pio": (os.path.join(LIB, "rp2040/pio_addition.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                   os.path.join(LIB, "rp2040/bootrom.bin"), 10_000_000,
+                   ["Doing some random additions:", "33 + 43 = 76", "52 + 56 = 108", "69 + 32 = 101"]),
+    "rp2040-pio-spi": (os.path.join(LIB, "rp2040/pio_spi_loopback.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                       os.path.join(LIB, "rp2040/bootrom.bin"), 20_000_000,
+                       ["CPHA = 0, CPOL = 0\r\nTX: 51 b1 b5 03 70 fd 8b 29 89 03 cd 77 a3 e4 83 e1 2d 1f 03 f7\r\n"
+                        "RX: 51 b1 b5 03 70 fd 8b 29 89 03 cd 77 a3 e4 83 e1 2d 1f 03 f7\r\nOK",
+                        "CPHA = 1, CPOL = 1\r\nTX: f3 48 eb 11 e5 41 70 b4 69 89 9a ba 6d e3 9e b9 27 83 1e 11\r\n"
+                        "RX: f3 48 eb 11 e5 41 70 b4 69 89 9a ba 6d e3 9e b9 27 83 1e 11\r\nOK"]),
+    "rp2040-usb": (os.path.join(LIB, "rp2040/dev_lowlevel.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                   os.path.join(LIB, "rp2040/bootrom.bin"), 4_000_000_000,
+                   ["BUS RESET", "Set address 2", "Device Enumerated", "RX 19 bytes from host",
+                    "Sent 19 bytes to host", "RX 64 bytes from host"]),
+}
+
+
+def usb_lowlevel(c):
+    """dev_lowlevel's host: what the Linux usb core does to enumerate it
+    (it answers no GET_STATUS or GET_CONFIGURATION: neither is asked),
+    then two packets through its bulk loopback (EP1 OUT to EP2 IN)."""
+    from ladybug import usbip as U
+    r = {"steps": []}
+    dl = c.devlist()
+    r["devlist"] = [(d["vid"], d["pid"], d["interfaces"]) for d in dl]
+    c.imp(dl[0]["busid"])
+    port_reset = lambda: c.control(0x23, 3, 4, 1, 0)  # noqa: E731 - as vhci-hcd sends it
+    for name, fn in (("port reset", port_reset), ("device (64)", lambda: U.get_descriptor(c, 1, 0, 64)),
+                     ("port reset", port_reset), ("set address 2", lambda: c.control(0, 5, 2, 0, 0)),
+                     ("device", lambda: U.get_descriptor(c, 1, 0, 18)),
+                     ("configuration (9)", lambda: U.get_descriptor(c, 2, 0, 9)),
+                     ("configuration", lambda: U.get_descriptor(c, 2, 0, 255)),
+                     ("string 0", lambda: U.get_descriptor(c, 3, 0, 255)),
+                     ("string 1", lambda: U.get_descriptor(c, 3, 1, 255, 0x409)),
+                     ("set configuration 1", lambda: c.control(0, 9, 1, 0, 0))):
+        st, v = fn()
+        r["steps"].append((name, st, v if isinstance(v, int) else len(v)))
+        if name == "string 1":
+            r["product"] = U.string_of(v)
+    r["echo"] = []
+    for msg in (b"hello from the host", b"x" * 64):
+        so, n = c.bulk_out(1, msg)
+        si, back = c.bulk_in(2, 64)
+        r["echo"].append((so, n, si, back == msg))
+    return r
+
+
+# The examples whose check is a USB host's session as well as the console:
+# the session (on a USB/IP client), what it must give.
+USB_SESSIONS = {
+    "rp2040-usb": (usb_lowlevel, lambda r: r.get("devlist") == [(0, 1, [[255, 0, 0]])]
+                   and all(s[1] == 0 for s in r.get("steps", [])) and r.get("product") == "Raspberry Pi"
+                   and r.get("echo") == [(0, 19, 0, True), (0, 64, 0, True)]),
 }
 
 
@@ -141,6 +246,75 @@ def target(lb, name, tmp, rounds):
     return name, res, time.time() - t0
 
 
+def usb_run(lb, mpath, image, budget, sock, fn, timeout=300):
+    """emu of `image` exporting its USB device on `sock`, `fn(client)`
+    against it: fn's result, the run's exit code, --json and stderr."""
+    import subprocess
+    sys.path.insert(0, os.path.join(ROOT, "python"))
+    from ladybug import usbip as U
+    p = subprocess.Popen(proc.timed([lb, "emu", "-M", mpath, "--max-insns", str(budget), "--json", image], timeout),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    c = U.Client(sock, 60)
+    try:
+        r = fn(c)
+    except Exception as e:  # noqa: BLE001 - reported as the check's failure
+        r = {"error": f"{type(e).__name__}: {e}"}
+    finally:
+        c.close()
+    try:
+        o, e = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        o, e = p.communicate()
+    try:
+        j = json.loads(o)
+    except ValueError:
+        j = {}
+    return r, p.returncode, j, e
+
+
+def example(lb, name, tmp):
+    """An SDK example on scaffold's first round of its family: its console."""
+    image, svd, rom, budget, want = EXAMPLES[name]
+    t0 = time.time()
+    out = os.path.join(tmp, name)
+    rc, sj, err = jrun(lb, ["scaffold", image, "--out", out, "--force", "--svd", svd])
+    mpath = os.path.join(out, "machine.json")
+    if rc != 0 or not os.path.exists(mpath):
+        return name, [(False, f"{name}: scaffold failed: exit {rc} {err.strip()[-300:]}")], time.time() - t0
+    m = json.load(open(mpath))
+    if rom:
+        # The family's note: the boot ROM's region takes its file.
+        for reg in m.get("memory", []):
+            if reg.get("name") == "bootrom":
+                reg["file"] = rom
+    m.pop("unmapped", None)
+    sess = USB_SESSIONS.get(name)
+    sock = f"@lb-library-{os.getpid()}-{name}"
+    if sess:
+        for p in m.get("peripherals", []):
+            if p.get("model") == "usbctrl":
+                p["usb"] = {"usbip": sock, "exit_on_detach": True}
+    json.dump(m, open(mpath, "w"), indent=1)
+    if sess:
+        r, rc, j, err = usb_run(lb, mpath, image, budget, sock, sess[0])
+    else:
+        rc, j, err = jrun(lb, ["emu", "-M", mpath, "--max-insns", str(budget), image])
+    con = j.get("console", "")
+    st = j.get("stop", {})
+    missing = [w for w in want if w not in con]
+    ok = rc == 0 and not missing and not st.get("fault")
+    line = (f"{name}: {sj.get('family')} first round ({len(sj.get('plugins', []))} library models, cpus "
+            f"{m.get('cpus', 1)}): {len(con)} B of console, stop {st.get('kind')} at {st.get('symbol')}"
+            + (f"; missing {missing!r}" if missing else "") + (f"; {err.strip()[-200:]}" if rc != 0 else ""))
+    if sess:
+        ok = ok and sess[1](r)
+        line += (f"; USB/IP: {r.get('devlist')}, {len(r.get('steps', []))} control transfers "
+                 f"{[s[1] for s in r.get('steps', [])]}, product {r.get('product')!r}, echoes {r.get('echo')}"
+                 + (f" -- {r['error']}" if r.get("error") else ""))
+    return name, [(ok, line)], time.time() - t0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ladybug", required=True)
@@ -152,8 +326,13 @@ def main():
     r = proc.run([lb, "scaffold", "--help"], 60, text=True)
     if "--no-library" not in r.stdout:
         return proc.skip("library: this ladybug has no model library (before PLAN.md M28 RH-1): skipped")
-    names = a.only.split(",") if a.only else list(TARGETS)
-    missing = sorted({p for n in names for p in TARGETS[n][:2] if p and not os.path.exists(p)})
+    names = a.only.split(",") if a.only else list(TARGETS) + list(EXAMPLES)
+    unknown = [n for n in names if n not in TARGETS and n not in EXAMPLES]
+    if unknown:
+        print(f"library: no target {', '.join(unknown)} (targets: {', '.join(list(TARGETS) + list(EXAMPLES))})")
+        return 2
+    missing = sorted({p for n in names for p in (TARGETS[n][:2] if n in TARGETS else EXAMPLES[n][:3])
+                      if p and not os.path.exists(p)})
     if missing:
         return proc.skip(f"library: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-library-")
@@ -161,7 +340,8 @@ def main():
     results = []
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(names)) as ex:
-            for name, res, secs in ex.map(lambda n: target(lb, n, tmp, a.rounds), names):
+            for name, res, secs in ex.map(lambda n: target(lb, n, tmp, a.rounds) if n in TARGETS else example(lb, n, tmp),
+                                          names):
                 results.extend(res)
                 print(f"  ({name}: {secs:.0f} s)")
     finally:

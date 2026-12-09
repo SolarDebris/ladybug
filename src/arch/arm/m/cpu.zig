@@ -199,6 +199,12 @@ pub const Config = struct {
     /// vector table at reset (VTOR_NS).
     idau: nvic_mod.Idau = .none,
     vector_table_ns: u32 = 0,
+    /// Several cores (the RP2040's two Cortex-M0+, PLAN.md M32 RE-6): how
+    /// many, and this one's number. Each has its own NVIC, SysTick and
+    /// registers; the address space, the devices and their interrupt
+    /// lines (wired to every core's NVIC) are shared.
+    cpus: u8 = 1,
+    index: u8 = 0,
 };
 
 /// A synchronous fault, ready to record and deliver.
@@ -266,8 +272,16 @@ pub const Cpu = struct {
     /// A stop that has to wait for a block boundary: a reset request from
     /// an SCS write, which happens inside a store.
     deferred_stop: ?Stop = null,
-    sleeping: enum { awake, wfi, idle } = .awake,
+    /// `wfe` only on one of several cores (on one, WFE is a NOP as QEMU's
+    /// M profile has it).
+    sleeping: enum { awake, wfi, idle, wfe } = .awake,
     sleep_pc: u32 = 0,
+    /// Several cores: the event register SEV sets on every core and WFE
+    /// takes, and YIELD's end of the turn (`takeYield`).
+    event_reg: bool = false,
+    yielded: bool = false,
+    /// Several cores: every core of the machine, core 0's owning it.
+    peers: ?*Peers = null,
     /// Set when a helper delivered an exception (changed PC to a handler),
     /// so the engine leaves PC alone and just ends the block.
     redirect: bool = false,
@@ -363,11 +377,50 @@ pub const Cpu = struct {
             space.mmu = .{ .ctx = self, .translate = secTranslate, .identity = true, .probe = secProbe };
         }
         self.trigger = cfg.irq_trigger;
+        if (cfg.cpus > 1) {
+            // The SCS alias and the SAU's view of the space are one core's.
+            if (self.nvic.security) return error.SmpNeedsNoSecurity;
+            const p = try gpa.create(Peers);
+            p.* = .{ .n = cfg.cpus };
+            p.cpus[0] = self;
+            self.peers = p;
+        }
+        return self;
+    }
+
+    /// Several M-profile cores (PLAN.md M32 RE-6): what each has.
+    pub const Peers = struct {
+        cpus: [AddressSpace.max_cores]*Cpu = undefined,
+        n: u8 = 1,
+    };
+
+    /// Core `index` of the machine core 0 (`primary`) leads: its own
+    /// registers, NVIC and SysTick, reset from the same vector table (the
+    /// RP2040's two cores both start in the boot ROM, which parks core 1).
+    /// The SCS core 0 mapped answers for the core making the access.
+    pub fn createSecondary(gpa: Allocator, primary: *Cpu, index: u8) !*Cpu {
+        const p = primary.peers orelse return error.NotSmp;
+        const self = try gpa.create(Cpu);
+        errdefer gpa.destroy(self);
+        var cfg = primary.cfg;
+        cfg.index = index;
+        self.* = .{ .space = primary.space, .cfg = cfg, .peers = p };
+        self.nvic = primary.nvic;
+        self.nvic.reset(cfg.vector_table);
+        self.trigger = cfg.irq_trigger;
+        p.cpus[index] = self;
         return self;
     }
 
     pub fn destroy(self: *Cpu, gpa: Allocator) void {
+        if (self.cfg.index == 0) if (self.peers) |p| gpa.destroy(p);
         gpa.destroy(self);
+    }
+
+    /// The core an SCS access is from: the address space's (`switchCore`).
+    fn view(self: *Cpu) *Cpu {
+        const p = self.peers orelse return self;
+        return p.cpus[self.space.core];
     }
 
     /// Everything that changes as the guest runs -- registers, the NVIC, the
@@ -380,6 +433,8 @@ pub const Cpu = struct {
         deferred_stop: ?Stop,
         sleeping: @FieldType(Cpu, "sleeping"),
         sleep_pc: u32,
+        event_reg: bool,
+        yielded: bool,
         last_retired: u64,
         monitor: interp.Monitor,
         trigger_next: u64,
@@ -394,6 +449,7 @@ pub const Cpu = struct {
             // Configuration and wiring, the same before and after.
             "space",
             "cfg",
+            "peers",
             "trace_events",
             "clock_hook",
             // `cfg.irq_trigger`, copied at create.
@@ -467,6 +523,8 @@ pub const Cpu = struct {
         self.stop = null;
         self.deferred_stop = null;
         self.sleeping = .awake;
+        self.event_reg = false;
+        self.yielded = false;
         self.last_retired = 0;
         self.monitor.clear();
         self.syncUnalign();
@@ -809,7 +867,7 @@ pub const Cpu = struct {
         var l = layout;
         if (self.isV8()) l.splim = @offsetOf(State, "splim");
         const sec: ?lift.Security = if (self.nvic.security) .{ .ctx = self, .attr = fetchAttr } else null;
-        return lift.translate(space, .{ .profile = self.cfg.model.profile, .layout = l, .fpu = self.cfg.model.fpu, .security = sec }, @truncate(at), m, max_insns, b);
+        return lift.translate(space, .{ .profile = self.cfg.model.profile, .layout = l, .fpu = self.cfg.model.fpu, .security = sec, .smp = self.peers != null }, @truncate(at), m, max_insns, b);
     }
 
     /// The lifter's helpers, by `HelperId`: every id must have one.
@@ -852,7 +910,7 @@ pub const Cpu = struct {
             .banked_sp = hNotM,
             .banked_sp_set = hNotM,
             .rfe = hNotM,
-            .yield = hNotM,
+            .yield = hYield,
             .crc32 = lift.crc32Helper,
         };
         const ids = std.enums.values(HelperId);
@@ -1041,7 +1099,68 @@ pub const Cpu = struct {
         // its output on the running priority alone, nvic_irq_update).
         // Zephyr's idle on ARMv7-M sleeps so: cpsid i; wfi; cpsie i.
         if (self.sleeping == .wfi and self.nvic.preemptingM(.{}) != null) self.sleeping = .awake;
+        // WFE (several cores) ends on an event: another core's SEV.
+        if (self.sleeping == .wfe and self.event_reg) {
+            self.event_reg = false;
+            self.sleeping = .awake;
+        }
         return null;
+    }
+
+    /// Several cores: something to do at clock `now` -- awake, or asleep
+    /// with what wakes it (an exception it would take; for a WFI one that
+    /// PRIMASK holds back too; for a WFE an event). SysTick is brought up
+    /// to `now` first (`fireTimers`).
+    pub fn hasWork(self: *Cpu, now: u64) bool {
+        if (self.sleeping == .awake) return true;
+        self.fireTimers(now);
+        return switch (self.sleeping) {
+            .awake => true,
+            .wfi => self.nvic.preemptingM(.{}) != null,
+            .idle => self.nvic.preemptingM(self.masks()) != null,
+            .wfe => self.event_reg or self.nvic.preemptingM(self.masks()) != null,
+        };
+    }
+
+    /// Several cores: SysTick aged to `now` whether or not the core runs
+    /// next, as `beforeBlock` does it.
+    pub fn fireTimers(self: *Cpu, now: u64) void {
+        if (now <= self.last_retired) return;
+        const delta = now - self.last_retired;
+        self.last_retired = now;
+        if (self.nvic.systick.advance(delta)) self.nvic.pend(nvic_mod.SYSTICK);
+    }
+
+    /// Several cores: a YIELD (or WFE, which sleeps) ends the turn.
+    pub fn takeYield(self: *Cpu) bool {
+        defer self.yielded = false;
+        return self.yielded;
+    }
+
+    /// The hints on one of several cores (args: the instruction's address,
+    /// the hint): YIELD (1) ends the turn; WFE (2) takes a pending event or
+    /// sleeps until one, or an exception, comes; SEV (4) sets every core's
+    /// event register.
+    fn hYield(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        const self = from(ctx);
+        const hint = if (args.len > 1) args[1] else 1;
+        switch (hint) {
+            2 => {
+                if (self.event_reg) {
+                    self.event_reg = false;
+                    return 0;
+                }
+                self.sleeping = .wfe;
+                self.sleep_pc = self.state.r[15];
+            },
+            4 => {
+                if (self.peers) |p| {
+                    for (p.cpus[0..p.n]) |c| c.event_reg = true;
+                } else self.event_reg = true;
+            },
+            else => self.yielded = true,
+        }
+        return 0;
     }
 
     /// Pend the next IRQ the trigger selects: the next enabled one in
@@ -2234,12 +2353,12 @@ pub const Cpu = struct {
     // -- the SCS as a device ---------------------------------------------
 
     fn scsRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
-        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        const self = @as(*Cpu, @ptrCast(@alignCast(ctx))).view();
         return self.nvic.readView(@truncate(offset), size, self.state.ipsr, self.isSecure());
     }
 
     fn scsWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
-        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        const self = @as(*Cpu, @ptrCast(@alignCast(ctx))).view();
         self.scsWriteView(offset, size, value, self.isSecure());
     }
 
@@ -2289,6 +2408,15 @@ pub const Cpu = struct {
     fn irqLine(ctx: ?*anyopaque, source: usize, irq: u32, level: bool) void {
         _ = source;
         const self: *Cpu = @ptrCast(@alignCast(ctx.?));
+        // Several cores: every core's NVIC has the line (the RP2040 wires
+        // each interrupt to both; a core takes the ones it enables).
+        if (self.peers) |p| {
+            for (p.cpus[0..p.n]) |c| {
+                c.nvic.setLine(irq, level);
+                if (level) c.exit_request = true;
+            }
+            return;
+        }
         self.nvic.setLine(irq, level);
         if (level) self.exit_request = true;
     }
@@ -2296,4 +2424,57 @@ pub const Cpu = struct {
 
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
     Cpu.snap.check();
+}
+
+test "two M-profile cores: each its own NVIC through the one SCS, the lines to both, SEV and WFE (PLAN.md M32 RE-6)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    try space.addRom("flash", 0, 0x1000);
+    try space.addRam("sram", 0x2000_0000, 0x1000);
+    // SP, then a reset vector (Thumb) at 0x100.
+    try space.writeBytes(0, &.{ 0x00, 0x10, 0x00, 0x20, 0x01, 0x01, 0x00, 0x00 });
+    const c0 = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-m0+").?, .num_irq = 32, .prio_bits = 2, .cpus = 2 });
+    defer c0.destroy(gpa);
+    const c1 = try Cpu.createSecondary(gpa, c0, 1);
+    defer c1.destroy(gpa);
+    try space.setCores(2);
+    try std.testing.expect(c0.reset() == null and c1.reset() == null);
+    try std.testing.expectEqual(@as(u32, 0x100), c1.state.r[15]);
+
+    // NVIC_ISER from core 1 enables IRQ 3 on core 1 alone.
+    space.switchCore(1);
+    try space.store(0xe000_e100, 4, .little, 1 << 3);
+    try std.testing.expectEqual(@as(u64, 1 << 3), try space.load(0xe000_e100, 4, .little));
+    space.switchCore(0);
+    try std.testing.expectEqual(@as(u64, 0), try space.load(0xe000_e100, 4, .little));
+
+    // A device's line reaches both NVICs; only core 1 takes it.
+    const sink = c0.irqSink();
+    sink.func.?(sink.ctx, 1, 3, true);
+    try std.testing.expect(c1.nvic.preemptingM(.{}) != null);
+    try std.testing.expect(c0.nvic.preemptingM(.{}) == null);
+    sink.func.?(sink.ctx, 1, 3, false);
+    // Pending stays latched: core 1 clears it (NVIC_ICPR).
+    space.switchCore(1);
+    try space.store(0xe000_e280, 4, .little, 1 << 3);
+    space.switchCore(0);
+
+    // WFE with no event sleeps: no work until another core's SEV.
+    _ = try Cpu.hYield(c1, &.{ 0x100, 2 });
+    try std.testing.expect(c1.sleeping == .wfe and !c1.hasWork(0));
+    _ = try Cpu.hYield(c0, &.{ 0x200, 4 });
+    try std.testing.expect(c1.hasWork(0) and c0.event_reg);
+    // The event wakes it at its next boundary, and is taken.
+    const nop = struct {
+        fn f(_: *anyopaque) void {}
+    };
+    try std.testing.expect(c1.beforeBlock(&space, 0, .{ .ctx = c1, .func = nop.f }) == null);
+    try std.testing.expect(c1.sleeping == .awake and !c1.event_reg);
+    // A pending event lets WFE go on at once.
+    _ = try Cpu.hYield(c0, &.{ 0x200, 2 });
+    try std.testing.expect(c0.sleeping == .awake and !c0.event_reg);
+    // YIELD ends the turn once.
+    _ = try Cpu.hYield(c0, &.{ 0x200, 1 });
+    try std.testing.expect(c0.takeYield() and !c0.takeYield());
 }

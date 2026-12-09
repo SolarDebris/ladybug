@@ -176,6 +176,7 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:console_live()` | is console input waiting, or can more still come (`--console-in -` open, a replayed log with input ahead)? False for a run with no console input: a model that polls for input (plugins/lib/console_rx.lua) polls only while it is true |
 | `dev:log(str)` | a diagnostic line on stderr, prefixed with the instance name |
 | `dev:icount()` | the machine clock: instructions retired plus time skipped while asleep |
+| `dev:core()` | the core making the access: 0, or on a machine with several (`"cpus"`) the one whose turn it is. A register each core sees its own of (the RP2040's SIO CPUID, FIFOs and dividers, `plugins/lib/rp2040.lua`) answers by it |
 | `dev:schedule(key, deadline)` | call `tick(self, dev, key, now)` when the clock reaches `deadline`. `key` 0 to 15: one pending deadline per key, a new call replaces it. The deadline also wakes a CPU sleeping in WFI (ladybug jumps the clock to it). |
 | `dev:cancel(key)` | drop a pending deadline |
 | `dev:host_poll(key)` | timer `key` polls the host (console input): with several cores it bounds no core's turn, as QEMU has no such timer |
