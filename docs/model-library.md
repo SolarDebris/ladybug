@@ -1,12 +1,13 @@
 # The peripheral model library
 
 `plugins/lib/` holds ready-made models of the common peripheral blocks, and a
-manifest saying which part each is for. `ladybug scaffold` wires a library
-model in for a device the report saw, instead of a stub with a register
-table, whenever one matches:
+manifest saying which part each is for. `ladybug scaffold`'s first round
+(a new machine) wires in every library model of the part's family, and
+later rounds a library model for a device the report saw, instead of a
+stub with a register table, whenever one matches:
 
 ```sh
-ladybug scaffold fw.elf --out board/r1                       # the machine
+ladybug scaffold fw.elf --out board/r1                       # the machine, the family's models
 ladybug emu -M board/r1/machine.json --mmio-report board/r1/report.json fw.elf
 ladybug scaffold fw.elf --machine board/r1/machine.json \
     --report board/r1/report.json --out board/r2 --json      # library models + stubs
@@ -16,6 +17,23 @@ With `--json`, each `plugins[]` entry with a `library` id is a library model
 (`matched_by`, `covers`, `leaves_out`), the rest are stubs (docs/json.md).
 `--no-library` gives stubs only (PLAN.md M27 AG-3's behaviour); `--family F`
 names the part's family; `--library DIR` uses another library.
+
+**The first round** (PLAN.md M32 RE-4). A part whose boot touches its
+devices one stuck poll at a time took a round each (the RP2040: six,
+RESETS, then XOSC, then each PLL, ...). So a new machine of a known family
+gets every instance of every model of the family, at its base with the
+manifest's interrupt and args (where two models claim an address, the
+manifest's first), except a model with an `idle_cost` (below). `--triage` narrows that to the instances that `ladybug
+triage`'s static device map (docs/static-analysis.md) says the code
+touches; `--reached-only` wires none, as before RE-4. Each peripheral in
+machine.json says how it got there -- `"wired": "family"`, `"triage"` or
+`"reach"` (docs/machine-file.md) -- so a reader can delete what the
+firmware never uses. A model nothing touches costs nothing at run time:
+the run's instructions and trace are the same with or without it (PLAN.md
+M32 RE-4 has the measurement). The RE-3 bench's two images reach their
+consoles on scaffold's first round this way: the nRF52840's Zephyr and
+the RP2040's FreeRTOS (with the boot ROM's file, as the family's note
+says).
 
 ## What is in it
 
@@ -92,6 +110,7 @@ four.
 | `models[].instances` | `name`, `base`, optional `irq` (or `irqs`, a list, for a device with several lines: the RP2040's TIMER), `families` (a subset of the model's) and `args` (merged over the model's) |
 | `models[].size` | the window the model takes |
 | `models[].rom_writes` | a flash controller: the machine's flash region sends its stores here (`"writes"`) |
+| `models[].idle_cost` | optional: why the model costs run time even when nothing touches it (the USB and Ethernet controllers poll their host port every few thousand instructions: the nRF52's USBD made the bench's Zephyr run 3.5 times slower). Scaffold's first round leaves it out of the family's models, unless `--triage` says the code touches it; a report that sees it wires it |
 | `covers`, `leaves_out` | for the reader, and the scaffold JSON |
 
 To add a model: write it (docs/plugins.md), add its entry, and run

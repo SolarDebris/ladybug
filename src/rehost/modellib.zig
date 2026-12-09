@@ -64,6 +64,12 @@ pub const Model = struct {
     /// A flash controller: the machine's flash routes guest stores to it
     /// (the memory region's `"writes"`).
     rom_writes: bool = false,
+    /// Why the model costs time even when nothing touches it (`"idle_cost"`:
+    /// a USB or Ethernet controller polling its host port every few
+    /// thousand instructions); null for one that costs nothing idle.
+    /// Scaffold's first round leaves such a model out unless triage says
+    /// the code touches it (PLAN.md M32 RE-4).
+    idle_cost: ?[]const u8 = null,
 
     pub fn forFamily(self: *const Model, family: []const u8) bool {
         for (self.families) |f| if (std.mem.eql(u8, f, family)) return true;
@@ -208,13 +214,13 @@ pub const Library = struct {
     }
 };
 
-fn instanceFor(in: Instance, fam: []const u8) bool {
+pub fn instanceFor(in: Instance, fam: []const u8) bool {
     if (in.families.len == 0) return true;
     for (in.families) |f| if (std.mem.eql(u8, f, fam)) return true;
     return false;
 }
 
-fn mergeArgs(a: Allocator, base: ?Value, over: ?Value) !?Value {
+pub fn mergeArgs(a: Allocator, base: ?Value, over: ?Value) !?Value {
     const o = over orelse return base;
     const b = base orelse return o;
     if (b != .object or o != .object) return o;
@@ -372,6 +378,7 @@ fn parseInto(lib: *Library, a: Allocator, root: Value, diag: *[]const u8) LoadEr
             .covers = str(o.get("covers")) orelse "",
             .leaves_out = str(o.get("leaves_out")) orelse "",
             .rom_writes = if (o.get("rom_writes")) |v| v == .bool and v.bool else false,
+            .idle_cost = str(o.get("idle_cost")),
         });
     }
     lib.families = fams.items;

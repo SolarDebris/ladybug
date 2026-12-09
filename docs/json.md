@@ -384,7 +384,14 @@ written for it), `matched_by` is `svd` (the SVD's peripheral name) or
 what it models. A library entry that sets machine-file keys (the FE310's
 CLINT: `interrupt_controller`, `timebase`) has `file` `null`. An entry with
 `library` `null` is a stub scaffold wrote, with `registers` the report's
-registers in it.
+registers in it. `wired` (PLAN.md M32 RE-4; a new field, so still
+`ladybug.scaffold/1`) is how the entry got into the machine, as its
+peripheral's `"wired"` in machine.json says too: `reach` (the report saw
+the firmware touch it: every stub, and a library model matched to a report
+window), `family` (a new machine's library models of the part's family,
+reached or not) or `triage` (with `--triage`, the family's models the
+static device map says the code touches); `matched_by` is then `family`
+or `triage` as well.
 
 ## `ladybug.diff/1`
 

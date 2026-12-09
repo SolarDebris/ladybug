@@ -93,7 +93,8 @@ def report_first_poll(lb, machine, image, rep, extra):
 
 def scaffold(lb, tmp):
     d = os.path.join(tmp, "g474")
-    rc, out, err = run(lb, ["scaffold", G474, "--svd", G474_SVD, "--out", d, "--json"])
+    # The memory map alone (--reached-only: no family models, M32 RE-4).
+    rc, out, err = run(lb, ["scaffold", G474, "--svd", G474_SVD, "--out", d, "--json", "--reached-only"])
     p = report_first_poll(lb, os.path.join(d, "machine.json"), G474,
                           os.path.join(d, "r.json"), ["--svd", G474_SVD]) if rc == 0 else None
     s = p.get("summary", "") if p else ""

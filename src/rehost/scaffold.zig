@@ -26,6 +26,15 @@
 //! absolute, so the copy works from DIR). That is the loop: run with the
 //! machine, read the report, scaffold again, edit the guesses that were
 //! wrong.
+//!
+//! A new machine (no `--machine`) of a family the model library knows gets
+//! every library model of the family at once (PLAN.md M32 RE-4: the
+//! RP2040 took a round per device, one stuck poll each), or with
+//! `--triage` the ones triage's static device map says the code touches.
+//! Each peripheral says how it got there -- `"wired": "reach"` (a run's
+//! report saw it), `"family"` or `"triage"` -- so a reader can prune. A
+//! model nothing touches costs nothing at run time: it is code that never
+//! runs and a window nothing reads.
 
 const std = @import("std");
 const Io = std.Io;
@@ -40,6 +49,7 @@ const svd = @import("../analysis/svd.zig");
 const agent_json = @import("../frontend/agent_json.zig");
 const modellib = @import("modellib.zig");
 const machine_file = @import("../core/machine_file.zig");
+const triage = @import("../analysis/triage.zig");
 
 pub const usage =
     \\usage: ladybug scaffold IMAGE --out DIR [options]
@@ -63,6 +73,11 @@ pub const usage =
     \\                         strings)
     \\      --library DIR      the model library (default: plugins/lib)
     \\      --no-library       a stub for every device, no library models
+    \\      --triage           a new machine gets the family's library models
+    \\                         that `ladybug triage`'s static device map says
+    \\                         the code touches, not all of them
+    \\      --reached-only     a new machine gets no library models but the
+    \\                         report's: only the devices a run reached
     \\      --force            overwrite files in DIR
     \\      --json             what was written, as JSON (ladybug.scaffold/1)
     \\
@@ -79,6 +94,10 @@ pub const Options = struct {
     family: []const u8 = "",
     library: []const u8 = "",
     no_library: bool = false,
+    /// A new machine's family models: those triage's device map names.
+    triage: bool = false,
+    /// A new machine's library models: the report's only (before RE-4).
+    reached_only: bool = false,
     force: bool = false,
     json: bool = false,
 };
@@ -106,6 +125,10 @@ pub fn parseArgs(args: []const []const u8, bad: *[]const u8) ParseError!Options 
             o.force = true;
         } else if (std.mem.eql(u8, a, "--no-library")) {
             o.no_library = true;
+        } else if (std.mem.eql(u8, a, "--triage")) {
+            o.triage = true;
+        } else if (std.mem.eql(u8, a, "--reached-only")) {
+            o.reached_only = true;
         } else if (std.mem.eql(u8, a, "--json")) {
             o.json = true;
         } else if (a.len > 1 and a[0] == '-') {
@@ -550,6 +573,9 @@ const PluginOut = struct {
     text: ?[]const u8,
     library: ?*const modellib.Model = null,
     by: []const u8 = "",
+    /// How it got into the machine (the peripheral's `"wired"`): "reach"
+    /// (a run's report saw it), "family" or "triage" (PLAN.md M32 RE-4).
+    wired: []const u8 = "reach",
 };
 
 /// What the report loop adds to the machine: a library model, or a stub.
@@ -580,8 +606,10 @@ const Gen = struct {
     }
 
     /// Wire a library model in. False if it is machine keys the machine
-    /// already has.
-    fn library(self: *Gen, mt: modellib.Match, svd_irq: ?u32) !bool {
+    /// already has. `wired`: "reach", "family" or "triage"; the last two
+    /// are summed up in one note, not a note each.
+    fn library(self: *Gen, mt: modellib.Match, svd_irq: ?u32, wired: []const u8) !bool {
+        const reach = std.mem.eql(u8, wired, "reach");
         const a = self.a;
         const m = mt.model;
         if (m.machine) |keys| {
@@ -594,8 +622,8 @@ const Gen = struct {
                 any = true;
             }
             if (!any) return false;
-            try self.plugins.append(a, .{ .file = null, .name = m.id, .svd_name = mt.name, .base = mt.base, .size = mt.size, .regs = 0, .text = null, .library = m, .by = mt.by });
-            try self.plan.note("0x{x:0>8}: library {s} (by {s}): the machine's {s}; {s}", .{ mt.base, m.id, mt.by, keyList(a, keys) catch "keys", m.covers });
+            try self.plugins.append(a, .{ .file = null, .name = m.id, .svd_name = mt.name, .base = mt.base, .size = mt.size, .regs = 0, .text = null, .library = m, .by = mt.by, .wired = wired });
+            if (reach) try self.plan.note("0x{x:0>8}: library {s} (by {s}): the machine's {s}; {s}", .{ mt.base, m.id, mt.by, keyList(a, keys) catch "keys", m.covers });
             try self.placed.append(a, .{ .base = mt.base, .size = mt.size });
             return true;
         }
@@ -611,6 +639,7 @@ const Gen = struct {
         if (mt.irqs) |v| try p.put(a, "irqs", v) else if (mt.irq orelse svd_irq) |n| try p.put(a, "irq", .{ .integer = n });
         if (mt.args) |args| try p.put(a, "args", args);
         try p.put(a, "comment", .{ .string = try std.fmt.allocPrint(a, "model library {s} (matched by {s}): {s}. Leaves out: {s}", .{ m.id, mt.by, m.covers, m.leaves_out }) });
+        try p.put(a, "wired", .{ .string = wired });
         try (try self.peripherals()).append(.{ .object = p });
         if (m.rom_writes) if (self.machine.getPtr("memory")) |mem| if (mem.* == .array) {
             // The flash controller: the image's ROM sends its stores here.
@@ -627,8 +656,8 @@ const Gen = struct {
                 break;
             }
         };
-        try self.plugins.append(a, .{ .file = m.plugin.?, .name = name, .svd_name = mt.name, .base = mt.base, .size = mt.size, .regs = 0, .text = null, .library = m, .by = mt.by });
-        try self.plan.note("0x{x:0>8} {s}: library model {s} (by {s}); leaves out {s}", .{ mt.base, mt.name orelse "", m.id, mt.by, m.leaves_out });
+        try self.plugins.append(a, .{ .file = m.plugin.?, .name = name, .svd_name = mt.name, .base = mt.base, .size = mt.size, .regs = 0, .text = null, .library = m, .by = mt.by, .wired = wired });
+        if (reach) try self.plan.note("0x{x:0>8} {s}: library model {s} (by {s}); leaves out {s}", .{ mt.base, mt.name orelse "", m.id, mt.by, m.leaves_out });
         try self.placed.append(a, .{ .base = mt.base, .size = mt.size });
         return true;
     }
@@ -669,11 +698,108 @@ const Gen = struct {
         try p.put(a, "base", try hexStr(a, base));
         try p.put(a, "size", try hexStr(a, size));
         if (irq) |n| try p.put(a, "irq", .{ .integer = n });
+        try p.put(a, "wired", .{ .string = "reach" });
         try (try self.peripherals()).append(.{ .object = p });
         if (svd_name == null) try self.plan.note("0x{x:0>8}: no SVD name and no library model; a stub over 0x{x}", .{ base, size });
         try self.placed.append(a, .{ .base = base, .size = size });
     }
 };
+
+/// A machine file's number (`"0x4000"`, `"2M"`, 16384).
+fn sizeOf(v: ?Value) ?u64 {
+    const x = v orelse return null;
+    return switch (x) {
+        .string => |s| machine_file.parseNumber(s),
+        .integer => |i| if (i >= 0) @intCast(i) else null,
+        else => null,
+    };
+}
+
+/// Every instance of the family's library models, at its base, that does
+/// not clash with what the machine has; with `touched` (triage's device
+/// register addresses) only the instances one falls in.
+fn wireFamily(gen: *Gen, lib: *const modellib.Library, family: []const u8, touched: ?[]const u64, memory: []const Region, wired: []const u8) !struct { wired: usize, untouched: usize, clashes: usize } {
+    var n: usize = 0;
+    var untouched: usize = 0;
+    var clashes: usize = 0;
+    for (lib.models) |*m| {
+        if (!m.forFamily(family)) continue;
+        // A model that costs time idle (a USB controller's host poll) only
+        // where the code is known to touch it: by triage, or later by reach.
+        if (m.idle_cost) |why| if (touched == null) {
+            try gen.plan.note("{s} left out of the family's models: {s}; a run's report that sees it wires it", .{ m.id, why });
+            continue;
+        };
+        for (m.instances) |in| {
+            if (!modellib.instanceFor(in, family)) continue;
+            const size = if (m.size > 0) m.size else 0x1000;
+            if (touched) |t| {
+                var hit = false;
+                for (t) |x| hit = hit or (x >= in.base and x < in.base + size);
+                if (!hit) {
+                    untouched += 1;
+                    continue;
+                }
+            }
+            var clash = false;
+            for (memory) |e| clash = clash or (in.base < e.base + e.size and e.base < in.base + size);
+            for (gen.placed.items) |e| clash = clash or (in.base < e.base + e.size and e.base < in.base + size);
+            if (clash) {
+                clashes += 1;
+                continue;
+            }
+            const mt = modellib.Match{
+                .model = m,
+                .base = in.base,
+                .size = size,
+                .name = in.name,
+                .irq = in.irq,
+                .irqs = in.irqs,
+                .args = try modellib.mergeArgs(gen.a, m.args, in.args),
+                .by = wired,
+            };
+            if (try gen.library(mt, null, wired)) n += 1;
+        }
+    }
+    return .{ .wired = n, .untouched = untouched, .clashes = clashes };
+}
+
+/// The device register addresses `ladybug triage`'s static device map
+/// finds in the image's code; null if it has none (an architecture it does
+/// not map yet, a machine it cannot build).
+fn triageAddresses(a: Allocator, gpa: Allocator, io: Io, o: Options, plan: *Plan) !?[]const u64 {
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(a, &.{ o.image, "--json" });
+    if (o.svd.len > 0) try args.appendSlice(a, &.{ "--svd", o.svd });
+    var out: Io.Writer.Allocating = .init(a);
+    var errw: Io.Writer.Allocating = .init(a);
+    const rc = try triage.run(gpa, io, args.items, &out.writer, &errw.writer);
+    const v = std.json.parseFromSliceLeaky(Value, a, out.written(), .{}) catch {
+        try plan.note("--triage: triage exited {d} without its JSON: {s}", .{ rc, std.mem.trim(u8, errw.written(), " \n") });
+        return null;
+    };
+    if (v != .object) return null;
+    const map = v.object.get("device_map") orelse return null;
+    if (map != .object) return null;
+    const devs = map.object.get("devices") orelse {
+        if (str(map.object.get("note"))) |why| try plan.note("--triage: {s}", .{why});
+        return null;
+    };
+    if (devs != .array) return null;
+    var addrs: std.ArrayList(u64) = .empty;
+    for (devs.array.items) |d| {
+        if (d != .object) continue;
+        const regs = d.object.get("registers") orelse continue;
+        if (regs != .array) continue;
+        for (regs.array.items) |r| {
+            if (r != .object) continue;
+            try addrs.append(a, parseHex(r.object.get("address")) orelse continue);
+        }
+    }
+    if (addrs.items.len == 0) return null;
+    try plan.note("--triage: the static device map touches {d} device register(s) in {d} window(s)", .{ addrs.items.len, devs.array.items.len });
+    return addrs.items;
+}
 
 fn keyList(a: Allocator, keys: Value) ![]const u8 {
     var out: Io.Writer.Allocating = .init(a);
@@ -1045,11 +1171,12 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
     // The devices from the report: a library model where one matches
     // (PLAN.md M28 RH-1), a stub with the report's guesses for the rest.
     var plugins: std.ArrayList(PluginOut) = .empty;
+    var gen = Gen{ .a = a, .machine = &machine_obj, .plugins = &plugins, .plan = &plan, .report = o.report, .patterns = &.{} };
     if (report_parsed) |rp| {
         const root = rp.value.object;
         const windows = if (root.get("windows")) |w| (if (w == .array) w.array.items else &.{}) else &.{};
         const patterns = if (root.get("patterns")) |p| (if (p == .array) p.array.items else &.{}) else &.{};
-        var gen = Gen{ .a = a, .machine = &machine_obj, .plugins = &plugins, .plan = &plan, .report = o.report, .patterns = patterns };
+        gen.patterns = patterns;
         for (windows) |wv| {
             if (wv != .object) continue;
             const w = wv.object;
@@ -1108,7 +1235,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                     for (existing.items) |e| clash = clash or (mt.base < e.base + e.size and e.base < mt.base + mt.size);
                     for (gen.placed.items) |e| clash = clash or (mt.base < e.base + e.size and e.base < mt.base + mt.size);
                     if (clash) continue;
-                    if (try gen.library(mt, if (mt.irq == null and mt.irqs == null) irq else null)) try placed.append(a, .{ .base = mt.base, .size = mt.size });
+                    if (try gen.library(mt, if (mt.irq == null and mt.irqs == null) irq else null, "reach")) try placed.append(a, .{ .base = mt.base, .size = mt.size });
                 }
             }
 
@@ -1156,7 +1283,38 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             }
         }
         if (plugins.items.len == 0) try plan.note("the report has no unmodelled device the machine does not map", .{});
-    } else try plan.note("no --report: no device models; run emu --mmio-report with this machine, then scaffold --machine {s}/machine.json --report", .{o.out});
+    }
+
+    // A new machine: the family's library models, all of them or (with
+    // --triage) the ones the static device map names (PLAN.md M32 RE-4).
+    var by_family: usize = 0;
+    if (o.machine.len == 0 and !o.reached_only) if (library) |*lib| {
+        if (family) |f| {
+            var touched: ?[]const u64 = null;
+            if (o.triage) {
+                touched = try triageAddresses(a, gpa, io, o, &plan);
+                if (touched == null) try plan.note("--triage: no static device map, so every library model of the family", .{});
+            }
+            var mem_regions: std.ArrayList(Region) = .empty;
+            if (machine_obj.get("memory")) |ms| if (ms == .array) for (ms.array.items) |mr| {
+                if (mr != .object) continue;
+                const b = sizeOf(mr.object.get("base")) orelse continue;
+                const sz = sizeOf(mr.object.get("size")) orelse continue;
+                try mem_regions.append(a, .{ .base = b, .size = sz });
+            };
+            const w = try wireFamily(&gen, lib, f, touched, mem_regions.items, if (touched != null) "triage" else "family");
+            by_family = w.wired;
+            if (touched != null) {
+                try plan.note("--triage: {d} library model(s) of the {s} family wired (\"wired\": \"triage\"), the ones the static device map says the code touches; {d} it does not touch left out", .{ w.wired, f, w.untouched });
+            } else try plan.note("{d} library model(s) of the {s} family wired at their bases, reached or not (\"wired\": \"family\" in machine.json; a run's report says which the firmware touches, --triage the ones its code does): delete what you do not want, a model nothing touches costs nothing", .{ w.wired, f });
+            if (w.clashes > 0) try plan.note("{d} library model instance(s) of the family left out: memory or an earlier model (the manifest's first for an address: an nRF52's TWIM before TWI) holds the address", .{w.clashes});
+        }
+    };
+    if (report_parsed == null) {
+        if (by_family > 0) {
+            try plan.note("no --report: the family's models only; run emu --mmio-report with this machine, then scaffold --machine {s}/machine.json --report for what they leave", .{o.out});
+        } else try plan.note("no --report: no device models; run emu --mmio-report with this machine, then scaffold --machine {s}/machine.json --report", .{o.out});
+    }
 
     // An NVIC that has every interrupt a model was wired to (an F4's OTG_FS
     // is 67, past ARMv7-M's default of 64).
@@ -1233,6 +1391,8 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             try agent_json.hex(&jw, p.size);
             try jw.objectField("registers");
             try jw.write(p.regs);
+            try jw.objectField("wired");
+            try jw.write(p.wired);
             try jw.objectField("library");
             if (p.library) |m| {
                 try jw.write(m.id);
@@ -1256,7 +1416,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         try out.print("scaffold: {s} ({s}, {s})\n", .{ machine_path, plan.arch, plan.cpu });
         for (plugins.items) |p| {
             if (p.library) |m| {
-                try out.print("  library {s}: {s} at 0x{x:0>8} ({s})\n", .{ m.id, p.svd_name orelse p.name, p.base, p.file orelse "machine keys" });
+                try out.print("  library {s}: {s} at 0x{x:0>8} ({s}; {s})\n", .{ m.id, p.svd_name orelse p.name, p.base, p.file orelse "machine keys", if (std.mem.eql(u8, p.wired, "reach")) "reached" else if (std.mem.eql(u8, p.wired, "triage")) "by triage" else "by family" });
             } else try out.print("  {s}/{s}: {s} at 0x{x:0>8}, {d} register(s)\n", .{ o.out, p.file.?, p.svd_name orelse "a device", p.base, p.regs });
         }
         for (plan.notes.items) |n| try out.print("note: {s}\n", .{n});
@@ -1493,7 +1653,7 @@ test "library models for a report's windows, a stub for what they leave (M28 RH-
     defer out.deinit();
     var err: Io.Writer.Allocating = .init(a);
     defer err.deinit();
-    const rc = try run(a, io, &.{ build_options.hello_elf, "--out", out_dir, "--report", rep_path, "--family", "stm32f4", "--library", lib_dir, "--json" }, &out.writer, &err.writer);
+    const rc = try run(a, io, &.{ build_options.hello_elf, "--out", out_dir, "--report", rep_path, "--family", "stm32f4", "--library", lib_dir, "--reached-only", "--json" }, &out.writer, &err.writer);
     try testing.expectEqual(0, rc);
     var parsed = try std.json.parseFromSlice(Value, a, out.written(), .{});
     defer parsed.deinit();
@@ -1525,6 +1685,83 @@ test "library models for a report's windows, a stub for what they leave (M28 RH-
     var p2 = try std.json.parseFromSlice(Value, a, out.written(), .{});
     defer p2.deinit();
     try testing.expectEqual(2, p2.value.object.get("plugins").?.array.items.len);
+}
+
+test "a new machine gets every library model of its family, or with --triage the ones its code touches (M32 RE-4)" {
+    const build_options = @import("build_options");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+    const base = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(base);
+    const lib_dir = try std.fs.path.join(a, &.{ build_options.src_root, "plugins", "lib" });
+    defer a.free(lib_dir);
+    var diag: []const u8 = "";
+    var lib = try modellib.load(a, io, lib_dir, &diag);
+    defer lib.deinit();
+    // What the family has: an instance per address, the manifest's first.
+    var want: usize = 0;
+    var seen: std.ArrayList(u64) = .empty;
+    defer seen.deinit(a);
+    for (lib.models) |m| if (m.forFamily("nrf52") and m.idle_cost == null) for (m.instances) |in| if (modellib.instanceFor(in, "nrf52")) {
+        if (std.mem.indexOfScalar(u64, seen.items, in.base) != null) continue;
+        try seen.append(a, in.base);
+        want += 1;
+    };
+
+    // The hello firmware (a PL011 at 0x4000c000) as if it were an nRF52's.
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(a);
+    defer err.deinit();
+    const d1 = try std.fs.path.join(a, &.{ base, "fam" });
+    defer a.free(d1);
+    try testing.expectEqual(0, try run(a, io, &.{ build_options.hello_elf, "--out", d1, "--family", "nrf52", "--library", lib_dir, "--json" }, &out.writer, &err.writer));
+    var p1 = try std.json.parseFromSlice(Value, a, out.written(), .{});
+    defer p1.deinit();
+    const ps = p1.value.object.get("plugins").?.array.items;
+    try testing.expectEqual(want, ps.len);
+    for (ps) |p| try testing.expectEqualStrings("family", p.object.get("wired").?.string);
+    // The machine says so per device, and loads as it is.
+    const mpath = try std.fs.path.join(a, &.{ d1, "machine.json" });
+    defer a.free(mpath);
+    const mtext = try Io.Dir.cwd().readFileAlloc(io, mpath, a, .limited(1 << 20));
+    defer a.free(mtext);
+    var mdiag = machine_file.Diagnostic{};
+    var m = try machine_file.parse(a, mtext, &mdiag);
+    defer m.deinit();
+    try testing.expectEqual(want, m.peripherals.len);
+    try testing.expectEqual(want, std.mem.count(u8, mtext, "\"wired\": \"family\""));
+
+    // --triage: the static device map sees the PL011's DR and FR, in the
+    // window of the nRF52's TEMP: that one model, and none of the rest.
+    out.clearRetainingCapacity();
+    const d2 = try std.fs.path.join(a, &.{ base, "tri" });
+    defer a.free(d2);
+    try testing.expectEqual(0, try run(a, io, &.{ build_options.hello_elf, "--out", d2, "--family", "nrf52", "--library", lib_dir, "--triage", "--json" }, &out.writer, &err.writer));
+    var p2 = try std.json.parseFromSlice(Value, a, out.written(), .{});
+    defer p2.deinit();
+    const ts = p2.value.object.get("plugins").?.array.items;
+    try testing.expectEqual(1, ts.len);
+    try testing.expectEqualStrings("0x4000c000", ts[0].object.get("base").?.string);
+    try testing.expectEqualStrings("triage", ts[0].object.get("wired").?.string);
+
+    // --reached-only, or extending a machine: no family models.
+    out.clearRetainingCapacity();
+    const d3 = try std.fs.path.join(a, &.{ base, "reach" });
+    defer a.free(d3);
+    try testing.expectEqual(0, try run(a, io, &.{ build_options.hello_elf, "--out", d3, "--family", "nrf52", "--library", lib_dir, "--reached-only", "--json" }, &out.writer, &err.writer));
+    var p3 = try std.json.parseFromSlice(Value, a, out.written(), .{});
+    defer p3.deinit();
+    try testing.expectEqual(0, p3.value.object.get("plugins").?.array.items.len);
+    out.clearRetainingCapacity();
+    const d4 = try std.fs.path.join(a, &.{ base, "ext" });
+    defer a.free(d4);
+    try testing.expectEqual(0, try run(a, io, &.{ build_options.hello_elf, "--out", d4, "--machine", mpath, "--family", "nrf52", "--library", lib_dir, "--json" }, &out.writer, &err.writer));
+    var p4 = try std.json.parseFromSlice(Value, a, out.written(), .{});
+    defer p4.deinit();
+    try testing.expectEqual(0, p4.value.object.get("plugins").?.array.items.len);
 }
 
 test "a vector table's stack pointer has its low bits cleared, as the core does" {

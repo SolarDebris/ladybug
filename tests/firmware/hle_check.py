@@ -65,7 +65,7 @@ def hle_by_name(j):
 
 def t_g474(lb, tmp):
     d = os.path.join(tmp, "g474")
-    rc, sj, _ = jrun(lb, ["scaffold", G474, "--out", d, "--force"])
+    rc, sj, _ = jrun(lb, ["scaffold", G474, "--out", d, "--force", "--reached-only"])
     m = json.load(open(os.path.join(d, "machine.json")))
     m["hle"] = [{"library": "stm32_hal", "args": {"sysclk": 170000000}}]
     mp = os.path.join(d, "hle.json")
@@ -91,7 +91,7 @@ def t_minimal(lb, tmp):
     # timers: the three functions replaced instead.
     import library_check as LC
     out = os.path.join(tmp, "g474-lib")
-    rc, _, _ = jrun(lb, ["scaffold", G474, "--out", os.path.join(out, "r0"), "--force", "--svd", G474_SVD])
+    rc, _, _ = jrun(lb, ["scaffold", G474, "--out", os.path.join(out, "r0"), "--force", "--svd", G474_SVD, "--reached-only"])
     hist = LC.loop(lb, "g474", G474, G474_SVD, 3_000_000, os.path.join(out, "r0", "machine.json"), out, True, 8)
     last = os.path.join(out, f"r{len(hist)}", "machine.json")
     m = json.load(open(last))

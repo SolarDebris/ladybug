@@ -5,9 +5,10 @@ compares how far each got and keeps the best.
 
   fork_check.py --ladybug L [--keep DIR]
 
-  open      AG-7's STM32G474 HAL firmware with its SVD and no machine file:
-            the server scaffolds one (the model library's models), runs it
-            to HAL_RCC_OscConfig and snapshots there
+  open      AG-7's STM32G474 HAL firmware with its SVD and scaffold's
+            memory map alone (`scaffold --reached-only`: since PLAN.md M32
+            RE-4 a first round wires the family's models, and reaches the
+            goal itself), run to HAL_RCC_OscConfig and snapshot there
   fork      four candidates from the snapshot: the agents' machine
             (tests/firmware/agent-trial/stm32g474) twice, the scaffolded one
             as it is, and the scaffolded one with an extra plugin with no
@@ -51,8 +52,10 @@ def check(ok, line):
     return ok
 
 
-def session(c, tmp):
-    r, err = c.tool("open", image=APP, svd=SVD, scaffold_out=os.path.join(tmp, "r1"))
+def session(c, tmp, lb):
+    r1 = os.path.join(tmp, "r1")
+    proc.run([lb, "scaffold", APP, "--svd", SVD, "--out", r1, "--reached-only", "--force"], 300)
+    r, err = c.tool("open", image=APP, svd=SVD, machine=os.path.join(r1, "machine.json"))
     if not check(err is None and r["arch"] == "arm-m", f"open: scaffolded {r and r.get('machine')} ({err})"):
         return
     r, err = c.tool("run", until_pc="HAL_RCC_OscConfig", max_insns=1_000_000)
@@ -135,7 +138,7 @@ def main():
             print("fork: this ladybug's MCP server has no `fork` (before PLAN.md M28 AG-8): skipped")
             c.close()
             return proc.SKIP
-        session(c, tmp)
+        session(c, tmp, lb)
     except (TimeoutError, EOFError, ValueError, TypeError, KeyError) as e:
         check(False, f"the session broke: {type(e).__name__}: {e}")
     finally:
