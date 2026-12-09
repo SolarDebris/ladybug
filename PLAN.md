@@ -7637,6 +7637,11 @@ suites (mips 12/12, mipsel 12/12, riscv 21/21, ...), mips(el)-disas,
 unit, and the malta, malta-le, riscv, riscv64, riscv64gc, riscv64h,
 rv32-smp and rv64-smp fingerprints and rv32-smp-console unchanged.
 
+*EX-7 follow-up merge gate (2026-12-09, Debug of 9fe031d's tree against
+its own ReleaseFast, a change of behaviour; against e635bbc's reference
+only mips/{eb,el}/t_lookup differ, from these fixes):* 0 failed, 0
+skipped; corpus, trace and snapshot 126.
+
 **Coverage (CV-4), on demand only.** Listed so they are not rediscovered,
 taken up when an image in hand needs one, each then checked against
 QEMU as CV-1..3 were: AArch32 FP16 and the other v8.x additions of
