@@ -34,7 +34,6 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -43,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 import bench  # noqa: E402
+import proc  # noqa: E402
 
 CNC = os.path.join(REPO, "firmware/images/fuzzware/02-comparison-with-state-of-the-art",
                    "P2IM/CNC/CNC.elf")
@@ -57,7 +57,7 @@ CONSOLE_IN = b"$$\n"     # as instr_check.py feeds it, so both analyses see the 
 
 
 def nm(elf):
-    out = subprocess.run(["llvm-nm", "-S", elf], capture_output=True, text=True, check=True).stdout
+    out = proc.run(["llvm-nm", "-S", elf], 60, text=True, check=True).stdout
     d = {}
     for l in out.splitlines():
         p = l.split()
@@ -85,8 +85,8 @@ def import_bindings(lb):
 
 def cli_bench(lb, names):
     """bench.py's own numbers for these workloads: {name: (insns, median_s)}."""
-    r = subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), "--ladybug", lb,
-                        "--runs", "3", "--only", ",".join(names)], capture_output=True, text=True)
+    r = proc.run([sys.executable, os.path.join(HERE, "bench.py"), "--ladybug", lb,
+                  "--runs", "3", "--only", ",".join(names)], 3600, text=True)
     out = {}
     for m in re.finditer(r"^(\S+)\s+\S+\s+(\d+)\s+(\d+\.\d+)", r.stdout, re.M):
         out[m.group(1)] = (int(m.group(2)), float(m.group(3)))
@@ -168,9 +168,9 @@ def check_analyse(ladybug, lb, tmpdir):
     def lua(script):
         cin = os.path.join(tmpdir, "grbl.in")
         open(cin, "wb").write(CONSOLE_IN)
-        p = subprocess.run([lb, "emu", "--machine", STM32F4, "--max-insns", str(CNC_INSNS),
-                            "--console-in", cin, "--script", os.path.join(HERE, "instr", script), CNC],
-                           capture_output=True, text=True, errors="replace")
+        p = proc.run([lb, "emu", "--machine", STM32F4, "--max-insns", str(CNC_INSNS),
+                      "--console-in", cin, "--script", os.path.join(HERE, "instr", script), CNC], 600,
+                     text=True, errors="replace")
         said = {}
         for m in re.finditer(r"^lb: count (\S+) (\d+)$", p.stdout, re.M):
             said[m.group(1)] = int(m.group(2))
@@ -242,21 +242,20 @@ def check_api(ladybug, lb, tmp):
         # a file snapshot, continued by the CLI
         snap = os.path.join(tmp, "p.lbs")
         m.save(snap)
-        r = subprocess.run([lb, "emu", "--machine", MPS2, "--restore", snap, "--state-hash"],
-                           capture_output=True, text=True, errors="replace")
+        r = proc.run([lb, "emu", "--machine", MPS2, "--restore", snap, "--state-hash"], 600,
+                     text=True, errors="replace")
         cli_state = re.search(r"^state: (\S+) retired=(\d+)", r.stderr, re.M)
         if not cli_state:
             # The image path the snapshot carries is what --restore uses when
             # no image is given; a file saved through the C API has had it
             # zeroed (reported). Say so exactly, then continue with the image
             # named, so the rest of the round trip is still checked.
-            info = subprocess.run([lb, "snapshot", "info", snap], capture_output=True, text=True,
-                                  errors="replace").stdout
+            info = proc.run([lb, "snapshot", "info", snap], 60, text=True, errors="replace").stdout
             line = next((l for l in info.splitlines() if l.startswith("image")), "")
             bad.append("the image path in a snapshot saved from Python is not readable, so"
                        f" `emu --restore` without an image fails: {line.strip()[:90]!r}")
-            r = subprocess.run([lb, "emu", "--machine", MPS2, "--restore", snap, "--state-hash", image],
-                               capture_output=True, text=True, errors="replace")
+            r = proc.run([lb, "emu", "--machine", MPS2, "--restore", snap, "--state-hash", image], 600,
+                         text=True, errors="replace")
             cli_state = re.search(r"^state: (\S+) retired=(\d+)", r.stderr, re.M)
         # the same continuation in Python
         m.run(0)
@@ -297,7 +296,7 @@ def main(argv=None) -> int:
     lb = os.path.abspath(a.ladybug)
     ladybug = import_bindings(lb)
     if ladybug is None:
-        return 77
+        return proc.SKIP
     print(f"python_harness_check: bindings {ladybug.version()} over {os.environ.get('LADYBUG_LIB', '(found by the loader)')}")
     want = a.only.split(",") if a.only else None
     bad = []

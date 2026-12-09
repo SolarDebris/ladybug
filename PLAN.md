@@ -10651,6 +10651,48 @@ next changed.
   the six tools/*_fuzz_diff.py (3.6k lines, each its own image writer,
   runner and compare loop) and the disas diffs on a shared harness so a
   new ISA's fuzzer is its generator.
+  *Done (2026-12-09).* `tests/firmware/proc.py`: `run` (subprocess.run
+  under `timeout -s KILL`, captured, or to files/handles; `raises=True`
+  for the callers that reported subprocess's TimeoutExpired as a
+  timeout), `call`/`jcall` and `ladybug`/`ladybug_json` (the old
+  `run`/`jrun`), `popen` (a watchdog that SIGKILLs the process itself,
+  so `p.kill()` still reaches it), `split_trace` (an `emu --trace`'s
+  pc= lines to a callback, the rest kept, stdout read beside it), and
+  `SKIP`/`skip(why)` (BUG-1's exit 77). Every subprocess in
+  tests/firmware/*.py goes through it -- the ~20 private runners are
+  gone (agent, hle, library, agent_trial, ghidra, io, package,
+  fuzz_boot, fuzz's) and the ~45 calls with no timeout have one
+  (snapshot_check's `emu`, tracecheck's `run_one`, fastmem, instr,
+  replay, the readers, render, drcov, memwatch, soak, bench.py's builds
+  and runs, the builds and `--help` probes); qemu_oracle.py keeps its
+  own deadline loop, percommit.py's `run_job` is unchanged. 39
+  `print(...); return 77` became `return proc.skip(...)` and 8 bare
+  ones `proc.SKIP`, output identical. Its test is the gate's new `proc` check (`proc.py
+  --self-test`: capture, the kill at the timeout for run/popen/
+  split_trace, raises, decoding, JSON, both pipes drained, 77).
+  `tools/fuzzdiff.py` (machine file, image writer, `emu_trace`, the
+  compare-by-address loop, `Tally`, `unicorn_campaign`) carries
+  a32/a64/thumb_fuzz_diff.py, now an instruction generator, a unicorn
+  stepper and an `Isa` table each; `tools/disasdiff.py` (`listing`,
+  `parse`, the five-way `Tally`) carries the a64, mips, riscv and x86
+  disas diffs. Same output and exit status before and after, byte for
+  byte, at fixed seeds: thumb (seed 1 v7m, 7 v6m, 3 --fp, 5 v8m), a64
+  (1; 2 --mem; 3 --fp; 4 --simd; 5 --crypto), a32 (1; 2 --thumb; 1
+  --max), x86 fuzz (1; 3 --mem --mode 16; 2 --sse), mips fuzz (1; 2
+  --mips16; 4 --mem --branch), riscv fuzz (1; --oracle qemu --fp,
+  --trap, --hyp), every disas diff at the gate's arguments.
+  Not done: mips, riscv and x86_fuzz_diff.py keep their own compare
+  loops (lockstep against unicorn, QEMU trace files, MIPS16 layouts --
+  not the address-matched loop the ARM three share) and only their
+  runner moved to proc (with a timeout where riscv's unicorn path had
+  none); xtensa_disas_diff.py (objdump, line-by-line) likewise. The
+  scripts under tests/firmware/{linux,mips,arch,x86,io}/ are not
+  converted (not this item's files). Nor BUG-1's structured verdict
+  file: proc gives the skip, not a per-case count.
+  Found: thumb_fuzz_diff.py --fp --seed 3 --programs 30 has one program
+  differing, `vcvt.f32.u32 s14, s14, #9` one ulp from unicorn's
+  (4aa2ff96 against 4aa2ff97; the same before this change; no gate
+  check runs --fp; not investigated -- unicorn's QEMU or ours).
 - **ST-12. One run composition.** main.zig's `emuRun` (803-1504) wires
   the trace tee, coverage, profile, snapshots, HLE, scripts and gdb
   around Session.create; capi.zig:527 builds a parallel stack, and

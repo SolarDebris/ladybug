@@ -13,16 +13,14 @@ Usage: tools/a64_disas_diff.py [--ladybug BIN] [--count N] [--seed S]
 Exit status 1 if any line differs.
 """
 import argparse
-import collections
-import os
 import random
 import re
 import struct
-import subprocess
 import sys
-import tempfile
 
 import capstone
+
+import disasdiff
 
 md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
 BASE = 0x400000
@@ -64,50 +62,17 @@ def main():
     a = ap.parse_args()
     rng = random.Random(a.seed)
     ws = words(rng, a.count, a.cls)
-    with tempfile.TemporaryDirectory() as d:
-        path = os.path.join(d, "code.bin")
-        open(path, "wb").write(b"".join(struct.pack("<I", w) for w in ws))
-        r = subprocess.run([a.ladybug, "disas", "--arch", "armv8a", "--base", hex(BASE), path],
-                           capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"ladybug disas failed: {r.stderr}")
-    line_re = re.compile(r"^([0-9a-f]{16}):\s+([0-9a-f]{8})\s+(.*)$")
-    lb = {}
-    for line in r.stdout.splitlines():
-        m = line_re.match(line)
-        if m:
-            lb[int(m.group(1), 16)] = m.group(3).rstrip()
-    stats = collections.Counter()
-    bad = []
-    gaps = collections.Counter()
+    out = disasdiff.listing(a.ladybug, "armv8a", BASE, b"".join(struct.pack("<I", w) for w in ws))
+    lb = disasdiff.parse(out, re.compile(r"^([0-9a-f]{16}):\s+([0-9a-f]{8})\s+(.*)$"))
+    t = disasdiff.Tally()
     for i, w in enumerate(ws):
         pc = BASE + 4 * i
-        want = capstone_text(w, pc)
         got = lb.get(pc)
-        mine = None if got is None or got.startswith(".inst") else got
-        if want is None and mine is None:
-            stats["both undefined"] += 1
-        elif mine is None:
-            stats["gap"] += 1
-            gaps[want.split()[0]] += 1
-        elif want is None:
-            stats["MISMATCH"] += 1
-            bad.append((w, pc, "(capstone: undefined)", mine))
-        elif want == mine:
-            stats["match"] += 1
-        else:
-            stats["MISMATCH"] += 1
-            bad.append((w, pc, want, mine))
-    known = stats["match"] + stats["gap"] + stats["MISMATCH"]
-    for w, pc, want, mine in bad[:a.show]:
-        print(f"  {w:08x} @{pc:x}: capstone {want!r}, ladybug {mine!r}")
-    if gaps:
-        print("  not covered, by capstone mnemonic:", ", ".join(f"{k} {v}" for k, v in gaps.most_common(25)))
+        t.add(w, pc, capstone_text(w, pc), None if got is None or got.startswith(".inst") else got)
+    t.show(a.show, lambda w, pc, want, mine: f"  {w:08x} @{pc:x}: capstone {want!r}, ladybug {mine!r}")
     # The verdict last (tests/firmware/percommit.py reads the last line).
-    print(f"{a.count} words ({a.cls}): {stats['match']} match, {stats['MISMATCH']} differ, "
-          f"{stats['gap']} not covered, {stats['both undefined']} undefined in both"
-          + (f"; coverage {100 * stats['match'] / known:.1f}% of what capstone decodes" if known else ""))
-    sys.exit(1 if bad else 0)
+    print(f"{a.count} words ({a.cls}): {t.counts()}{t.coverage()}")
+    sys.exit(1 if t.bad else 0)
 
 
 if __name__ == "__main__":

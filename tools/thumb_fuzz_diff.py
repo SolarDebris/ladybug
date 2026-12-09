@@ -20,10 +20,12 @@ Usage: tools/thumb_fuzz_diff.py [--programs N] [--length L] [--seed S] [--profil
 Exit status is nonzero on any difference; the first few are printed with the
 instruction that caused them.
 """
-import argparse, os, random, re, struct, subprocess, sys, tempfile
+import argparse, os, random, re, struct, sys, tempfile
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB, CS_MODE_MCLASS
 from unicorn import Uc, UcError, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS
 import unicorn.arm_const as AC
+
+import fuzzdiff
 
 CODE = 0x40
 STACK = 0x20008000
@@ -300,6 +302,13 @@ def run_unicorn(image, start, stop_at):
     return states
 
 
+ISA = fuzzdiff.Isa(
+    pc_digits=8, reg_rx=r"(\w+)=([0-9a-f]{8})", stop="bkpt",
+    insn_size=lambda body, i: 4 if (body[i + 1] >> 3) >= 0b11101 else 2,
+    diff=lambda r, got, want: f"{r} ladybug={got[r]:08x} unicorn={want:08x}",
+    last_line=lambda err: err.splitlines()[-1], skipped_why=": unicorn rejected an encoding")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ladybug", default="zig-out/bin/ladybug")
@@ -339,75 +348,27 @@ def main():
         atexit.register(os.remove, tmpm)
     rng = random.Random(a.seed)
 
-    failures = 0
-    checked = 0
-    skipped = 0
-    with tempfile.TemporaryDirectory() as d:
-        path = os.path.join(d, "fw.bin")
-        for prog in range(a.programs):
-            regs, flags, body, notes = build(rng, a.length)
-            if PROFILE == "v6m":
-                plen = 2 + 4 + 5 * 4 + 8 * 2
-                total = plen + len(body) + 2
-                pool_at = (CODE + total + 3) & ~3
-                prelude, pool = assemble_prelude_v6m(regs, flags, pool_at, CODE)
-                assert len(prelude) == plen
-                code = prelude + body + struct.pack("<H", 0xbe00)
-                code += b"\0" * (pool_at - CODE - len(code)) + pool
-                bkpt_at = CODE + total - 2
-            else:
-                prelude = assemble_prelude(regs, flags)
-                code = prelude + body + struct.pack("<H", 0xbe00)
-                bkpt_at = CODE + len(code) - 2
-            image = struct.pack("<II", STACK, CODE | 1) + b"\0" * (CODE - 8) + code
-            open(path, "wb").write(image)
-            body_start = CODE + len(prelude)
-            lb = subprocess.run(timeout=120, args=[a.ladybug, "emu", "--machine", a.machine, "--trace", path],
-                                capture_output=True, text=True)
-            lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
-            if not lb.stderr.rstrip().endswith(f"bkpt 0x00 at pc=0x{bkpt_at:08x}"):
-                failures += 1
-                print(f"program {prog}: ladybug did not reach the final bkpt: {lb.stderr.splitlines()[-1]}")
-                continue
-            try:
-                uni = run_unicorn(image, CODE, bkpt_at)
-            except UcError:
-                # unicorn refuses an encoding capstone accepted (usually an
-                # UNPREDICTABLE one); there is no reference to compare with.
-                skipped += 1
-                continue
+    def make(prog):
+        regs, flags, body, notes = build(rng, a.length)
+        if PROFILE == "v6m":
+            plen = 2 + 4 + 5 * 4 + 8 * 2
+            total = plen + len(body) + 2
+            pool_at = (CODE + total + 3) & ~3
+            prelude, pool = assemble_prelude_v6m(regs, flags, pool_at, CODE)
+            assert len(prelude) == plen
+            code = prelude + body + struct.pack("<H", 0xbe00)
+            code += b"\0" * (pool_at - CODE - len(code)) + pool
+            bkpt_at = CODE + total - 2
+        else:
+            prelude = assemble_prelude(regs, flags)
+            code = prelude + body + struct.pack("<H", 0xbe00)
+            bkpt_at = CODE + len(code) - 2
+        image = struct.pack("<II", STACK, CODE | 1) + b"\0" * (CODE - 8) + code
+        return image, CODE + len(prelude), bkpt_at, body, notes
 
-            # ladybug's state after each instruction, keyed by where
-            # execution went next: the pc of the following trace line.
-            after = {}
-            for k, line in enumerate(lines):
-                nxt = int(lines[k + 1][3:11], 16) if k + 1 < len(lines) else bkpt_at
-                after[nxt] = {x: int(v, 16) for x, v in re.findall(r"(\w+)=([0-9a-f]{8})", line)}
-            where = {}
-            off = body_start
-            for n in notes:
-                where[off] = n
-                off += 4 if (body[off - body_start + 1] >> 3) >= 0b11101 else 2
-
-            for pc, want in uni:
-                if pc <= body_start:
-                    continue
-                got = after.get(pc)
-                if got is None:
-                    failures += 1
-                    print(f"program {prog}: unicorn reached 0x{pc:x}, ladybug never did")
-                    break
-                checked += 1
-                diff = [f"{r} ladybug={got[r]:08x} unicorn={want[r]:08x}" for r in want if got[r] != want[r]]
-                if diff:
-                    failures += 1
-                    if failures <= 10:
-                        prev = max(o for o in where if o < pc)
-                        print(f"program {prog}, after {where[prev]!r} at 0x{prev:x}: " + ", ".join(diff))
-                    break
-    print(f"{a.programs} programs ({skipped} skipped: unicorn rejected an encoding), "
-          f"{checked} instructions compared, {failures} programs differing")
-    return 1 if failures else 0
+    return fuzzdiff.unicorn_campaign(a, ISA, lambda d: a.machine, make,
+                                     lambda image, body_start, bkpt_at: run_unicorn(image, CODE, bkpt_at),
+                                     oracle_errors=UcError)
 
 
 if __name__ == "__main__":

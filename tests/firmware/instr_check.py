@@ -62,7 +62,7 @@ import re
 import subprocess
 import sys
 import tempfile
-import threading
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -86,7 +86,7 @@ WANT_ADDR = {"RUNTIME": "protocol_execute_runtime", "SETTINGS": "report_grbl_set
 
 
 def syms(elf):
-    out = subprocess.run(["llvm-nm", elf], capture_output=True, text=True, check=True).stdout
+    out = proc.run(["llvm-nm", elf], 60, text=True, check=True).stdout
     d = {}
     for l in out.splitlines():
         p = l.split()
@@ -96,7 +96,7 @@ def syms(elf):
 
 
 def sym_size(elf, name):
-    out = subprocess.run(["llvm-nm", "-S", elf], capture_output=True, text=True, check=True).stdout
+    out = proc.run(["llvm-nm", "-S", elf], 60, text=True, check=True).stdout
     for l in out.splitlines():
         p = l.split()
         if len(p) == 4 and p[3] == name:
@@ -121,21 +121,11 @@ def emu(lb, flags, console_in=None, trace=False, image=CNC):
         # checks running beside it need. `trace` is the file of pc= lines,
         # `err` the rest of stderr.
         fd, lines = tempfile.mkstemp(prefix="instr-trace-", suffix=".txt")
-        console, rest = [], []
         with os.fdopen(fd, "wb") as f:
-            q = subprocess.Popen(cmd + [image], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            t = threading.Thread(target=lambda: console.append(q.stdout.read()))
-            t.start()
-            for line in q.stderr:
-                if line.startswith(b"pc="):
-                    f.write(line)
-                else:
-                    rest.append(line)
-            t.join()
-            q.wait()
-        p = subprocess.CompletedProcess(cmd, q.returncode, console[0], b"".join(rest))
+            rc, console, rest = proc.split_trace(cmd + [image], 1800, f.write, raw=True)
+        p = subprocess.CompletedProcess(cmd, rc, console, b"".join(rest))
     else:
-        p = subprocess.run(cmd + [image], capture_output=True)
+        p = proc.run(cmd + [image], 1800)
     err = p.stderr.decode("latin-1")
     if "unknown option" in err or "not yet built" in err:
         raise Unknown(next(l for l in err.splitlines() if "unknown option" in l or "not yet built" in l))
@@ -203,8 +193,7 @@ def main(argv=None) -> int:
     sys.stdout.reconfigure(line_buffering=True)
     lb = os.path.abspath(a.ladybug)
     if not os.path.exists(CNC):
-        print(f"instr_check: {CNC} is missing (firmware/fetch.sh)")
-        return 77
+        return proc.skip(f"instr_check: {CNC} is missing (firmware/fetch.sh)")
     want = a.only.split(",") if a.only else None
     tmp = tempfile.mkdtemp(prefix="lb-instr-")
     s = syms(CNC)
@@ -326,10 +315,9 @@ def main(argv=None) -> int:
                 print(f"observe: ok ({ln} trace lines identical)")
         if not want or "bench" in want:
             def bench(flags):
-                out = subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), "--ladybug", lb,
-                                      "--runs", "5", "--only", "cnc,cnc-long"]
-                                     + (["--flags", flags] if flags else []),
-                                     capture_output=True, text=True)
+                out = proc.run([sys.executable, os.path.join(HERE, "bench.py"), "--ladybug", lb,
+                                "--runs", "5", "--only", "cnc,cnc-long"]
+                               + (["--flags", flags] if flags else []), 3600, text=True)
                 return {m.group(1): float(m.group(2)) for m in
                         re.finditer(r"^(cnc\S*)\s+\S+\s+\d+\s+(\d+\.\d+)", out.stdout, re.M)}
             none, hooked = bench(""), bench(f"--script {obs}")
@@ -352,10 +340,9 @@ def main(argv=None) -> int:
             else:
                 # The comparison trace must be the same run: with the console
                 # line, or its blocks (protocol_execute_line's) look unreached.
-                p = subprocess.run([sys.executable, os.path.join(HERE, "drcov_check.py"), cov,
-                                    "--ladybug", lb, "--machine", MACHINE, "--elf", CNC,
-                                    "--max-insns", str(INSNS), "--", "--console-in", cin],
-                                   capture_output=True, text=True)
+                p = proc.run([sys.executable, os.path.join(HERE, "drcov_check.py"), cov,
+                              "--ladybug", lb, "--machine", MACHINE, "--elf", CNC,
+                              "--max-insns", str(INSNS), "--", "--console-in", cin], 600, text=True)
                 print("drcov: " + (p.stdout.strip().splitlines() or ["(no output)"])[-1])
                 bad += p.returncode != 0
     except Unknown as e:
@@ -365,12 +352,12 @@ def main(argv=None) -> int:
         if bad:
             print(f"... but {bad} problem(s) were already found above")
             return 1
-        return 77
+        return proc.SKIP
     finally:
         if a.keep:
             print(f"kept: {tmp}")
         else:
-            subprocess.run(["rm", "-rf", tmp])
+            proc.run(["rm", "-rf", tmp], 300, stdout=None, stderr=None)
     return 1 if bad else 0
 
 

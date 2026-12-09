@@ -52,11 +52,13 @@ compared).
 Usage: tools/x86_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem] [--mode 64|32|16] [--sse]
 Exit status is nonzero on any difference.
 """
-import argparse, json, os, random, re, subprocess, sys, tempfile
+import argparse, json, os, random, re, sys, tempfile
 from capstone import Cs, CS_ARCH_X86, CS_MODE_16, CS_MODE_32, CS_MODE_64
 from capstone import x86_const as CX
 from unicorn import Uc, UcError, UC_ARCH_X86, UC_MODE_16, UC_MODE_32, UC_MODE_64
 import unicorn.x86_const as X
+
+from fuzzdiff import proc
 
 REGS = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
@@ -421,9 +423,8 @@ def main():
                        "entry_state": entry_state(regs, flags)}, open(mpath, "w"))
             open(path, "wb").write(image)
             # A fault stops the run where unicorn stops (not delivered).
-            lb = subprocess.run(timeout=120, args=[a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault",
-                                 "--max-insns", "100000", path],
-                                capture_output=True, text=True)
+            lb = proc.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault",
+                           "--max-insns", "100000", path], 120, text=True, raises=True)
             lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             stop = next((l for l in reversed(lb.stderr.splitlines()) if l.startswith("stop:")), "")
             after = {}

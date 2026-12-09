@@ -36,6 +36,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import tracecheck  # noqa: E402
+import proc  # noqa: E402
 
 ALIAS = {"sp": "r13", "lr": "r14", "pc": "r15"}
 TOKEN = re.compile(rb"([a-z][a-z0-9_]*)=([0-9a-f]+)")
@@ -245,7 +246,7 @@ def run_cmd(lb, w, flags):
 
 def check(lb, w, tmp, unknown_names, notes):
     lbt = os.path.join(tmp, "t.lbt")
-    p = subprocess.run(run_cmd(lb, w, ["--trace-out", lbt, "--mmio-stats"]), capture_output=True)
+    p = proc.run(run_cmd(lb, w, ["--trace-out", lbt, "--mmio-stats"]), 1800)
     log = p.stderr.decode("latin-1").splitlines()
     stats = {}
     for l in log:
@@ -253,7 +254,7 @@ def check(lb, w, tmp, unknown_names, notes):
         if m:
             stats[int(m.group(1), 16)] = [int(m.group(2)), int(m.group(3)), int(m.group(4), 16)]
     r = Reader(open(lbt, "rb").read())
-    text = subprocess.Popen(run_cmd(lb, w, ["--trace"]), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    text = proc.popen(run_cmd(lb, w, ["--trace"]), 1800, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     bad = []
     n = 0
     tstop = ""

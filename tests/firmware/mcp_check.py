@@ -46,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -67,7 +68,7 @@ class Client:
     """An MCP client on a `ladybug mcp` process's stdio."""
 
     def __init__(self, lb, errlog):
-        self.p = subprocess.Popen([lb, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog)
+        self.p = proc.popen([lb, "mcp"], 3600, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog)
         self.next_id = 1
         self.buf = b""
         self.other = []  # replies to no request of ours (a parse error's, id null)
@@ -249,8 +250,8 @@ def t_diff(c, lb, tmp):
     check(same and not same["diverged"] and same["compared"] == 20000,
           f"diff: the model as it is against QEMU: {err or same['compared']} instructions agree")
     rec = os.path.join(tmp, "good.lbt")
-    subprocess.run(["timeout", "-s", "KILL", "120", lb, "emu", "-M", good, "--trace-out", rec, "--max-insns", "20000",
-                    RV_ALU], capture_output=True)
+    proc.run([lb, "emu", "-M", good, "--trace-out", rec, "--max-insns", "20000",
+              RV_ALU], 120)
     c.tool("open", machine=bad, image=RV_ALU)
     d, err = c.tool("diff", reference="qemu:riscv", max_insns=20000)
     dv = (d or {}).get("divergence") or {}
@@ -262,8 +263,8 @@ def t_diff(c, lb, tmp):
           and (dv2.get("reference_mmio") or [{}])[-1].get("value") == "0x60",
           f"diff: planted, against a recorded trace: instruction {dv2.get('index')}, the recorded read "
           f"{(dv2.get('reference_mmio') or [{}])[-1].get('value')}")
-    r = subprocess.run(["timeout", "-s", "KILL", "600", lb, "diff", "-M", bad, RV_ALU, "--ref", f"trace:{rec}",
-                        "--max-insns", "20000"], capture_output=True, text=True)
+    r = proc.run([lb, "diff", "-M", bad, RV_ALU, "--ref", f"trace:{rec}",
+                  "--max-insns", "20000"], 600, text=True)
     try:
         cli = json.loads(r.stdout)
     except ValueError:
@@ -366,19 +367,16 @@ def main():
     ap.add_argument("--keep", help="keep the outputs here")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
-    r = subprocess.run([lb, "help"], capture_output=True, text=True)
+    r = proc.run([lb, "help"], 60, text=True)
     if " mcp " not in r.stdout:
-        print("mcp: this ladybug has no `mcp` (before PLAN.md M27 AG-4): skipped")
-        return 77
+        return proc.skip("mcp: this ladybug has no `mcp` (before PLAN.md M27 AG-4): skipped")
     if not os.path.exists(HEAP_CM):
-        subprocess.run(["make", "-s", "-C", os.path.join(HERE, "fuzz", "arch"), "XT=0"], capture_output=True)
+        proc.run(["make", "-s", "-C", os.path.join(HERE, "fuzz", "arch"), "XT=0"], 1800)
     missing = [p for p in (PLC, UPY, RV_ALU, HEAP_CM) if not os.path.exists(p)]
     if missing:
-        print(f"mcp: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 77
+        return proc.skip(f"mcp: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
     if not shutil.which("qemu-system-riscv32"):
-        print("mcp: skipped (no qemu-system-riscv32 for the diff against QEMU)")
-        return 77
+        return proc.skip("mcp: skipped (no qemu-system-riscv32 for the diff against QEMU)")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-mcp-")
     os.makedirs(tmp, exist_ok=True)
     errlog = open(os.path.join(tmp, "server.stderr"), "wb")

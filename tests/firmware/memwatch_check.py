@@ -34,7 +34,6 @@ import argparse
 import os
 import re
 import struct
-import subprocess
 import sys
 import tempfile
 
@@ -42,6 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bench  # noqa: E402
 import trace_reader_check as trc  # noqa: E402
+import proc  # noqa: E402
 
 MACHINE = os.path.join(HERE, "machines", "mps2-an385.json")
 WINDOW = 0x22000000
@@ -49,7 +49,7 @@ SRAM = 0x20000000
 
 
 def syms(elf):
-    out = subprocess.run(["llvm-nm", elf], capture_output=True, text=True, check=True).stdout
+    out = proc.run(["llvm-nm", elf], 60, text=True, check=True).stdout
     return {p[2]: int(p[0], 16) for p in (l.split() for l in out.splitlines()) if len(p) == 3}
 
 
@@ -59,7 +59,7 @@ def bitband(addr, bit):
 
 def emu(lb, image, flags, stdin=None):
     cmd = [lb, "emu", "--machine", MACHINE] + flags + [image]
-    p = subprocess.run(cmd, capture_output=True, input=stdin, errors="replace", text=True)
+    p = proc.run(cmd, 600, input=stdin, errors="replace", text=True)
     return p.stdout, p.stderr
 
 
@@ -213,7 +213,7 @@ end)
         print("ok" if not bad else f"{len(bad)} problem(s)")
         return 1 if bad else 0
     finally:
-        subprocess.run(["rm", "-rf", tmp])
+        proc.run(["rm", "-rf", tmp], 300, stdout=None, stderr=None)
 
 
 if __name__ == "__main__":

@@ -25,9 +25,9 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -58,7 +58,7 @@ def check(ok, line):
 
 
 def triage(lb, path, *extra):
-    r = subprocess.run(["timeout", "-s", "KILL", "600", lb, "triage", path, "--json", *extra], capture_output=True, text=True)
+    r = proc.run([lb, "triage", path, "--json", *extra], 600, text=True)
     try:
         return r.returncode, json.loads(r.stdout), r.stderr
     except ValueError:
@@ -101,8 +101,8 @@ def dynamic(lb, machine, image, tmp, name, insns, extra=(), modelled=False, pcs=
     """(pc, register address) of every device access site a real run's
     report lists (in the unmodelled windows, or all; pcs in `pcs` only)."""
     rep = os.path.join(tmp, f"{name}.report.json")
-    subprocess.run(["timeout", "-s", "KILL", "600", lb, "emu", "-M", machine, "--max-insns", str(insns),
-                    "--mmio-report", rep, *extra, image], capture_output=True, text=True)
+    proc.run([lb, "emu", "-M", machine, "--max-insns", str(insns),
+              "--mmio-report", rep, *extra, image], 600, text=True)
     j = json.load(open(rep))
     out = set()
     for w in j["windows"]:
@@ -122,20 +122,17 @@ def main():
     ap.add_argument("--keep", help="keep the outputs here")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
-    r = subprocess.run([lb, "triage", "--help"], capture_output=True, text=True)
+    r = proc.run([lb, "triage", "--help"], 60, text=True)
     if "--max-blocks" not in r.stdout:
-        print("triage: this ladybug has no triage (before PLAN.md M28): skipped")
-        return 77
+        return proc.skip("triage: this ladybug has no triage (before PLAN.md M28): skipped")
     need = (PLC, PLC_BIN, UPY, C3, C3_FLASH, ESP32, ZEPHYR, ESPRUINO)
     missing = [p for p in need if not os.path.exists(p)]
     if missing:
-        print(f"triage: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 77
+        return proc.skip(f"triage: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
     try:
         import elftools  # noqa: F401
     except ImportError:
-        print("triage: skipped (no pyelftools)")
-        return 77
+        return proc.skip("triage: skipped (no pyelftools)")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-triage-")
     os.makedirs(tmp, exist_ok=True)
     try:
@@ -257,7 +254,7 @@ def main():
         # json errors
         rc, jn, _ = triage(lb, os.path.join(tmp, "nope.elf"))
         check(rc == 3 and jn.get("exit_code") == 3 and jn.get("error"), f"json: a missing image: exit {rc}, {jn}")
-        r = subprocess.run([lb, "triage"], capture_output=True, text=True)
+        r = proc.run([lb, "triage"], 60, text=True)
         check(r.returncode == 2, f"json: no image: exit {r.returncode}")
     finally:
         if not a.keep:

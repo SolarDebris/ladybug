@@ -24,9 +24,10 @@ import argparse
 import os
 import random
 import re
-import subprocess
 import sys
 import tempfile
+
+from disasdiff import proc
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "firmware", "images", "_build", "xtensa", "host", "bin")
@@ -47,7 +48,7 @@ def objdump_lines(objdump, path, base, elf):
         cmd = [objdump, "-d", "--no-show-raw-insn", path]
     else:
         cmd = [objdump, "-D", "-b", "binary", "-m", "xtensa", f"--adjust-vma={base:#x}", path]
-    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    out = proc.run(cmd, 600, text=True, check=True).stdout
     res = {}
     for line in out.splitlines():
         parts = line.split("\t")
@@ -65,8 +66,8 @@ def objdump_lines(objdump, path, base, elf):
 
 
 def ladybug_lines(ladybug, core, path, base):
-    out = subprocess.run([ladybug, "disas", "--arch", "xtensa-" + core, "--base", hex(base), path],
-                         capture_output=True, text=True, check=True).stdout
+    out = proc.run([ladybug, "disas", "--arch", "xtensa-" + core, "--base", hex(base), path], 600,
+                   text=True, check=True).stdout
     res = {}
     for line in out.splitlines():
         parts = line.split("\t")

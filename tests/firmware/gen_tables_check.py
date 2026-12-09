@@ -33,10 +33,10 @@ import glob
 import importlib.util
 import os
 import shutil
-import subprocess
 import sys
 import tarfile
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -131,7 +131,7 @@ def main(argv=None) -> int:
             os.makedirs(tmp)
             out = os.path.join(tmp, os.path.basename(rel))
             cmd = [sys.executable] + argv_of(out, tmp)
-            r = subprocess.run(cmd, capture_output=True, cwd=tmp, timeout=900)
+            r = proc.run(cmd, 900, cwd=tmp, raises=True)
             if r.returncode != 0:
                 print(f"{name:<14} FAIL: the generator exited {r.returncode}: "
                       f"{(r.stderr or r.stdout).decode(errors='replace').strip()[-300:]}")

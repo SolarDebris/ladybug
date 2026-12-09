@@ -35,10 +35,12 @@ Usage: tools/mips_fuzz_diff.py [--programs N] [--length L] [--seed S]
                                [--mips16]
 Exit status is nonzero on any difference.
 """
-import argparse, json, os, random, re, struct, subprocess, sys, tempfile
+import argparse, json, os, random, re, struct, sys, tempfile
 from capstone import Cs, CS_ARCH_MIPS, CS_MODE_MIPS32, CS_MODE_BIG_ENDIAN, CS_MODE_LITTLE_ENDIAN
 from unicorn import Uc, UcError, UC_HOOK_CODE, UC_ARCH_MIPS, UC_MODE_MIPS32, UC_MODE_BIG_ENDIAN, UC_MODE_LITTLE_ENDIAN
 import unicorn.mips_const as MC
+
+from fuzzdiff import proc
 
 ALU = set("""
 add addu addi addiu sub subu and andi or ori xor xori nor lui slt slti sltu sltiu
@@ -462,8 +464,7 @@ def parse(line):
 def run_m16(a, t, e, prog, mpath, path, code, body_at, notes, seg):
     """Run a MIPS16 program on both; (instructions or programs checked,
     programs differing)."""
-    lb = subprocess.run(timeout=120, args=[a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault", "--max-insns", "100000", path],
-                        capture_output=True, text=True)
+    lb = proc.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault", "--max-insns", "100000", path], 120, text=True, raises=True)
     lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
     stop = next((l for l in reversed(lb.stderr.splitlines()) if l.startswith("stop:")), "")
     brk_at = body_at + 2 * sum(len(hs) for _, hs in notes[:-1])
@@ -548,8 +549,7 @@ def main():
                 continue
             img, seg = elf(t, code)
             open(path, "wb").write(img)
-            lb = subprocess.run(timeout=120, args=[a.ladybug, "emu", "--machine", mpaths[e], "--trace", "--stop-on-fault", "--max-insns", "100000", path],
-                                capture_output=True, text=True)
+            lb = proc.run([a.ladybug, "emu", "--machine", mpaths[e], "--trace", "--stop-on-fault", "--max-insns", "100000", path], 120, text=True, raises=True)
             lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             stop = next((l for l in reversed(lb.stderr.splitlines()) if l.startswith("stop:")), "")
             brk_at = LOAD + 4 * (len(code) - 2)

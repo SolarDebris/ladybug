@@ -19,6 +19,7 @@ import concurrent.futures
 import os
 import subprocess
 import sys
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -39,9 +40,8 @@ def main() -> int:
     try:
         os.close(os.open("/dev/kvm", os.O_RDWR))
     except OSError as e:
-        print(f"kvm_check: skipped: /dev/kvm: {e.strerror}")
-        return 77
-    subprocess.run(["make", "-s"], cwd=X86, check=True)
+        return proc.skip(f"kvm_check: skipped: /dev/kvm: {e.strerror}")
+    proc.run(["make", "-s"], 1800, cwd=X86, check=True, stdout=None, stderr=None)
     tests = [t for t in TESTS if not a.only or t in a.only.split(",")]
 
     def one(t):
@@ -49,7 +49,7 @@ def main() -> int:
         if a.to_end:
             cmd.append("--to-end")
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+            p = proc.run(cmd, 1800, text=True, raises=True)
         except subprocess.TimeoutExpired:
             return t, 1, "timed out"
         return t, p.returncode, (p.stdout + p.stderr).strip()

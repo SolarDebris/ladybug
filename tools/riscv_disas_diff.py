@@ -26,8 +26,11 @@ data.
 Usage: tools/riscv_disas_diff.py [--ladybug BIN] [--count N] [--seed S] [--show K] [--xlen 32|64] [--gc]
 Exit status 1 if any line differs.
 """
-import argparse, collections, os, random, re, struct, subprocess, sys, tempfile
+import argparse, os, random, re, struct, sys, tempfile
 import capstone
+
+import disasdiff
+from disasdiff import proc
 
 BASE = 0x80000000
 OPCODES = [0x33, 0x33, 0x13, 0x13, 0x03, 0x23, 0x63, 0x6f, 0x67, 0x37, 0x17, 0x0f, 0x73, 0x73, 0x2f]
@@ -144,11 +147,10 @@ def llvm_texts(items, xlen):
     with tempfile.TemporaryDirectory() as d:
         b, e = os.path.join(d, "c.bin"), os.path.join(d, "c.elf")
         open(b, "wb").write(b"".join(items))
-        subprocess.run(["llvm-objcopy", "-I", "binary", "-O", f"elf{xlen}-littleriscv",
-                        "--rename-section=.data=.text,code", b, e], check=True)
-        r = subprocess.run(["llvm-objdump", "-d", "--no-show-raw-insn",
-                            "--mattr=+f,+d,+c,+zba,+zbb,+zbc,+zbs,+zicond", e],
-                           capture_output=True, text=True, check=True)
+        proc.run(["llvm-objcopy", "-I", "binary", "-O", f"elf{xlen}-littleriscv",
+                  "--rename-section=.data=.text,code", b, e], 300, stdout=None, stderr=None, check=True)
+        r = proc.run(["llvm-objdump", "-d", "--no-show-raw-insn",
+                      "--mattr=+f,+d,+c,+zba,+zbb,+zbc,+zbs,+zicond", e], 600, text=True, check=True)
     out = {}
     for line in r.stdout.splitlines():
         m = re.match(r"^\s*([0-9a-f]+):\s+(\S.*)$", line)
@@ -194,22 +196,10 @@ def main():
     for b in items:
         pcs.append(pc)
         pc += len(b)
-    with tempfile.TemporaryDirectory() as d:
-        path = os.path.join(d, "code.bin")
-        open(path, "wb").write(b"".join(items))
-        r = subprocess.run([a.ladybug, "disas", "--arch", f"rv{a.xlen}{'gc' if a.gc else 'imac'}", "--base", hex(BASE), path],
-                           capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"ladybug disas failed: {r.stderr}")
-    line_re = re.compile(r"^([0-9a-f]{8}|[0-9a-f]{16}):\s+([0-9a-f]{4}|[0-9a-f]{8})\s+(.*)$")
-    lb = {}
-    for line in r.stdout.splitlines():
-        m = line_re.match(line)
-        if m:
-            lb[int(m.group(1), 16)] = m.group(3).rstrip()
-    stats = collections.Counter()
-    bad = []
-    gaps = collections.Counter()
+    out = disasdiff.listing(a.ladybug, f"rv{a.xlen}{'gc' if a.gc else 'imac'}", BASE, b"".join(items))
+    lb = disasdiff.parse(out, re.compile(r"^([0-9a-f]{8}|[0-9a-f]{16}):\s+([0-9a-f]{4}|[0-9a-f]{8})\s+(.*)$"))
+    t = disasdiff.Tally()
+    stats = t.stats
     llvm = llvm_texts(items, a.xlen) if a.gc else {}
     for b, pc in zip(items, pcs):
         want = capstone_text(md, b, pc)
@@ -220,30 +210,12 @@ def main():
             want = numbers_read(llvm[pc])
             stats["llvm"] += 1
             mine = numbers_read(mine) if mine is not None else None
-        if want is None and mine is None:
-            stats["both undefined"] += 1
-        elif mine is None:
-            stats["gap"] += 1
-            gaps[want.split()[0]] += 1
-        elif want is None:
-            stats["MISMATCH"] += 1
-            bad.append((b, pc, "(capstone: undefined)", mine))
-        elif want == mine:
-            stats["match"] += 1
-        else:
-            stats["MISMATCH"] += 1
-            bad.append((b, pc, want, mine))
-    known = stats["match"] + stats["gap"] + stats["MISMATCH"]
-    for b, pc, want, mine in bad[:a.show]:
-        print(f"  {b[::-1].hex()} @{pc:x}: capstone {want!r}, ladybug {mine!r}")
-    if gaps:
-        print("  not covered, by capstone mnemonic:", ", ".join(f"{k} {v}" for k, v in gaps.most_common(25)))
+        t.add(b, pc, want, mine)
+    t.show(a.show, lambda b, pc, want, mine: f"  {b[::-1].hex()} @{pc:x}: capstone {want!r}, ladybug {mine!r}")
     # The verdict last (tests/firmware/percommit.py reads the last line).
-    print(f"{a.count} instructions: {stats['match']} match, {stats['MISMATCH']} differ, "
-          f"{stats['gap']} not covered, {stats['both undefined']} undefined in both"
-          + (f" ({stats['llvm']} against llvm-objdump)" if a.gc else "")
-          + (f"; coverage {100 * stats['match'] / known:.1f}% of what capstone decodes" if known else ""))
-    sys.exit(1 if bad else 0)
+    print(f"{a.count} instructions: {t.counts()}"
+          + (f" ({stats['llvm']} against llvm-objdump)" if a.gc else "") + t.coverage())
+    sys.exit(1 if t.bad else 0)
 
 
 if __name__ == "__main__":

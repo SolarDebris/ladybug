@@ -27,8 +27,10 @@ Usage: tools/x86_disas_diff.py [--ladybug BIN] [--mode 16|32|64|all] [--count N]
        tools/x86_disas_diff.py --elf /usr/bin/ls [--mode 64] [--count N]
 Exit status 1 if any instruction differs.
 """
-import argparse, collections, os, random, re, struct, subprocess, sys, tempfile
+import argparse, collections, random, re, struct, sys
 import capstone
+
+import disasdiff
 
 STRIDE = 16
 BASE = {16: 0x1000, 32: 0x400000, 64: 0x7ff000000000}
@@ -171,48 +173,27 @@ def run(a, bits):
     else:
         rng = random.Random(a.seed * 1000 + bits)
         slots = [candidate(rng, bits) for _ in range(a.count)]
-    with tempfile.TemporaryDirectory() as d:
-        path = os.path.join(d, "code.bin")
-        open(path, "wb").write(b"".join(slots))
-        r = subprocess.run([a.ladybug, "disas", "--arch", f"x86-{bits}", "--base", hex(base),
-                            "--stride", str(STRIDE), path], capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"ladybug disas failed: {r.stderr}")
-    lb = {}
-    for line in r.stdout.splitlines():
-        m = LINE.match(line)
-        if m:
-            text = m.group(3).rstrip()
-            lb[int(m.group(1), 16)] = None if text.startswith(".byte") else (len(m.group(2)) // 2, text)
-    stats = collections.Counter()
-    bad, gaps, gap_examples = [], collections.Counter(), []
+    out = disasdiff.listing(a.ladybug, f"x86-{bits}", base, b"".join(slots), ["--stride", str(STRIDE)])
+
+    def value(m):
+        text = m.group(3).rstrip()
+        return None if text.startswith(".byte") else (len(m.group(2)) // 2, text)
+
+    lb = disasdiff.parse(out, LINE, value)
+    t = disasdiff.Tally()
+    gap_examples = []
     for n, b in enumerate(slots):
         pc = base + n * STRIDE
         want = capstone_insn(md, b, pc)
-        mine = lb.get(pc)
-        if want is None and mine is None:
-            stats["both undefined"] += 1
-        elif mine is None:
-            stats["gap"] += 1
-            gaps[want[1].split()[0]] += 1
-            if len(gap_examples) < a.gap_examples:
-                gap_examples.append((b, pc, want))
-        elif want is None:
-            stats["MISMATCH"] += 1
-            bad.append((b, pc, "(capstone: undefined)", mine))
-        elif want == mine:
-            stats["match"] += 1
-        else:
-            stats["MISMATCH"] += 1
-            bad.append((b, pc, want, mine))
-    for b, pc, want, mine in bad[:a.show]:
+        if t.add(b, pc, want, lb.get(pc), lambda want: want[1].split()[0]) == "gap" \
+                and len(gap_examples) < a.gap_examples:
+            gap_examples.append((b, pc, want))
+    for b, pc, want, mine in t.bad[:a.show]:
         print(f"  x86-{bits} {b.hex()} @{pc:x}: capstone {want!r}, ladybug {mine!r}")
     for b, pc, want in gap_examples:
         print(f"  x86-{bits} {b.hex()} @{pc:x}: capstone {want!r}, ladybug undecoded")
-    if gaps:
-        print(f"  x86-{bits} not covered, by capstone mnemonic:",
-              ", ".join(f"{k} {v}" for k, v in gaps.most_common(a.gaps)))
-    return stats
+    t.show(0, None, a.gaps, prefix=f"  x86-{bits} ")
+    return t.stats
 
 
 def verdict(what, n, stats):

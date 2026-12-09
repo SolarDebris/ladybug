@@ -34,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 from mcp_check import Client  # noqa: E402
+import proc  # noqa: E402
 
 IMG = os.path.join(ROOT, "firmware", "images", "agent-trial", "stm32g474")
 APP = os.path.join(IMG, "app.elf")
@@ -120,11 +121,9 @@ def main():
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
     if not all(os.path.exists(p) for p in (APP, SVD)):
-        print("fork: skipped (no firmware/images/agent-trial: firmware/build_agent_trial.sh)")
-        return 77
+        return proc.skip("fork: skipped (no firmware/images/agent-trial: firmware/build_agent_trial.sh)")
     if not hasattr(os, "fork"):
-        print("fork: skipped (no os.fork here)")
-        return 77
+        return proc.skip("fork: skipped (no os.fork here)")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-fork-")
     os.makedirs(tmp, exist_ok=True)
     errlog = open(os.path.join(tmp, "server.stderr"), "wb")
@@ -135,7 +134,7 @@ def main():
         if "fork" not in names:
             print("fork: this ladybug's MCP server has no `fork` (before PLAN.md M28 AG-8): skipped")
             c.close()
-            return 77
+            return proc.SKIP
         session(c, tmp)
     except (TimeoutError, EOFError, ValueError, TypeError, KeyError) as e:
         check(False, f"the session broke: {type(e).__name__}: {e}")

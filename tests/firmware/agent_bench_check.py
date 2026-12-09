@@ -36,6 +36,7 @@ BENCH = os.path.join(ROOT, "tests", "agent-bench")
 sys.path.insert(0, BENCH)
 import run as R  # noqa: E402
 import score as S  # noqa: E402
+import proc  # noqa: E402
 
 results: list[tuple[bool, str]] = []
 
@@ -46,9 +47,9 @@ def check(ok, line):
 
 
 def score(lb, tid, machine, budget=None):
-    p = subprocess.run(["timeout", "-s", "KILL", "900", sys.executable, os.path.join(BENCH, "score.py"),
-                        "--ladybug", lb, tid, machine] + (["--budget", str(budget)] if budget else []),
-                       capture_output=True, text=True, errors="replace")
+    p = proc.run([sys.executable, os.path.join(BENCH, "score.py"),
+                  "--ladybug", lb, tid, machine] + (["--budget", str(budget)] if budget else []), 900,
+                 text=True, errors="replace")
     try:
         return p.returncode, json.loads(p.stdout)
     except ValueError:
@@ -69,7 +70,7 @@ def library_rounds(lb, task, out, most):
         cmd = [lb, "scaffold", image, "--out", d, "--json"] + svd
         if prev:
             cmd += ["--machine", os.path.join(prev, "machine.json"), "--report", os.path.join(prev, "report.json")]
-        subprocess.run(["timeout", "-s", "KILL", "300"] + cmd, capture_output=True)
+        proc.run(cmd, 300)
         mpath = os.path.join(d, "machine.json")
         if not os.path.exists(mpath):
             return k, False, {"error": f"scaffold wrote no {mpath}"}
@@ -84,9 +85,9 @@ def library_rounds(lb, task, out, most):
         if rc == 0 and r.get("success"):
             return k, True, r
         with open(os.path.join(d, "run.err"), "w") as ef:
-            subprocess.run(["timeout", "-s", "KILL", "300", lb, "emu", "-M", mpath, "--max-insns", "5000000", "--json",
-                            "--mmio-report", os.path.join(d, "report.json")] + svd + [image],
-                           stdout=subprocess.DEVNULL, stderr=ef)
+            proc.run([lb, "emu", "-M", mpath, "--max-insns", "5000000", "--json",
+                      "--mmio-report", os.path.join(d, "report.json")] + svd + [image], 300,
+                     stdout=subprocess.DEVNULL, stderr=ef)
         prev = d
     return most, False, r
 
@@ -100,8 +101,7 @@ def main():
     missing = [p for t in tasks.values() for p in [t["image"]] + [x["path"] for x in t.get("inputs", [])]
                if not os.path.exists(os.path.join(ROOT, p))]
     if missing:
-        print(f"agent_bench: skipped (no {', '.join(missing)}: firmware/fetch.sh, build_agent_trial.sh, build_agent_bench.sh)")
-        return 77
+        return proc.skip(f"agent_bench: skipped (no {', '.join(missing)}: firmware/fetch.sh, build_agent_trial.sh, build_agent_bench.sh)")
     bad = S.validate(tasks)
     check(not bad, f"tasks: {len(tasks)} tasks, valid{': ' + '; '.join(bad) if bad else ''}")
     refs = [t["reference"] for t in tasks.values() if not os.path.exists(os.path.join(ROOT, t["reference"]))]
@@ -120,7 +120,7 @@ def main():
             cmd = [lb, "scaffold", os.path.join(ROOT, t["image"]), "--out", out, "--no-library", "--json"]
             if t.get("svd"):
                 cmd += ["--svd", os.path.join(ROOT, t["svd"])]
-            p = subprocess.run(["timeout", "-s", "KILL", "300"] + cmd, capture_output=True, text=True)
+            p = proc.run(cmd, 300, text=True)
             # Stubs spin on a poll: a short budget says no as well as the task's.
             rc, r = score(lb, tid, out, budget=20_000_000)
             check(p.returncode == 0 and rc == 1 and not r.get("success") and not r.get("error"),
@@ -148,8 +148,8 @@ def main():
 
         for mode in ("mcp", "cli"):
             out = os.path.join(tmp, f"dry-{mode}")
-            p = subprocess.run([sys.executable, os.path.join(BENCH, "run.py"), "--ladybug", lb, "--mode", mode,
-                                "--dry-run", "--out", out], capture_output=True, text=True)
+            p = proc.run([sys.executable, os.path.join(BENCH, "run.py"), "--ladybug", lb, "--mode", mode,
+                          "--dry-run", "--out", out], 1800, text=True)
             doc = json.load(open(os.path.join(out, "results.json"))) if os.path.exists(os.path.join(out, "results.json")) else {}
             rows = doc.get("results", [])
             prompts = [open(os.path.join(r["dir"], "prompt.md")).read() for r in rows]

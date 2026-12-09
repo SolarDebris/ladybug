@@ -27,6 +27,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -161,8 +162,8 @@ def sections(out):
 def trace_at(lb, machine, elf, n):
     """The registers after instruction n and the pc of the next: trace lines
     n and n + 1."""
-    p = subprocess.run([lb, "emu", "--machine", machine, "--trace", "--max-insns", str(n + 1), elf],
-                       capture_output=True, text=True, errors="replace", timeout=120)
+    p = proc.run([lb, "emu", "--machine", machine, "--trace", "--max-insns", str(n + 1), elf], 120,
+                 text=True, errors="replace", raises=True)
     lines = [l for l in p.stderr.splitlines() if l.startswith("pc=")]
     if len(lines) < n + 1:
         return None
@@ -225,8 +226,8 @@ def check_arch(lb, tests, name, machine, elf, arg, want, extra, verbose):
     elf = os.path.join(tests, elf)
     if not os.path.exists(elf) or not os.path.exists(machine):
         return None, f"skipped (no {os.path.relpath(elf if not os.path.exists(elf) else machine, tests)})"
-    lbp = subprocess.Popen([lb, "emu", "--machine", machine, "--gdb", "127.0.0.1:0", "--max-insns", "5000000", elf],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    lbp = proc.popen([lb, "emu", "--machine", machine, "--gdb", "127.0.0.1:0", "--max-insns", "5000000", elf], 600,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
     port = None
     head = []
     for line in lbp.stderr:
@@ -243,8 +244,8 @@ def check_arch(lb, tests, name, machine, elf, arg, want, extra, verbose):
         cmds += ["-ex", c]
     try:
         # One stream: gdb writes a monitor command's output to stderr.
-        g = subprocess.run(["gdb", "-nx", "-batch"] + cmds, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           text=True, errors="replace", timeout=180)
+        g = proc.run(["gdb", "-nx", "-batch"] + cmds, 180,
+                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", raises=True)
         out = g.stdout
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
@@ -366,8 +367,8 @@ def raw_check(lb, tests):
         return None, "skipped (no a64 t_hello)"
     # No --max-insns: the run below spins on a loop of its own, so only
     # Ctrl-C stops it.
-    lbp = subprocess.Popen([lb, "emu", "--machine", machine, "--gdb", "127.0.0.1:0", elf],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    lbp = proc.popen([lb, "emu", "--machine", machine, "--gdb", "127.0.0.1:0", elf], 600,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
     bad = []
     try:
         port = None
@@ -442,8 +443,7 @@ def main(argv=None) -> int:
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     if not shutil.which("gdb"):
-        print("no gdb")
-        return 77
+        return proc.skip("no gdb")
     lb = os.path.abspath(a.ladybug)
     want = a.only.split(",") if a.only else None
     passed = failed = skipped = 0

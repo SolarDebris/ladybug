@@ -31,10 +31,10 @@ import concurrent.futures
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -55,13 +55,8 @@ TARGETS = {
 }
 
 
-def run(lb, args, timeout=900):
-    r = subprocess.run(["timeout", "-s", "KILL", str(timeout), lb] + args, capture_output=True, text=True)
-    return r.returncode, r.stdout, r.stderr
-
-
 def jrun(lb, args, timeout=900):
-    rc, out, err = run(lb, args + ["--json"], timeout)
+    rc, out, err = proc.ladybug(lb, args + ["--json"], timeout)
     try:
         return rc, json.loads(out), err
     except ValueError:
@@ -136,15 +131,13 @@ def main():
     ap.add_argument("--only", help="comma-separated targets")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
-    r = subprocess.run([lb, "scaffold", "--help"], capture_output=True, text=True)
+    r = proc.run([lb, "scaffold", "--help"], 60, text=True)
     if "--no-library" not in r.stdout:
-        print("library: this ladybug has no model library (before PLAN.md M28 RH-1): skipped")
-        return 77
+        return proc.skip("library: this ladybug has no model library (before PLAN.md M28 RH-1): skipped")
     names = a.only.split(",") if a.only else list(TARGETS)
     missing = sorted({p for n in names for p in TARGETS[n][:2] if p and not os.path.exists(p)})
     if missing:
-        print(f"library: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 77
+        return proc.skip(f"library: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-library-")
     os.makedirs(tmp, exist_ok=True)
     results = []

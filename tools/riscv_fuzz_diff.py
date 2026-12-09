@@ -70,10 +70,12 @@ Usage: tools/riscv_fuzz_diff.py [--programs N] [--length L] [--seed S]
                                 [--oracle unicorn|qemu [--fp] [--bitmanip] [--hyp] [--csr] [--trap]]
 Exit status is nonzero on any difference.
 """
-import argparse, json, os, random, re, struct, subprocess, sys, tempfile
+import argparse, json, os, random, re, struct, sys, tempfile
 from capstone import Cs, CS_ARCH_RISCV, CS_MODE_RISCV32, CS_MODE_RISCV64, CS_MODE_RISCVC
 from unicorn import Uc, UcError, UC_HOOK_CODE, UC_ARCH_RISCV, UC_MODE_RISCV32, UC_MODE_RISCV64
 import unicorn.riscv_const as RC
+
+from fuzzdiff import proc
 
 ALU = set("""
 add sub sll slt sltu xor srl sra or and addi slti sltiu xori ori andi slli srli srai
@@ -855,13 +857,13 @@ def main_hyp(a):
             q = os.path.join(d, "q.trace")
             # On -icount time, as the machine file keeps it: the counters and
             # time are read.
-            subprocess.run([sys.executable, ORACLE, "--stream", "--bios", "none", "--h",
-                            "--qemu-args", "-icount shift=3,sleep=off",
-                            "--xlen", "64", "--trace-file", q, "--max-insns", str(n), "--timeout", "60",
-                            path], capture_output=True, timeout=300)
+            proc.run([sys.executable, ORACLE, "--stream", "--bios", "none", "--h",
+                      "--qemu-args", "-icount shift=3,sleep=off",
+                      "--xlen", "64", "--trace-file", q, "--max-insns", str(n), "--timeout", "60",
+                      path], 300, raises=True)
             ref = [l for l in open(q).read().splitlines() if l.startswith("pc=")] if os.path.exists(q) else []
-            lb = subprocess.run([a.ladybug, "emu", "--machine", H_MACHINE, "--trace", "--max-insns", str(n), path],
-                                capture_output=True, text=True, timeout=300)
+            lb = proc.run([a.ladybug, "emu", "--machine", H_MACHINE, "--trace", "--max-insns", str(n), path], 300,
+                          text=True, raises=True)
             got = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             stop = next((l for l in reversed(lb.stderr.splitlines()) if l.startswith("stop:")), "")
             m = n
@@ -1056,13 +1058,13 @@ def main_trap(a):
             open(path, "wb").write(qemu_elf(code))
             n = n_pre + 3 * sum(len(w) if isinstance(w, list) else 1 for w in body)
             q = os.path.join(d, "q.trace")
-            subprocess.run([sys.executable, ORACLE, "--stream", "--bios", "none", "--gc", "--fpu",
-                            "--qemu-args", "-icount shift=3,sleep=off",
-                            "--xlen", str(XLEN), "--trace-file", q, "--max-insns", str(n), "--timeout", "60",
-                            path], capture_output=True, timeout=300)
+            proc.run([sys.executable, ORACLE, "--stream", "--bios", "none", "--gc", "--fpu",
+                      "--qemu-args", "-icount shift=3,sleep=off",
+                      "--xlen", str(XLEN), "--trace-file", q, "--max-insns", str(n), "--timeout", "60",
+                      path], 300, raises=True)
             ref = [l for l in open(q).read().splitlines() if l.startswith("pc=")] if os.path.exists(q) else []
-            lb = subprocess.run([a.ladybug, "emu", "--machine", machine, "--trace", "--max-insns", str(n), path],
-                                capture_output=True, text=True, timeout=300)
+            lb = proc.run([a.ladybug, "emu", "--machine", machine, "--trace", "--max-insns", str(n), path], 300,
+                          text=True, raises=True)
             got = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             if len(ref) < n:
                 failures += 1
@@ -1102,12 +1104,12 @@ def main_qemu(a):
             open(path, "wb").write(qemu_elf(code))
             n = n_pre + len(body)
             q = os.path.join(d, "q.trace")
-            subprocess.run([sys.executable, ORACLE, "--stream", "--bios", "none", "--gc", "--fpu",
-                            "--xlen", str(XLEN), "--trace-file", q, "--max-insns", str(n), "--timeout", "60",
-                            path], capture_output=True, timeout=300)
+            proc.run([sys.executable, ORACLE, "--stream", "--bios", "none", "--gc", "--fpu",
+                      "--xlen", str(XLEN), "--trace-file", q, "--max-insns", str(n), "--timeout", "60",
+                      path], 300, raises=True)
             ref = [l for l in open(q).read().splitlines() if l.startswith("pc=")] if os.path.exists(q) else []
-            lb = subprocess.run([a.ladybug, "emu", "--machine", machine, "--trace", "--max-insns", str(n), path],
-                                capture_output=True, text=True, timeout=300)
+            lb = proc.run([a.ladybug, "emu", "--machine", machine, "--trace", "--max-insns", str(n), path], 300,
+                          text=True, raises=True)
             got = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             if len(ref) < n:
                 failures += 1
@@ -1194,8 +1196,8 @@ def main():
             brk_at = LOAD + len(code) - 4
             img, seg = elf(code)
             open(path, "wb").write(img)
-            lb = subprocess.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault",
-                                 "--max-insns", "100000", path], capture_output=True, text=True)
+            lb = proc.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault",
+                           "--max-insns", "100000", path], 120, text=True, raises=True)
             lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
             stop = next((l for l in reversed(lb.stderr.splitlines()) if l.startswith("stop:")), "")
             u = t.uc()

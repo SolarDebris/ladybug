@@ -34,10 +34,12 @@ CRC32/CRC32C of every width, compared as --fp compares.
 Usage: tools/a64_fuzz_diff.py [--programs N] [--length L] [--seed S] [--mem | --fp | --simd | --crypto]
 Exit status is nonzero on any difference.
 """
-import argparse, json, os, random, re, struct, subprocess, sys, tempfile
+import argparse, random, re, struct, sys
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 from unicorn import Uc, UcError, UC_ARCH_ARM64, UC_MODE_ARM
 import unicorn.arm64_const as AC
+
+import fuzzdiff
 
 BASE = set("""
 add adds sub subs adc adcs sbc sbcs ngc ngcs neg negs cmp cmn tst
@@ -352,6 +354,11 @@ def run_unicorn(img, body_start, stop_at):
     return states
 
 
+ISA = fuzzdiff.Isa(
+    pc_digits=16, reg_rx=r"(\w+)=([0-9a-f]+)", stop="brk", insn_size=lambda body, i: 4,
+    diff=lambda r, got, want: f"{r} ladybug={got.get(r, -1):x} unicorn={want:x}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ladybug", default="zig-out/bin/ladybug")
@@ -369,58 +376,15 @@ def main():
     CRYPTO_MODE = a.crypto
     FP = a.fp or a.simd or a.crypto
     rng = random.Random(a.seed)
-    failures = checked = skipped = 0
-    with tempfile.TemporaryDirectory() as d:
-        mpath = os.path.join(d, "m.json")
-        m = {"name": "a53-fuzz", "arch": "armv8a", "cpu": "cortex-a53",
-             "memory": [{"name": "ram", "kind": "ram", "base": 0, "size": "64K"}],
-             "flash": "ram", "unmapped": "log"}
-        if FP:
-            m["fpu"] = "neon"
-        json.dump(m, open(mpath, "w"))
-        path = os.path.join(d, "fw.bin")
-        for prog in range(a.programs):
-            regs, nzcv, body, notes = build(rng, a.length)
-            img, body_start, brk_at = image(regs, nzcv, body)
-            open(path, "wb").write(img)
-            lb = subprocess.run(timeout=120, args=[a.ladybug, "emu", "--machine", mpath, "--trace", "--stop-on-fault", "--max-insns", "100000", path],
-                                capture_output=True, text=True)
-            lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
-            if not lb.stderr.rstrip().endswith(f"bkpt 0x00 at pc=0x{brk_at:08x}"):
-                failures += 1
-                print(f"program {prog}: ladybug did not reach the final brk: {lb.stderr.splitlines()[-1:]}")
-                continue
-            try:
-                uni = run_unicorn(img, body_start, brk_at)
-            except UcError:
-                skipped += 1
-                continue
-            after = {}
-            for k, line in enumerate(lines):
-                nxt = int(lines[k + 1][3:19], 16) if k + 1 < len(lines) else brk_at
-                after[nxt] = {x: int(v, 16) for x, v in re.findall(r"(\w+)=([0-9a-f]+)", line)}
-            where, off = {}, body_start
-            for n in notes:
-                where[off] = n
-                off += 4
-            for pc, want in uni:
-                if pc <= body_start:
-                    continue
-                got = after.get(pc)
-                if got is None:
-                    failures += 1
-                    print(f"program {prog}: unicorn reached 0x{pc:x}, ladybug never did")
-                    break
-                checked += 1
-                diff = [f"{r} ladybug={got.get(r, -1):x} unicorn={want[r]:x}" for r in want if got.get(r) != want[r]]
-                if diff:
-                    failures += 1
-                    if failures <= 10:
-                        prev = max(o for o in where if o < pc)
-                        print(f"program {prog}, after {where[prev]!r} at 0x{prev:x}: " + ", ".join(diff))
-                    break
-    print(f"{a.programs} programs ({skipped} skipped), {checked} instructions compared, {failures} programs differing")
-    return 1 if failures else 0
+
+    def make(prog):
+        regs, nzcv, body, notes = build(rng, a.length)
+        img, body_start, brk_at = image(regs, nzcv, body)
+        return img, body_start, brk_at, body, notes
+
+    return fuzzdiff.unicorn_campaign(
+        a, ISA, lambda d: fuzzdiff.machine(d, "a53-fuzz", "armv8a", "cortex-a53", **({"fpu": "neon"} if FP else {})),
+        make, run_unicorn, ["--stop-on-fault", "--max-insns", "100000"], oracle_errors=UcError)
 
 
 if __name__ == "__main__":

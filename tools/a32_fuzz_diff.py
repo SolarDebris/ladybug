@@ -25,10 +25,13 @@ into r8/r9 after every instruction, so every trace line compares them.
 Usage: tools/a32_fuzz_diff.py [--programs N] [--length L] [--seed S] [--thumb] [--max]
 Exit status is nonzero on any difference.
 """
-import argparse, json, os, random, re, struct, subprocess, sys, tempfile
+import argparse, dataclasses, os, random, re, struct, sys, tempfile
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 from unicorn import Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM
 import unicorn.arm_const as AC
+
+import fuzzdiff
+from fuzzdiff import proc
 
 CONDS = "eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le al".split()
 BASE = set("""
@@ -258,11 +261,11 @@ def max_build(src, d):
         f.write(src)
     with open(os.path.join(d, "link.ld"), "w") as f:
         f.write("ENTRY(_start)\nSECTIONS { . = 0x40010000; .text : { *(.text*) } }\n")
-    subprocess.run(["clang", "--target=armv8a-none-eabi", "-march=armv8.6-a+fp16+fp16fml+bf16+i8mm+dotprod",
-                    "-mfpu=crypto-neon-fp-armv8", "-c", "-o", os.path.join(d, "p.o"), os.path.join(d, "p.S")],
-                   check=True, capture_output=True)
-    subprocess.run(["ld.lld", "-T", os.path.join(d, "link.ld"), "-o", os.path.join(d, "p.elf"), os.path.join(d, "p.o")],
-                   check=True, capture_output=True)
+    proc.run(["clang", "--target=armv8a-none-eabi", "-march=armv8.6-a+fp16+fp16fml+bf16+i8mm+dotprod",
+              "-mfpu=crypto-neon-fp-armv8", "-c", "-o", os.path.join(d, "p.o"), os.path.join(d, "p.S")],
+             300, check=True)
+    proc.run(["ld.lld", "-T", os.path.join(d, "link.ld"), "-o", os.path.join(d, "p.elf"), os.path.join(d, "p.o")],
+             300, check=True)
     return os.path.join(d, "p.elf")
 
 
@@ -276,17 +279,17 @@ def main_max(a):
             src, notes = max_program(rng, a.length, a.thumb, pool)
             elf = max_build(src, d)
             qt, lt = os.path.join(d, "q.trace"), os.path.join(d, "l.trace")
-            nm = subprocess.run(["llvm-nm", elf], capture_output=True, text=True).stdout
+            nm = proc.run(["llvm-nm", elf], 60, text=True).stdout
             end = next(int(l.split()[0], 16) for l in nm.splitlines() if l.endswith(" fuzz_body_end"))
-            subprocess.run([sys.executable, ORACLE, "--machine", "virt", "--mem", "256", "--cpu", "max",
-                            "--trace-file", qt, "--max-insns", str(400 + 60 * a.length), "--timeout", "60", elf],
-                           capture_output=True, timeout=300)
+            proc.run([sys.executable, ORACLE, "--machine", "virt", "--mem", "256", "--cpu", "max",
+                      "--trace-file", qt, "--max-insns", str(400 + 60 * a.length), "--timeout", "60", elf],
+                     300, raises=True)
             q = [l for l in open(qt).read().splitlines() if l.startswith("pc=")] if os.path.exists(qt) else []
             # Through the body: up to the first line after it.
             q = q[:next((k + 1 for k, l in enumerate(q) if int(l[3:11], 16) == end), len(q))]
             with open(lt, "w") as f:
-                subprocess.run([a.ladybug, "emu", "--machine", MAX_MACHINE, "--trace", "--max-insns", str(len(q)), elf],
-                               stdout=subprocess.DEVNULL, stderr=f, timeout=300)
+                proc.run([a.ladybug, "emu", "--machine", MAX_MACHINE, "--trace", "--max-insns", str(len(q)), elf],
+                         300, stdout=proc.DEVNULL, stderr=f, raises=True)
             lb = [l for l in open(lt).read().splitlines() if l.startswith("pc=")]
             lb = lb[:next((k + 1 for k, l in enumerate(lb) if int(l[3:11], 16) == end), len(lb))]
             if not q:
@@ -317,6 +320,11 @@ def main_max(a):
     return 1 if failures else 0
 
 
+ISA = fuzzdiff.Isa(
+    pc_digits=8, reg_rx=r"(\w+)=([0-9a-f]{8})", stop="bkpt", insn_size=lambda body, i: 4,
+    diff=lambda r, got, want: f"{r} ladybug={got[r]:08x} unicorn={want:08x}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ladybug", default="zig-out/bin/ladybug")
@@ -331,56 +339,17 @@ def main():
     global THUMB
     THUMB = a.thumb
     rng = random.Random(a.seed)
-    failures = checked = skipped = 0
-    with tempfile.TemporaryDirectory() as d:
-        mpath = os.path.join(d, "m.json")
-        json.dump({"name": "arm926-fuzz", "arch": "armv5te", "cpu": "arm926",
-                   "memory": [{"name": "ram", "kind": "ram", "base": 0, "size": "64K"}],
-                   "flash": "ram", "unmapped": "log"}, open(mpath, "w"))
-        path = os.path.join(d, "fw.bin")
-        for prog in range(a.programs):
-            regs, flags, body, notes = build(rng, a.length)
-            img, body_start, bkpt_at = image(regs, flags, body)
-            # The flat image starts at its first byte: jump over the gap.
-            img = struct.pack("<I", 0xea000000 | ((CODE - 8) >> 2)) + img[4:]
-            open(path, "wb").write(img)
-            lb = subprocess.run([a.ladybug, "emu", "--machine", mpath, "--trace", "--max-insns", "100000", path], capture_output=True, text=True)
-            lines = [l for l in lb.stderr.splitlines() if l.startswith("pc=")]
-            if not lb.stderr.rstrip().endswith(f"bkpt 0x00 at pc=0x{bkpt_at:08x}"):
-                failures += 1
-                print(f"program {prog}: ladybug did not reach the final bkpt: {lb.stderr.splitlines()[-1:]}")
-                continue
-            try:
-                uni = run_unicorn(img, body_start, bkpt_at)
-            except UcError:
-                skipped += 1
-                continue
-            after = {}
-            for k, line in enumerate(lines):
-                nxt = int(lines[k + 1][3:11], 16) if k + 1 < len(lines) else bkpt_at
-                after[nxt] = {x: int(v, 16) for x, v in re.findall(r"(\w+)=([0-9a-f]{8})", line)}
-            where, off = {}, body_start
-            for n in notes:
-                where[off] = n
-                off += 2 if THUMB else 4
-            for pc, want in uni:
-                if pc <= body_start:
-                    continue
-                got = after.get(pc)
-                if got is None:
-                    failures += 1
-                    print(f"program {prog}: unicorn reached 0x{pc:x}, ladybug never did")
-                    break
-                checked += 1
-                diff = [f"{r} ladybug={got[r]:08x} unicorn={want[r]:08x}" for r in want if got[r] != want[r]]
-                if diff:
-                    failures += 1
-                    if failures <= 10:
-                        prev = max(o for o in where if o < pc)
-                        print(f"program {prog}, after {where[prev]!r} at 0x{prev:x}: " + ", ".join(diff))
-                    break
-    print(f"{a.programs} programs ({skipped} skipped), {checked} instructions compared, {failures} programs differing")
-    return 1 if failures else 0
+    isa = dataclasses.replace(ISA, insn_size=lambda body, i: 2 if THUMB else 4)
+
+    def make(prog):
+        regs, flags, body, notes = build(rng, a.length)
+        img, body_start, bkpt_at = image(regs, flags, body)
+        # The flat image starts at its first byte: jump over the gap.
+        img = struct.pack("<I", 0xea000000 | ((CODE - 8) >> 2)) + img[4:]
+        return img, body_start, bkpt_at, body, notes
+
+    return fuzzdiff.unicorn_campaign(a, isa, lambda d: fuzzdiff.machine(d, "arm926-fuzz", "armv5te", "arm926"),
+                                     make, run_unicorn, ["--max-insns", "100000"], oracle_errors=UcError)
 
 
 if __name__ == "__main__":

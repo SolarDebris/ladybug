@@ -31,9 +31,9 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -52,17 +52,7 @@ def check(ok, line):
     return ok
 
 
-def run(lb, args, timeout=600):
-    r = subprocess.run(["timeout", "-s", "KILL", str(timeout), lb] + args, capture_output=True, text=True)
-    return r.returncode, r.stdout, r.stderr
-
-
-def jrun(lb, args, timeout=600):
-    rc, out, err = run(lb, args + ["--json"], timeout)
-    try:
-        return rc, json.loads(out), err
-    except ValueError:
-        return rc, {"_bad": out[:300]}, err
+run, jrun = proc.ladybug, proc.ladybug_json
 
 
 def last_stop(err):
@@ -260,14 +250,12 @@ def main():
     ap.add_argument("--keep", help="keep the outputs here")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
-    r = subprocess.run([lb, "scaffold", "--help"], capture_output=True, text=True)
+    r = proc.run([lb, "scaffold", "--help"], 60, text=True)
     if "--report" not in r.stdout:
-        print("agent: this ladybug has no scaffold (before PLAN.md M27): skipped")
-        return 77
+        return proc.skip("agent: this ladybug has no scaffold (before PLAN.md M27): skipped")
     missing = [p for p in (PLC, UPY, C3, C3_ROM) if not os.path.exists(p)]
     if missing:
-        print(f"agent: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 77
+        return proc.skip(f"agent: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-agent-")
     os.makedirs(tmp, exist_ok=True)
     try:

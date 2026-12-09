@@ -39,12 +39,12 @@ import hashlib
 import os
 import re
 import shlex
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bench  # noqa: E402
+import proc  # noqa: E402
 
 # irq-loop and smc are here because a 300M-instruction soak of the first
 # three did not catch the S1 bugs they exercise: none of them has an
@@ -63,7 +63,7 @@ def budget(s: str) -> int:
 def run(lb, w, image, flags, insns):
     cmd = [lb, "emu", "--machine", w["machine"], "--state-hash", "--mmio-stats",
            "--max-insns", str(insns)] + flags + [image]
-    p = subprocess.run(cmd, capture_output=True)
+    p = proc.run(cmd, 3600)
     err = p.stderr.decode("latin-1")
     m = STATE.search(err)
     stats = [l for l in err.splitlines() if l.startswith("  0x")]

@@ -42,7 +42,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 
@@ -50,6 +49,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import tracecheck  # noqa: E402
 import bench  # noqa: E402
+import proc  # noqa: E402
 
 STATE = re.compile(r"^state: ([0-9a-f]{16}) retired=(\d+)")
 
@@ -74,18 +74,15 @@ def emu(lb, w, flags, trace=False, split=None, image=True, budget=None):
         cmd += ["--max-insns", str(mi)]
     if image:
         cmd.append(w["image"])
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     h = [hashlib.sha256(), hashlib.sha256()]
     n = 0
-    log = []
-    for line in p.stderr:
-        if line.startswith(b"pc="):
-            h[0 if split is None or n < split else 1].update(line)
-            n += 1
-        else:
-            log.append(line.decode("latin-1").rstrip())
-    console = p.stdout.read()
-    rc = p.wait()
+
+    def traced(line):
+        nonlocal n
+        h[0 if split is None or n < split else 1].update(line)
+        n += 1
+
+    rc, console, log = proc.split_trace(cmd, 1800, traced)
     if any("unknown option" in l or "not yet built" in l for l in log):
         raise Unknown(next(l for l in log if "unknown option" in l or "not yet built" in l))
     st = next((STATE.match(l) for l in log if STATE.match(l)), None)
@@ -179,7 +176,7 @@ def check_refuse(lb, tmp):
 
 
 def nm(elf):
-    out = subprocess.run(["llvm-nm", elf], capture_output=True, text=True, check=True).stdout
+    out = proc.run(["llvm-nm", elf], 60, text=True, check=True).stdout
     return {s: int(a, 16) for a, _, s in (l.split() for l in out.splitlines() if len(l.split()) == 3)}
 
 
@@ -192,7 +189,7 @@ def check_diff(lb, tmp):
         r = emu(lb, w, ["--snapshot-at", f"pc={pc:#x}", "--snapshot-out", f])
         if not os.path.exists(f):
             return [f"no snapshot at pc={pc:#x}: {r['log'][-3:]}"]
-    p = subprocess.run([lb, "snapshot", "diff", a, b], capture_output=True, text=True)
+    p = proc.run([lb, "snapshot", "diff", a, b], 60, text=True)
     text = p.stdout + p.stderr
     if "unknown" in text.lower() or "not yet built" in text or (p.returncode and "usage:" in text):
         return None   # `snapshot diff` is not built in this ladybug
@@ -275,7 +272,7 @@ def main(argv=None) -> int:
                     pass
                 print(f"... but {bad} problem(s) were already found above")
                 return 1
-            return 77
+            return proc.SKIP
         return 1 if bad else 0
     finally:
         shutil.rmtree(tmp, True)

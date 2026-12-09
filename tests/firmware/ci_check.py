@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -88,8 +89,8 @@ def action_step(name: str) -> str:
 
 
 def git(repo, *args):
-    subprocess.run(["git", "-c", "user.name=ci", "-c", "user.email=ci@example.com", "-c", "commit.gpgsign=false",
-                    *args], cwd=repo, check=True, capture_output=True)
+    proc.run(["git", "-c", "user.name=ci", "-c", "user.email=ci@example.com", "-c", "commit.gpgsign=false",
+              *args], 60, cwd=repo, check=True)
 
 
 def make_repo(lb, wd) -> str:
@@ -107,9 +108,9 @@ def make_repo(lb, wd) -> str:
     open(os.path.join(repo, "test", "bug.txt"), "wb").write(b"S 1 5\nS 8 1\nG 1\nQ\n")
     open(os.path.join(repo, "test", "clean.expected"), "wb").write(b"pwm ready\nOK\n5\nbye\n")
     # A trace recorded from version 1: what the project trusted.
-    subprocess.run(["sh", "build.sh"], cwd=repo, check=True, capture_output=True, timeout=300)
-    subprocess.run(["timeout", "-s", "KILL", "120", lb, "emu", "-M", "board.json", "--console-in", "test/clean.txt",
-                    "--trace-out", "test/v1.lbt", "build/fw.elf"], cwd=repo, check=True, capture_output=True)
+    proc.run(["sh", "build.sh"], 300, cwd=repo, check=True, raises=True)
+    proc.run([lb, "emu", "-M", "board.json", "--console-in", "test/clean.txt",
+              "--trace-out", "test/v1.lbt", "build/fw.elf"], 120, cwd=repo, check=True)
     cfg = {
         "schema": "ladybug.ci-config/1", "name": "bdiff-app",
         "machine": "board.json", "image": "build/fw.elf", "build": "sh build.sh",
@@ -135,8 +136,7 @@ def make_repo(lb, wd) -> str:
 
 
 def ci(lb, args, env, cwd, timeout=900):
-    r = subprocess.run(["timeout", "-s", "KILL", str(timeout), lb, "ci", *args], cwd=cwd, env=env,
-                       stdin=subprocess.DEVNULL, capture_output=True)
+    r = proc.run([lb, "ci", *args], timeout, cwd=cwd, env=env, stdin=subprocess.DEVNULL)
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -280,8 +280,8 @@ def post_case(lb, wd, repo, base_img):
         # The second run through the Action's own steps (action.yml's
         # shell, as the runner runs it): its inputs become this command.
         gout = os.path.join(wd, "get-out.txt")
-        r = subprocess.run(["bash", "-e", "-c", action_step("Get ladybug")], cwd=repo, capture_output=True,
-                           env={**env, "LB_FROM": lb, "LB_DOCKER": "", "SRC": ROOT, "GITHUB_OUTPUT": gout,
+        r = proc.run(["bash", "-e", "-c", action_step("Get ladybug")], 600,
+                     cwd=repo, env={**env, "LB_FROM": lb, "LB_DOCKER": "", "SRC": ROOT, "GITHUB_OUTPUT": gout,
                                 "RUNNER_TEMP": wd})
         got = open(gout).read().strip() if os.path.exists(gout) else ""
         check(r.returncode == 0 and got == f"lb={os.path.realpath(lb)}",
@@ -291,8 +291,7 @@ def post_case(lb, wd, repo, base_img):
                 "IN_BASE_CHECKS": "false", "IN_COMMENT": "true", "IN_FAIL": "false",
                 "IN_OUT": os.path.join(wd, "o-post2"), "GITHUB_STEP_SUMMARY": os.devnull,
                 "GITHUB_OUTPUT": os.devnull}
-        r = subprocess.run(["timeout", "-s", "KILL", "900", "bash", "-c", action_step("ladybug ci")], cwd=repo,
-                           env=aenv, capture_output=True)
+        r = proc.run(["bash", "-c", action_step("ladybug ci")], 900, cwd=repo, env=aenv)
         rc2, se2 = r.returncode, r.stderr.decode("utf-8", "replace")
         r2 = load(os.path.join(wd, "o-post2", "result.json")).get("comment") or {}
     finally:
@@ -372,8 +371,7 @@ def main() -> int:
                                ("qemu-system-riscv32", shutil.which("qemu-system-riscv32")),
                                (T_HELLO, os.path.exists(T_HELLO))) if not ok]
     if missing:
-        print(f"SKIP: missing {', '.join(missing)}")
-        return 77
+        return proc.skip(f"SKIP: missing {', '.join(missing)}")
     wd = a.keep or tempfile.mkdtemp(prefix="ladybug-ci-")
     os.makedirs(wd, exist_ok=True)
     try:

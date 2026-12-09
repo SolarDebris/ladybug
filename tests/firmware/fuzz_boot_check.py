@@ -50,6 +50,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -103,7 +104,7 @@ EXPECT = {
 
 
 def sh(cmd, timeout=1800, **kw):
-    return subprocess.run(cmd, capture_output=True, timeout=timeout, **kw)
+    return proc.run(cmd, timeout, raises=True, **kw)
 
 
 def snapshot(lb, t, out):
@@ -197,7 +198,7 @@ def main():
         if n not in present:
             print(f"fuzz_boot_check: {n}: skipped (no images: firmware/build_riscv32.sh, build_esp32c3.sh fuzz)")
     if not present:
-        return 77
+        return proc.SKIP
     if "linux" in present:
         r = sh(["make", "-s", "-C", ARCH, "build/fz-linux-rv32.cpio"])
         if r.returncode != 0:

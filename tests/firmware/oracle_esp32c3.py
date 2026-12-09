@@ -33,11 +33,11 @@ import os
 import shlex
 import re
 import shutil
-import subprocess
 import sys
 
 import qemu_oracle as Q
 import oracle_riscv as R
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 QEMU = os.path.join(HERE, "..", "..", "firmware", "images", "_tools", "qemu-esp", "bin",
@@ -64,7 +64,7 @@ def rand_shim(wd):
     so = os.path.join(wd, "esp32c3_rand.so")
     src = os.path.join(HERE, "esp32c3_rand.c")
     if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
-        subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-o", so, src], check=True)
+        proc.run(["cc", "-shared", "-fPIC", "-O2", "-o", so, src], 300, check=True, stdout=None, stderr=None)
     return so
 
 

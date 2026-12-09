@@ -27,6 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(HERE, "io"))
 sys.path.insert(0, HERE)
+import proc  # noqa: E402
 IMAGE = os.path.join(ROOT, "firmware", "images", "esp32", "eth", "flash.bin")
 ROM = os.path.join(ROOT, "firmware", "images", "esp32", "esp32-v3-rom.bin")
 
@@ -70,8 +71,7 @@ def main(argv=None):
     ap.add_argument("--max-insns", type=int, default=2_000_000_000)
     a = ap.parse_args(argv)
     if not (os.path.exists(IMAGE) and os.path.exists(ROM)):
-        print("emac_check: no images (firmware/build_esp32.sh eth)")
-        return 77
+        return proc.skip("emac_check: no images (firmware/build_esp32.sh eth)")
     import io_check
     lb = os.path.abspath(a.ladybug)
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-emac-")

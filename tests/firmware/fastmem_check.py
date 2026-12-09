@@ -20,13 +20,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import tracecheck  # noqa: E402
 import bench  # noqa: E402
+import proc  # noqa: E402
 
 
 def wanted(only, name):
@@ -48,16 +48,8 @@ def run(lb, w, flags, trace):
         cmd.append("--trace")
     if w["max_insns"]:
         cmd += ["--max-insns", str(w["max_insns"])]
-    p = subprocess.Popen(cmd + [w["image"]], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     th = hashlib.sha256()
-    other = []
-    for line in p.stderr:
-        if line.startswith(b"pc="):
-            th.update(line)
-        else:
-            other.append(line.decode("latin-1").rstrip())
-    console = p.stdout.read()
-    p.wait()
+    _, console, other = proc.split_trace(cmd + [w["image"]], 1800, th.update)
     unknown = any("unknown option" in l for l in other)
     stats = [l for l in other if l.startswith("  0x") or l.startswith("mmio-stats")]
     stop = next((l for l in reversed(other) if l.startswith("stop:")), "")
@@ -83,8 +75,7 @@ def main(argv=None) -> int:
         for trace in (False, True):
             x, y = run(lb, w, on, trace), run(lb, w, off, trace)
             if y["unknown"]:
-                print(f"{w['name']}: this ladybug does not know {a.off!r}: {[l for l in y['log'] if 'unknown' in l][0]}")
-                return 77
+                return proc.skip(f"{w['name']}: this ladybug does not know {a.off!r}: {[l for l in y['log'] if 'unknown' in l][0]}")
             what = [k for k in ("console", "stop", "stats", "trace") if x[k] != y[k]]
             if trace and "trace" not in what:
                 what = [k for k in what if k != "trace"]
