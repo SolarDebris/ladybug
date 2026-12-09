@@ -26,6 +26,11 @@ to a `ladybug mcp` process over its stdin and stdout.
   fuzz       the `fuzz` tool on FZ-4's Cortex-M heap target
              (tests/firmware/fuzz/arch/heap.c), sanitized, with CmpLog:
              the planted overflow as a triaged bucket (PLAN.md M28 FZ-5)
+  robust     PLAN.md M32 BUG-4: malformed calls and JSON nested past the
+             parser's depth are JSON-RPC errors, not an exit; an `open` or
+             `reload` that fails keeps the machine; after a compare cut
+             short each fork answers its own call; a dead fork is waited
+             for; `keep` takes a fork where it ran to
 
 Exit 2 (skipped) without the images (firmware/fetch.sh; `make` in
 tests/firmware/riscv) or qemu-system-riscv32.
@@ -65,6 +70,7 @@ class Client:
         self.p = subprocess.Popen([lb, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog)
         self.next_id = 1
         self.buf = b""
+        self.other = []  # replies to no request of ours (a parse error's, id null)
 
     def send(self, msg):
         self.p.stdin.write((json.dumps(msg) + "\n").encode())
@@ -82,8 +88,9 @@ class Client:
             while b"\n" in self.buf:
                 line, self.buf = self.buf.split(b"\n", 1)
                 reply = json.loads(line)
-                if reply.get("id") == i:
+                if isinstance(reply, dict) and reply.get("id") == i:
                     return reply
+                self.other.append(reply)
             left = end - time.time()
             if left <= 0 or not select.select([self.p.stdout], [], [], left)[0]:
                 raise TimeoutError(f"no reply to {method} within {timeout} s")
@@ -290,6 +297,69 @@ def t_fuzz(c):
           f"by {(chunk.get('allocated_by') or [{}])[0].get('symbol')}")
 
 
+def t_robust(c, tmp):
+    """PLAN.md M32 BUG-4, each as the audit ran it: what a client sends
+    cannot end the session, a machine that does not load costs nothing,
+    and forks answer their own calls."""
+    good = os.path.join(ROOT, "machines", "riscv-virt-bare.json")
+    r = c.request("tools/call", {"name": ["run"], "arguments": {}})
+    r2 = c.request("tools/call", {"name": "run", "arguments": {"max_insns": [1]}})
+    r3 = c.request("tools/call", {"name": "open", "arguments": {"machine": good}})
+    check(r.get("error", {}).get("code") == -32602 and r2.get("error", {}).get("code") == -32602
+          and "image" in r3.get("error", {}).get("message", ""),
+          f"robust: a list for `name`, a list for max_insns, no image: -32602 "
+          f"({r.get('error')}; {r2.get('error')}; {r3.get('error')})")
+    c.p.stdin.write(b'{"a":' * 1000000 + b"1" + b"}" * 1000000 + b"\n")
+    c.p.stdin.flush()
+    pong = c.request("ping")
+    check(pong.get("result") == {} and any(isinstance(o, dict) and o.get("error", {}).get("code") == -32700
+                                           for o in c.other),
+          f"robust: JSON nested a million deep is a parse error, and the server answers on ({c.other[-1:]})")
+
+    s, err = c.tool("open", machine=good, image=RV_ALU)
+    if not check(s, f"robust: open t_alu ({err})"):
+        return
+    c.tool("run", max_insns=50)
+    c.tool("snapshot", action="save", name="at50")
+    bad = os.path.join(tmp, "bad-machine.json")
+    with open(bad, "w") as f:
+        f.write("{ not json")
+    _, err = c.tool("open", machine=bad, image=RV_ALU)
+    st, _ = c.tool("status")
+    check(err and st and st.get("retired") == 50 and [x["name"] for x in st.get("snapshots", [])] == ["at50"],
+          f"robust: an `open` that fails leaves the machine at 50, its snapshot kept ({err!r}; "
+          f"{st and st.get('retired')})")
+    _, err = c.tool("reload", plugins=[os.path.join(tmp, "missing.lua")])
+    st, _ = c.tool("status")
+    check(err and st and st.get("retired") == 50 and st.get("plugins") == [],
+          f"robust: a `reload` that fails leaves the machine as it was ({st and st.get('retired')})")
+
+    f, err = c.tool("fork", count=3, names=["fa", "fb", "fc"])
+    if not check(f and not any(x.get("error") for x in f["forks"]), f"robust: three forks ({err})"):
+        return
+    c.tool("compare", targets=["main", "fa", "fb"], run={"max_insns": 1000, "console_in": "€"})
+    sa, ea = c.tool("status", target="fa")
+    sb, eb = c.tool("status", target="fb")
+    check(sa and sb and sa.get("retired") == 50 and sb.get("retired") == 50,
+          f"robust: after a compare cut short, each fork answers its own call ({ea or sa.get('schema')}; "
+          f"{eb or sb.get('schema')})")
+    pid = next(x["pid"] for x in f["forks"] if x["machine"] == "fc")
+    os.kill(pid, 9)
+    _, err = c.tool("status", target="fc")
+    time.sleep(0.2)
+    zombie = False
+    try:
+        with open(f"/proc/{pid}/status") as fh:
+            zombie = any(ln.startswith("State:") and "Z" in ln for ln in fh)
+    except OSError:
+        pass
+    check(err and "gone" in err and not zombie, f"robust: a dead fork says so and is waited for ({err!r})")
+    r, err = c.tool("run", target="fa", max_insns=15)
+    k, err2 = c.tool("keep", target="fa")
+    check(r and k and r.get("retired") == 65 and k.get("retired") == 65,
+          f"robust: a fork run on to 65 is kept at 65 ({err or err2 or k.get('retired')})")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ladybug", required=True)
@@ -319,6 +389,7 @@ def main():
         t_upy(c, tmp)
         t_diff(c, lb, tmp)
         t_fuzz(c)
+        t_robust(c, tmp)
     except (TimeoutError, EOFError, ValueError) as e:
         check(False, f"the session broke: {e}")
     finally:

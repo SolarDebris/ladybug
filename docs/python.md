@@ -172,7 +172,10 @@ decorated function still works as a function, and `hook.remove()` takes
 it off (`fn.hook.remove()` reads the same way). `m.hooks` lists the ones
 in place. Hooks cannot be added or removed from inside a hook -- that
 rewires the engine while one of its hooks is running -- so change them
-between runs; `Reentrant` says so.
+between runs; `Reentrant` says so, and the refused hook stays in place
+(listed, called) until removed from outside. The machine keeps every
+hook's C callback alive until it is closed, whatever happens to the
+`Hook` object.
 
 ## Snapshots
 

@@ -582,6 +582,38 @@ def test_hooks_cannot_be_changed_from_inside_one(machine, lb):
     assert seen
 
 
+def test_a_hook_that_removes_itself_keeps_firing_safely(machine, lb):
+    """PLAN.md M32 BUG-4: removing a hook from inside itself is refused
+    (Reentrant), and the refusal changes nothing -- the hook stays listed,
+    stays callable from C, and is removed for real once outside. Before,
+    Python forgot it first: nothing held its trampoline, and the next call
+    from C jumped into freed memory (SIGSEGV)."""
+    import gc
+
+    calls = []
+    refused = []
+
+    def self_removing(ev):
+        calls.append(ev.pc)
+        try:
+            machine.hooks[0].remove()
+        except lb.Reentrant:
+            refused.append(True)
+
+    # Not kept: only the machine holds the Hook.
+    machine.on_block(self_removing)
+    machine.step(3)
+    gc.collect()
+    machine.step(50)
+    assert len(calls) > 1 and len(refused) == len(calls)
+    assert len(machine.hooks) == 1 and not machine.hooks[0].removed
+    machine.hooks[0].remove()
+    assert machine.hooks == []
+    before = len(calls)
+    machine.run(1_000_000)
+    assert len(calls) == before
+
+
 def test_removing_a_hook_rewires(machine):
     """A removed memory hook stops being called -- and gives the address
     space back its fast path, which is the same thing from outside."""

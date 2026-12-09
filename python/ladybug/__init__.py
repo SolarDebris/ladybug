@@ -306,10 +306,14 @@ class Hook:
         if self.removed:
             return
         m = self._machine
-        self.removed = True
-        m._hooks.pop(self.id, None)
+        # The C call first: from inside a hook it refuses (Reentrant) and
+        # keeps calling this hook, so nothing here may change until it has
+        # agreed. The trampoline itself stays in `m._trampolines` for the
+        # machine's life either way (PLAN.md M32 BUG-4).
         if m._handle:
             _check(_capi.lib().lb_hook_remove(m._handle, self.id), m._handle, "removing a hook")
+        self.removed = True
+        m._hooks.pop(self.id, None)
 
     def __repr__(self) -> str:
         return f"Hook({self.kind.name}, id={self.id}{', removed' if self.removed else ''})"
@@ -443,6 +447,9 @@ class Machine:
         L = _capi.lib()
         self._handle = None
         self._hooks: dict[int, Hook] = {}
+        # Every hook trampoline ever handed to C, kept until lb_close: a
+        # Hook object can be dropped while C still holds its pointer.
+        self._trampolines: list = []
         self._in_hook = False
         self._pending_error: BaseException | None = None
         self.console_output = bytearray()
@@ -515,8 +522,9 @@ class Machine:
         if self._in_hook:
             raise Reentrant("cannot close a machine from inside a hook", _capi.LB_ERR_REENTRANT)
         handle, self._handle = self._handle, None
-        self._hooks.clear()
         _capi.lib().lb_close(handle)
+        self._hooks.clear()
+        self._trampolines.clear()
 
     def __enter__(self) -> "Machine":
         return self
@@ -711,6 +719,7 @@ class Machine:
         o.writes = int(bool(writes))
         ident = ctypes.c_uint32(0)
         _check(L.lb_hook_add(h, ctypes.byref(o), ctypes.byref(ident)), h, "adding a hook")
+        self._trampolines.append((tramp, arr))
         hook = Hook(self, ident.value, func, (tramp, arr), kind)
         self._hooks[ident.value] = hook
         return hook

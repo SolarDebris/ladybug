@@ -120,8 +120,22 @@ run {until_output: "> "}
   and take the new values. `keep_state: false` starts from reset instead.
   Breakpoints, watchpoints and snapshots carry over; snapshots taken
   before the reload restore onto the new machine (forced). The report
-  starts again. If the new files do not load, the machine is closed and
-  the error says why: fix the file and `reload` again.
+  starts again. The new machine is built before the old one is closed:
+  if the new files do not load, the error says why and the machine is as
+  it was (state, snapshots, breakpoints): fix the file and `reload`
+  again. `open` and `hle` work the same way. The exception is a machine
+  with a shared-object (`.so`) plugin: dlopen would hand back the copy
+  already loaded, so the old machine is closed first, and a reload that
+  fails leaves none open.
+- **Protocol errors.** A `tools/call` whose arguments do not match the
+  tool's `inputSchema` (a missing required property, a wrong type, an
+  unknown property, a value outside an `enum`) is refused with JSON-RPC
+  error -32602 before the tool runs; bounds (`minimum`, ...) are the
+  tool's to check, as a tool error. A line that is not JSON, or is
+  nested deeper than the parser follows, is -32700. Anything else that
+  goes wrong outside a tool -- a result that cannot be encoded, a bug --
+  is -32603 for that request, with a JSON line (`"event":
+  "internal_error"`) on stderr; the server carries on.
 - **Snapshots** in memory are cheap (the pages written since the one
   before). A file restore ends the in-memory tree, so the server first
   writes the in-memory snapshots out to files in its session directory;
@@ -202,8 +216,12 @@ machine file or plugins rebuilds the machine with the state kept, about
 before reading any result. The ranking is the goal reached, then fewer
 stuck polls, then more device-access sites (each machine's report
 `summary`), then more console output. `keep` of a fork brings it into the
-server's process (its state, snapshots, breakpoints and files), so it can
-be forked again; forks fork only from an in-process machine. POSIX only.
+server's process (its state where it stopped, snapshots, breakpoints and
+files), so it can be forked again; forks fork only from an in-process
+machine. Every call on a fork's pipe carries an id its reply echoes, so a
+reply left unread (a `compare` cut short) is never taken for a later
+call's; a fork that died is waited for and its calls say it is gone.
+POSIX only.
 A fork's Lua timeout watchdog is off (the watchdog thread is not copied).
 
 ## The protocol
