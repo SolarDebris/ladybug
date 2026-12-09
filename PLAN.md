@@ -10254,6 +10254,38 @@ next changed.
   tests, in the same order" (mips/cpu.zig:582 and 612, riscv/cpu.zig:1115
   and 1156) -- one `pendingWork(now)` per core that both come from.
   Trace-critical: alone, behind the full gate.
+  *Done (2026-12-08).* Engine: `watchers(any_insn_hook)` is the one list
+  of what wants every instruction boundary (tracing and the retire
+  observer, taint, cmplog, breakpoints, the debugger; an `on_insn` hook
+  at all when asked) and every block boundary (coverage, the block hook,
+  the pc hook, `stop_at`); `needsExact` (with the per-block hook test,
+  the budget and the exact-time deadline), `traceUsable` (with the
+  device and core deadlines) and `chain_quiet` (with the MMIO models,
+  which only the loop's per-block inference needs) read it. Cores:
+  mips, riscv and x86 have one `pendingWork(now)`; `quietBoundary` is
+  its negation (noting the time), and `beforeBlock` returns at once,
+  having noted the time, when it is false -- so a test missing from it
+  is missed on every run, where the gate sees it, rather than only where
+  machine code chains. (Each was checked to be a no-op path in the old
+  `beforeBlock` under the same conditions.) Not done, and why: the
+  ARM A and A64 `quietBoundary` answer a narrower question, valid only
+  at a direct exit (an interrupt cannot have become deliverable there,
+  since MSR, CPS and exception returns end their block otherwise), and
+  do not test the IRQ/FIQ lines or `wfe_due` at all, so `beforeBlock`
+  cannot return early on them without changing what it does after an
+  `exit_tb`; they keep their own test. The ARM M, Xtensa cores have no
+  `quietBoundary` (they do not chain). `ir.trace.touches` is not the
+  same question (which IR ops could reach a device or code tracking, not
+  what is attached to the run) and stays its own list, with BUG-2's
+  `.cmpxchg`. Finding, not fixed: ARM A's and A64's `beforeBlock` clear
+  a passed `wfe_due` even while awake, which a chained boundary does not
+  (`quietBoundary` does not test it, and `quietUntil` drops a passed
+  one), so a core woken early from WFE that then runs chained past the
+  deadline still holds it; a later WFE with no event stream (which does
+  not set `wfe_due` anew) would then see it at its next boundary and
+  wake at once, where the loop alone would have cleared it. By reading,
+  not run. No trace, snapshot or fingerprint moved (checks in the
+  commit).
 - **ST-11. The gate's process runner.** 43 scripts in tests/firmware
   make 141 direct subprocess calls, about 20 with their own `run`;
   agent_check, hle_check, library_check and agent_trial_check carry

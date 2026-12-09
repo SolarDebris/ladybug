@@ -67,13 +67,10 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
         pub fn traceUsable(self: *Self, tr: *Tb) bool {
             // Everything that wants an exact instruction boundary.
             if (self.needsExact(tr)) return false;
-            // Coverage counts blocks, and a block hook and a pc hook (an
-            // injection) run per block: inside a trace only the head would
-            // be seen.
-            if (self.coverage != null or self.on_block != null or self.on_pc != null) return false;
-            // `stop_at` is tested between blocks, so a pc inside the trace
-            // would be run past.
-            if (self.stop_at != null) return false;
+            // Everything that wants every block boundary (`watchers`):
+            // inside a trace only the head's would be seen, and a `stop_at`
+            // pc inside it run past.
+            if (self.watchers(false).blocks) return false;
             // A device deadline, or something the core itself does on the
             // clock (SysTick, the interrupt trigger), must be serviced at
             // the boundary it falls on. The trace advances the clock by at

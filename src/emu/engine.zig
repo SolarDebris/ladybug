@@ -865,12 +865,38 @@ pub fn Engine(comptime Arch: type) type {
             }
         }
 
+        /// Who must see a boundary (PLAN.md M32 ST-10): the one list of
+        /// what attached to a run wants the engine at every instruction
+        /// boundary, or at every block boundary, which `needsExact`,
+        /// `traceUsable` and `chain_quiet` (`runLoop`) each read rather
+        /// than keep a list of their own -- BUG-2 was one of three lists
+        /// missing `on_pc`.
+        ///
+        /// Every instruction: tracing (and a retire observer, which
+        /// `on_retire` carries), taint, comparison logging, breakpoints,
+        /// the debugger. An `on_insn` hook is per pc: `needsExact` asks
+        /// whether it is in the block (`blockHasHook`), `chain_quiet`
+        /// whether there is one at all (`watchers(true)`).
+        ///
+        /// Every block: coverage, which counts them; the block hook and the
+        /// pc hook (a machine file's injections, the sanitizer, the shadow
+        /// stack), which run at each; `stop_at`, tested at each.
+        pub const Watch = struct { insns: bool, blocks: bool };
+
+        pub fn watchers(self: *const Self, any_insn_hook: bool) Watch {
+            return .{
+                .insns = self.env.on_retire != null or self.env.taint != null or self.env.cmplog != null or
+                    self.env.breaks != null or self.debug_exact or (any_insn_hook and self.env.on_insn != null),
+                .blocks = self.coverage != null or self.on_block != null or self.on_pc != null or self.stop_at != null,
+            };
+        }
+
         /// Does anything need every instruction boundary of this block
-        /// exact? Tracing, taint, a breakpoint, the debugger, an
-        /// instruction hook inside it, or a budget that ends inside it.
+        /// exact? What watches every instruction (`watchers`), an
+        /// instruction hook inside it, or a budget or (with exact time) a
+        /// deadline that ends inside it.
         pub fn needsExact(self: *Self, tb: *Tb) bool {
-            return self.env.taint != null or self.env.on_retire != null or self.env.cmplog != null or
-                self.env.breaks != null or self.blockHasHook(tb) or self.debug_exact or
+            return self.watchers(false).insns or self.blockHasHook(tb) or
                 (if (self.env.budget) |left| left < tb.insns else false) or
                 self.deadlineInside(tb) != null;
         }
@@ -1363,11 +1389,11 @@ pub fn Engine(comptime Arch: type) type {
             self.env.on_retire = if (self.tracing()) .{ .ctx = self, .func = onRetire } else self.retire_observer;
             // Direct chaining skips the loop between blocks: only when
             // nothing attached wants to see each boundary or instruction
-            // (the test `needsExact` and `traceUsable` make per block).
-            self.chain_quiet = self.jit_chain and self.chain and
-                self.env.on_retire == null and self.env.taint == null and self.env.cmplog == null and self.env.breaks == null and
-                self.env.on_insn == null and !self.debug_exact and self.coverage == null and
-                self.on_block == null and self.on_pc == null and self.stop_at == null and
+            // (`watchers`, which `needsExact` and `traceUsable` read per
+            // block) -- nor the MMIO models, whose sites the loop infers
+            // after each block from the block that ran (a trace is one).
+            const watch = self.watchers(true);
+            self.chain_quiet = self.jit_chain and self.chain and !watch.insns and !watch.blocks and
                 self.space.models == null;
             if (self.chain_quiet and self.jump_links == null) {
                 if (self.gpa.create([jump_cache_size]chain_mod.Link)) |j| {
