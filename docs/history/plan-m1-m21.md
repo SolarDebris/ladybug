@@ -1,0 +1,3985 @@
+# ladybug's plan, M1-M21
+
+Moved here unchanged from PLAN.md (M32 DOC-1, 2026-12-09): the
+milestones from the first KVM guest to the eight architectures' Linux
+boots, with their designs, results and findings as written at the time.
+Line references in them are to the tree of their day; "§5", "§6" and
+"§7" are PLAN.md's sections. PLAN.md keeps one line per milestone and
+everything from M22 on.
+
+### M1 — Boot a guest and stop it ✅
+
+The smallest thing that is really a hypervisor. Built; acceptance criteria
+below are covered by `tests/guest.zig`, which passes on a KVM host.
+
+| Module | What it does |
+|---|---|
+| `kvm/system.zig` | open `/dev/kvm`, version check, `CHECK_EXTENSION`, create VM |
+| `kvm/vm.zig` | memory slots, TSS/identity-map addresses, create vCPU |
+| `kvm/vcpu.zig` | `KVM_RUN`, regs/sregs, the mmap'd `kvm_run` page |
+| `mem.zig` | guest RAM as anonymous mappings, split around the MMIO hole |
+| `arch/x86_64.zig` | CR/EFER bits, GDT, long mode, 2 MiB identity map |
+| `loader.zig` | flat binaries |
+| `machine.zig` | exit loop handling `HLT`, `SHUTDOWN`, `FAIL_ENTRY` |
+
+**Acceptance**
+
+- `ladybug run blob.bin` where the blob is `mov rax, 42; hlt` stops with
+  `Halted` and `rax == 42`.
+- `ud2` with no IDT reports a triple fault, with registers, rather than hanging.
+- Page-table construction and GDT encoding are unit-tested without `/dev/kvm`.
+- `tests/guest.zig` boots a guest for real, and *says* when it skips.
+
+### M2 — Make it observable ✅
+
+The stage that makes it a reverse-engineering tool rather than a minimal VMM.
+Built; the acceptance criteria below are covered by `tests/guest.zig`, which
+passes on a KVM host.
+
+- `devices/bus.zig` — port I/O and MMIO dispatch; unclaimed ports read `0xff`
+  and are counted, undeclared MMIO reads zero and is logged.
+- `devices/serial.zig` — 16550A at `0x3f8`.
+- `devices/debug.zig` — `isa-debug-exit` at `0xf4`, debugcon at `0xe9`, and the
+  ladybug control port at `0xf0` that lets a guest turn tracing on from inside.
+- Real and protected mode in `arch/x86_64.zig`.
+- ELF32/ELF64 in `loader.zig`, placed at physical addresses.
+- `--mmio BASE:LEN[:zero|ram|fixed=V[:NAME]]`.
+- `--max-exits`, which becomes meaningful once the loop continues across
+  device exits. The `Config` field is already wired.
+
+**Acceptance**
+
+- All three `examples/*.bin` run and produce their output.
+- `examples/mmio64.bin` with `--mmio-trace` logs four accesses with the right
+  addresses, widths and direction.
+- `--mode real` runs `boot16.bin` from `0x7c00`.
+
+### M3 — Debugging ✅
+
+Built; the acceptance criteria below are covered by `tests/guest.zig`,
+which passes on a KVM host.
+
+- Single-step and instruction tracing, with the disassembler width re-derived
+  from CR0/EFER/CS each step so a mode switch stays readable.
+- Software breakpoints: `int3`, save the original byte, step off and re-arm.
+- Hardware watchpoints via DR0–DR3/DR7.
+- Guest memory read/write through `KVM_TRANSLATE`.
+
+**Acceptance**
+
+- A breakpoint inside a loop fires on every iteration and the guest still
+  completes.
+- A write watchpoint stops *after* the store lands (it is a trap, not a fault).
+- Single-stepping three instructions leaves `rip` and registers exactly where
+  stepping each one individually would.
+
+### M4 — Snapshots and the REPL ✅
+
+Built; the acceptance criteria below are covered by `tests/guest.zig`,
+which passes on a KVM host. The REPL ships without `disas`, which needs
+the disassembler and so waits for M5.
+
+- `snapshot.zig` — registers plus all of RAM, written field by field so a file
+  survives kernels whose `kvm_sregs` differs.
+- `debugger.zig` — the gdb-flavoured REPL (`c`, `s`, `r`, `x`, `d`, `b`, `bl`,
+  `set`, `t`, `snap`, `restore`, `q`).
+
+**Acceptance**
+
+- Snapshot mid-run, run to completion, restore, run again — same result.
+- A snapshot round-trips through a file and through `ladybug snapshot`.
+- Breakpoints survive a restore (the snapshot's memory has no `int3` in it).
+
+### M5 — The IR core ✅
+
+Built, and fully exercised by tests -- none of it needs KVM.
+
+A TCG-style intermediate representation: guest code gets *lifted* into it
+rather than only being watched.
+
+This is a change of direction, and worth being explicit about why. KVM runs the
+guest on the real CPU, which is fast but nearly opaque: you see the exits and
+nothing between them. You cannot ask what value an instruction computed, taint
+a byte and watch it spread, or rewrite a basic block before it runs. An IR
+gives you all of that, at the cost of executing in software.
+
+The two are complementary, not a replacement. KVM stays the way to get a guest
+*to* an interesting state quickly; the IR is how you study what happens there.
+A snapshot is the natural handover point between them.
+
+Modelled on QEMU's TCG, closely enough that anyone who knows `-d op` output can
+read ladybug's:
+
+- `ir/op.zig` — the opcode set, operand model and a per-opcode validator.
+  RISC-like and typed `i32`/`i64`, with narrower widths handled by explicit
+  extension and bitfield ops the way TCG does it.
+- `ir/block.zig` — temporaries (globals bound to guest CPU state, block-scoped
+  temps, constants), labels, translation blocks, and the builder that emits
+  into them.
+- `ir/print.zig` — a textual dump in TCG's shape. Not a nicety: being able to
+  read the IR is how every bug in the lifter gets found.
+
+**Acceptance**
+
+- A block built by hand round-trips to text that reads like TCG output.
+- The validator rejects every malformed operand shape it is shown.
+- Guest memory access is a distinct op from CPU-state access, so that every
+  guest load and store is a single place to hook.
+
+### The re-plan after M5
+
+M1-M5 built an x86 hypervisor and the start of an IR. From M6 on, the goal is
+embedded firmware, and the milestones below replace the old M6-M9 (interpreter,
+x86 frontend, optimisation, "past parity"). The x86 frontend and the optimiser
+are not dropped; they move to the end, behind the work embedded targets need.
+
+The decisions this rests on:
+
+- **Engine: an IR interpreter, TCI-style.** A translation-block cache keyed by
+  `(pc, mode bits)` -- for Cortex-M the mode bits are the Thumb bit and the IT
+  state, for MIPS the ISA mode. No host JIT: the value is in instrumentation,
+  and a code generator is a project of its own.
+- **Frontends are directories, not changes to the core.** Each architecture
+  lives in `src/arch/<name>/` and provides a decoder, a lifter to the IR, its
+  CPU-state layout exposed as IR globals, and its exception model. The engine
+  talks to it through one `Frontend` interface; adding MIPS must not touch
+  `src/emu/`.
+- **Address space: regions, with one hook point.** A non-KVM physical address
+  space of RAM, ROM/flash, MMIO (dispatched to peripherals) and aliases. Every
+  guest load, store and fetch goes through a single function, which is where
+  tracing, fuzzing and data injection attach.
+- **Plugins: shared objects with a versioned C ABI.** `include/ladybug_plugin.h`
+  is the contract. A plugin registers peripherals (MMIO read/write, reset) and
+  may raise or lower IRQs through a host-provided API, and optionally register
+  hooks. Loaded with `dlopen`, which is why ground rule 1 changed.
+- **Machine description: JSON.** Arch and CPU, memory regions, peripherals
+  (plugin, base, size, arguments passed through to the plugin), vector table,
+  and an `unmapped` policy: `log` (read zero, log it), `fault`, or `fuzz`.
+- **Fuzzing from day one.** An AFL-style edge coverage bitmap in the engine,
+  an input stream that can satisfy MMIO reads (Fuzzware/P2IM style), and cheap
+  snapshot/restore of the emulated machine.
+- **Snapshots: dirty-page tracking, not copy-on-write.** Every guest store
+  already passes through the address space's one hook point, so marking a page
+  dirty there costs a bit-set. Restore copies back only the dirty pages from a
+  saved image. Copy-on-write would need `mmap` tricks or a page-table layer for
+  the same result, and would make a store's cost depend on whether it was the
+  first to that page. Dirty tracking keeps every store the same price and makes
+  restore proportional to what the input touched -- which, for a fuzzer running
+  one short input after another, is almost nothing.
+
+### M6 — The IR interpreter ✅
+
+Execute the IR directly, against the new address space. Built: `ir/interp.zig`,
+`emu/space.zig` (the region list and its access hook -- M7 adds snapshots and
+the machine file on top), `emu/coverage.zig`, and `emu/engine.zig`, whose
+frontend interface is proven by a toy architecture in its tests. The IR gained
+`insn_start` (instruction boundaries, for exact budgets, traces and fault
+addresses), `clz`, per-access endianness, and `call` with operands and a result.
+
+- `src/ir/interp.zig` runs one block: temps in a flat array, globals read and
+  written through the CPU state, guest memory through the address space.
+- Hook points: block entry (for coverage and tracing) and every guest access.
+- An edge-coverage bitmap, AFL-style: `bitmap[(prev >> 1) ^ cur]++`.
+- IR additions embedded guests need, each with validator and printer support:
+  byte-swapped guest access for big-endian targets, and a helper-call op that
+  passes operands, for semantics too awkward to lift (exception entry, MSR,
+  CPS).
+
+**Acceptance**
+
+- A hand-built block computing arithmetic leaves the right values in its
+  globals.
+- Branches, labels and conditional moves do what the IR says.
+- Guest loads and stores go through the address space and respect its bounds;
+  an access nothing maps comes back as a typed stop, not a crash.
+- Two blocks run in sequence mark the edge between them in the bitmap.
+
+**IR rules the lifters follow** (settled in review, enforced by `verify` where
+it can be):
+
+- Every guest instruction starts with `insn_start pc, extra`. `extra` is the
+  state needed to restart the instruction (ARM's IT state); every mid-block
+  stop hands `(pc, extra)` to the architecture's `restoreState`.
+- A forward branch never jumps over an `insn_start`, or the retired count and
+  the budget go wrong. `verify` rejects it.
+- **Precise exceptions:** an instruction computes into temps and commits to
+  globals only after its last guest access that can fault. A fault then
+  leaves the architectural state exactly as it was before the instruction,
+  apart from memory an earlier store in the same instruction already wrote --
+  which is what the hardware does too (STM is restartable, not atomic).
+- A `temp` dies at a branch or label; a value that must cross one is a
+  `local`. Every temp is written before it is read. Both are checked.
+- Types are checked: an op's operands are of its type, and widths meet only
+  through `extu_i32_i64` / `ext_i32_i64` / `extrl_i64_i32` / `extrh_i64_i32`.
+- A block ends in `br` or `exit_tb`, never a `brcond`.
+
+### M7 — Address space, machine files and plugins ✅
+
+Built. Every acceptance criterion below has a test that loads the real,
+`zig build`-compiled plugin. The ABI is at version 2 after review: device
+state save/restore for snapshots, device-local interrupt lines mapped by the
+machine file (`"irq"` / `"irqs"`), DMA and an instruction-count clock in the
+host API, a peripheral array strided by `struct_size` so appending a field is
+compatible within a version, and a visibility macro for the init symbol. ABI 3
+adds `schedule`/`tick` so a plugin can drive a timer interrupt that fires even
+while the CPU sleeps in WFI (the engine jumps the clock to the soonest plugin
+deadline); the pending deadline is part of the device snapshot. `plugins/timer.c`
+is the worked example.
+
+- `src/emu/space.zig`: regions (RAM, ROM, MMIO, alias), the single access hook,
+  dirty-page tracking, snapshot and restore.
+- `src/emu/machine_file.zig`: the JSON machine description.
+- `include/ladybug_plugin.h` and `src/emu/plugin.zig`: the C ABI and its
+  loader, with an ABI-version check.
+- `plugins/uart.c`: an example peripheral, built by `zig build`, that prints
+  the bytes written to its TX register.
+- `machines/cortex-m-generic.json` and `machines/lm3s6965evb.json`, the second
+  laid out like the board QEMU models, so a run can be compared with
+  `qemu-system-arm`.
+
+**Acceptance**
+
+- A write to the UART's MMIO range, made through the address space, reaches
+  the plugin and comes out on stdout.
+- A plugin built against a different ABI version is refused with a message
+  naming both versions.
+- An unmapped read obeys the machine's policy: zero and a log line, a fault,
+  or the next bytes of the fuzz input.
+- Restoring a snapshot puts back exactly the pages written since it was taken.
+
+### M8 — The Cortex-M frontend ✅
+
+Built: `arch/armv7m/{decode,disas,lift,cpu,nvic}.zig` (since M12: `arch/arm/common/` and `arch/arm/m/`). Tested three ways:
+`tools/thumb_diff.py` checks the decoder against capstone over every 16-bit
+and 200k random 32-bit encodings; `arch/armv7m/tests.zig` is generated by
+`tools/gen_thumb_tests.py`, which runs each snippet on unicorn and checks
+every register and the xPSR; `tools/thumb_fuzz_diff.py` runs random programs
+of computational instructions (including IT blocks) through both and compares
+the state after every one -- tens of thousands of instructions per run, clean;
+and `system_tests.zig` covers what unicorn does not model (exceptions, NVIC,
+SysTick, sleep, semihosting) against the architecture manual. Not built: the FPU, the DSP/SIMD instructions, the MPU,
+the configurable faults (a bus fault stops the run rather than taking
+BusFault), and privilege checks.
+
+`src/arch/armv7m/`: a Thumb/Thumb-2 decoder and lifter covering what compiled C
+firmware uses -- data processing with flags, loads and stores in every
+addressing mode, LDM/STM/PUSH/POP, branches including IT blocks, CBZ/CBNZ,
+TBB/TBH, BL/BLX/BX, the multiply and divide family, extends and bitfields,
+CLZ/REV, MRS/MSR/CPSID/CPSIE, SVC, WFI/WFE, BKPT. Exception entry and return
+(stacking, EXC_RETURN), and a minimal NVIC and SysTick -- core, not plugins.
+
+**Acceptance**
+
+- Every instruction class has lifter unit tests, with expectations checked
+  against `unicorn` where the answer is not obvious by hand.
+- An exception taken and returned from leaves every register where it was.
+
+### M9 — `ladybug emu`, end to end ✅
+
+Built and run: `examples/cortex-m/hello` prints `hello` through the UART
+plugin on both machine files, and its trace matches `qemu-system-arm -M
+lm3s6965evb` for every one of its 63 instructions (`tools/qemu_trace_diff.py`).
+`tests/emu.zig` keeps it that way. Exit status: 0 for a clean stop, 1 for a
+guest fault (a fuzzer's crash), 2 for bad usage, 3 for a setup or internal
+error -- so a broken harness is never mistaken for a crashing input. The setup
+lives in the library as `session.zig`, which the CLI and the fuzzer share.
+Semihosting is opt-in (`"semihosting": true`, or `--semihosting`), as in
+QEMU. ladybug resets the flags with
+Z set, as QEMU and unicorn do (they are UNKNOWN architecturally), so traces
+agree from the first line.
+
+```
+ladybug emu --machine <machine.json> [--plugin <file.so>]... [--trace] [--max-insns N] <firmware.elf|.bin>
+```
+
+ELF segments at their physical addresses, or a flat image at the machine's
+flash base. Cortex-M boot takes SP from the vector table's first word and PC
+from its second. `--trace` writes one line per retired instruction to stderr:
+
+```
+pc=XXXXXXXX r0=XXXXXXXX ... r12=XXXXXXXX sp=XXXXXXXX lr=XXXXXXXX xpsr=XXXXXXXX
+```
+
+with the registers as they are *after* the instruction at `pc` retires. Pinned
+precisely, because a harness diffs against it:
+
+- `pc` is the address of the retired instruction, Thumb bit clear.
+- Every value is lowercase, zero-padded `%08x`.
+- `sp` is the current stack pointer (MSP or PSP, whichever is active).
+- `xpsr` is the full architectural xPSR -- N Z C V Q, the IT/ICI bits
+  (26:25 and 15:10), the T bit (24, always set) and the exception number --
+  i.e. what unicorn reports for `UC_ARM_REG_XPSR`.
+
+When an instruction takes a synchronous exception, its trace line shows the
+state *after* exception entry: `pc` is the instruction's own address, and the
+registers, `sp`, `lr` (EXC_RETURN) and `xpsr` are the post-stacking values, as
+QEMU's `-d cpu` shows them. SVC is taken synchronously for this reason; a fault
+redirects without the faulting instruction retiring, so it produces no trace
+line of its own.
+
+A run ends with one `stop: <reason>` line on stderr. Also `ladybug disas --arch
+armv7m`.
+
+(Since M12 the format is pinned per architecture in
+[`docs/trace-format.md`](docs/trace-format.md): the M profile's line gains
+`s0..s31 fpscr` when the machine file names an FPU; A32 is `pc r0-r12 sp lr
+cpsr` with an optional `--trace-sys` for the MMU registers; A64 is `pc x0-x30
+sp nzcv el daif spsel` in `%016x`; the A-profile boot state is the machine
+file's `"boot": "bare" | "linux"`.)
+
+**Acceptance**
+
+- `examples/cortex-m/hello`, built with clang and ld.lld, prints `hello`
+  through the UART plugin.
+- The trace of a small firmware matches `qemu-system-arm` on the same machine,
+  instruction for instruction.
+
+### M10 — Fuzzing ✅
+
+Built. `emu/fuzz.zig` is the snapshot loop (boot to a start point, snapshot
+memory + device state + CPU, then restore/run/classify per input); `ladybug
+fuzz` drives it standalone (its own mutator) or as an AFL++ forkserver
+(coverage through `__AFL_SHM_ID`, testcases from `@@`). Data injection
+(`emu/inject.zig`), per-register MMIO stats (`--mmio-stats`) and built-in
+register models (`emu/native_mmio.zig`) round it out.
+
+**Acceptance** — met: afl-fuzz finds a byte-triggered crash in ~20 execs; the
+standalone loop finds it too; hello runs at ~26k execs/s (ReleaseFast); a
+restore copies only the pages an input dirtied (regression-tested); and the
+same input runs identically every time.
+
+### M10f — Fuzzware-grade MMIO modelling
+
+Firmware polls a peripheral register at one place and does one thing with the
+value — tests a status bit, compares a command byte, reads back what it wrote.
+Feeding a fresh fuzz word to every such read spends almost all of the input on
+bits the firmware ignores. Ladybug models each access site `(pc, addr)` and
+draws only what the firmware uses (`emu/mmio_model.zig`): `constant`,
+`passthrough`, `set`, `bitextract` (a contiguous bit run), `masked` (arbitrary,
+possibly scattered bits, scattered on read like x86 PDEP), or full-width
+`fuzz`. Models live in a JSON file (`--mmio-models` in, `--mmio-models-out`
+out) that a user can read and edit. Also here: a periodic interrupt trigger
+(`interrupts` in the machine file) to keep interrupt-driven firmware moving,
+and `emu --input` replay parity so a fuzz crash reproduces under the emulator.
+
+**IR-based inference (iv).** Where Fuzzware uses angr and symbolic execution to
+learn a site's model, ladybug reads it off the lifted IR
+(`emu/mmio_infer.zig`): it taints the loaded value forward *within one
+translation block* and, when the evidence is unambiguous, records a model —
+value stored straight back → `passthrough`; a masked value feeding a branch →
+`bitextract`/`masked` of that mask; equality compares against constants →
+`set`. On a real Zephyr/P2IM boot (PLC) this infers a model for every read site
+it discovers (bitextract for RCC ready-flag polls, passthrough for config
+read-back) with no hand-written config.
+
+*Sound vs. heuristic.* The analysis is deliberately conservative and one-sided:
+it returns null (keep full-width fuzzing) unless the pattern is unambiguous, so
+a wrong guess degrades only to *more* fuzzing, never to a narrower model that
+would reject a value the firmware accepts. It is nonetheless a heuristic, not a
+proof: it sees only within one block, so a value whose use crosses a block
+boundary is simply not modelled (it stays `fuzz`), and it does not track the
+value through memory or across calls. This is the right trade for a fuzzer —
+precision when it is certain, full coverage when it is not — but it is not a
+substitute for symbolic execution when a site's semantics span blocks.
+
+### M11 — Cortex-M breadth and plugin ABI
+
+Finish the M-profile foundation before widening to other ARM profiles.
+
+- **Reset/boot correctness.** SP[1:0] are RES0: every write to r13 word-aligns
+  it (done -- P2IM CNC's unaligned `_estack` literal no longer locks up).
+- **Plugin ABI friction.** #8 `create` gets base/size/instance name plus host
+  arg-parsing helpers; #10 a peripheral read/write can signal a bus error; #11
+  a flash-controller model and a host region-fill helper; #16 a `regfile`
+  built-in (done); #9 aligned-access delivery to peripherals; #14 keyed timers
+  (more than one deadline per device). Each is append-only to the C ABI (a
+  version bump, older plugins still load). **Done** (ABI 4, and ABI 5 for
+  cold/warm `reset2`).
+
+### M11b — Peripheral plugins in Lua
+
+**Done.** A peripheral model can be a Lua script as well as a C-ABI shared
+object, and Lua is now the default way to write one (`plugins/uart.lua`,
+`plugins/timer.lua`; the C versions stay as ABI tests and native examples).
+
+*Why.* The C ABI is the right boundary for speed and for wrapping existing
+code, but most peripheral models a reverse engineer writes are a page of
+register logic written once for one board. For those a compiler, a build, a
+struct-size guard and hand-written snapshot code are all friction, and a
+crash in a C plugin takes the emulator down with it. A small embedded
+language removes all of that, and Lua 5.4 is the obvious one: tiny (it is
+vendored whole in `deps/lua`, ~1 MB of C, statically linked), 64-bit integers
+and native bitwise operators for register work, a well-understood sandbox,
+and a C API built for exactly this.
+
+*Design.*
+
+- One internal interface. `device.Instance` owns everything that must behave
+  identically for any implementation -- host services (IRQ lines through the
+  wired-OR, console, DMA, clock, fuzz input), plain and keyed timers with WFI
+  skip-ahead and snapshotting, cold/warm reset, aligned-only delivery, bus
+  errors, flash-controller routing, save/restore. A `device.Backend` is a
+  small vtable (read, write, reset, tick, rom_write, save, restore) with two
+  implementations: `plugin.NativeBackend` (the C ABI) and `lua_plugin.LuaDev`.
+  None of that logic exists twice.
+- One `lua_State` per script file; each instance is a table (`self`) in it,
+  and the host holds registry references to it and to the model's functions,
+  looked up once (so an access is a registry fetch and a `pcall`, not a
+  global lookup).
+- Snapshots are automatic: `self` is deep-copied -- numbers (integer vs float
+  kept), strings, booleans, nested tables with sharing and cycles -- and
+  restored in place. Anything else in `self` makes saving fail with the field
+  named, unless the model supplies `save`/`restore`. `math.random` is per
+  instance and in the snapshot.
+- Sandbox and determinism: base (no `load`/`dofile`/`loadfile`, and only
+  `collectgarbage("count")`), string, table, math, utf8, and a `require` for
+  sibling files; no io, os, debug, package; text chunks only. Lua is built
+  with a fixed string-hash seed (`luai_makeseed`), so `pairs` order over
+  string/number keys is stable across runs. A count hook stops a runaway
+  callback.
+- Errors: a load/create error is a setup error (exit 3); an error in a
+  callback stops the run as `plugin-error <plugin>: <message>` with a
+  traceback on stderr (exit 3); `error("bus")` is a guest bus error instead.
+
+*Cost* (ReleaseFast): about 115 ns more per MMIO access than a native plugin
+(125 vs 11 ns over a RAM load, a tight polling loop); on the tester's
+LM3S6965 test programs, 6.7% end to end, with identical output.
+
+### M12 — ARM roadmap (all ARM before MIPS)
+
+**Frontend structure (decided before VFP, M12.2).** Changing this later is
+expensive, so it is fixed now:
+
+- *Shared vs per-profile.* `src/arch/arm/common/` holds what the ARM profiles
+  share: the T32 decoder (M and A use the same encodings; they differ in the
+  system instructions -- MRS/MSR forms, CPS, SRS/RFE, IT deprecation -- which
+  the decoder gates by `Profile`), its disassembler, the T32 lifter, and (from
+  M12.2) the VFP/NEON decoder, lifter and softfloat. `src/arch/arm/m/` is the
+  M profile's register state, SCS/NVIC and exception model. The A32 decoder
+  and the A-profile system model (banked modes, CP15, MMU, GIC) will be
+  siblings of `m/`.
+- *The lifter's contract.* The T32 lifter does not import any CPU. A profile
+  hands it a `Target`: its decode `Profile` and a `Layout` (byte offsets of
+  r0-r15 and the flags in that profile's state struct). Everything
+  system-level is a call to a `HelperId` -- one table every profile
+  implements in the same order (BX-write-PC, SVC, MRS/MSR, CPS, WFI, BKPT,
+  the exclusive monitor...), each with that profile's semantics.
+- *Banked registers (A profile).* r0-r15 stay at fixed state offsets; a mode
+  change swaps the banked copies in and out, as QEMU does. Lifted code never
+  indexes by mode, and the block key stays (pc, mode word).
+- *The memory path.* `space.Mmu` is the translation hook: VA + access kind +
+  `unpriv` (LDRT/STRT, carried as `MemOp.unpriv` through the interpreter's
+  `AccessInfo`) -> PA, or `AccessError.Translation` with the architectural
+  detail (FSR/FAR, ESR/FAR) kept by the MMU, which belongs to the
+  architecture and owns the soft TLB. Hooks see the VA; regions, devices and
+  code-page tracking see the PA (code pages stay physical). The block cache
+  is keyed by (pc, mode): an MMU architecture folds regime, ASID and CPSR.E
+  (block endianness is static per block, so SETEND/E must be in the key) into
+  `mode()`, and asks for a flush through the optional `takeTbFlush` hook on
+  TLB maintenance and TTBR/SCTLR writes. M-profile cores install no MMU.
+- *Faults.* The engine hands the architecture an arch-neutral
+  `engine.MemFault` -- kind (fetch/read/write), VA, PA (null for a
+  translation fault), pc, raw `AccessError` -- through one `onMemFault`. The
+  M profile maps it to BusFault/UsageFault/HardFault; an A-profile core will
+  map it to a Prefetch or Data Abort with its FSR/FAR (ESR on AArch64).
+
+Each numbered item is committed per step and reported before the next. New
+decoders are differentially fuzzed against unicorn (ARM and ARM64), as Thumb
+was, and stay panic-free on guest-controlled input. The trace format
+generalises per architecture and is documented as it does.
+
+1. **ARMv6-M** (Cortex-M0/M0+/M1). Gate the v7-M decoder by CPU: v6-M is the
+   16-bit Thumb subset plus BL/MRS/MSR/DMB/DSB/ISB, no IT/CBZ/divide/etc., and
+   those UNDEF escalate straight to HardFault (v6-M has no UsageFault). Every
+   unaligned access faults. SysTick/NVIC differ: no BASEPRI/FAULTMASK, 2-bit
+   priorities, 32 IRQs, VTOR optional. Machine files for nRF51 (micro:bit v1 is
+   an M0 -- fix its file to `cpu: cortex-m0`) and an M0 board (QEMU `microbit`).
+   **Done.** `decode.decodeFor(.v6m, ...)` gates the shared decoder; the CPU
+   model (`cpu.Model.named`) carries profile, CPUID and VTOR presence; faults
+   all deliver as HardFault with no fault status registers; unaligned
+   accesses always trap; the SCB shrinks; `"systick": false` for the nRF51.
+   `machines/microbit.json`. Verified: `examples/cortex-m0/v6m_test.S`
+   matches QEMU `-M microbit` instruction for instruction (including three
+   HardFault entries and returns); `tools/thumb_v6m_decode_diff.py` agrees
+   with LLVM's thumbv6m decoder on all 59,392 16-bit and 37,424 sampled
+   32-bit encodings except documented UNPREDICTABLE choices;
+   `tools/thumb_fuzz_diff.py --profile v6m` shows no difference from
+   unicorn's Cortex-M0 over 6,000 random instructions. QEMU's Cortex-M0
+   executes CBZ/IT instead of faulting; ladybug follows the architecture.
+2. **v7E-M completion.** DSP extension, then the FPv4-SP/FPv5 VFP. Design the
+   VFP decoder, lifter and softfloat so the A-profile VFP/NEON work reuses them
+   (a shared `src/arch/arm/common` or similar).
+   **Done.** `common/dsp.zig` (the DSP arithmetic), `common/softfloat.zig`
+   (binary16/32/64 with ARM's rounding, flags, FZ, DN and NaN rules, written
+   from the pseudocode, pure functions) and `common/vfp.zig` (VFP decoding
+   and execution over a word register file, D16 or D32) are shared. The M
+   profile adds S0-S31/FPSCR, CPACR (NOCP), FPCCR/FPCAR/FPDSCR/MVFR, CONTROL.
+   FPCA and lazy stacking of the extended frame. Verified: the tester's
+   t_dsp and t_vfp are identical to QEMU netduinoplus2; thumb_fuzz_diff
+   against unicorn Cortex-M4 (DSP: 8000 instructions; FP: 6000, operands
+   and FPSCR modes random) and Cortex-M7 (FPv5: 4600) with no difference;
+   the lazy-stacking and double-precision examples trace identically to
+   QEMU (netduinoplus2, mps2-an500); 300k random operand pairs match the
+   host FPU bit for bit in round-to-nearest.
+   *Known limit:* the FP-ready bit of the block key is sampled when a block
+   is translated, so a CPACR or FPCCR store reaches FP instructions only
+   after the next block boundary. The architecture requires an ISB after
+   such a write (ladybug's ISB ends the block), as it does after modifying
+   code. *Later, once there is an MPU or a debug monitor:* lazy-stacking
+   entry should set FPCCR.MMRDY/BFRDY/MONRDY, and a fault during lazy
+   preservation should be MLSPERR (MemManage) or LSPERR (BusFault), escalated
+   per the architecture, instead of always BusFault LSPERR.
+
+   *Before M12.4 (A32)*, from the proofreader's architecture review:
+   - Move the lifter's `addc`, shifter, `condTemp` and `setNZ` out of the
+     private `L` struct into a shared helpers module the A32 lifter uses.
+   - `engine.fault()` re-translates the faulting VA with `unpriv = false`,
+     so an LDRT/STRT permission fault would be misreported as a bus error,
+     and it walks the tables twice: carry the failing access's own
+     translation result or error instead.
+   - An access that crosses a page boundary is translated once: split it at
+     the boundary and translate each part.
+3. **ARMv8-M** baseline (M23) and mainline (M33/M55 minus MVE). New encodings
+   (MOVW/MOVT/CBZ/SDIV on baseline, LDA/STL acquire-release, TT), MSPLIM/PSPLIM
+   stack limits, and the Security Extension (TrustZone-M): secure/non-secure
+   banking, SAU/IDAU, SG/BXNS/BLXNS, secure exception stacking. Oracles: QEMU
+   `mps2-an505`/`an521`, `mps3-an547` for M55.
+   **Done.** Profiles `v8m_base`, `v8m_main`, `v81m_main` gate the shared
+   decoder; cores cortex-m23/m33/m55 (the M55 without MVE), all with the
+   Security Extension. The CPU keeps the running Security state's banked
+   registers in `State` and swaps the other bank on a switch; the NVIC has
+   both banks of the SCB, a SysTick per state, Non-secure instances of the
+   banked exceptions (ids from `NS_BASE`), ITNS, AIRCR.BFHFNMINS/PRIS, the
+   SAU and SFSR/SFAR, and the SCS's Non-secure alias. Data accesses from
+   Non-secure state go through an Mmu hook (SAU+IDAU: AUVIOL); fetches are
+   checked by the lifter per instruction (INVEP/INVTRAN, the SG gate), with
+   the block cache flushed when the SAU changes. Exception entry and return
+   follow QEMU's v7m_push_stack/exception_taken/exception_exit (r4-r11
+   under the integrity signature for a Non-secure handler, cleared
+   registers, ES/S/DCRS checks, derived SecureFault/BusFault for stacking
+   faults), without tail-chaining. MSPLIM/PSPLIM: lifted SP writes compare
+   against `State.splim`. v8.1-M: CSEL family, WLS/DLS/LE, BF (a NOP),
+   CLRM, VSCCLRM, VLSTM/VLLDM. Also: a device that makes an interrupt
+   pending mid-block ends the block at the next instruction (the IR's
+   `exit_request`), and the trace line of an instruction an interrupt
+   follows shows the post-entry state, both as QEMU does.
+   Verified: the tester's v8m suite (M33 on mps2-an505, M23 on the AN519
+   map) matches QEMU in UART and trace; `examples/cortex-m33/tz.c` (BLXNS,
+   an SG veneer, a Non-secure SVC, FNC_RETURN, a Non-secure IRQ over
+   Secure code, AUVIOL) matches QEMU's trace up to QEMU's AUVIOL, which
+   leaves SFARVALID/SFAR clear where the architecture sets them;
+   `examples/cortex-m55/v81m.c` (clang -O2 LOB and CSEL code) is identical
+   to QEMU mps3-an547 over its whole trace; thumb_fuzz_diff --profile v8m
+   (14,000 instructions vs unicorn's Cortex-M33) and the Baseline decode
+   diff vs LLVM show no unexpected difference.
+   *Not modelled:* an MPU (TT reports none), FPCCR.TS/CLRONRET/CLRONRETS
+   (the Secure FP context is not cleared entering Non-secure code), MVE and
+   v8.1-M's FPCXT registers and FP16 arithmetic, the SSE security
+   controller (NSCCFG is the machine file's `idau_nsc`) and MPC/PPC gating;
+   a malformed EXC_RETURN faults on a new frame from the handler rather
+   than tail-chaining on the existing one.
+4. **A-profile 32-bit.** A32 + T32 on one shared decoder, reusing the M-profile
+   T32 where encodings match.
+   - (a) ARMv4T/v5TE (ARM7TDMI, ARM926EJ-S): banked modes
+     (usr/fiq/irq/svc/abt/und/sys), CPSR/SPSR, exception vectors at
+     0/0xffff0000, and each version's ARM/Thumb interworking rules. Oracle:
+     QEMU `versatilepb`.
+     **Done** (b3bbb4e, fcee298, 6495c90). `common/decode_a32.zig` decodes
+     A32 into the same `Insn` the Thumb decoder produces, so one lifter
+     (`common/lift.zig`, `translateA32`) serves both and the M-profile T32
+     decoder is reused through `decode.Profile`'s `a_v4t`/`a_v5te`;
+     `Arch{v4t, v5te, v7a}` with `atLeast` gates the encodings, and the
+     disassembler follows. CPU models `arm7tdmi` (v4T) and
+     `arm926`/`arm946` (v5TE), each with its MIDR and CTR.
+     State: r0-r15, NZCVQ, GE, ITSTATE and a `ctl` word (mode, T, F, I, A,
+     E) reassembled into CPSR on demand, plus SPSR; SP/LR/SPSR banked per
+     mode and r8-r12 banked for FIQ, swapped by `setMode`; `writeCpsr`
+     applies the per-byte masks and the privilege rule (a write from User
+     changes only the flags).
+     Exceptions: reset, undefined, SVC, prefetch and data abort, IRQ and
+     FIQ, each with its own LR offset and I/F masking, through the vector
+     table at 0 or 0xffff0000 (SCTLR.V, or the machine file's
+     `high_vectors`); the binary trace carries entry and return events.
+     Returns are the architectural shapes -- `SUBS pc, lr, #N`, `MOVS pc`
+     and `LDM ^` restoring CPSR from SPSR. Interworking is per version: BX
+     and BLX, a load to pc interworking from v5T, and ALUWritePC
+     interworking only on v7.
+     CP15 is the ARM926 minimum: MIDR and CTR, SCTLR (masked), the cache
+     and TLB operations as no-ops, and WFI through c7,c0,4. SCTLR.A gives
+     the unaligned-access trap.
+     Devices: the PL190 VIC as a core device (`a/vic.zig`: 32 lines plus
+     software interrupts, 16 vectored slots with the priority stack, FIQ
+     select, protect, the PrimeCell IDs), wired peripheral -> `irqSink` ->
+     `exit_request` -> the engine's block boundary -> `beforeBlock`; the
+     SP804 dual timer (`plugins/sp804.lua`, periodic, one-shot and
+     free-running, prescale, on the machine clock); a PL011 UART.
+     `machines/versatilepb.json` is QEMU's `-M versatilepb` map: 128 MiB
+     at 0, the VIC at 0x10140000, both SP804s (0x101e2000 line 4,
+     0x101e3000 line 5) and UART0 at 0x101f1000 line 12.
+     Verified: the six tests of `tests/firmware/arch/a32`, built for both
+     v5TE and v4T, are identical to QEMU `versatilepb` in UART output, and
+     identical to QEMU instruction by instruction (`run_arch.py --trace`)
+     for the five that are not timer-driven; `tools/a32_fuzz_diff.py`
+     single-steps random data-processing, multiply and DSP encodings
+     against unicorn's ARM926 -- 5,960 A32 and 3,000 Thumb instructions,
+     no difference -- and the decoder follows QEMU's decodetree on
+     should-be-zero fields (TST/TEQ/CMP/CMN with Rd != 0, MOV/MVN with
+     Rn != 0, MUL with Ra != 0 are UNDEFINED). `t_irq` is the interrupt
+     path end to end: nothing pending at reset; a masked timer interrupt
+     raw at the VIC and set at the timer but not at the CPU; the handler
+     entered in IRQ mode with interrupts masked and SPSR naming the
+     interrupted mode; a periodic timer re-arming after INTCLR; a one-shot
+     firing once and disabling itself; and the VIC's own software
+     interrupt. Its wait loops depend on when the timer expires, which
+     QEMU counts in real time and ladybug on its machine clock, so its
+     output is written to be independent of that and only the UART is
+     compared (`run_arch.py`'s `TIMING_DEPENDENT`).
+     *Not modelled, and item (b)'s work:* every v6/v7 encoding (SETEND,
+     RBIT, BFI/BFC/SBFX/UBFX, LDREXB/H/D, PLI, DBG, A32 SDIV/UDIV,
+     NEON/VFP); CP15 beyond the ARM926 minimum (no TTBR/TTBCR, DACR,
+     DFSR/DFAR, VBAR, CONTEXTIDR, the feature registers); no MMU, TLB,
+     domains or ASIDs; no Monitor or Hyp mode, SMC, HVC or PSCI; VFP on
+     the A profile stops the engine (`translateA32` sets
+     `fp_ready = false` and the FP helpers route to `hNotA`); CPSR.E is
+     stored but nothing sets it and it is not in the block key; and
+     `thumbProfile` maps v7a to the M profile's `v7em` until Thumb-2 on
+     the A profile is gated properly.
+   - (b) ARMv7-A: CP15 system registers, short-descriptor (and LPAE) MMU with a
+     TLB, caches as no-ops, domains, ASIDs; GICv2 and the generic timer as core
+     devices (like the NVIC, not plugins); VFPv3/NEON (reusing item 2); Security
+     Extensions/TrustZone as a stretch; big-endian (BE8) data. Acceptance: boot
+     the OpenWrt armsr ARMv7 zImage and vexpress-a9/virt Linux to a shell vs
+     QEMU. This needs an MMU-aware fetch/load path -- key the TB cache on
+     physical and virtual addresses correctly, designed once so AArch64 reuses
+     it.
+     *Where it stands (dd8a7d9).* Done: the `cortex-a9`/`cortex-a15` models,
+     so `"arch": "armv7a"` opens a machine, and `machines/virt-a15.json`;
+     `decode.Profile.a_v7a` for Thumb-2 on the A profile; CP15 as snapshotted
+     core state with the invalidation rules (any write that changes
+     translation or the vector base drops the block cache and both TLBs);
+     vectors from VBAR; the ARMv7 A32 barriers and hints; MCRR/MRRC through
+     `cp_read64`/`cp_write64`; and the short-descriptor MMU
+     (`a/mmu.zig`: sections, supersections, second-level tables, large and
+     small pages, domains, AP[2:0] and AFE's AP[2:1], XN/PXN, TTBCR.N, an
+     ASID-keyed TLB with per-access permission checks) with DFSR/IFSR and
+     DFAR/IFAR. Six of the eight v7-A tests are trace-identical to QEMU
+     (t_hello, t_alu, t_mul, t_modes, t_mmu, t_asid). (t_gic_timer's UART
+     was recorded as matching, but only QEMU's had been run; see below.)
+     *Done after M12.P:* the ARMv6/v7 media instructions in A32 state,
+     which the tester had found missing (uxtb, rev, ubfx, bfi, uadd8,
+     sel, pkhbt, udiv, ldrex and the rest took an undefined exception
+     where QEMU runs them). `decode_a32.media` decodes the whole media
+     space -- the SIMD adds and subtracts, packing, the extends,
+     saturation, reversal, the dual and most-significant-word multiplies,
+     the divides, USAD8 and the bitfields -- into the `Insn` the T32
+     decoder makes, so they share its lowerings; plus UMAAL, the
+     exclusives with LDREXD/STREXD (one doubleword exclusive access), and
+     the hints (WFI, WFE, YIELD, SEV) in MSR's space. Divide follows the
+     model: Cortex-A15 has it in both instruction sets (ID_ISAR0 2),
+     Cortex-A9 in neither (0); before, both said Thumb only. New test
+     t_media is trace-identical to QEMU. t_dpage is now too: it had
+     failed on a media instruction clang emitted, and behind that on the
+     oracle, which ran virt with 128 MiB where virt-a15.json has 256 (its
+     pages at 0x48000000 were an external abort in QEMU only;
+     `oracle_a32.py --mem`).
+     *Done next:* GICv2 and the generic timer as core devices
+     (`a/gic.zig`, `a/timer.zig`; `"interrupt_controller": { "kind":
+     "gicv2", "base", "cpu_base" }`, a peripheral's irq n being SPI n).
+     The GIC is QEMU's virt one: 288 INTIDs, eight priority bits, no
+     Security Extensions, one CPU, with the priority mask, binary point,
+     running priority and preemption, EOImode and GICC_DIR, SGIs through
+     GICD_SGIR. The timer's counter is the machine clock (one tick an
+     instruction, CNTFRQ 62.5 MHz as QEMU's), the physical and virtual
+     timers drive PPIs 30 and 27, a sleeping core wakes at the next one
+     (`wakeDeadline`), a trace is not run past it (`nextDue`), and CNTKCTL
+     opens them to User mode. t_gic_timer passes on ladybug for the first
+     time -- the earlier note that its UART matched was QEMU's alone, as
+     run_arch.py never ran ladybug's UART; it does now -- and new t_gic2
+     (identification, SGIs, priority order and preemption, the
+     pending/active/config registers, EOImode, the virtual timer)
+     matches QEMU line for line. MRRC's helper call had an i32 result in
+     an i64 temp, a TypeMismatch no test had reached. *Then, for the Linux boot:* LPAE (`mmu.translateLong`: TTBCR.EAE,
+     the T0SZ/T1SZ split, 1 GiB/2 MiB/4 KiB levels, XNTable/PXNTable/
+     APTable, the access flag, the ASID from the TTBR TTBCR.A1 names,
+     long-format DFSR/IFSR) -- the armsr kernel *is* an LPAE build, the
+     earlier note here that it was not was wrong; t_lpae passes and v7a
+     is in the gate's arch list, 11/11. A Linux loader (`"boot":
+     "linux"`, `"dtb"`: the zImage at RAM + 0x10000, the device tree at
+     RAM + min(RAM/2, 128 MiB), r0 = 0, r1 = ~0, r2 = the tree), PSCI over
+     HVC (`"psci": true`, QEMU's function set, anything else UNDEFINED),
+     ThumbEE's TEECR/TEEHBR (ID_PFR0 promises them and __v7_setup writes
+     them), and the PL011's Arm peripheral ID (`"id": "arm"`; the
+     Luminary one the plugin reported kept amba-pl011 from binding).
+     `machines/virt-a15-linux.json` boots the OpenWrt armsr kernel through
+     its whole init, console on ttyAMA0, to `Run /init`. VFPv4-D32 on the
+     A profile: D0-D31, FPSCR and FPEXC in the state; A32's coprocessor
+     10/11 encodings through the shared VFP decoder; the A profile's FP
+     check (FPEXC.EN and CPACR's grant at this level, else UNDEFINED --
+     Linux's lazy switching) folded into the block key as MODE_FP_READY;
+     VMRS/VMSR of FPSID, MVFR0/1 and FPEXC with the FPU off; QEMU's ID
+     values. New t_vfp matches QEMU. The kernel now reports "VFP support
+     v0.3: implementor 41 architecture 4 part 30 variant f rev 0" as QEMU
+     does; init then dies of SIGILL on `vdup.32 d0, r1` (musl's memset):
+     the user space is built for NEON, which is next. Known differences
+     from QEMU's transcript so far: no GICv2m frame (0x08020000), PL061
+     (0x09030000) or PL031 (0x09010000), so those probes fail. NEON
+     (`common/neon.zig`, one `exec` per encoding the decoder also asks
+     whether an encoding is defined; VLDn/VSTn lifted to guest accesses).
+     New t_neon, run as A32 and as T32 (t_neon_t), hashes some 340
+     instructions over a pool of edge vectors and matches QEMU line for
+     line; it found VTBL/VTBX reading every index but the top one as out of
+     range, VCVT.F16.F32 converting two lanes of four, the half conversions
+     ignoring FZ on single inputs and FPSCR.AHP, and the alignment
+     qualifiers never checked (new `MemOp.align_to`; the JIT leaves such an
+     access to the step). In T32 on the A profile: MRC/MCR and MRRC/MCRR of
+     CP14/CP15, VLDM/VSTM of D16-D31 (plain `decode`'s feature set lacked
+     D32, so they came back undefined before the core's features were
+     asked) and NEON's 8/16-bit scalar transfers. *Memory*: `main` handed
+     every command a process-lifetime arena, so nothing the engine freed
+     was ever freed; a Linux user space (every exec drops code pages)
+     reached 86 GB and was OOM-killed. Now `init.gpa`; the boot holds at
+     ~270 MB. The arena had also hidden a use-after-free: extending a
+     superblock trace freed it while `noteChain` still wrote to it (Debug
+     builds crashed on 30 irqfz seeds; 0 now). Preinit's segfaults (jshn,
+     "Failed to parse message data") were A32 VLDR from a literal reading
+     Align(PC, 4) with T32's PC (+4, not +8): json-c's
+     `json_object_new_object` loads its {type, refcount} pair that way, and
+     got the branch before it; found with `lw` on the object's type word.
+     t_neon now has literal loads too. Console receive for an OS: `--console-in
+     -` reads the terminal live (not reproducible), `dev:console_pending()` /
+     host `console_pending` (ABI 6) says whether a byte waits, and the PL011
+     (uart.lua and uart.c alike) with "rx": "console" raises RX/RT while one
+     does, polled every 100k clock ticks (a reset clears a device's timers:
+     the poll is armed in reset). `armsr_armv7.py --record OUT --ladybug BIN`
+     drives the same boot as QEMU's: **the kernel boots to a root shell and
+     runs commands**; 17 of 19 milestones. Missing: the PL031 (no model), and
+     `uname` reporting the hostname -- /etc/init.d/system has not run yet
+     when QEMU's transcript would have it, because the guest gets there at
+     ~50 MIPS and spends some 15 s of guest time between `kmodloader: done`
+     and urngd, where QEMU spends 0.5 s (being looked at).
+     Waiting for the hostname (the recorder presses Enter until the prompt
+     has it, up to 20 min) passes that milestone too: the 15 s were
+     Dropbear generating its host keys (found with `x`/`disas` at virtual
+     addresses, new in the debugger and scripts), real work at ladybug's
+     speed. A PL031 (plugins/pl031.lua, QEMU's register for register,
+     counting the machine clock from a machine-file epoch) is the last
+     milestone. **M12.4's acceptance is met: 19 of 19 milestones**
+     (`armsr_armv7.py --record OUT --ladybug BIN`, about 6.5 min wall; the
+     transcript is linux/expected/armsr-armv7.ladybug.console).
+     BE8: CPSR.E is MODE_BE in the block key, and under it every data
+     access is big-endian (a pass after lifting); a VFP double's and
+     LDREXD/STREXD's words swap; SETEND in A32 and T32 (a helper, ending
+     the block); MSR writes E at any privilege; exceptions take E from
+     SCTLR.EE. New t_be/t_be_t match QEMU, after one more difference they
+     found: with the MMU off every access is Strongly-ordered, so an
+     unaligned one faults whatever SCTLR.A says (as QEMU). In T32 on the A
+     profile: MRS/MSR of CPSR/SPSR, CPS with A and a mode, LDREXD/STREXD.
+     SRS and RFE in both instruction sets (every addressing mode each
+     has): SRS reads the other mode's SP through `banked_sp` and stores
+     with ordinary guest accesses; RFE loads both words before writing
+     anything, then `rfe` restores CPSR (T too). New t_srs/t_srs_t match
+     QEMU. SMC is UNDEFINED, as on QEMU's virt without EL3. Not done:
+     banked MRS/MSR (the Virtualization Extensions: Hyp code only), and
+     BE page-table walks (SCTLR.EE), which only a big-endian kernel needs.
+     *The Linux acceptance needs a machine file before it needs more CPU*:
+     the DTB at 0x48000000 with r0=0, r1=0xffffffff, r2=DTB and SVC entry at
+     0x40010000 (CPSR 0x400001d3), GICv2, the generic timer, a PL031 RTC and
+     PSCI over HVC. The DTB QEMU hands the kernel is recorded in
+     `tests/firmware/linux/expected/armsr-armv7-virt.dts`; plan the machine
+     file and a `"boot": "linux"` loader path alongside the GIC and timer
+     work so the boot is runnable when the CPU is ready.
+5. **AArch64** (ARMv8-A). A64 decoder and lifter (the IR is already 64-bit),
+   EL0-EL3 with PSTATE/SPSR/ELR, VMSAv8-64 translation (4K/16K/64K granules),
+   GICv3, generic timer, PSCI via HVC/SMC, AdvSIMD/FP. Acceptance: boot an
+   AArch64 Linux on `virt` to a shell vs QEMU.
+
+   *Design (2026-11-15), for approval before any of it is built.*
+
+   The target is what the acceptance needs, then what QEMU's `virt` with a
+   Cortex-A53/A57 gives a guest by default: EL1 and EL0 only (no EL2/EL3,
+   as `-M virt` without `virtualization=on,secure=on`; HVC is PSCI, SMC
+   UNDEFINED), AArch64 at both (no AArch32 EL0 at first), GICv2 first
+   (QEMU's `virt` default, what the armsr armv8 kernel probes; GICv3 after),
+   the 4K granule first (Linux's default; 16K/64K after). What exists and
+   is reused: the engine and IR (64-bit addresses, v128 lanes, FP ops,
+   exclusives, the JIT for scalar ops), `gic.zig` and `timer.zig` (the
+   timer's registers become system registers), the PL011/PL031 plugins,
+   PSCI, softfloat, and the tester's `tests/firmware/arch/a64` suite with
+   `oracle_a64.py` (QEMU and unicorn) and its pinned trace format.
+
+   New: `src/arch/arm/a64/` -- `decode.zig` (A64 into an `Insn` of its
+   own: the encoding is regular enough that the decoder is tables of
+   classes, not the T32 shape), `lift.zig` (onto the IR, no helpers for
+   data processing, loads/stores or FP; helpers for system registers,
+   exceptions, ERET, WFI, DC/IC/TLBI, and AdvSIMD's rare ops as for NEON),
+   `cpu.zig` (state, exceptions, system registers), `mmu.zig` (VMSAv8-64:
+   TCR_EL1.T0SZ/T1SZ/TG0/TG1, 4-level walks, the access flag faulting
+   rather than hardware-updated, ASIDs from TTBRn_EL1, MAIR only for the
+   Device-vs-Normal alignment rule), `disas.zig`. Machine files say
+   `"arch": "armv8a"`, `"cpu": "cortex-a53" | "cortex-a57"`.
+
+   Steps, each committed and checked against QEMU before the next (the
+   a64 suite's UART, and `oracle_a64.py` traces where a test has them),
+   decoders differentially fuzzed against unicorn as Thumb's was:
+
+   - **A64-1. Skeleton and integer core.** State (X0-X30, SP_EL0/SP_EL1,
+     PC, NZCV, DAIF, CurrentEL, SPSel), bare boot at EL1, the whole
+     integer ISA: data processing (immediate, register, shifted/extended,
+     bitfield, conditional select/compare, multiply/divide, CLZ/REV/RBIT),
+     branches, loads/stores in every addressing mode (pairs, unscaled,
+     register offset, literal, acquire/release, exclusives). Acceptance:
+     t_hello, t_alu, t_ldst match QEMU; unicorn diff fuzz clean.
+     *Status: done.* `src/arch/arm/a64/` (lift.zig decodes as it lifts;
+     cpu.zig the state and engine interface), `machines/virt-a53.json`,
+     the session's third core. t_hello, t_alu and t_ldst match QEMU's
+     UART and its trace instruction for instruction (13717 for t_alu);
+     new tools/a64_fuzz_diff.py (random data processing, and with --mem
+     loads/stores through a re-pointed base) is clean over ~80k
+     instructions against unicorn, after it found that a writeback to a
+     base the load also writes must come last (QEMU's order), computed
+     from the base before the load replaced it. Binary traces, render and
+     snapshots work; the SIMD registers are 64-bit halves in the state so
+     trace schemas stay 8 bytes wide. Not yet: the 128-bit exclusive pair
+     (LDXP/STXP of X registers), CRC32, an A64 disassembler (the debugger
+     shows words). *All three since done*: LDXP/STXP with A64-6, CRC32
+     with the Cryptographic Extension (after A64-6). The disassembler
+     (a64/disas.zig, after A64-6) prints capstone's syntax -- LLVM's
+     aliases, capstone's immediates and its quirks (post-index offsets
+     unsigned, ANDS's X immediates signed, BFC from the zero register,
+     what it rejects as UNPREDICTABLE) -- with system-register, SYS,
+     hint, barrier and PSTATE names generated from capstone
+     (tools/gen_a64_sysnames.py -> a64/sysnames.zig); what it does not
+     know it leaves as `.inst`, never a guess. `ladybug disas --arch
+     armv8a` and the debugger's listings use it. tools/a64_disas_diff.py
+     holds every line it prints to capstone's, and is now in the gate
+     (`a64-disas`, 60k words): 0 differences in 450k random words over
+     every class, 95.7% of what capstone decodes covered -- all of
+     ARMv8.0: the base ISA, loads and stores, system, scalar FP, Advanced
+     SIMD (vector and scalar, every group), the Cryptographic Extension and
+     the structure loads and stores. What it leaves as `.inst` is later
+     than the A53/A57 (MTE, PAC, SHA3/SM3/SHA512, the dot products, FCMLA,
+     BF16, SQRDMLAH, RCpc, MOPS, BC.cond) or half precision.
+   - **A64-2. Exceptions and system registers.** SVC/HVC, synchronous
+     aborts with ESR/FAR, IRQ/FIQ/SError routing by DAIF, VBAR_EL1 and the
+     four vector groups, ELR/SPSR, ERET, EL0, MRS/MSR of the EL1 system
+     registers QEMU's `virt` exposes (ID registers with QEMU's values),
+     WFI/WFE, PSCI over HVC. Acceptance: t_exc, t_sys match QEMU.
+     *Status: done but for what needs the MMU.* Exception entry and ERET
+     (SPSR/ELR/ESR/FAR, the vector group by origin, SP_EL0/SP_EL1 banked
+     and swapped, NZCV cleared on entry as QEMU does), SVC, BRK (a stop
+     with --stop-on-fault, which the fuzzer uses), UNDEFINED as an
+     exception, aborts as EC 0x20/0x21/0x24/0x25, PSCI over HVC (every
+     HVC a PSCI call, unknown functions NOT_SUPPORTED -- the A32 core
+     changed to match), SMC UNDEFINED, MSR to SPSel/DAIFSet/DAIFClr, the
+     EL1/EL0 system registers with QEMU's A53/A57 ID values, DC ZVA as
+     stores, TLBI dropping the soft TLB. t_exc and new t_el0 (EL0, SPSel,
+     five kinds of exception) match QEMU's trace instruction for
+     instruction; t_sys matches but for its data abort, which needs the
+     MMU. Not yet: EC 0x18 traps (EL0 DAIF access with UMA clear is
+     UNDEFINED here), PC/SP alignment faults, CPACR's FP trap (with
+     A64-5), SError.
+   - **A64-3. MMU.** VMSAv8-64 with the 4K granule, TLBI, the fast memory
+     path's probe; then 16K/64K. Acceptance: a new t_mmu (two ASIDs, a
+     demand pager as t_dpage) matches QEMU.
+     *Status: done.* `a64/mmu.zig`: TTBR0/TTBR1 by TxSZ, TBI, EPD; 4K and
+     64K granules (16K too, but the A53/A57 have none, so it falls back
+     to 4K as QEMU's does); tables with APTable/UXNTable/PXNTable; blocks
+     and pages with AP, PXN/UXN (EL0-writable never EL1-executable), WXN,
+     the access flag faulting; faults with their level; an ASID-tagged
+     TLB; AT into PAR_EL1 in QEMU's format. New t_mmu (48-bit, 4 levels,
+     MAIR, permission/AF/translation faults at each level, TTBR1, TBI, two
+     ASIDs with no TLBI between, a demand pager, EL0 faults, AT) and
+     t_gran (64K, and 4K/64K halves at once) match QEMU's traces, as now
+     does t_sys. run_arch.py folds ladybug's line for a fetch that faults
+     into the branch before it, which is how the QEMU oracle records a
+     prefetch abort.
+   - **A64-4. Timer and interrupt controller.** CNT* as system registers on
+     `timer.zig`, GICv2 as on v7-A; then GICv3 with its system-register CPU
+     interface. Acceptance: a t_gic2 port, then t_gicv3, match QEMU.
+     *Status: GICv2 done; GICv3 deferred.* The GICv2 is v7-A's device; the
+     timer (v7-A's too) lives in the core's system registers with CNTP_*
+     and CNTV_* gated for EL0 by CNTKCTL_EL1; IRQ and FIQ are taken in
+     beforeBlock when DAIF allows, wake WFI when it does not, and show in
+     ISR_EL1; the next timer deadline wakes a sleeping core and bounds
+     superblock traces. virt-a53.json has QEMU's default GICv2. New
+     t_timer matches QEMU (its output is what does not depend on the
+     clock's speed; run_arch.py runs it, and gets per-test QEMU boards, on
+     plain `virt`). GICv3 (the redistributor, the ICC_* system-register
+     CPU interface) waits until after the Linux boot, which QEMU's `virt`
+     does with a GICv2.
+     *GICv3 done (after A64-6).* The GIC model takes a version: a GICv3
+     (`Gic.createV3`) as QEMU's `virt,gic-version=3` has it for one core
+     without EL3 -- one Security state (DS reads as one; group 0 is
+     signalled as FIQ, group 1 as IRQ), affinity routing always on (ARE
+     reads as one, as QEMU has no legacy mode), no LPIs, five priority
+     bits in the CPU interface (the A53/A57's; PMR reads back masked, BPR
+     minimums 2 and 3). The distributor keeps the SPIs, with IROUTER kept
+     but not acted on; the redistributor's RD frame has CTLR, IIDR, TYPER
+     (the last one) and WAKER, its SGI frame the SGIs' and PPIs' groups,
+     enables, pending, active, priorities and configuration; the CPU
+     interface is the ICC_*_EL1 system registers (PMR, IAR/EOIR/HPPIR/BPR
+     0 and 1, AP0R/AP1R, DIR, RPR, SGI0R/SGI1R/ASGI1R, CTLR, SRE reading 7,
+     IGRPEN0/1). Machine files: `"kind": "gicv3"` with `"redist_base"`
+     (AArch64 only), machines/virt-a53-gicv3.json, and
+     machines/virt-a57-gicv3-linux.json with QEMU's gic-version=3 device
+     tree (seeds fixed; linux/expected/armsr-armv8-virt-gicv3.dts).
+     Checked: t_gicv3 matches QEMU (run_arch.py now picks a machine per
+     test), so the a64 suite is 11 of 11; new unit tests of the
+     redistributor, the ICC interface by group, SGIs, IROUTER and the
+     IDs; and **OpenWrt armsr armv8 boots to a shell on the GICv3, 18 of
+     18 milestones** (`armsr_armv8.py --machine
+     machines/virt-a57-gicv3-linux.json`; the ITS QEMU's tree lists goes
+     unused, as no LPIs are advertised). v7a's 18 and both GICv2 Linux
+     boots unchanged.
+   - **A64-5. FP and AdvSIMD.** Scalar FP on the FP ops, AdvSIMD on the
+     v128 lane ops (rare ones as helpers, the line documented as NEON's),
+     FPCR/FPSR. Acceptance: new t_fp/t_simd as t_vfp/t_neon, matching QEMU.
+     *Status: done.* a64/fp.zig lifts the SIMD&FP loads and stores (every
+     addressing mode, pairs, literal, LD1-4/ST1-4 by structure, lane and
+     replicate) and scalar FP onto the IR's FP ops (FPCR the control word,
+     flags into FPSR); a64/advsimd.zig runs Advanced SIMD data processing
+     on the register file through one helper, as neon.zig does for A32,
+     with FPCR (not A32's standard mode) for its FP lanes; the copies to
+     and from the general registers are lifted. CPACR_EL1.FPEN is
+     MODE_FP, EC 0x07 when it traps. Checked: tools/a64_fuzz_diff.py --fp
+     and --simd against unicorn's Cortex-A53 (~80k instructions, Q0-Q31
+     and FPSR after each; it found FMULX/FRECPS/FRSQRTS needing FZ's
+     flush before their special cases, and SLI #0 panicking), random-
+     encoding tests that the executor and the lifter never panic and
+     always emit IR that verifies, and new t_simd (the FP trap, ~140
+     instructions over edge vectors under a non-default FPCR, the moves
+     and the structure loads and stores) matching QEMU line for line. Not
+     done: half-precision arithmetic (ARMv8.2).
+     *The Cryptographic Extension and CRC32, done after A64-6*, so
+     ID_AA64ISAR0 (QEMU's 0x11120: AES with 64-bit PMULL, SHA1, SHA256,
+     CRC32) is no longer a promise ladybug does not keep. a64/crypto.zig
+     has AESE/AESD/AESMC/AESIMC, SHA1C/P/M/H/SU0/SU1, SHA256H/H2/SU0/SU1
+     and the 64x64 PMULL as pure functions after the Arm ARM's pseudocode,
+     decoded ahead of everything else in advsimd.exec (PMULL .1Q in three
+     different); CRC32{B,H,W,X} and CRC32C* are a pure helper (`crc32`)
+     the integer lifter calls. Checked: unit tests run FIPS-197's AES-128
+     through AESE/AESMC (and back through AESD/AESIMC), SHA-1 and SHA-256
+     of "abc" through the hash and schedule instructions, and the CRC-32
+     and CRC-32C check values; tools/a64_fuzz_diff.py --crypto (27k
+     instructions, three seeds) matches unicorn's A53; new t_crypto (the
+     known answers, every instruction over a pool of vectors, every CRC
+     width) matches QEMU, trace and all, so the a64 suite is 12.
+   - **A64-6. Linux.** The arm64 `Image` loader (its header: text_offset,
+     image size; x0 = the DTB), `machines/virt-a57-linux.json`, and the
+     OpenWrt armsr armv8 image (already in firmware/images) through
+     `tests/firmware/linux/` like armv7's. Acceptance: boot to a shell,
+     every milestone QEMU's transcript has.
+     *Status: done.* The session loads an arm64 Image as QEMU's -kernel
+     does (RAM + text_offset, moved past QEMU's 2 MiB boot stub; the DTB
+     at RAM + min(RAM/2, 128 MiB); x0 = the DTB), machines/virt-a57-
+     linux.json with QEMU's DTB (seeds fixed) beside it, and the LDXP/
+     STXP of X registers the kernel's atomics need (the monitor on the
+     first doubleword, 16-byte aligned). tests/firmware/linux/
+     armsr_armv8.py drives it as armsr_armv7.py does (now waiting for the
+     hostname under QEMU too): **OpenWrt armsr armv8 boots to a root shell,
+     18 of 18 milestones** (about 9 min wall; the transcript is
+     linux/expected/armsr-armv8.ladybug.console).
+
+   Not in scope until asked: EL2/EL3 and the Security/Virtualization
+   Extensions, AArch32 at EL0, SVE, pointer authentication, MTE (the
+   Cortex-A53/A57 have none of the last three).
+
+### M12.IR — IR 2 (between M12.4 part 2 and the rest of M12.4)
+
+The user's decision, taking priority over the rest of M12.4 (A32 parts 1
+and 2 -- ARMv4T/v5TE on versatilepb, identical to QEMU, fuzzed against
+unicorn -- are committed; v7-A resumes after this, lifting onto the new
+ops).
+
+*Why.* Three things the IR as it stands cannot carry into the A profile and
+AArch64:
+
+- **Semantics hidden in helpers.** DSP, SSAT/USAT, RBIT, every VFP
+  operation and the exclusive monitor are `call`s. Taint, MMIO model
+  inference, the printer and any optimiser see an opaque call where the
+  instruction computes something well defined; taint in particular
+  over-approximates through them. NEON and AdvSIMD would multiply this.
+- **No vector or wide values, no block linking.** NEON/AdvSIMD (and MVE)
+  need 128-bit values and lane operations; AArch64 needs 128-bit loads and
+  stores; and a Linux boot needs the engine to chain blocks instead of
+  returning to the dispatcher after every one.
+- **Speed.** 15.3 MIPS on a tight Thumb loop (ReleaseFast); booting Linux
+  needs several times that. The interpreter reloads every global byte by
+  byte from the CPU state, recomputes flags nobody reads, and dispatches
+  through the block cache between blocks.
+
+*Plan*, each step committed with byte-identical traces over the whole
+regression set (the tester's corpus and arch suites, the system tests, the
+proofreader's repros), the fuzz determinism tests, taint through every new
+op (v128 too), and thumb_fuzz_diff clean on every profile:
+
+- **A. First-class ops for the hidden semantics.** Saturating add/sub
+  (signed and unsigned) and `sat` to N bits, each with a "saturated"
+  second result the lifter ORs into Q; `rbit`; floating point over
+  bit-typed values -- fadd, fsub, fmul, fdiv, fsqrt, fma, fcmp (NZCV),
+  fcvt (f16/f32/f64, integers, fixed point), fmin/fmax/fminnm/fmaxnm,
+  frint -- each with an explicit FP-control operand (rounding mode, FZ,
+  DN, AHP, in FPSCR's bit positions) and the cumulative exception flags as
+  a second result, executed on the existing softfloat; exclusives
+  (`guest_ld_excl`, `guest_st_cond`), `cmpxchg` and `mb` (full, acquire,
+  release), with the monitor in the environment and its clearing left to
+  the architecture. The ARM lifter moves off the dsp, ssat/usat, rbit,
+  vfp and exclusive-monitor helpers; helpers remain only for system-level
+  work (exception entry and return, MRS/MSR, CPS, CP15, SG/BXNS, TT, WFI,
+  SVC, BKPT).
+  *Status: done.* A1 added the ops; A2 moved the lifter onto them:
+  `dsp_lift.zig` lowers every DSP instruction to ordinary ops plus
+  `addsat_*`/`sat_*` (GE and Q are globals), `vfp_lift.zig` every VFP
+  data-processing instruction to the FP ops with FPSCR as the control word
+  and the flags ORed back, and the exclusives are `guest_ld_excl`/
+  `guest_st_cond`/`excl_clear` on an `interp.Monitor` the CPU owns. The
+  rbit, ssat, usat, dsp, vfp, excl_set, excl_check and clrex helpers are
+  gone. `dsp.compute` and `vfp.exec` stay as the reference semantics the
+  lowerings were checked against.
+- **B. What the A profile and AArch64 need.** A `v128` type with a small
+  lane-op set (8/16/32/64-bit elements: add, sub, mul, logic, shifts,
+  compare to mask, dup, lane extract/insert, zip/unzip/permute, widen and
+  narrow, saturating forms, FP lanes on the same softfloat), designed so
+  NEON, AdvSIMD and MVE lift onto it (rare operations may stay helpers;
+  the line is documented); 64- and 128-bit guest loads and stores; v128 to
+  and from i64 halves; `goto_tb` and `lookup_and_goto_ptr` for chaining.
+  *Status: done.* `v128` temps take two scratch slots (the second a pad
+  that is never an operand), so the interpreter's `u64` scratch and every
+  scalar path are untouched. 48 `_vec` ops with a `vece` element size
+  (semantics in `src/ir/vec.zig`, shared with any future folder), the FP
+  ops lane-wise at v128 plus `fcmp_vec` masks, 128-bit `ld`/`st` and
+  `guest_ld`/`guest_st` (two 64-bit halves in address order, either byte
+  order), and `cat_vec`/`extract_vec` for i64 halves. Helpers stay for
+  crypto, polynomial multiply, the estimates and size-changing FP
+  conversions (docs/ir.md). The ARM lifter now ends a block with
+  `goto_tb 0/1` where the next PC is a constant and `lookup_and_goto_ptr`
+  after a computed branch (BX and exception-return paths, which go
+  through a helper, keep `exit_tb`); the engine treats all three alike
+  until C3.
+- **C. Speed**, measured after each step on the spin loop, the tester's
+  t_alu (lm3s6965evb) and MicroPython on the nRF (Lua and C machines):
+  (1) a block optimiser -- constant folding, copy propagation, dead code
+  and above all dead-flag elimination -- that never removes a guest access
+  or a side-effecting helper and keeps globals exact wherever a stop can
+  happen, with `ladybug emu -d op,op_opt` dumps; (2) globals cached in
+  scratch within a block, written back before exits, stop points and
+  helpers that touch them; (3) block chaining through goto_tb and
+  lookup_and_goto_ptr, invalidated on code writes, flushes and mode
+  changes; (4) a compact pre-decoded execution form if dispatch still
+  dominates.
+
+  *Status: done.* Measured with tests/firmware/bench.py (ReleaseFast,
+  median of 5), MIPS against fcee298:
+
+  | workload | fcee298 | after C | |
+  |---|---|---|---|
+  | loop | 14.6 | 72.5 | 4.97x |
+  | t_alu | 10.7 | 25.3 | 2.36x |
+  | t_vfp | 3.6 | 4.2 | 1.18x (start-up bound: 10k insns) |
+  | upy-c | 9.1 | 25.2 | 2.78x |
+  | upy-lua | 6.3 | 11.5 | 1.82x |
+  | cnc | 6.0 | 8.2 | 1.37x |
+  | cnc-long | 11.1 | 37.4 | 3.37x |
+  | a32-alu | 6.8 | 32.4 | 4.75x |
+
+  In order: C0 interpreter hot-path fixes (no scratch zeroing for a
+  verified block, shape table, direct state reads); C1 the optimiser and
+  `-d op,op_opt`; C1b merged instruction boundaries, hot-block
+  optimisation, cheaper carries; C2 globals in locals, measured slower in
+  this interpreter and left off (`--opt-promote`); C3 chaining; C4 the
+  compact form, where operands are direct pointers, so a global costs
+  what a local does (which is why C2 is not needed); C5 start-up (lazily
+  filled flash) and translation (verify, constant interning) costs. The
+  device timer scan and the proofreader's round 11 fixes went in
+  between. Timings on this machine move 10-15% with where the binary's
+  pages land; compare copies side by side.
+
+### M12.IR2 — IR 3 (before the rest of M12.4)
+
+The user's decision, after IR 2: three more things the emulator needs
+before the A profile is worth finishing, each independent of the ARM
+work and each cheaper now than after it.
+
+*Why.*
+
+- **Cross-block optimisation and a fast memory path.** IR 2 optimises
+  one block at a time. A block cannot know which flags its successor
+  reads, so every exit writes every flag it computed ("all globals live"
+  at the exit), and a loop body of three blocks recomputes what the
+  optimiser could drop if it saw the loop as one unit. And every guest
+  access still goes through the address space's region walk: on the loop
+  workload, memory is now the largest remaining cost. Exit liveness (1a)
+  is cheap and measurable on its own; traces (1b) are the general answer
+  if 1a leaves a gap; a soft-TLB (1c) makes a RAM access a pointer
+  dereference where nothing needs to watch it -- and everything that
+  needs to watch it (hooks, taint, injection, watchpoints, MMIO stats,
+  the fuzz policy, bit-band, dirty tracking for snapshots, code pages)
+  has a switch that turns it off, so the observable behaviour is the
+  same either way, which optcheck can test.
+- **A binary trace and reverse execution.** The text trace is what every
+  check in this project rests on, but it is a rendering: no tool can
+  read it back without parsing, and it does not carry memory accesses
+  or device traffic. A versioned record stream carries everything the
+  guest did; the text trace becomes one renderer over it (byte for
+  byte, so tracecheck keeps its meaning), Tenet another. With every run
+  deterministic (plugins included), reverse execution is keyframe
+  snapshots plus re-execution from the nearest one; the store log finds
+  where a watched address last changed. `-d op_opt` annotated with guest
+  pcs is what makes an optimised block readable next to its trace.
+- **A C API and Python bindings.** The library is only reachable from
+  Zig and the CLI. A stable C API over the session, driven by the state
+  schema so it is not per-architecture, and a ctypes package over it,
+  are how scripts, notebooks and other tools use the emulator -- and how
+  the tester's harness stops shelling out.
+
+*Plan*, one green commit per logical step, each gated on tracecheck
+(71 identical), optcheck, --determinism and the unicorn fuzz, with
+bench.py numbers against fcee298 and against 1098a2e (the end of IR 2):
+
+- **Part 1.** 1a exit liveness: for a `goto_tb` to a successor already
+  translated, the successor's live-in globals at the exit instead of all;
+  re-optimise or fall back to all-live when the successor changes. 1b
+  traces from hot chains, if 1a leaves a gap: the lifted IR of a loop
+  body or a straight line of direct exits, concatenated with internal
+  exits as side exits, optimised as one unit; side exits and stops
+  restore exact state through insn_start; never used when tracing, taint
+  or a breakpoint in range needs the exact form; invalidated as chains
+  are; `--no-trace-opt`. *1a status: done, and it yields nothing
+  measurable.* Sound exit liveness on ARM needs (1) the pc and the mode
+  key live at every exit (the engine reads them), (2) exact state
+  wherever an exception may be taken between blocks -- the entry stacks
+  the flags -- which is every block boundary, so an exit's unwritten
+  globals live in an "epilogue" the engine runs (`Engine.settle`) before
+  anything but the assumed successor sees the state: an exception
+  delivery (the architecture's `beforeBlock` gets a `Settle` callback),
+  a hook, a stop, a flush, a different successor, or the successor in
+  the exact form; and (3) the successor's live-in must count a stop point
+  (a guest access, a helper call) as reading everything, since a fault
+  there is reported with exact state. (3) is what defeats it: nearly
+  every ARM block loads or stores before its first flag-setting
+  instruction, so its live-in is everything. Epilogues occur on 14% of
+  MicroPython's blocks and none of the loop, CNC, t_alu or A32 hot
+  blocks; timings are within noise of 1098a2e. The machinery stays (it
+  is what any deferral needs), and the next step is deferral at stop
+  points themselves. *1a' status: done* (`src/ir/defer.zig`). A global
+  write that nothing reads before it is overwritten, but that a fault at
+  a guest access in between would expose, runs in the access's epilogue
+  instead of in place: the engine runs it only when the block actually
+  stops there (a fault, a helper stop, an interrupt request at a
+  boundary), and applies the predecessor's exit epilogue masked by what
+  the block has written by then. What may be deferred: groups of
+  instructions (joined by the temps and globals they pass) that run on
+  every path to the stop, whose outputs nothing outside the group has
+  overwritten and whose temp inputs are unchanged by then; their global
+  inputs are copied into temps where the group starts. An exit leaves to
+  its epilogue exactly what the successor certainly overwrites before
+  reading (anything else would be applied at the successor's exit anyway,
+  at a cost); the engine reads pc and the mode key, so those are always
+  written. The M-profile loop block drops from 60 ops to 51. Measured
+  (min of 6, ASLR off) against 1098a2e: loop -5%, MicroPython (C) -1%,
+  CNC +1% (within noise); the machinery's own per-block cost was found
+  and removed (Loc and the compact op back to 16 and 80 bytes, exit
+  bookkeeping behind a null check). Final numbers (min of 4-6, ASLR off,
+  against 1098a2e): loop -3%, MicroPython (C) +1%, CNC +2% -- within
+  noise -- and the planning (a second optimisation of every hot block,
+  about 30 us each) costs the short runs 5-14% (t_alu 0.86x). So it is
+  *off by default* (`emu --defer` turns it on; tools/optcheck.py tests it
+  on), and the machinery stays: it is what a trace's side exits need. The
+  lesson: in the compact form a flag op costs 2-3 ns; what remains is the
+  memory path (1c) and dispatch, not the flags. *1c status: done*
+  (`interp.Tlb`, filled by `AddressSpace.tlbFill`): a 256-entry
+  direct-mapped table of guest pages that are RAM or ROM from end to end,
+  with no memory hook and no MMU, which the compact form's loads and
+  stores read and write directly; a miss goes through the address space
+  and installs the page. A store goes the slow way the first time through
+  an entry (dirty and code tracking stay exact), then direct. Flushed on
+  a hook, a region mapped, a page that comes to hold code, a block-cache
+  flush, a snapshot and a restore; pages holding code are read-only.
+  Measured (min of 4, ASLR off) against 1098a2e: loop 1.30 s -> 0.61 s,
+  MicroPython (C) 3.98 -> 3.15 s, CNC 1.33 -> 1.03 s. `--no-fast-mem`
+  turns it off. Two per-block costs the profile then showed went too:
+  the device timer check is one compare for the whole system
+  (`System.next_due`), and the plugin block-hook loop runs only when a
+  plugin has one; together CNC 1.03 -> 0.77 s, MicroPython (C) 3.15 ->
+  2.79 s. *1b (traces): not done.* After 1a' the flags were shown not to
+  be the cost; after 1c and the two fixes above, what a trace would
+  remove -- the engine loop between blocks -- is about a quarter of the
+  CNC run (short blocks) and less elsewhere. It is real, but Parts 2 and
+  5 are what users touch; traces are recorded here as the next
+  performance step, to be done on the epilogue machinery 1a' left in
+  place (side exits need exactly that). Part 1 against 1098a2e (bench.py):
+  loop 2.2x, MicroPython C 1.4x, Lua 1.1x, CNC (long) 1.7x, MMIO poll
+  1.2x, the short runs at parity; against fcee298: loop 11x, MicroPython C 3.8x,
+  CNC 5x, A32 4.5x, t_alu 2.5x. 1c a soft-TLB (page, kind) -> host pointer for
+  RAM and ROM, consulted in the compact form's guest_ld/guest_st, a miss
+  going to the address space; off whenever anything needs to see the
+  access; dirty pages exact; invalidated on region changes, MMU
+  maintenance, mode and security changes, restore; `--no-fast-mem`.
+- **Part 2.** 2a `emu --trace-out FILE`: a versioned little-endian record
+  stream (retired instruction with pc and extra, register deltas, every
+  memory access with old value on stores, MMIO device accesses,
+  exception entry and return, reset, the stop); `ladybug trace render
+  FILE --format text` reproduces today's text byte for byte, `--format
+  tenet` if cheap; docs/trace-format.md. 2b the debugger's `rs`, `rc`,
+  `goto N`: keyframe dirty-page snapshots every K instructions plus
+  deterministic re-execution from the nearest, the store log for where a
+  watched address last changed; works with Lua plugins and the
+  optimised/compact paths (the last block in the exact form, as budgets
+  do). 2c a guest-pc map through the optimiser, so `-d op_opt` annotates
+  each op with its guest instruction. *2c status: done*: `Block.insn_pcs`
+  (the pcs lifted into the block, in order) and `Inst.src` (an index into
+  it, stamped by `Block.emit` from the last `insn_start`, fitted in
+  `Inst`'s padding, so it is still 64 bytes). The optimiser carries it
+  through every rewrite, and `promote` and the deferral copies inherit
+  the instruction they serve; `-d op,op_opt` prints the pc in the margin,
+  `.` where it is the same as the line before. So an op that has moved
+  past the boundary it followed -- the usual case after merging -- still
+  says which guest instruction it is for. *2b status: done.* The debugger
+  keeps a keyframe (a snapshot-tree node) every `--keyframe-every`
+  instructions (default 100000) and a log of every guest store; `goto N`
+  restores the nearest keyframe at or before N and replays to N with the
+  console muted and the trace off, `rs n` is `goto` n back, `rc` replays
+  the timeline's segments newest first for the last breakpoint or
+  watchpoint hit strictly before now, and `lw ADDR [LEN]` answers from
+  the store log (what wrote it last, and the `goto` to be just after it).
+  Changing state by hand (`reg`, `set`, `restore`) starts a new timeline
+  from there. What this needed: the engine keeps the clock a block began
+  with when a run resumes inside one (`snapfile.Engine.clock`) --
+  otherwise a device read in the rest of that block saw time the
+  uninterrupted run did not, and a replay diverged (MicroPython, after
+  about 1.5M instructions). tools/revcheck.py: for all 71 tracecheck
+  runs, every `goto`/`rs` stop has the pc and the whole register line the
+  forward trace has at that instruction count, and `lw` and `rc` agree
+  with the binary trace's stores. *2a status: done*
+  (`src/emu/trace.zig`, docs/trace-format.md). The recorder mirrors the
+  text trace's line discipline event for event (retire, re-render after
+  an exception between instructions, a fault's immediate line, a run's
+  end), and a tee records everything else written to stderr, so `trace
+  render` equals `emu --trace`'s stderr byte for byte on all 71
+  tracecheck runs, also with both flags at once (tools/tracefmt_check.py).
+  The state is recorded as word deltas against a schema derived from the
+  core's `State` (`trace.schemaOf`, for S1 too); memory accesses come from
+  an address-space hook (old value on stores to RAM/ROM, region index,
+  MMIO flag); the cores emit exception entry/return events, the session
+  resets. 5-20x smaller than the text, and faster to write (MicroPython
+  3M instructions: text 1.34 s, binary 0.78 s). `--format tenet` too.
+- **Part 5.** 5a include/ladybug.h, a stable versioned C API over
+  root.zig and session.zig: a machine from a file or an in-memory
+  description, image load, memory map, memory and registers by name
+  (from the Layout/state schema), run until stop / N instructions / to a
+  pc, hooks (block, instruction, memory read/write, MMIO, exception)
+  with callbacks on the calling thread and documented re-entrancy,
+  snapshot and restore, trace control, plugin loading, errors as codes
+  plus a message; libladybug.so and a static library from zig build. 5b
+  python/ladybug over it with ctypes: Machine, register attributes,
+  hooks as decorators, memory as bytes, exceptions; pytest against
+  examples/; docs/python.md.
+
+  *Done.* `include/ladybug.h` with `src/capi.zig`: struct_size-versioned
+  options, status codes with a message, a machine from a file or from
+  JSON, console and log callbacks, run / step / run-to-pc, registers by
+  name (the schema plus `sp`/`lr`/`pc` and the composed `xpsr`/`cpsr`),
+  host memory access, the region map, ELF symbols, six hook kinds
+  (translate, block, instruction, memory, exception, stop) with a
+  re-entrancy guard, snapshots to a file and in memory, the text and
+  binary traces, drcov coverage per executable segment, Lua scripts.
+  `tests/capi/test_capi.c` drives the whole surface in the `test` step,
+  including skipping an instruction from a hook. `python/ladybug` is
+  ctypes over it -- `Machine`, `m.regs.r0`, hooks as decorators, memory
+  as bytes, `LadybugError` subclasses per status, an exception from a
+  hook re-raised out of `run()` -- with 46 pytest cases
+  (`python/tests`, in the gate as `python` through `tools/pycheck.py`)
+  and docs/python.md. `examples/cortex-m/hello.c` keeps its symbols and
+  has out-of-line functions, so the example image has something to hook.
+
+*Order, revised when M12.SI was added:* Part 2a (the binary trace), then
+M12.SI's snapshots (S1-S4), then Part 2b (reverse execution, built on
+S3's debugger and S4's snapshot tree), then M12.SI's instrumentation
+(I1-I4), then Part 5 (whose C API and Python bindings expose S and I
+rather than defining their own), then 1b (traces). Then M12.4 resumes:
+the A32 part (a) report, VIC/SP804, ARMv7-A.
+
+*1b was deferred at 60b23a4, and is now M12.P's S1.* The reasoning then:
+the standing priority is every ARM architecture before MIPS, IR 3 had
+already met its goal (loop 11x, cnc-long 5.8x against fcee298), and
+tracing the deferred writes would buy about a quarter of the CNC run --
+worth having, but not ahead of finishing the architectures. The machinery
+it needs is in place and staying: 1a's epilogues, `settle`, `resume_at`
+and the exit-liveness sets. It resumes from the 1b notes above as the
+first item of the speed milestone.
+
+### M12.P — Speed (between ARMv7-A's MMU and the rest of M12.4)
+
+The user's four speed items, taken after the ARMv7-A short-descriptor
+MMU and before the rest of v7-A (LPAE, GICv2, the generic timer,
+NEON, BE8). Why here: S2 needs the MMU to exist, because the fast memory
+path is refused the moment any MMU is installed -- which today means
+every Cortex-M33/M55 machine and every ARMv7-A machine runs every access
+the slow way -- and S1's traces and S4's JIT are both easier to judge
+against a profile that is not dominated by that.
+
+The order is fixed, and each item is one green commit per logical step,
+gated on `tests/firmware/percommit.py` (tracecheck, optcheck, xfz,
+determinism, revcheck and snapshot all identical), with bench.py numbers
+against 7f64897 reported after each.
+
+- **S1. Superblock traces** -- the deferred IR 3 part 1b, on the epilogue
+  machinery 1a' left in `src/ir/defer.zig`. Form a trace from a hot chain
+  (a loop body, or a straight line of direct exits), concatenate the
+  lifted IR with the internal exits as side exits, and optimise the whole
+  as one unit. Every side exit and every stop inside a trace restores
+  exact state through `insn_start` and the epilogues; a trace is never
+  used where the exact form is needed (tracing, taint, a breakpoint, a
+  watchpoint, or an `on_pc` hook in its range); traces invalidate as
+  chains do. Flag: `--no-trace-opt`. *If traces do not pay for themselves
+  on CNC and MicroPython, say so with numbers and delete `defer.zig`
+  rather than keep 1,157 lines that are off by default.*
+- **S2. The fast memory path under an MMU.** `tlbFill` refuses whenever
+  an `Mmu` is installed, so TrustZone and ARMv7-A machines never get the
+  direct page access. Cache the translation result with its permissions
+  in the soft TLB, keyed by ASID, privilege, security state and access
+  kind, so a hit stays a pointer dereference. TrustZone first (the
+  SAU/IDAU answer is static between SAU writes), then the A-profile
+  short-descriptor MMU. Invalidate on SAU/IDAU writes, TLB maintenance,
+  TTBR/TTBCR/DACR/SCTLR/CONTEXTIDR writes, mode and security changes, and
+  snapshot restore. Permission and domain faults stay exact (DFSR/DFAR),
+  so a permission miss takes the slow path. `--no-fast-mem` stays the
+  control.
+- **S3. Lua plugin overhead.** MicroPython runs 1.8x slower with Lua
+  peripherals than with C ones. Profile where the per-access cost goes,
+  then close it: cheaper call setup, batching, or a declarative register
+  model for the common shapes (a status register with a ready bit, a
+  counter, a FIFO) that the host runs natively. Measured on upy-lua
+  against upy-c.
+  *Done (a579dbc), and what it was worth, as the tester separated it.*
+  The profile showed the cost was the model's own work, not the call:
+  the nRF TIMER model ran about a thousand Lua instructions per access,
+  where the host's share of a call is 0.1-0.2 us. Two changes followed --
+  in the host, a per-instance `dev` metatable whose `__index` is a plain
+  table (one C call per method instead of two, and no registry lookup by
+  name) and a positional `dev:counter`; in the script
+  (`tests/firmware/plugins/nrf.lua`), no allocations on the access path
+  and a scan of only the enabled interrupts. bench.py loads the working
+  tree's plugin scripts, so a measurement of the binary alone silently
+  ran the new script on the baseline too; the tester's 2x2 (each binary
+  with each script, 9 interleaved runs, identical state in every cell)
+  gives the true split: **S3 in full 1.54x** on upy-lua against 3f82240
+  (12.7 to 19.6 MIPS), of which **the nrf.lua rewrite alone is 1.32x and
+  the engine change 1.09-1.14x**. So a user's own Lua model gets about
+  1.1x from S3 unless it is written the same way, which is why the
+  pattern is in docs/plugins.md. mmio-lua (cmsdk_uart.lua, untouched)
+  shows no detectable change. The figures in a579dbc's commit message --
+  1.59 s to 1.03 s, the gap to C from 2.95x to 1.91x -- are the full
+  change, both halves together, and are superseded by these.
+  *Measurement rule from this:* bench.py controls the binary, not the
+  scripts, so a commit that changes a plugin script alongside the engine
+  silently upgrades the baseline. Engine and script changes go in
+  separate commits where possible, and a commit that changes a script
+  says so.
+- **S4. A JIT backend**, last, because it is the largest commitment and
+  benefits from S1-S3. The design goes in this document and to the
+  coordinator before any of it is written: host target (x86-64 first),
+  technique (copy-and-patch stencils, or a direct emitter), W^X, the code
+  cache's size and eviction, invalidation (`code_written`, flushes,
+  chain breaks), and how the exact interpreted form stays authoritative
+  for anything hooked, traced, tainted or stepped. Built incrementally --
+  the hottest ops first, the interpreter for the rest -- so every commit
+  is green and measured. Flag: `--no-jit`. The bar: tracecheck, optcheck,
+  xfz and revcheck identical with the JIT on.
+
+  *S4 design (proposed after S3, for the coordinator's approval before
+  any of it is built).*
+
+  - **What it compiles.** Only the compact form (`ir.fast.Code`) of an
+    optimised block -- the form the engine already chooses exactly when
+    nothing needs the exact one. Everything that forces the exact form
+    today (tracing, taint, breakpoints, watchpoints, the debugger, an
+    instruction hook in the block, a budget that ends inside it) still
+    gets the interpreted lifted block, so the JIT never has to be exact
+    at every instruction: it has to be exactly what the compact form is,
+    op for op, at its stop points. The compact form is already the right
+    input: every operand is a direct pointer (a frame slot or a CPU-state
+    field), constants are folded into the frame, and nothing is looked up
+    at run time.
+  - **Host and technique.** x86-64 first (System V), a direct emitter of
+    machine code in Zig -- not copy-and-patch, which needs stencil
+    extraction from LLVM objects in the build and relocation patching, a
+    large up-front cost for an emitter whose first versions cover a dozen
+    op shapes. Two base registers, the CPU state and the block's frame,
+    so every operand is `[base + disp32]`; no register allocation in the
+    first versions (memory to memory through two scratch registers),
+    which already removes what the threaded form pays per op -- an
+    indirect tail call, an operand-pointer load per operand. AArch64 is a
+    second emitter behind the same interface, later.
+  - **Incremental, and always green.** An op the emitter knows becomes
+    inline code; any other op becomes a call to a *single-step* variant of
+    its existing compact handler (the same handler body, generated at
+    compile time with "return to the caller" instead of "tail-call the
+    next op"), followed by a check of `Run.exit`. So the first commit can
+    JIT nothing but `insn_start` and moves and still be correct, and each
+    later commit moves a family of ops inline and is measured. Guest
+    loads and stores inline the soft-TLB hit path (tag compare,
+    permission bit, page-crossing and alignment checks) and call the
+    handler for the miss, so faults are raised by exactly the code that
+    raises them now.
+  - **Stops are the compact form's stops.** A JIT block returns the same
+    `interp.Exit` the compact form does, with the same `Loc` (the
+    instruction's `insn_start` and the op index), so the engine's
+    epilogue machinery (`stopped`, `settle`, the deferred writes), the
+    clock and `resume_at` see nothing new. `insn_start` stays an op: it
+    updates `Run.cur`, decrements the budget and checks the interrupt
+    request, as the compact form's does.
+  - **W^X.** `mprotect` flips, not a dual mapping. The cache is one
+    reserved region carved into 64 KiB chunks; a chunk being filled is
+    read-write, and is flipped to read-execute before any code in it runs.
+    Compiles are batched: a block that becomes JIT-worthy is queued, and
+    the queue is compiled and its chunk flipped at the next block
+    boundary, so the cost is one `mprotect` (two syscalls with the flip
+    back for the next fill) per batch, not per block -- about 1-2 us, on
+    top of a compile we expect to cost tens of microseconds per block, the
+    same order as the optimiser and compact compile that already run once
+    per hot block. A dual mapping (a memfd mapped RW and RX) saves the
+    syscalls but needs a file descriptor and doubles the address-space
+    footprint; it is the fallback if the flips show in a profile. Never
+    writable and executable at once, and nothing is ever written to disk.
+  - **Size, eviction and memory.** A bounded cache, `--jit-cache` (default
+    32 MiB of address space reserved, committed only as chunks are used),
+    anonymous memory, never on disk -- so it costs RAM, not the disk
+    that is the constraint here, and nothing about it grows the build
+    tree or `.zig-cache`. When it fills, the whole cache is dropped and
+    every block falls back to its compact form, to be JITted again if it
+    stays hot: QEMU's policy, with no per-block bookkeeping. A block is
+    JITted only after it has run `--jit-after N` times (default 64) *in
+    its optimised form*, so the cache holds what is hot; measured
+    workloads translate 60 to 1,000 blocks in total, which is well under
+    a megabyte of code at the sizes we expect. `--engine-stats` reports
+    the code cache's bytes, blocks and resets, so its footprint can be
+    watched.
+  - **Invalidation.** JIT code belongs to its `Tb`, like `Tb.fast`, and
+    is freed wherever the compact form is, so it inherits every existing
+    rule: `code_written` (a guest or host write to a page holding code),
+    a block-cache flush, `takeTbFlush` (ARMv7-A TLB maintenance and
+    TTBR/TTBCR/DACR/SCTLR/CONTEXTIDR writes, the v8-M SAU), and a
+    snapshot restore that brings back a code page. A freed block's code is
+    not reused piecemeal: its bytes stay in the cache until the cache is
+    reset, which keeps freeing O(1) and means nothing can jump into a
+    reused hole. A JIT block returns to the engine loop at every exit in
+    the first versions, so there are no direct jumps between JIT blocks
+    to patch on a chain break; chaining inside the JIT is a later,
+    separately measured step, and when it comes, a freed block's
+    incoming jumps are unlinked as `Tb.next` already is. The soft TLB is
+    read, not compiled in: the inline load and store paths look the entry
+    up at run time, so S2's flushes need nothing new.
+  - **Self-modifying code** (the tester's point: `smc` runs at 3.2 MIPS
+    because every iteration's code write retranslates, and a JIT would
+    make each retranslation dearer). Two parts. (1) Today any write to
+    *any* code page drops the *whole* block cache; that is the cliff, and
+    it is a cliff with or without a JIT. Make invalidation page-granular:
+    drop the blocks that overlap the written page (and the chains and
+    traces into them), keep the rest. (2) Count invalidations per guest
+    page; a page invalidated more than a few times (`--jit-smc-limit`,
+    default 4) is marked hot-written, and its blocks are never JITted or
+    trace-joined again (they keep the interpreted and compact forms,
+    which are cheap to rebuild). So SMC-heavy firmware pays what it pays
+    today, on its own pages only, and the rest of the program is JITted
+    as normal.
+  - **The exact form stays authoritative.** The JIT replaces only the
+    compact form, and the engine chooses the compact form only where it
+    already chooses the optimised block: so anything that needs every
+    instruction boundary -- `--trace`, `--trace-out`, taint, a
+    breakpoint, a watchpoint, the debugger and its single-step, an
+    `on_pc` hook inside the block, a budget that ends inside it -- still
+    runs the lifted block in the interpreter, exactly as today, and never
+    reaches JIT code. A superblock trace is subject to the same test over
+    its whole range. Coverage, block hooks and `--profile` see block
+    boundaries, which a JIT block keeps (it returns to the loop at every
+    exit). Memory hooks take a page off the fast path, so the JIT's
+    inline access sees a TLB miss and calls the handler, which goes
+    through the address space and fires the hook.
+  - **Proving it.** Everything in the gate runs with the JIT on, the
+    default, and must stay identical: tracecheck (against the reference
+    traces, which run the exact form, and with `--opt-after 1` so every
+    block is optimised at once), optcheck, xfz, irqfz, hazard, revcheck,
+    snapshot, snapfile, fastmem, tracejoin and the arch suites. The
+    tester's soak_check runs every long workload to 300M with
+    `--flags-off=--no-jit` and compares state, stop and console. And a
+    new `jitcheck`, the JIT's own optcheck: every hot block of the corpus
+    run once in the compact form and once JITted from the same state and
+    memory, comparing state bytes, frame, exit and memory effects; plus
+    xfz's random straight-line blocks through both. The first slice is
+    (1) above: a JIT that only calls the single-step handlers, which is
+    correct by construction and measures the call overhead; then the
+    integer ALU, moves, compares and branches inline; then loads and
+    stores through the soft TLB.
+  - **Expected gain**, to be checked against these numbers. The compact
+    form spends most of its time per op on what a JIT removes: the
+    indirect tail call to the next handler and the operand-pointer loads.
+    On CPU-bound workloads we expect **2-3x over S3** after step (3) --
+    `loop` (now 160 MIPS), `branchy`, `cnc-long`, `t_alu`-shaped code,
+    `a-mmu` and `tz-ram` (whose accesses now hit the soft TLB) -- and
+    perhaps 4x with register caching (step 4) on tight loops.
+    MicroPython with C plugins (`upy-c`) should gain less, perhaps 1.5x,
+    because a share of it is device accesses and helper calls the JIT
+    still makes. Workloads dominated by Lua (`upy-lua`, `mmio-lua`) or by
+    MMIO through plugins (`mmio-poll`) will gain little, and `smc` gains
+    nothing from the JIT itself -- its improvement, if any, comes from
+    page-granular invalidation in step (0). If step (2) does not show at
+    least 1.5x on `loop` and `branchy`, the plan stops there and says so,
+    as S1's did for traces.
+  - **Order of commits.** (0) page-granular invalidation and the
+    hot-written mark, which pay off without a JIT; (1) the code cache,
+    W^X, the single-step handlers and a JIT that only calls them -- correct,
+    and a measure of the call overhead; (2) inline `insn_start`, moves,
+    the integer ALU ops and compares/branches; (3) inline guest loads and
+    stores through the soft TLB; (4) register caching of the most used
+    globals within a block; (5) direct chaining between JIT blocks. Each
+    with bench.py against the M12.P baseline.
+
+  *S4 status.* (0) done in 0f68ced: smc 3.87x, nothing else moved.
+  (1) done: `src/ir/jit.zig`. Every compact handler is now a C-callable
+  step (`fast.Step`, returning next/stop/jump) inlined into its threaded
+  wrapper, so the two cannot differ; the threaded form measured 0.96-1.01x
+  of a59f0ac after the split (noise). The JIT emits, per op, a call to its
+  step and only the control that op can need (a test after a step that can
+  stop, a jump after a branch, `br` as a jump alone); rbx holds the `Run`.
+  The cache is reserved PROT_NONE, pages flipped RW for a copy and RX
+  before anything runs, reset whole by generation when full (`--jit-cache`,
+  MiB). A block on a hot-written page is never compiled. Proven by the
+  random-block test (now with branches, several instructions and budget
+  stops) run through the threaded form and the JIT, including a one-page
+  cache that resets, and by `tools/jitcheck.py` in the gate: every corpus
+  run with `--jit` and `--no-jit`, as shipped and with `--opt-after 1
+  --jit-after 1`, state, stop and console identical (146/146).
+  **The measure of the call overhead: 0.71-0.84x** of the threaded form
+  on every CPU-bound workload (loop 0.71x, upy-c 0.75x, branchy 0.76x,
+  tz-ram 0.74x, a-mmu 0.79x, cnc-long 0.81x; smc 0.98x, since its hot
+  pages are never compiled). A C-ABI call and return per op, plus the
+  result test, costs more than a threaded tail jump. So the JIT is **off by
+  default** (`--jit` turns it on), and is turned on by default only by the
+  first step that beats the threaded form. Code is about 33 bytes per op
+  (two 64-bit immediates); step 2's inline ops are what shrink it.
+  (2) done: inline `insn_start` (its common path: no budget, no retire
+  hook, no interrupt request pending, else the step), moves, the integer
+  ALU ops, shifts and rotates (the hardware's count mask is the compact
+  form's `b % bits`), `setcond`, `movcond`, `brcond`, the width changes,
+  extract/sextract/deposit and state loads and stores, with rbx the `Run`,
+  r12 the state, r13 the frame and r14 the `Env`. clz, rbit, guest
+  accesses, exits, helpers and the fallback still call their steps. The
+  JIT is now **on by default**. Against step 1's commit (threaded), 5 runs:
+  loop 1.32x, tz-ram 1.27x, mmio-poll 1.21x, branchy 1.20x, a-mmu 1.17x,
+  irq-loop 1.12x, cnc-long 1.09x, upy-lua 1.04x, upy-c 1.01x, smc 1.00x.
+  Runs of a few milliseconds are 0.89-0.97x (t_alu, t_vfp, cnc, a32-alu),
+  where compiling costs more than it saves. Gate with it on: 0 failed.
+  **The 1.5x bar for step 2 on loop and branchy is not met** (1.32x,
+  1.20x). What is left in loop's hot block is not ALU work: by `-d op_opt`,
+  every ALU op, compare and branch in it is now inline, and what remains as
+  calls is 14 guest loads and stores per pass, the `goto_tb` exits, and the
+  engine's per-block work around them. Guest accesses are step 3's, so
+  whether to continue to step 3 despite the bar is for the coordinator to
+  decide.
+  (3) done, on the coordinator's go-ahead: a guest load or store whose
+  address is naturally aligned, little-endian and not unprivileged reads
+  `Env.tlb`, hashes the page as `Tlb.slot` does, checks the tag and the
+  permission (and for a store, that it is not the page's first) and goes
+  straight to the host bytes; anything else -- no TLB, a miss, a
+  misaligned address -- calls the step, which does the whole access from
+  the start. `fast.checkAgainst` now gives its blocks RAM behind a TLB
+  (a read-only page, unmapped pages, big-endian, unaligned, `unpriv` and
+  page-crossing accesses, and guest stores), and breaking the inline load
+  or store makes it fail. Against step 1's commit (threaded), 5 runs, with
+  step 2 for comparison: loop 1.45x (1.29x), tz-ram 1.39x (1.25x),
+  mmio-poll 1.24x, branchy 1.18x (1.21x), a-mmu 1.18x (1.21x), upy-lua
+  1.09x, upy-c 1.08x, cnc-long 1.08x, irq-loop 1.07x, mmio-lua 1.07x,
+  smc 1.04x; runs of a few ms 0.92-1.00x. So step 3 moved what is
+  RAM-heavy (loop, tz-ram) and nothing else; branchy, a-mmu and the
+  MicroPython runs most likely spend their time between blocks rather
+  than in the ops (not yet profiled). The
+  expected 2-3x over S3 after step 3 is **not reached** (loop 1.45x).
+  Step 4 (register caching) shrinks the ops further, which is no longer
+  where the time is; step 5 (direct chaining between JIT blocks, so a
+  `goto_tb` to a compiled block is a jump rather than a return to the
+  engine) is the one that addresses what remains.
+  *Profile before step 5* (no perf on the host: rdtsc around each stage of
+  the engine loop, and gdb sampling the running process). branchy's time
+  was not between blocks: the loop's own stages came to about 30 cycles a
+  block, the block itself to about 250. Inside it, two things that were
+  not ops: every helper call -- the clock sync a trace makes at each block
+  boundary it swallowed, BX's PC write -- ran through `sFallback` and
+  `interp.exec` (about 15%), and `beforeBlock` copied the whole `Nvic` by
+  value on every block, for `bestPending` (about 6%). Fixed: a `call`
+  step of its own (`sCall`; `checkAgainst` now makes calls, with mixed
+  argument widths and a helper that stops), and the NVIC's read-only
+  methods take `*const Nvic`. Against b2a99cd (step 2), 5 runs: upy-c
+  1.21x, tz-ram 1.20x, cnc-long 1.19x, loop 1.18x, branchy 1.15x,
+  irq-loop 1.15x, mmio-poll 1.13x, upy-lua 1.08x, the rest 0.97-1.09x.
+  Chained with step 2's own numbers, that is roughly 1.5x on loop and
+  1.4x on branchy over the threaded form. JIT code itself is now about
+  55% of branchy's samples, so step 5 (which removes the engine's ~30
+  cycles a block) is no longer the larger lever; step 4 (fewer loads and
+  stores per op) is.
+  (4) done, as a write-through value cache rather than register
+  allocation: every result is still stored (so the state, the frame and
+  an exit epilogue reading the frame see exactly what they did), and a
+  copy stays in one of rsi, r8-r11 for later ops to read -- what it
+  removes is each op's store-to-load round trip on the dependency chain.
+  Copies are dropped where a branch lands and after a step call, reloaded
+  from memory after the slow paths inside `insn_start` and guest accesses
+  (so they survive across instructions), and killed by a state store or
+  a guest load to the same place. `checkAgainst` now starts with most
+  pages in the TLB, so fast paths run from a block's first access; six
+  mutations of the cache's rules (each reload, each drop, each kill) all
+  fail it. Against a59f0ac (S3, before any of S4), 5 runs: loop 2.27x,
+  tz-ram 2.09x, branchy 1.88x, a-mmu 1.49x, mmio-poll 1.47x, cnc-long
+  1.41x, irq-loop 1.32x, upy-c 1.28x, upy-lua 1.21x, mmio-lua 1.12x, smc
+  1.04x; runs of a few ms 0.94-1.05x. So the 2-3x expected over S3 is
+  reached on loop and tz-ram, and branchy is close.
+  After step 4, a quarter of branchy's samples were the trace's clock
+  sync (`sCall` -> `hClockSync` -> `syncClockCb`) at every boundary it
+  swallowed. `trace.concat` now emits it only where something could
+  notice: a guest access or a helper in the head since its last sync
+  (which could have written code or asked for a stop) or in the tail
+  (which could read the clock). Joins of pure arithmetic and branches
+  get none. Against a59f0ac, 5 runs: branchy 2.33x (step 4: 1.83x), the
+  rest unchanged within noise (loop 2.26x, tz-ram 2.10x).
+  *M12.P closes here.* The 2-3x over S3 is reached on the CPU-bound
+  workloads (branchy 2.33x, loop 2.26x, tz-ram 2.10x; a-mmu, mmio-poll
+  and cnc-long 1.4-1.5x). Step (5), direct chaining between JIT blocks,
+  is not done: the engine's work between blocks is about 30 cycles of a
+  block's ~250, so it would be a modest gain, and the rest of v7-A comes
+  first. Runs of a few milliseconds still break even, compile against
+  run.
+
+  *Reopened for Linux (2026-11-15), before step 5.* Profiling the arm64
+  OpenWrt boot (A64-6) for step 5 found something far larger: **4.9M
+  whole-cache flushes in 3B instructions**, a translated block thrown
+  away every ~600 instructions, because every TLBI and every TTBR write
+  dropped the block cache -- and arm64 Linux writes TTBR0 on each kernel
+  entry and exit (software PAN) and the ASID in TTBR1 with it. 37% of
+  block runs were fresh translations. Fixed as QEMU does it: a block is
+  keyed by its VA, mode *and* the PA of its pc, and records which VA page
+  went to which PA page when it was fetched (`AddressSpace.fetchMap`).
+  A translation change is no longer a flush but a remap of one or both
+  halves of the address space (`takeRemap`; on A64, `codeHalf` is VA bit
+  55): the half's epoch moves on, chained exits and the jump cache only
+  follow blocks stamped with the current epochs, and the hash-table
+  lookup rechecks a stale block's pages (dropping it if one now goes
+  elsewhere) instead of translating it again. Two processes' code at one
+  VA are two blocks, both kept across switches. A64: TTBR writes remap
+  only the half whose base moved, plus, for an ASID change, the lower half
+  and the upper only once a non-global upper mapping has been seen (none
+  without KPTI); TLBI by VA or ASID now forgets that page or the
+  non-global entries rather than the whole MMU TLB. v7-A: its TLBI and
+  TTBR/TTBCR/DACR/PRRR/NMRR/CONTEXTIDR writes remap both halves; SCTLR's
+  M/V/TE/EE still flush. A restored snapshot remaps everything (a v7-A
+  restore under other page tables could before run stale blocks). The
+  cache, no longer emptied by flushes, is capped at 65536 blocks (about
+  650 MB; a larger cap measured no faster). **The armv8 boot to a shell:
+  555 s -> 66 s** (300M instructions: 90.2 s -> 10.3 s, same state hash);
+  armv7's, 91 s. New engine tests: two physical pages at one VA kept
+  across remaps with no chain into the stale one, and a block whose
+  second page remapped translated again (each fails when its check is
+  removed). What remains between blocks is now ~40% of the boot's
+  samples -- Linux blocks average 5.5 instructions -- so step 5 matters
+  here as it did not on the M-profile workloads.
+  Then per-context epochs: an arch may own its epochs (`codeEpochs`,
+  instead of `takeRemap`). A64 gives the lower half's epoch to its
+  context, TTBR0's table and the ASID, and remembers eight; switching back
+  to one that no TLBI, TCR or SCTLR write has touched since gets its old
+  epoch back, so the user blocks a kernel entry and exit swapped out need
+  no recheck (a valid translation cannot change without a TLBI). Rechecks
+  per 300M instructions 1.7M -> 453k, the boot 66 s -> 62 s.
+  (5) done: direct chaining between machine-code blocks. A `goto_tb` in
+  machine code, after its step, calls the engine's `chainStep` (through
+  `Env.chain`, null when chaining is off for the run), which returns the
+  next block's code to jump to -- entered at `jit.chain_entry`, past the
+  pushes, so every chained block shares the first one's frame and
+  epilogue -- or 0 to return to the loop. Each direct exit holds a link
+  (`Tb.links`) to the block it last led to, made by the loop once that
+  block is in its last optimised form and compiled, and only from an exit
+  that owes no deferred writes; any freed block or dropped optimised form
+  moves `link_gen` on, which kills every link. The step makes, at the
+  boundary, the test a superblock trace makes for those it swallows: the
+  target still current (epochs), at the guest's pc and mode, its code
+  still in the cache; no code written, no stop asked, no device deadline
+  due, no budget that would end inside it; and the arch's new optional
+  `quietBoundary(now)` -- would `beforeBlock` do anything but note the
+  time? For A64 and v7-A: no `exit_request` (a GIC or VIC change), no
+  flush or remap pending, and the timer outputs still what the GIC holds;
+  a write to PSTATE.DAIF or the CPSR mask bits ends its block with a
+  non-direct exit, so no interrupt can have become deliverable otherwise.
+  The M profile, whose `beforeBlock` ages SysTick and works the NVIC every
+  block, does not chain yet. Chaining is off when anything watches every
+  boundary or instruction (tracing, taint, breakpoints, hooks, coverage,
+  `stop_at`, MMIO model inference) and for a run that starts owing a
+  predecessor's epilogue; `--no-jit-chain` turns it off. The loop then
+  handles the exit, or the stop, of the block that ran last. A lookup
+  that frees blocks now also forgets the exit it came from (it could
+  have been freed). Checked: state hashes with chaining, `--no-jit-chain`
+  and `--no-jit` identical on the armv8 kernel at 20M/123M/700M and the
+  armv7 kernel at 20M/300M, and on every a64 and v7a test program; 71% of
+  the armv8 boot's block runs are chained. **The armv8 boot 62 s -> 47.5
+  s, armv7's 91 s -> 79 s.**
+
+### M12.SI — Snapshots and instrumentation (interleaved with IR 3)
+
+The user's request, after IR 3 part 1: snapshots and instrumentation as
+features a user drives, not machinery inside the fuzzer.
+
+*Where it stands.* The KVM machine has file snapshots and a debugger
+(M4). The emulator has every piece of snapshot machinery -- dirty-page
+address-space snapshots, the CPU `Core`, device save/restore including
+Lua `self`, the fuzz loop's boot-snapshot-restore -- but only in memory,
+used by the fuzzer and by replay: no file format, no CLI, no debugger
+for `emu`. Instrumentation is the same: the address space's access hook,
+the engine's `on_block`, the interpreter's `on_retire`, a C plugin's
+`on_block` and the taint tracker all exist, but only Zig code can use
+them.
+
+*Why now.* Reverse execution (Part 2b) is keyframe snapshots plus a
+debugger to drive it, and the C API and Python bindings (Part 5) are
+mostly snapshot and hook calls. Building both here once means those
+parts expose them instead of each growing its own.
+
+*Part S -- snapshots.*
+
+- **S1, a file format.** Versioned and made of self-describing sections:
+  a header (ladybug version, arch, cpu, hashes of the machine file, each
+  plugin and the image); the CPU core described by the state schema
+  (register names, offsets, widths), so a layout change is detected
+  rather than misread; memory as only the pages that differ from the
+  image or the region's fill, compressed; each peripheral's state by
+  instance name (a native plugin's blob, a Lua plugin's serialised
+  `self`, a built-in model's state); and the engine's state (the clock,
+  `retired` and `sleep_offset`, trigger phase, exclusive monitor, reset
+  budget, input and console stream positions, per-instance RNG). A
+  restore refuses a different machine file, plugin or image, saying
+  which, unless forced.
+- **S2, the CLI.** `emu --snapshot-at pc=ADDR|insn=N|stop --snapshot-out
+  FILE`; `emu --restore FILE` to continue from a snapshot on the same
+  machine; `ladybug snapshot info FILE`; `ladybug snapshot diff A B`
+  (registers, changed pages as hex, device-state differences) -- the RE
+  question "what did this function change?"; and `fuzz --start
+  snapshot:FILE`, so a campaign starts from a saved state.
+- **S3, a debugger for `emu`.** M4's REPL generalised over an
+  architecture-neutral interface: registers from the state schema,
+  memory, disassembly, breakpoints by pc, watchpoints through the
+  address-space hook, step, continue, and named snapshots. The KVM
+  debugger shares the REPL. Part 2b's `rs`, `rc` and `goto N` are
+  commands in it.
+- **S4, a snapshot tree in memory.** Many named snapshots, each stored as
+  dirty pages relative to its parent; restore any of them cheaply. This
+  is what reverse execution's keyframes are.
+
+*Hardening (proofreader round 15).* What changes memory is what a
+watchpoint, the debugger's store log and the binary trace report, not
+what an instruction aimed at: an access is matched and logged at the
+address it *lands* on (through a RAM alias or a Cortex-M bit-band
+window, where a write records the one byte it modifies), and a write
+ladybug makes on the guest's behalf -- a peripheral plugin's
+`mem_write`/`mem_fill` (a DMA engine, a flash page erase) or data
+injection -- is reported too (`space.Access.host`, with the pc of the
+instruction underneath it where there is one). Trace format v3 carries
+both. The store log is a ring that keeps the newest stores and says when
+it has dropped any, and a warm reset is reheld in the trace as an
+exception entry is, so the line at a reset shows the state a stop there
+sees.
+
+*Hardening (proofreader round 14).* A snapshot file is data from
+anywhere: the reader bounds every count by the section that holds it,
+every page by its region, and the schema by the state; a restore makes
+the NVIC self-consistent (`Nvic.sanitize`: the bit sets' reserved bits,
+the IRQ and SAU counts) and a device's timers legal, since the id
+lookups rely on invariants `initEmpty` gives and raw bytes do not. The
+layout hash is of the layout, not of `@typeName` (which carries a
+declaration index that moves when unrelated code does). `apply` puts
+every page written since the snapshot back to what the image left
+there, so a restore onto a machine that has run on gives the snapshot's
+state rather than a mixture -- what the debugger's `restore FILE` needs.
+
+*Acceptance for S.* For every tracecheck run, including Lua plugins and
+TrustZone: snapshot at instruction N, restore (in the same process and
+in a fresh one, through a file), run to the end, and the state hash and
+trace equal the uninterrupted run. A different machine file or plugin
+is refused with the reason. `snapshot diff` around a function call shows
+exactly the pages and registers it wrote.
+
+*S status: done* (1013713, a2879ad and the S3-S4 commit).
+S1 `src/emu/snapfile.zig` (HEAD, CPUS with `trace.schemaOf`'s schema,
+CORE behind a layout hash, MEM as the pages touched since the image was
+loaded, deflated, DEVS, ENGN); docs/snapshot-format.md. S2 `emu
+--snapshot-at insn=N|pc=ADDR|stop --snapshot-out F` (writes and ends
+the run), `emu --restore F [--force]` (image optional; `--max-insns`
+stays a total), `snapshot info|diff`, `fuzz --start snapshot:F` (and
+`emu --start snapshot:F` replays as the fuzzer runs). What made a run
+in pieces equal the run in one: the engine resumes a stopped run where
+it stopped (`Engine.resume_at`: the between-blocks work for the next
+instruction is not done twice). S3 `emu --debug` / `--break ADDR`: the
+M4 REPL generalised over a `debugger.Target` (the KVM machine is one),
+registers from the schema, `reg`, `disas`, breakpoints checked by the
+interpreter before each instruction, watchpoints (`w`, `rw`) through an
+address-space hook, `snap`/`restore`/`snaps`/`save`; `rs`, `rc`, `goto`
+parse and wait for 2b. S4 `src/snaptree.zig`: named nodes, each the
+pages dirty since its parent, the root a copy of all memory.
+Acceptance: tests/firmware/snapshot_check.py (the tester's) -- 71/71
+runs restore exactly in a fresh process, refusal names the machine or
+plugin, the diff around `scribble()` is exactly target[32..96) and the
+stack; tools/snaptree_check.py -- 71/71 runs, in-process restores of a
+two-node tree then re-running equal the straight run, registers and
+all of SRAM.
+
+*Part I -- instrumentation.*
+
+- **I1, one instrumentation core** in the engine. Events: block
+  translated, block executed, instruction at a pc (with an address
+  filter), memory read and write (range-filtered, before and after,
+  with the value), MMIO access, exception entry and return, interrupt,
+  reset and stop. Cost: with nothing attached, zero (every current fast
+  path stays). A hook forces the exact form only where it must: a pc
+  hook only in blocks containing that pc, a memory hook bypasses the
+  fast memory path only for the pages it covers.
+- **I2, what a hook can do.** Read and write registers and memory; skip
+  an instruction or redirect the pc (function hooking -- make
+  `HAL_Delay` return at once, stub a flash driver); inject data; take
+  and restore snapshots; stop the run; log. Changes a hook makes are
+  exact: any pending epilogue is settled first.
+- **I3, Lua analysis scripts**, `emu --script FILE.lua`, on the same
+  sandboxed runtime as the peripheral plugins and deterministic like
+  them: `on_pc(0x08001234, function(cpu) ... end)`, `on_write(lo, hi,
+  fn)`, `cpu.r0`, `mem:read(addr, n)`, `snapshot()`/`restore(s)`. A
+  script error stops the run as `plugin-error`.
+- **I4, coverage and profiling on top of I1.** `--coverage FILE` exports
+  block coverage in drcov format, which Lighthouse (IDA, Binary Ninja)
+  and Ghidra's coverage plugins read; `--profile` lists hot pcs and
+  functions, with ELF symbols.
+- **I5.** Part 5's C API and Python bindings expose I1-I2 and S1-S4.
+
+*I status: I1-I4 done.* I1 `src/instrument.zig`: one `Core` with the
+hooks (block translated, block, instruction at a filtered pc, memory
+read/write with ranges and both phases, exception entry/return/reset,
+stop) wired into the engine, the address space and the cores; with
+nothing attached nothing is installed. I2 a hook is handed a `Ctx`:
+registers by schema name, memory, `setPc` (an `insn` hook that sets it
+skips the instruction and the engine dispatches again -- function
+hooking), `stopRun`, the log; the engine settles deferred writes before
+a hook and rechecks `code_written` after one (round-13 item 4). The cost
+is contained: an `on_insn` hook forces the exact form only in blocks
+whose own guest pcs it watches (`Tb.has_hook`, from 2c's `insn_pcs`), and
+a ranged memory hook leaves the pages it does not cover on the fast
+memory path. I3 `src/lua_instr.zig`: `emu --script FILE.lua` in the
+peripheral plugins' sandbox and budgets (`on_pc`, `on_write`, `on_read`,
+`on_block`, `on_exception`, `on_stop`, `cpu.<reg>` read and write,
+`mem:read`/`mem:write`, `stop`, `retired`, `print` to stdout);
+docs/instrumentation.md. I4 `--coverage FILE` in drcov format (one
+module, the image's executable segments) and `--profile` by ELF symbol.
+
+*Acceptance for I.* One Lua script, on MicroPython or CNC, that counts
+calls to a function, dumps a buffer when it is written and makes a
+function return early, with the effect of each visible. With no hook
+attached, bench.py is unchanged; with hooks that only observe, the
+trace equals a run with none. A drcov file loads in Lighthouse's format.
+
+### M13 — MIPS and RISC-V
+
+MIPS32 (big- and little-endian), then RISC-V32. Only after every ARM profile
+above. Each is a new directory under `src/arch/`; an engine change needed by one
+is a frontend-interface design bug, fixed there first.
+
+**MIPS design (proposed 2026-11-15, for approval).** The target is what
+router firmware runs: MIPS32r2, big-endian first (ath79, ramips and
+QEMU's Malta are big-endian; little-endian is the same lifter with the
+other byte order), as a 24Kc -- the core QEMU's Malta reports to this
+kernel (PRId 0x00019300), no FPU, no DSP. The material is ready:
+tests/firmware/mips/ (seven ground-truth programs, expected UART for both
+endiannesses), tests/firmware/oracle_mips.py (QEMU Malta traces in a
+pinned line format, `pc r1-r31 hi lo`, the branch and its delay slot two
+lines), the census of the OpenWrt Malta kernel's first 5M instructions
+(76 mnemonics, all MIPS32r2 integer: loads/stores including LWL/LWR,
+branches and jumps, MUL/MULT/DIV, EXT/INS/WSBH/SEB/SEH, LL/SC, CLZ, ROTR,
+MOVZ/MOVN, traps, CACHE/PREF/SYNC/EHB, MFC0/MTC0, DI, TLBWI), and the
+OpenWrt malta-be kernel itself (firmware/MANIFEST.md), which QEMU boots
+to a shell.
+
+The one engine question is the **branch delay slot**. Lifted as QEMU
+does: the branch's condition and target go into temps, the delay slot
+is lifted after it, then the branch is taken; a block never ends between
+the two (a block that would is cut before the branch). Each keeps its own
+`insn_start`, so the trace has both lines and budgets stay exact; the
+delay slot's `insn_start` carries "a branch is pending, to here" in its
+extra word, and `restoreState` puts that back into the CPU (as QEMU's
+btarget/hflags) so a stop between them resumes correctly. An exception
+in the delay slot sets EPC to the branch and Cause.BD, as the
+architecture says. Branch-likely skips the slot when not taken (no line,
+as the oracle has it).
+
+- **MIPS-1. The ISA.** Decoder, lifter and CPU state for the MIPS32r2
+  user ISA in both byte orders; HI/LO; LWL/LWR/SWL/SWR; LL/SC on the
+  exclusive monitor; `tests/firmware/mips` on a bare Malta machine
+  (RAM, the CBUS UART QEMU's Malta has); the trace in oracle_mips.py's
+  format; a tools/mips_fuzz_diff.py against unicorn's MIPS32 as for
+  A64. Acceptance: t_hello, t_alu, t_branch, t_ldst, t_muldiv,
+  t_bitfield match QEMU's UART and trace, both endiannesses.
+  **Done (2026-11-15).** src/arch/mips/ (lift.zig, cpu.zig); machines
+  malta-bare(-el).json with a 16550 (plugins/ns16550.lua); the loader
+  takes big-endian ELF and places KSEG0/KSEG1 segments physically. The
+  six match QEMU's UART and trace in both byte orders (run_arch.py
+  `mips`, `mipsel`); t_except stops at its SYSCALL for MIPS-2. The
+  delay slot went as designed, with one change: the pending target is
+  not in the slot's `insn_start` extra (a JR's is not a constant) but in
+  a `btarget` global the branch writes, with a `ds` flag `restoreState`
+  sets and the block key carries; a block at a pending slot runs it and
+  jumps to `btarget`. A value the jump reads after the slot is an IR
+  local, since a slot may have labels of its own (ADD's overflow
+  check). tools/mips_fuzz_diff.py: ~96k instructions straight-line (ALU,
+  HI/LO, traps; `--mem` every load and store) and 1500 programs of
+  forward branches with random delay slots (`--branch`), both byte
+  orders, identical to unicorn. Snapshots taken right after 30 branches
+  resume exactly; optcheck and jitcheck clean on the 14 runs, which are
+  in the tracecheck corpus now. Found on the way: oracle_mips.py gave an
+  annulled branch-likely slot a line (QEMU's one-insn-per-TB visits it to
+  skip it), now dropped by its hflags, as the oracle's contract said.
+- **MIPS-2. CP0 and exceptions.** Status/Cause/EPC/ErrorEPC/BadVAddr,
+  EXL/ERL, the exception vectors (BEV, EBase), SYSCALL/BREAK/the traps,
+  address errors, ERET, WAIT, DI/EI, Count/Compare with IP7, the six
+  hardware interrupt lines; KSEG0/KSEG1 unmapped. Acceptance: t_except
+  and new t_cp0/t_timer match QEMU.
+  **Done (2026-11-15).** Exceptions are taken (EPC and Cause.BD only
+  while EXL is clear; BEV and EBase vectors; Cause.IV's 0x200), with
+  AdEL/AdES for misaligned accesses and fetches (BadVAddr), IBE/DBE for
+  bus errors, CE for Coprocessor Unusable; interrupts from IP0-IP7 in
+  beforeBlock, waking WAIT only when they would be taken (QEMU's pre-R6
+  rule); Count at one tick per two instructions of the machine clock,
+  TI and IP7 at Compare, cleared by writing it. CP0 reads and writes as
+  t_cp0 recorded it on QEMU: PRId, Config0-3, IntCtl, and the writable
+  bits of Status (0x1278ff17), Cause (0x08c00300) and EBase. New t_cp0
+  (ID and config registers, writable bits, a software interrupt, DI/EI,
+  a trap in a delay slot, EXL already set, ERET via ErrorEPC, AdES, a
+  fetch AdEL) and t_timer (Count runs; IP7 out of WAIT and polled):
+  t_except, t_cp0 and t_timer match QEMU in both byte orders, the first
+  two with full traces (t_timer by its output: QEMU's Count is real
+  time); mips and mipsel join the gate's arch check. Two corrections on
+  the way: QEMU's Malta defaults to a 24Kf, so oracle_mips.py now runs a
+  24Kc as the design says (only Config1.FP differs), and the tests that
+  read Cause mask the Malta's 8259s first, whose PIT interrupt QEMU
+  shows on IP2 at a real-time moment (a board device: MIPS-4).
+- **MIPS-3. The TLB.** The 24Kc's 16-entry JTLB (EntryHi/Lo0/Lo1,
+  PageMask, Index, Random, Wired, Context), TLBWI/TLBWR/TLBP/TLBR, the
+  refill vector, ASIDs; KUSEG/KSEG2 mapped. Blocks are already
+  physically keyed and remap per half (M12.P); MIPS supplies its epochs.
+  Acceptance: a t_tlb matching QEMU.
+  **Done (2026-11-15).** src/arch/mips/tlb.zig: 16 entries as QEMU's
+  r4k TLB keeps them (VPN2 not reduced by PageMask; G as G0 & G1), its
+  Random LCG exactly (t_tlb reads the sequence), TLBR/TLBWI/TLBWR/TLBP
+  (a miss sets P, keeping the index). The CPU maps by privilege --
+  kernel, supervisor (KUSEG and SSEG), user (KUSEG) -- with KUSEG
+  unmapped while ERL is set; a miss is a refill (offset 0 while EXL is
+  clear), V clear invalid, a store to a clean page TLB Modified, a
+  segment the mode may not use an address error, each leaving BadVAddr,
+  Context and EntryHi as QEMU does (a misaligned access sets only
+  BadVAddr). Translation changes flush the fast path and remap the
+  halves they touch (KUSEG below 0x80000000, the rest above; an ASID
+  change remaps the upper half only once a non-global entry maps it);
+  the block key gains user mode and "CP0 unusable", which the lifter
+  turns into Coprocessor Unusable for CP0 instructions and CACHE. RDHWR
+  follows HWREna (no UserLocal: Config3.ULRI is clear on this core).
+  New t_tlb (CP0's TLB registers and writable bits, Random, the TLB
+  instructions, ASIDs and global entries, 4K and 16K pages, KSEG2,
+  refill, invalid and modified, ERL, user mode, and a user page remapped
+  to other code) matches QEMU's UART and full trace in both byte orders;
+  the suites are 10/10.
+- **MIPS-4. Malta.** The board the kernel expects: the GT-64120 system
+  controller with PCI config space enough for the kernel to find the
+  PIIX4, the PIIX4's i8259 pair (to IP2) and 16550 UART, its MC146818
+  RTC, the Malta FPGA registers (the display and reset), as plugins
+  where they are devices; `"boot": "linux"` with QEMU's boot-stub
+  register state (a0-a3, sp; oracle_mips.py lists it). Acceptance: the
+  kernel's first 5M instructions match QEMU's trace.
+  **Done (2026-11-16).** QEMU's own Malta runs Count and the RTC on
+  real time, so its trace of a kernel is not reproducible past the RTC
+  calibration loop. Under `-icount shift=9,sleep=off -rtc clock=vm`
+  it is, and ladybug now keeps the same time: a machine `"timebase"`
+  (512 ns an instruction, Count at 160 MHz, the boot stub's 61
+  instructions) gives the core QEMU's arithmetic -- Count is a base
+  plus ticks of virtual time, read and written at the instruction
+  itself; the timer's deadline is QEMU's, in ns; a wake from WAIT lands
+  on the deadline, off the tick grid (sleep=off); a faulting
+  instruction takes no time (icount counts only instructions that
+  complete). The engine stops a block where a deadline falls inside it
+  (an arch's `exactTime`), and devices read the clock at the access.
+  `machines/malta.json` is `-M malta -cpu 24Kc -m 256 -nodefaults`
+  with `-seed 1` (the PROM environment's rngseed, which the kernel
+  parses): `"boot": "linux"` writes QEMU's PROM environment and the
+  board ID. plugins/malta.lua is the board as QEMU builds it: the
+  GT-64120 (registers as the boot stub leaves them, PCI bus 0's
+  configuration space read from QEMU), the PIIX4's 8259 pair, 8254,
+  MC146818, 8237, empty IDE channels, bus-master DMA and USB
+  controller, the Super I/O's 16550s, and the FPGA registers and CBUS
+  UART -- one model for 0x18000000-0x1bffffff because the GT answers
+  interrupt acknowledge cycles from the 8259s. The core gained QEMU's
+  watch registers, Debug, ErrCtl, the cache tag/data registers,
+  Performance0 and Framemask, and QEMU's shadow TLB entries (an entry
+  TLBWR replaces still translates until TLBWI, TLBR or TLBP drops it --
+  the kernel's own stores can tell). tests/firmware/mips/kernel_check.py
+  compares a run with oracle_mips.py --stream's trace of QEMU, line by
+  line, or with a fingerprint (SHA-1 per million lines,
+  tests/firmware/mips/expected/malta-be.kernel.sha1); the gate checks
+  the first 20M instructions. The OpenWrt malta-be kernel agrees with
+  QEMU for all 120M instructions of the reference -- through the RTC calibration,
+  the timer and PIT interrupts, PCI enumeration and the ATA probe -- and
+  boots to `Run /init`, where its MIPS16e userland stops it (MIPS-5).
+- **MIPS-5. Linux.** OpenWrt malta-be to a shell through
+  tests/firmware/linux/ like armsr's, milestones from QEMU's transcript.
+  The userland is MIPS16e (busybox, procd and libc carry the mips16
+  ELF flag; QEMU's 24Kc has the ASE, Config1.CA): the 16-bit encodings,
+  EXTEND, JALX and the ISA bit in jump targets and EPC.
+  *Design (2026-11-19).* **The ISA mode is bit 0 of the PC**, as the
+  architecture already writes it into EPC, ErrorEPC, a link register and
+  a JR target: `state.pc`, `btarget` and every `insn_start` hold the
+  address with the bit, so a MIPS16 block is keyed apart from MIPS32
+  code at the same address with no mode bit, an exception's EPC is the
+  faulting pc as it stands, ERET and JR/JALR switch mode by assigning
+  it, and a pending delay slot resumes in the right mode. QEMU keeps
+  the bit in hflags instead and its trace prints the PC without it, so
+  the trace line masks it off. Fetches are of `pc & ~1`; a MIPS32 pc
+  with bit 1 set is still AdEL. Following QEMU's decode_ase_mips16e
+  (target/mips/tcg/mips16e_translate.c.inc) form for form: the eight
+  registers xlat maps (s0 s1 v0-v3... a3), RRR/RR/RRI-A/I8 groups,
+  SAVE/RESTORE in QEMU's store order, the extended forms' 16-bit (15 for
+  RRI-A, 5-bit sa for shifts) immediates, ADDIUPC/LWPC from the
+  word-aligned pc (of the jump, in a delay slot), MOV32R's split field.
+  B/BEQZ/BNEZ/BTEQZ/BTNEZ are compact (no delay slot); JR/JALR have a
+  16-bit delay slot and JRC/JALRC none; JAL/JALX are 32-bit with a
+  16-bit slot (JALX switches to MIPS32 after it; MIPS32's JALX, opcode
+  29, to MIPS16). Link values carry the bit (pc + size + 1). A branch in
+  a delay slot is RI. The delay-slot marker learns the branch's size:
+  EPC of an instruction in a 16-bit jump's slot is pc - 2 (QEMU's
+  MIPS_HFLAG_B16), so `ds` and the extra word say 16 or 32. Tests: a
+  t_mips16 (every form, the mode switches, an exception and ERET in each
+  mode, SAVE/RESTORE, a fault in a JR's slot), hand-encoded with
+  assembler macros because clang cannot emit MIPS16, matching QEMU's
+  trace in both byte orders; tools/mips_fuzz_diff.py --mips16 against
+  unicorn, which runs MIPS16 from an odd pc. Then the boot: a
+  tests/firmware/linux/malta_be.py on armsr's pattern, the console
+  milestones from QEMU's transcript (-icount keeps it reproducible),
+  and the shell answering commands.
+  **Done (2026-11-19).** As designed: the ISA bit in the PC,
+  `ds`/the slot's extra word saying 16 or 32 bits (`EXTRA_DS16`,
+  `MODE_DS16`), MIPS32's JALX, and the MIPS16e decode in lift.zig.
+  t_mips16 (src/mips16.h is the hand encoder: every form, both JAL kinds
+  and JALR/JRC/JALRC with mode switches, SAVE/RESTORE with xsregs and
+  aregs, BREAK, AdEL, faults in a JR's, a JAL's and a JALX's slot, a
+  branch in a slot, SAVE's reserved aregs) matches QEMU's UART and all
+  21677 trace lines in both byte orders; the suites are 11/11.
+  tools/mips_fuzz_diff.py --mips16 (straight-line, --mem with SAVE and
+  RESTORE, --branch) agrees with unicorn. plugins/malta.lua's COM1 takes
+  console input (`"rx": "console"`: polled, QEMU's FIFO trigger levels
+  and character timeout). tests/firmware/linux/malta_be.py records and
+  checks the boot: ladybug's transcript
+  (linux/expected/malta-be.ladybug.console) has every milestone through
+  `uname -a` and the shell's arithmetic, and is QEMU's line for line,
+  timestamps included, to `procd: - ubus -` (371 s of guest time);
+  `procd: - init -` is 30 us late. Found by diffing exception and
+  interrupt sequences with QEMU's (tools/qemu_plugins/discon.c, a TCG
+  plugin logging them with instruction counts, a register-free PC
+  window, TLB instructions and stores), three fixes on the way: SWL and
+  SWR are QEMU's byte stores, so their faults are TLBS/TLB Modified at
+  the first byte; the exceptions QEMU raises without rewinding icount
+  (SYSCALL, BREAK, the traps, decode-time RI and CpU -- RDHWR 29 among
+  them) take their instruction's time (the arch's `exceptionTimed`); and
+  MIPS16 blocks end at a page, and an EXTEND or JAL whose second halfword
+  faults takes the fault at the block's start, as QEMU's translator does.
+  Open: the 30 us -- around instruction 627.5M a timer interrupt lands
+  one instruction earlier than QEMU's, with the PC stream, exceptions and
+  stores between the last agreeing tick and it identical. *Closed in
+  M21:* a fetch fault at a jump's target goes first, as QEMU's
+  lookup_and_goto_ptr has it.
+- **MIPS-6. Little-endian and a disassembler.** mipsel through the same
+  tests; a MIPS disassembler held to capstone's output as A64's is.
+  *Design (2026-11-19).* (1) OpenWrt 23.05.5's malta-le initramfs ELF
+  in firmware/fetch.sh and MANIFEST.md; machines/malta-el.json, malta.json
+  with the other byte order (the board model already takes `endian`);
+  tests/firmware/linux/malta_be.py becomes malta.py with `--endian
+  be|le` (malta_be.py kept as a name for the big-endian run), each with
+  QEMU's transcript (`qemu-system-mipsel`, same options) in
+  linux/expected/; a kernel_check fingerprint of the le kernel's first
+  20M instructions in the gate beside be's. (2) src/arch/mips/disas.zig:
+  MIPS32r2 as capstone 5 prints it -- its aliases (nop, ssnop, move, b,
+  bal, beqz/bnez, negu, not), register names, CP0 registers as GPR names
+  with the select, `div $zero, ...`, a zero offset as `($r)`, immediates
+  decimal to 9 and hex beyond, branch targets absolute -- `ladybug disas
+  --arch mips32r2|mips32r2el`; tools/mips_disas_diff.py feeds random
+  words by major opcode to both and requires every line ladybug prints
+  to be capstone's (a word ladybug leaves as `.word` is a coverage gap),
+  and joins the gate. Capstone has no MIPS16, so MIPS16 stays out of the
+  disassembler until something can check it.
+  **Done (2026-11-19).** OpenWrt 23.05.5 has no little-endian Malta, so
+  the le image is 24.10.4's (Linux 6.6.110). It reaches the shell with
+  every milestone of malta.py --endian le, its console QEMU's line for
+  line, timestamps included, to `preinit` (procd's `early` at 369 s is the
+  first line apart, as be's 30 us), and its kernel agrees with QEMU's
+  trace for the 20M instructions the gate fingerprints -- after one fix:
+  QEMU's boot stub writes the PIIX4 PIRQ routing as one big-endian word,
+  which the GT swaps twice for a big-endian CPU and once for a
+  little-endian one, so little-endian Malta has the four bytes reversed
+  (IRQ 11, 11, 10, 10), and so does plugins/malta.lua's. The disassembler
+  matches capstone on 1M random words a seed and on every word of both
+  kernels (10M lines); what it leaves as `.word` is what capstone decodes
+  and a 24Kc does not run (FPU, COP2, MSA, DSP, Release 6), encodings
+  whose spare fields the lifter ignores but capstone refuses, and RDHWR
+  of anything but 29, which capstone does not know.
+
+Not in scope until asked: MIPS16e/microMIPS, the DSP ASE, the FPU
+(OpenWrt's MIPS userland is soft-float, and the kernel emulates an
+absent FPU), MIPS64, multi-core.
+
+**RISC-V32 design (proposed 2026-11-21).** The target is what RISC-V
+firmware runs on: RV32IMAC with Zicsr and Zifencei, the base of every
+32-bit part in the field (ESP32-C3/C6, GD32VF103, CH32V2/V3, the
+OpenTitan and SiFive E cores), with M, S and U modes and Sv32 so that
+Linux runs too. No F/D, no bit-manipulation extensions, no hypervisor;
+the oracle is QEMU 11's `virt` with the CPU pinned to exactly that --
+`-cpu rv32,f=off,d=off,h=off,zfa=off,zba=off,zbb=off,zbc=off,zbs=off,
+zicbom=off,zicbop=off,zicboz=off,zawrs=off,sdtrig=off,sstc=off,svadu=off`
+-- whose `riscv,isa` the test checks so a QEMU upgrade that adds a
+default extension is noticed instead of diverging. The engine needs
+nothing new: no delay slot, no ISA mode bit (compressed instructions
+are 2-byte fetches at any even pc, like Thumb), one byte order.
+
+What carries over from MIPS: the oracle pattern (oracle_riscv.py on
+`qemu-system-riscv32 -accel tcg,one-insn-per-tb=on -d cpu,exec,nochain`,
+`pc x1-x31` lines, `--stream` and kernel fingerprints; -icount for
+anything with a timer), the fuzz differ against unicorn (which has
+RISCV32), a disassembler held to capstone's RISC-V, the machine file
+with plugins/ns16550.lua (virt's UART is a 16550 at 0x10000000), and
+tests/firmware/linux/ for the boot.
+
+- **RV-1. The ISA.** src/arch/riscv/ (lift.zig, cpu.zig): RV32I, M, A
+  (LR/SC on the exclusive monitor; AMOs as one block-atomic
+  read-modify-write), C, Zicsr, Zifencei (a FENCE.I ends the block and
+  flushes the code it may have changed, as the ARM IC invalidates do);
+  the trace in oracle_riscv.py's format. machines/riscv-virt-bare.json:
+  RAM at 0x80000000, the 16550, and virt's "test" device at 0x100000
+  (the exit QEMU's semihosting-free tests use). tests/firmware/riscv/
+  built with clang (`--target=riscv32-unknown-elf -march=rv32imac`, no
+  libc), entered in M-mode at 0x80000000 as QEMU's `-bios none -kernel`
+  does: t_hello, t_alu, t_branch, t_ldst (misaligned loads and stores --
+  QEMU's virt does them in hardware for M-mode, which the test records),
+  t_muldiv (the division-by-zero and overflow results), t_atomic, t_rvc
+  (every compressed form, a 4-byte instruction straddling a page).
+  tools/riscv_fuzz_diff.py against unicorn: straight-line random words
+  through the same filters as MIPS's, `--mem`, `--branch`, `--rvc`.
+  Acceptance: the seven match QEMU's UART and full trace.
+  **Done (2026-11-21).** src/arch/riscv/ (lift.zig, cpu.zig): a
+  compressed instruction is expanded to the 32-bit one it stands for and
+  lifted as that; the trap model (M, S and U, medeleg/mideleg, MRET/SRET,
+  WFI, the CSRs as far as RV-2 will check them) is in from the start,
+  since the A extension's misaligned faults need it. Plain loads and
+  stores may be misaligned (QEMU's virt performs them); LR/SC and the
+  AMOs fault, an AMO's fault a store's whichever half faulted (the CPU
+  knows one by its opcode). machines/riscv-virt-bare.json (the test
+  device waits for RV-4, which powers off with it). The seven tests
+  match QEMU's UART and full trace (run_arch.py `riscv`, in the gate;
+  the corpus has them). tools/riscv_fuzz_diff.py agrees with unicorn on
+  2800 programs over every mode, less one thing: unicorn's older QEMU
+  runs RV32's compressed shifts by 32-63, which QEMU 11 makes illegal
+  (mtval the halfword) -- as ladybug does, so the generator leaves them
+  out.
+- **RV-2. M-mode, traps and the CLINT.** The machine CSRs (mstatus,
+  misa, mie/mip, mtvec direct and vectored, mepc, mcause, mtval,
+  mscratch, mcycle/minstret and their h halves, the read-only IDs, the
+  counter CSRs and mcountinhibit), every synchronous exception with
+  QEMU's mtval, ECALL/EBREAK/MRET/WFI, illegal-instruction for anything
+  outside the pinned ISA (with mtval the instruction bits, as QEMU sets
+  them), and the CLINT (msip, mtimecmp, mtime at virt's 10 MHz off the
+  machine timebase) as a plugin. PMP as QEMU's virt has it (16 entries,
+  checked on M-mode only when locked) since OpenSBI programs it.
+  Acceptance: t_csr (writable bits, as recorded on QEMU), t_trap (every
+  cause, in a compressed and a full instruction, mtval), t_timer
+  (mtimecmp and WFI, under -icount) and t_pmp match QEMU.
+  **Done (2026-11-21).** The bare tests now all run under `-icount
+  shift=3,sleep=off` (run_arch.py, oracle_riscv.py --qemu-args), and
+  riscv-virt-bare.json keeps that time ("timebase": 8 ns an instruction,
+  mtime at 10 MHz, the reset ROM's 6 instructions), so t_timer is traced
+  like the rest. plugins/clint.lua is virt's ACLINT (QEMU's
+  riscv_aclint.c arithmetic; MTIP high out of reset, since mtimecmp
+  resets to 0 -- the CPU's reset now keeps the device lines); the `time`
+  CSR is the same mtime, computed by the core. What QEMU showed: t_csr
+  probes all 4096 CSR numbers through code it writes and runs after
+  FENCE.I -- 64 pmpaddr CSRs for 16 entries, mhpmcounter3-18 and
+  mhpmevent3-31 that hold values, envcfg's 0xf1, medeleg 0x00f4b7ff,
+  mideleg and mip 0x2666, mie 0xffff0aaa; mcountinhibit freezes mcycle
+  and minstret, an RV32 counter's halves are separate registers. No
+  instruction that raises an exception is counted (minstret and the
+  clock both leave out ECALL, EBREAK and every illegal instruction).
+  PMP as pmp.c: S and U may touch nothing until an entry matches, M only
+  through locked entries or MPRV, the whole access must be inside the
+  entry (a new optional `Mmu.check` sees its size), bits 5-6 of a cfg
+  byte read zero, a lock also keeps the entry's address and a TOR
+  entry's lower bound. Unmapped accesses are access faults
+  (`"unmapped": "fault"`), the fetch's line folded as run_arch.py
+  already does for ARM. SC.W is QEMU's: a compare-and-swap against the
+  value LR read (found by the fuzz differ). Two QEMU 11.1 facts shaped
+  the oracle: it segfaults on a privilege change under -icount without
+  Sdtrig, so the pinned hart keeps Sdtrig (its two triggers' CSRs are
+  modelled, not acted on); and its read-back of a written mcycleh or
+  minstreth is the carry of value plus elapsed time, which t_csr leaves
+  unprobed (nothing writes them). t_csr, t_trap (42 traps: every cause,
+  ECALL from M/S/U, the privilege checks, delegation to the S vector,
+  MSIP direct and vectored, SSIP), t_timer and t_pmp match QEMU's UART
+  and full trace; the suite is 11/11.
+- **RV-3. S-mode, U-mode and Sv32.** medeleg/mideleg, the supervisor
+  CSRs and their views of mstatus/mie/mip, SRET, satp and the Sv32 walk
+  (4K and 4M pages, A/D as QEMU has them -- see Done), SUM and MXR, MPRV, SFENCE.VMA (ASID
+  and address forms, through the same epoch and remap machinery as
+  MIPS's TLB). Blocks key on privilege as MIPS's do. Acceptance: a
+  t_sv32 (mappings, the faults with stval, SUM/MXR, MPRV, ASIDs, a user
+  page remapped to other code) matching QEMU's full trace.
+  **Done (2026-11-21).** One correction to the design: QEMU's hart with
+  neither Svade nor Svadu sets A, and D for a store, in the PTE during
+  the walk instead of faulting -- so does ladybug's (the fast path's
+  side-effect-free probe declines such a page, so the slow path does the
+  write). The walk is QEMU's get_physical_address for Sv32: PTE reads
+  are S-mode accesses to PMP (a refusal is an access fault of the
+  original kind), then the page faults (V clear, W without R, a pointer
+  at level 0, a misaligned superpage, U pages from S without SUM or
+  fetched, supervisor pages from U, MXR), then PMP on the final address.
+  satp writes and SFENCE.VMA remap both halves (codeHalf splits at
+  0x80000000, as MIPS's). t_sv32 (4M and 4K pages, every fault with
+  mtval, the A/D updates, a PTE PMP hides, SFENCE.VMA after a data and a
+  code page are retargeted, two ASIDs and roots, U-mode, MPRV through
+  MPP = S, a 32-bit instruction straddling into an unmapped page) matches
+  QEMU's UART and full trace; the suite is 12/12.
+- **RV-4. Linux on virt.** OpenSBI (QEMU's own
+  opensbi-riscv32-generic-fw_dynamic.bin, pinned by sha256) then a
+  kernel with an initramfs, the device tree QEMU's virt generates
+  (`-machine dumpdtb`, checked in beside the machine file), and the
+  devices the kernel uses: the PLIC (as a plugin), the CLINT, the
+  16550 with console input, goldfish RTC, the syscon test device for
+  reboot and poweroff; virtio-mmio slots present and empty. There is no
+  OpenWrt rv32 target and no distribution ships an rv32 kernel, so the
+  image is Buildroot's qemu_riscv32_virt_defconfig, changed to an
+  RV32IMAC ilp32 soft-float userland (no F/D, matching the core) with
+  an initramfs, built by a pinned script (firmware/build_riscv32.sh: a
+  Buildroot release tarball and Bootlin's prebuilt toolchain, both by
+  sha256) -- the first image the project builds rather than downloads,
+  which needs network once. Acceptance as Malta's: OpenSBI's banner, the
+  kernel's console QEMU's line for line under -icount, the shell
+  answering commands (tests/firmware/linux/riscv_virt.py), and a
+  kernel_check fingerprint of the first 20M instructions in the gate.
+  **Done (2026-11-21).** Built, not downloaded: firmware/build_riscv32.sh
+  is Buildroot 2025.11.3 (by the SHA-256 its signed release statement
+  gives) building its own GCC 15.2 toolchain -- Bootlin ships rv32 only
+  for ilp32d -- for an RV32IMAC ilp32 musl/BusyBox userland, the
+  initramfs of Linux 6.12.47's rv32_defconfig, and OpenSBI 1.6's
+  fw_dynamic; two clean builds give the same bytes (pinned in the
+  script), once `git describe` is fenced out of this repository (it
+  stamped our commit into GCC's identification, so into every build ID)
+  and the host g++ is held to C++17 (GCC's libcody). Changes from the
+  design: the ACLINT and the PLIC are in the core (`"interrupt_controller":
+  {"kind": "plic"}`; a peripheral's `"irq"` is its PLIC source), as the
+  GIC is for ARM -- the `time` CSR is the ACLINT's mtime, and the PLIC's
+  lines were too easily confused with the hart's; QEMU 11's PLIC latches
+  a source's pending bit and re-pends a claimed one whose line is still
+  high (t_plic, a new bare test of it through the UART's THRE). QEMU
+  gets the same device tree (`-dtb machines/riscv-virt-linux.dtb`: its
+  own, less PCIe, the flash, fw_cfg, the platform bus, the empty virtio
+  slots and the rng-seed it would randomise), so neither has devices the
+  other lacks. plugins/ns16550.lua is now QEMU's serial.c (interrupts,
+  FIFO, console input), plugins/goldfish_rtc.lua the RTC; the sifive_test
+  power-off is a core device (`"test_device"`). The boot (riscv_virt.py)
+  reaches the shell in about 11 s with every milestone, and its console
+  -- OpenSBI's banner, the kernel's log with its timestamps, the login,
+  `uname -a`, the shell's arithmetic -- is QEMU's word for word. Found on
+  the way, by watching QEMU's own mcycle and minstret over the boot: its
+  clock counts ECALL, EBREAK and a decoded illegal instruction (raised
+  without rewinding icount) but not what a CSR helper refuses, while
+  minstret counts none of them and nothing asleep; a wake from WFI lands
+  on the deadline, off the tick grid (MIPS's skew); a fetch that faults
+  is no instruction at all, in QEMU's count and its trace (so not in
+  ladybug's on RISC-V: `fetch_fault_uncounted`); a host write's trace
+  record says it is physical, so Sv32's A/D updates reach a binary
+  trace; and interrupt sources keep their identity across a snapshot
+  restore (the wired-OR named them by address).
+- **RV-5. A disassembler.** src/arch/riscv/disas.zig as capstone 5
+  prints RV32IMAC and the privileged instructions (its aliases: nop, li,
+  mv, not, neg, j, jr, ret, beqz/bnez, csrr/csrw...), `ladybug disas
+  --arch rv32imac`, tools/riscv_disas_diff.py in the gate on random
+  words and on every word of the RV-4 kernel.
+  **Done (2026-11-21, ahead of RV-4).** src/arch/riscv/disas.zig,
+  `ladybug disas --arch rv32imac` (and the debugger's listing). It
+  matches capstone on 800k random instructions (32-bit over the major
+  opcodes, with real CSR numbers, and compressed halfwords) and on every
+  instruction of the twelve test programs; tools/riscv_disas_diff.py is
+  in the gate. Capstone's own quirks are kept: its CSR table names
+  0x3bd pmpaddr14 and 0x3be pmpaddr13, BLT x0, x0 is bltz but BGE x0, x0
+  blez, a fence with an empty set says `unknown`, C.ADDI to x0 is c.nop
+  unless the immediate is negative, the hints that write x0 are not
+  instructions. What it decodes and the hart does not run -- F/D's
+  compressed forms, RV32 shifts by 32-63, uret, c.unimp -- stays data.
+  With RV-4: every instruction of its kernel's vmlinux, 3.4M lines,
+  matches too (the gaps are the FPU save code's F/D instructions).
+
+Not in scope until asked: F/D (and the soft-float choice they imply),
+B, V, the hypervisor extension, RV32E, RV64, vendor extensions
+(ESP32's or WCH's interrupt controllers -- a machine file and plugin
+each, once the core is in), multi-hart.
+
+### M14 — x86 frontend and IR optimisation
+
+The old M7 and M8: an x86 decoder and lifter, differentially tested against
+capstone, so that a KVM snapshot can be handed to the interpreter; and constant
+folding, dead code elimination and liveness, which matter less for speed than
+for making a dump readable.
+
+The second half is done already: IR 3's optimiser (src/ir/opt.zig) has
+constant folding, copy propagation, dead code and dead global writes,
+and ir/defer.zig carries the liveness across blocks. What is left is
+the frontend.
+
+**x86 design (proposed 2026-11-22).** The target is everything the KVM
+half can snapshot -- real mode, 32-bit protected mode and 64-bit long
+mode (arch/x86_64.zig's `CpuMode`) -- and, as for the other
+architectures, Linux on QEMU's board to a shell. The CPU is QEMU's
+`qemu64` less SVM: x86-64 with SSE, SSE2, SSE3, CX16, LAHF_LM, NX,
+SYSCALL; no SSSE3/SSE4, AVX, XSAVE, SMEP/SMAP, PCID. That is the
+x86-64 baseline a compiler targets by default, and a kernel on it saves
+FP state with FXSAVE. The board is QEMU's **microvm**: no PCI, no ACPI
+needed, an ISA 16550, the i8259 pair, the PIT, the RTC, a LAPIC and an
+IOAPIC, and fw_cfg. Its firmware with ACPI off, qboot (`qboot.rom`, in
+QEMU's share directory; `bios-microvm.bin` is SeaBIOS, microvm's with
+ACPI on), is small: it starts at the reset vector in real mode,
+reads the kernel from fw_cfg and enters it at its 32-bit entry. So the boot covers every
+mode from reset, as RISC-V's covered OpenSBI. QEMU 11.1.1 is the
+oracle as before: `-icount`, one instruction per TB, and `-d cpu`. Its
+undefined flags (MUL's ZF, BSF's on zero, a shift's OF beyond 1) are
+taken as QEMU's, which unicorn shares, so the fuzz diff holds them too.
+
+The engine questions:
+
+- **Flags.** One global for each of CF, ZF, SF and OF, holding 0 or 1.
+  AF is a global too. PF is kept lazily as the result's low byte, and
+  `parity` reads it. The optimiser already drops a flag write that the
+  next instruction overwrites, and defer.zig drops one the successor
+  block overwrites. So the exact interpreter pays for eager flags but
+  the fast path mostly doesn't. QEMU's lazy `cc_op` would save the exact
+  interpreter work; it would cost every flag reader a helper or a
+  switch, and the optimiser could no longer see through it. If the
+  speed numbers say otherwise, revisit.
+- **The pc.** The trace's and the block key's pc is the linear address,
+  CS.base + RIP; RIP is a register like the others. The block key
+  carries what QEMU's hflags do: the mode (real, virtual-8086,
+  protected, long, compatibility); CS.D and SS.B; CPL; whether DS, ES
+  and SS are flat (when they are, an access adds no base); TF; and the
+  interrupt shadow after STI or MOV SS. Segment limits are not checked
+  on data accesses, as QEMU doesn't check them.
+- **Variable length.** An instruction is 1 to 15 bytes. The decoder
+  reads through `mmuProbe` as Thumb-2's second halfword does. A block
+  may span pages (it is keyed on every page it touches). The 16th
+  byte is #GP, as is a fetch beyond 15 bytes.
+- **Self-modifying code.** x86 has no flush instruction, so code
+  written is code run: a store that hits a page of the running block
+  stops it after that instruction. This is the stop point the optimiser
+  already keeps for a device's interrupt request. The block is dropped
+  and the next instruction is lifted afresh. QEMU does the same.
+- **Port I/O.** Ports are a 64 KiB window of the physical space above
+  anything the CPU addresses (`io_base`, 2^52). A machine file maps a
+  device there with `"io": 0x3f8` in place of `"base"`. IN/OUT and the
+  string forms become accesses at `io_base + port`, unprivileged-checked
+  by IOPL in the lifter. Plugins, MMIO models, tracing and taint then
+  need nothing new. The ns16550 plugin works as it is.
+- **Segments and descriptors** are CPU state: selector, base, limit and
+  attributes for each, plus GDTR, IDTR, LDTR and TR. They are loaded by
+  helpers that read the tables through the MMU (a fault there is the
+  instruction's). Exceptions and interrupts are delivered by a helper,
+  as in QEMU's `do_interrupt`: real-mode IVT, protected-mode gates and
+  task-state stacks, long-mode IST. A task switch through a gate is
+  #GP (Linux doesn't use one).
+- **The trace line**: `pc=` (linear), then rax-r15, rflags (with the
+  lazy PF and the flags folded in), and in protected or long mode the
+  six selectors. 32-bit and real mode print the low halves (`eax`).
+  The oracle's line is QEMU's `-d cpu` dump converted, as for the
+  others.
+
+Phases:
+
+- **X86-1. Decoder and disassembler.** One table-driven decoder for all
+  three modes: legacy prefixes, REX, ModRM/SIB/displacements, the
+  one-byte, 0F, 0F38 and 0F3A maps, x87 escapes, and SSE's mandatory
+  prefixes. It is shared by the lifter and a disassembler in capstone
+  5's Intel syntax, both `ladybug disas --arch x86-16/x86-32/x86-64` and
+  in traces. tools/x86_disas_diff.py and a gate check hold it to
+  capstone on random words and on real code (the kernel, once built).
+  Acceptance: no difference from capstone, coverage over 85% of what
+  capstone decodes in 64-bit mode.
+  **Done (2026-11-22).** src/arch/x86/decode.zig is the decoder: a
+  slice in, an `Insn` out (length, prefixes, operand and address size,
+  an `Op` -- jcc/setcc/cmovcc with a condition, the string operations
+  sized by their operands -- and up to four operands: register, memory
+  with segment, base, index, scale and displacement, RIP-relative as a
+  base of `rip`, immediate already extended to the operation, branch
+  displacement, far pointer), or #UD, #GP for a 16th byte, or
+  "truncated", which tells the lifter that the next byte's fetch is the
+  fault. The one-byte, 0F, 0F38 and 0F3A maps are comptime tables by
+  mandatory prefix; it knows MMX, SSE to SSE4.1, x87 and the system
+  instructions, and follows QEMU where the vendors differ: 66 on a near
+  branch in long mode is ignored, the last F2/F3 beats 66 whatever the
+  order, LOCK only on a lockable memory destination, MOV to CS and the
+  missing CRs are #UD. src/arch/x86/disas.zig prints it in capstone 5's
+  Intel syntax, `ladybug disas --arch x86-16|x86-32|x86-64 [--stride
+  N]`. tools/x86_disas_diff.py feeds each random candidate alone in a
+  16-byte slot (`--stride 16`), so a length disagreement is a
+  difference rather than a desync, and compares length and text: 0
+  differ on 300k instructions in each mode, coverage 91.8% (16-bit),
+  97.4% (32) and 95.4% (64) of what capstone decodes; the gate's
+  x86-disas runs 60k a mode in 2s. With `--elf`, real code: bash, gdb,
+  z3, QEMU, the 32-bit libc and SeaBIOS and qboot in 16- and 32-bit
+  sweeps, 1.9M instructions, all match (the gaps are AVX and PKU).
+  Capstone's quirks are matched where they are regular -- `riz` but no
+  `eiz`, `xword ptr` for 80 bits but `tbyte ptr` for BCD, FNSAVE's
+  `dword ptr`, x87's dropped ST(0)s, `fucompi`, `call ptr [m]` at 32
+  bits and `lcall [m]` otherwise, notrack/bnd/xacquire by prefix
+  position, `repne` dropped from MOVSD, CMPccPS names, MOVABS for
+  moffs, 16-bit `cwde` -- and left undecoded where they are not (gaps,
+  not differences): what it does with 66 next to F2/F3, SSE's 66 in
+  16-bit code (which it ignores), the targets of rel16/rel32 branches
+  whose operand or address size is not the mode's, a LOCK a later F2/F3
+  hides, MOVBE/BSF and others with both 66 and REX.W, 0F 1A-1C. Not
+  decoded at all: VEX/EVEX/XOP, 3DNow!, VMX/SVM, XSAVE, SHA, AES,
+  SSE4a, CET, MPX. UD0 and UD1 take no ModRM, as in
+  capstone; they fault either way.
+- **X86-2. The 64-bit integer ISA.** src/arch/x86/ (lift.zig, cpu.zig);
+  flat long mode at CPL 0, as the KVM half starts one: the ALU and
+  flags, shifts and rotates, MUL/IMUL/DIV/IDIV (#DE), BT*, BSF/BSR,
+  CMOVcc/SETcc/Jcc, the string instructions with REP, XCHG, CMPXCHG
+  (and 8B/16B), XADD, LOCK, BSWAP, MOVSX/MOVZX, LEA, PUSH/POP,
+  CALL/RET, ENTER/LEAVE, CPUID (qemu64's leaves), RDTSC, and 16/32-bit
+  operand and address sizes. tests/firmware/x86/ is built with gcc
+  -m64 -ffreestanding. A start.S runs from the reset vector to long
+  mode under qboot's role, and ladybug's machine file can enter at the
+  64-bit entry directly with the register state oracle_x86.py records.
+  The oracle's trace starts there (`--start-pc`), as RISC-V's started
+  past OpenSBI. tools/x86_fuzz_diff.py runs straight-line programs and
+  memory forms against unicorn. Acceptance: t_hello, t_alu, t_branch,
+  t_ldst, t_muldiv, t_string and t_atomic match QEMU's UART and trace.
+  **Done (2026-11-22).** src/arch/x86/lift.zig lifts the integer ISA
+  for every mode's code size (only 64-bit code has run): flags as i64
+  globals holding 0 or 1, PF the last result, the rest of RFLAGS one
+  `eflags` global; every guest access before any register or flag write,
+  so a fault leaves the `insn_start` state; REP one pass a line (RF set,
+  the pass that finds RCX zero going on); IN/OUT at `space.io_base`
+  (2^52) + port; the key carries code and stack size, CPL, PE, VM, LMA,
+  flat DS/ES/SS, TF, the shadow, RF, IOPL and CS.base. A store to any
+  code page sets the CPU's exit request (`AddressSpace.smc_exit`), so
+  the block ends after it -- conservative: any code page, not only the
+  running block's. cpu.zig: CPUID (leaves 5 and 0xb as QEMU answers),
+  RDTSC to the instruction, the MSRs (unknown ones read 0, writes
+  ignored, as QEMU's TCG), MOV CR, segment loads from the GDT/LDT,
+  LGDT/LIDT/SGDT/SIDT/LTR/STR, DIV/IDIV with #DE. Machine files: `"io":
+  PORT` for a peripheral, `"entry_state"` (oracle_x86.py's entry comment
+  verbatim); machines/x86-bare.json enters at _start64, `boot_ticks` 24
+  (RDTSC there is 24 + the line number, not 23). QEMU 11 under
+  one-insn-per-tb, where it is not the SDM or QEMU 5: every instruction
+  starts from CC_OP_DYNAMIC, so BT* leave all flags but CF; ROL/ROR set
+  OF to the sign bit's change for any count; CMPXCHG to a register
+  writes nothing when the compare fails; BSF/BSR set the logic flags of
+  the source and keep (zero-extended) a zero source's destination;
+  TZCNT/LZCNT are BSF/BSR (no BMI1/ABM); a 66 BSWAP swaps 32 bits; F6/F7
+  /1 is TEST; C6/C7 ignore REX.R; unassigned memory reads 0. The seven
+  tests match QEMU's UART and trace through `ladybug emu`;
+  tools/x86_fuzz_diff.py is clean against unicorn (registers, arithmetic
+  flags, DF; --mem through [rbx+disp8]) with the forms where QEMU 5 is
+  not QEMU 11 left out (each checked against QEMU 11 with a probe
+  image); the gate has x86 in tracecheck's corpus, run_arch and two fuzz
+  checks, and passes on a Debug build against a ReleaseFast reference
+  (snapfile_reader_check and formats_check learned ELF64, mkimage
+  x86_64, and the base finder places an x86 ROM by its reset vector). X86-3 inherits: exceptions stop the run (`Cpu.raise`: #UD
+  `undefined-instruction`, INT3 `bkpt`, the rest `lockup`); not lifted
+  (a `not_implemented` stop) far JMP/CALL/RET, IRET, SYSCALL/SYSRET,
+  SYSENTER/SYSEXIT, SWAPGS, INTO, MOV DR, PUSHA/POPA, the BCD
+  instructions, LMSW; no MMU and no canonical check (IN/OUT at io_base
+  must bypass translation once there is one); IN/OUT's IOPL check, the
+  MOV SS/STI shadow and TF single-step; unassigned ports should read all
+  ones, as QEMU's do; HLT with IF set sleeps with nothing to wake it.
+- **X86-3. The system.** Real mode, protected mode and long mode, with
+  the transitions between them (CR0.PE, EFER.LME, CR0.PG, far jumps);
+  descriptor loads; CPL 0 and 3; interrupts and exceptions with error
+  codes through the IVT/IDT; IRET, SYSCALL/SYSRET, SYSENTER/SYSEXIT,
+  SWAPGS, INT n/INT3/INTO, HLT, CLI/STI, IOPL; the CRs, DRs (read and
+  write, no breakpoints), MSRs (EFER, STAR/LSTAR/FMASK, FS/GS bases, PAT,
+  TSC, APIC base, the SYSENTER three); paging (32-bit, PAE, 4-level;
+  4K, 2M/4M and 1G pages; A/D, NX, WP, U/S, global pages, INVLPG, CR3
+  flushes) with #PF's error code and CR2. The ports window. Acceptance:
+  t_hello's boot from the reset vector, then t_mode (real -> protected
+  -> long and back), t_trap, t_pf and t_user match QEMU's trace from
+  reset.
+  **Done (2026-11-22).** src/arch/x86/paging.zig is QEMU's walk for
+  qemu64: 32-bit paging (4 MiB pages under CR4.PSE, PSE-36), PAE and
+  4-level, 2 MiB pages (a PDPTE's PS is a reserved bit: qemu64 has no
+  PDPE1GB, `Regs.pdpe1gb` turns 1 GiB pages on), U/S, R/W with CR0.WP,
+  NX under EFER.NXE, the A bits set level by level on the way down and
+  the leaf's A/D only once the access is allowed, #PF's error code (I/D
+  only with NXE and PAE; a reserved bit is RSVD without P, as QEMU 11),
+  and the canonical check first in long mode (#GP, the stack's too). The
+  CPU installs it as the address space's MMU (the port window at
+  `io_base` is physical: only IN/OUT reach it, as a linear address it is
+  non-canonical) with a probe that never caches a page whose walk would
+  set A or D; CR0/CR3/CR4/EFER writes, INVLPG and CPL changes flush the
+  fast path and remap the blocks. cpu.zig delivers exceptions and
+  interrupts as QEMU's do_interrupt_all: the real-mode IVT, 32-bit
+  (and 16-bit) interrupt and trap gates with the stack from a 32- or
+  16-bit TSS, 64-bit gates with RSP0-2 and IST, every push translated
+  before any state changes, QEMU's check_exception for #DF and the
+  triple fault (a `lockup` stop, as -no-reboot exits); far JMP/CALL/RET
+  and IRET in every mode (QEMU's helper_ret_protected, validate_seg
+  nulling DS/ES on a return to CPL 3; as first done, far JMP/CALL did not
+  check the new RIP against CS's limit, a 64-bit IRET at the same CPL did
+  not validate the data segments, INT1 set DR6.BS and MOV to DR6/DR7
+  took bits 63:32 -- all fixed during X86-4, with RDMSR's qemu64
+  constants), SYSCALL/SYSRET, SYSENTER/SYSEXIT
+  (run in long mode too, as QEMU does), SWAPGS, INT n/INT3/INTO/INT1,
+  descriptor loads with their #GP/#NP/#SS/#TS, LTR/LLDT, MOV CR with
+  the mode transitions (LMA with CR0.PG; #GP for PG without PE, PAE off
+  in long mode, paging off in 64-bit code), MOV DR (read and write;
+  DR4/5 alias, #UD under CR4.DE), LMSW, CR4.TSD, IOPL on IN/OUT/INS/OUTS
+  and CLI/STI, the BCD instructions as QEMU's helpers, PUSHA/POPA, LDS
+  and friends, SALC; TF single-steps (one instruction a block, #DB with
+  DR6.BS at the RIP it left). Unclaimed ports read all ones. A fault
+  pushes RFLAGS with RF set; INT n and INT3 push RF clear at any CPL
+  (QEMU 11 pushed 0x202 for INT3 at CPL 3, not the RF = 1 oracle_x86.py
+  describes). #GP for a gate is vector * 8 + 2 in long mode too (QEMU 5
+  had * 16). machines/x86-bare-reset.json enters at the reset vector,
+  `boot_ticks` 0 (QEMU's TSC at _start64 is 25: 24 instructions before
+  it, so x86-bare.json's 24 holds). All eleven tests match QEMU's UART
+  and full trace from reset (t_mode 16k lines, t_trap 11k, t_pf 50k,
+  t_user 5k, t_alu 402k), and the X86-2 seven still match from
+  _start64 on x86-bare.json; tracecheck has the four new runs;
+  tools/x86_fuzz_diff.py --mode 32/16 runs protected and real mode
+  against unicorn's UC_MODE_32/16 (clean; a 16-bit BSWAP is QEMU 5's
+  difference) and the gate runs both with memory operands, 64-bit
+  programs now running on page tables. Engine and loader changes: a
+  fetch fault the arch does not count re-holds the line before (the CALL
+  into an NX page shows the #PF taken, QEMU's line); a page-crossing
+  access to contiguous pages has a physical address for the trace
+  record; a PT_LOAD of zero-fill alone whose p_paddr is not its p_vaddr
+  is not loaded (t_mode's .bss would have zeroed its .low in ROM;
+  docs/snapshot-format.md's image hash says so). Not modelled: task
+  switches, call and task gates and IRET with NT (#GP), virtual-8086
+  entry and exit, the I/O bitmap, the STI/MOV SS shadow (nothing
+  interrupts yet; QEMU's trace showed no effect of it), debug
+  breakpoints, ARPL/BOUND/LAR/LSL/VERR/VERW (`not_implemented`), AC,
+  segment limits on data, and stale TLB entries (the slow path always
+  walks: a PTE changed without INVLPG is seen at once, where QEMU may
+  keep the old one); the SMC stop stays conservative and HLT with IF
+  set still has nothing to wake it (X86-6). The GDB register description
+  stays 64-bit in every mode. X86-5 inherits: an `Entry` (State + Sys)
+  that holds every kvm_sregs field in QEMU's attribute format, CPL in
+  `Sys.cpl` (KVM's is SS.DPL), the MSRs above, and paging that refuses
+  1 GiB pages unless `pdpe1gb` is set -- KVM's CPUID will offer them;
+  hardware's A bits and RF differ from QEMU's (t_pf.c, t_trap.c). X86-4
+  inherits: CR0.TS is kept but #NM is not raised, CR4.OSFXSR is not
+  checked, and the x87/SSE state is not in `State` yet.
+- **X86-4. SSE, SSE2 and SSE3, and x87.** Integer and floating-point
+  SSE on the v128 IR and softfloat (MXCSR's rounding and exception
+  flags; DAZ/FTZ), FXSAVE/FXRSTOR, LDMXCSR/STMXCSR, and #NM via CR0.TS.
+  x87 is done to the extent the kernel census and Buildroot's userland
+  need. The 80-bit format is softfloat work; it is scoped at the census,
+  not before. Acceptance: t_sse, t_sse_int and t_fp match QEMU; the fuzz
+  diff covers SSE.
+  **Done (2026-11-22).** Floating point is src/arch/x86/xfloat.zig, not
+  the IR's ARM-semantics softfloat: binary32/64 and the 80-bit format as
+  QEMU 11's softfloat runs them for target/i386 -- the x87 NaN rule for
+  SSE too (QEMU's float_2nan_prop_x87, not the SDM's first-operand rule),
+  the negative default NaN, tininess and FTZ after rounding, DAZ, DE for a
+  used denormal operand (not for conversions to integers), x87 precision
+  control with the 80-bit exponent range, invalid 80-bit encodings
+  (unnormals, pseudo-NaNs/infinities) as IE. The state is in `State`:
+  XMM0-15, MXCSR, the eight x87 registers by physical number (MMX's
+  aliases), FCW, FSW less TOP, TOP, QEMU's tags (1 empty), FIP/FDP/FCS/
+  FDS, and `xtmp`, a memory operand's 16 bytes on their way to a helper.
+  CR0.EM/TS/MP and CR4.OSFXSR are in the block key. src/arch/x86/
+  vec_lift.zig lifts MMX, SSE to SSE3 and the x87: moves (MOVAPS & co.,
+  MOVSS/SD, MOVL/HPS, MOVD/Q, MASKMOV*) are IR v128/i64 state and guest
+  accesses, the rest goes through three helpers -- `sse` (simd.zig, the
+  register file, MXCSR's flags ORed in), `x87` (x87.zig; x87_trans.zig
+  ports QEMU's F2XM1, FYL2X, FYL2XP1, FPATAN with its polynomials and
+  128-bit arithmetic, FPREM/FPREM1, FSCALE, FXTRACT, FSIN/FCOS/FPTAN/
+  FSINCOS through the host C library as QEMU does) and `fpu` (FXSAVE,
+  FXRSTOR, FNSTENV, FLDENV, FNSAVE, FRSTOR, FWAIT, translating the whole
+  area before touching it). Checks by QEMU's vex classes: SSE #UD without
+  OSFXSR, then #NM with TS, then #UD with EM; MMX skips OSFXSR; CVTPI2PS
+  and its kin, EMMS, MOVNTI have none; x87/FXSAVE #NM with EM or TS; WAIT
+  #NM with MP and TS; a 16-byte operand #GP(0) unless aligned (not
+  MOVUPS/MOVUPD/MOVDQU/LDDQU/CVT(T)PD2PI). QEMU's quirks, matched (the
+  tester's list is oracle_x86.py's docstring): no #XM ever, LDMXCSR and
+  FXRSTOR keep MXCSR's reserved bits, FXSAVE's MXCSR_MASK 0000ffff and
+  FIP/FDP zeros with FOP and the slots' padding unwritten, OSFXSR clear
+  skips MXCSR and XMM in FXSAVE/FXRSTOR, exact RCP/RSQRT without flags,
+  MIN/MAX by a signalling compare, no x87 stack faults, C1 never set for
+  a rounded-up result, FLDCW keeping 16 bits, only FWAIT/FNOP raising #MF
+  (and only helpers that merge flags setting ES again: FLDCW unmasking a
+  set flag does not), FSQRT of -0 setting C2, FPREM1's quotient bits
+  never set, FRNDINT rounding twice under PC 24/53, FSCALE's count
+  saturating, FLDENV preparing its access as a store, MMX writing only
+  the significand, MMX's entry (TOP 0, all tags valid) before its loads
+  but CVTPI2PS's after. The text trace gains the FPU (docs/trace-format
+  .md, flag bit 0: `fcw fsw ftw mxcsr fpr0-7 xmm0-15`) for a machine
+  file with `"fpu": "sse"` (machines/x86-bare-fpu.json), oracle_x86.py
+  --fpu converts QEMU's -d cpu,fpu, and the trace reader check composes
+  the same names from the state; run_arch traces t_sse, t_sse_int and
+  t_fp so and tracecheck has them. All 14 x86 tests match QEMU's UART and
+  trace (300k lines each with the FPU state; t_sse whole), the 11 others
+  still match KVM (kvm_check.py), and tools/x86_fuzz_diff.py --sse
+  (with and without --mem; in the gate as x86-fuzz-sse/-sse-mem) is clean
+  against unicorn on SSE to SSE3 with edge-value registers and random RC
+  (two of 66/F2/F3 left out: QEMU 5 takes them differently; MXCSR's flags
+  are not comparable, unicorn never shows them). KVM snapshots keep the
+  FPU (format version 3; read through KVM_GET_XSAVE, KVM_GET_FPU's MXCSR
+  being stale under XSAVES), --from-kvm loads it and kvmcheck compares
+  the x87/MXCSR/XMM state after an FPU instruction, taking KVM's after
+  RCP/RSQRT and the transcendentals. t_sse, t_sse_int and t_fp are not
+  in kvm_check.py: they exercise QEMU's differences from hardware on
+  purpose (LDMXCSR's #GP for reserved bits, the NaN rule, FLDCW's 16
+  bits, C1 and C2, FXSAVE's contents), so the first difference ends each
+  session -- kvmcheck reports exactly those. GDB sees XMM0-15, MXCSR,
+  FCTRL, FSTAT and FTAG (ST0-7 still zeros). Not done: MMX's exponent
+  bits (QEMU leaves them too), the undocumented 66 0F 12/16 register
+  forms QEMU 11 runs as MOVLPD/MOVHPD (#UD here, as capstone), FBLD/FBSTP
+  checked only by a unit test, AVX/XSAVE (qemu64 has neither). X86-6
+  inherits: musl's long double and the kernel's FXSAVE paths run here
+  but only the tests have checked them; FSIN & co. depend on the host's
+  libm as QEMU's do; kvmcheck needs an adoption list for QEMU's SSE/x87
+  quirks before the FP tests (or Linux userland) can be checked under
+  KVM.
+- **X86-5. KVM to the interpreter.** `ladybug emu --from-kvm snap` builds
+  an x86 machine from a KVM snapshot (`kvm_regs`, `kvm_sregs`, the RAM,
+  and the MSRs the snapshot gains) and runs it on the IR. The check
+  runs a test image under KVM to an instruction count, snapshots it,
+  then continues under both KVM single-stepping and the interpreter,
+  and compares every step's registers. Flags that are architecturally
+  undefined are masked there, since hardware's are not QEMU's.
+  Acceptance: the x86 suite agrees with KVM from a snapshot at every
+  tenth of its run.
+  **Design (2026-11-22).** The KVM half's `Machine` builds its own boot
+  state and devices; the check needs a machine file's memory map, the
+  qemu64 CPUID and control over every step, so it has its own small
+  harness over the same `kvm.zig` handles and snapshot format (src/
+  x86_kvm.zig). The image runs under KVM from the reset vector; KVM is
+  the reference throughout, the sessions are compared with it. The
+  interpreter leads each step (it says where an exception goes, which KVM
+  is then run to with an instruction breakpoint, since TF would show in
+  the frame) and its devices answer KVM's port reads. What the SDM leaves
+  undefined, and the QEMU-vs-hardware differences oracle_x86.py lists,
+  are taken from KVM into the session (counted), so the run goes on. The
+  snapshot format gains the MSRs the CPU models and DR0-3/6/7 (version 2;
+  version 1 still reads).
+  **Done (2026-11-22).** `ladybug kvmcheck -M MACHINE IMAGE --tenths`
+  (src/x86_kvm.zig) and `ladybug emu --from-kvm SNAP` (image optional).
+  The harness maps the machine file's RAM and ROM into a VM, sets
+  `kvm_state.qemu64Cpuid()` and the reset state (`Entry.reset` through
+  `kvm_state.kvmFromEntry`), loads the image and single-steps from the
+  reset vector. At a start point it captures `kvm_regs`, `kvm_sregs`,
+  the twelve MSRs of `x86_64.SNAPSHOT_MSRS`, the debug registers and the
+  memory (src/snapshot.zig, version 2; `ladybug run --snapshot`/restore
+  keep them too), and builds an emu session from it (`applyKvmSnapshot`:
+  memory page by page, `kvm_state.loadCpu`, the TSC continuing from
+  KVM's, paging with the host's 1 GiB pages). Each step: every session
+  runs one instruction (run(1); a REP to its end), KVM one step, and the
+  GPRs, RIP, RFLAGS less TF and RF, the six segments, LDTR, TR, GDTR,
+  IDTR, CR0/2/3/4, EFER and CPL are compared (attributes without the
+  limit's bits 19:16, which QEMU keeps for a loaded descriptor and not
+  for SYSCALL's; a null segment by selector, and FS/GS base). Taken from
+  KVM and counted: undefined flags (`kvm_state.undefinedFlags`: the
+  logic ops' AF, MUL's SZAP, DIV's all, BT's OSAP, BSF/BSR's all but ZF,
+  a shift's AF and OF past 1, a double shift past the size, the BCD
+  ones), RDTSC/RDTSCP/RDMSR TSC, CPUID (KVM answers leaf 0xd's EBX, the
+  XSAVE size, itself), BSF/BSR of zero (QEMU zero-extends a 32-bit
+  destination), SYSCALL's arithmetic flags, SYSRET's SS, and the SS of an
+  interrupt through an IST at the same CPL (QEMU nulls it; hardware
+  only on a CPL change -- a difference oracle_x86.py did not list). The
+  check: the interpreter alone counts the steps (a REP one, as KVM steps
+  it; KVM alone would not do, its TF lands in exception frames and the
+  guest takes another path), then one lockstep run from the reset vector
+  with a session from a snapshot at 0 and each tenth, each to the next
+  (`--to-end`: each to the halt), so every step is compared once, from
+  a snapshot at most a tenth back. All eleven tests agree, both ways (on
+  a Debug build, 32 s two at a time and 0.67 GB; `--to-end` 122 s one at
+  a time and 2.5 GB); tests/firmware/kvm_check.py runs them, `x86-kvm`
+  in the gate (skipped without /dev/kvm). The sessions allocate from
+  `smp_allocator`: stepped an instruction at a time a session frees and
+  retranslates blocks all the time, which a Debug build's allocator never
+  reuses (t_alu's ten to the end held 4.2 GB that way). What single-stepping a Zen 3 under
+  KVM 6.18 needed: REP strings are one step; MOV SS/POP SS hold a step
+  back by one instruction at that step or the next (the session catches
+  up); KVM moves past an OUT before its exit and finishes an emulated
+  MMIO access without a step (exits are completed with immediate_exit,
+  and a finished instruction is the step); a read-only memslot turns the
+  walk's locked write of a PTE in ROM into an emulated instruction (ROM
+  is writable under KVM); KVM re-arms its TF only at the pc it last saw
+  (KVM_SET_GUEST_DEBUG every step) and drops the guest's TF with its own
+  (put back from the session's); PUSHF, INT n/INT3/INTO/INT1, SYSCALL,
+  SYSENTER, SYSRET and SYSEXIT run to a breakpoint; a guest #DB (t_trap's
+  TF) is intercepted and injected with KVM_GUESTDBG_INJECT_DB, DR6 as
+  hardware reported it. Not covered: memory is not compared (registers
+  only; a store's difference shows when it is read), MSRs are compared
+  only through RDMSR, a snapshot taken while the guest's TF is set
+  loses it (KVM hides it), and the sessions drive one vCPU with no
+  interrupts. X86-4 inherits: the snapshot has no x87/SSE/XSAVE state
+  (KVM_GET_FPU/XSAVE then), and the qemu64 CPUID given to KVM must grow
+  with the features X86-4 models; SSE's undefined results (none in SSE2
+  integer ops) need no mask, but x87's do. X86-6 inherits: the harness
+  has no interrupt delivery (a LAPIC timer under KVM needs the in-kernel
+  irqchip, which changes HLT's exit) and answers MMIO with zeros, so a
+  device check needs the interpreter's device answers routed to KVM as
+  the ports are.
+- **X86-6. microvm and Linux.** The board as plugins (i8259, PIT, RTC,
+  16550 on the ports, fw_cfg) and in the core (the LAPIC and its timer,
+  the IOAPIC, as RISC-V's ACLINT and PLIC went); qboot from reset;
+  machines/x86-microvm-linux.json; firmware/build_x86_64.sh (Buildroot,
+  as for riscv32: Linux 6.12, musl, an initramfs). The TSC and the
+  LAPIC timer run on QEMU's icount clock. Acceptance: the kernel's first
+  20M instructions match QEMU's fingerprint, and it boots to a shell
+  whose console is QEMU's word for word.
+  **Design change (2026-11-22).** The i8259 pair, the PIT and fw_cfg go
+  in the core with the LAPIC and IOAPIC (src/arch/x86/board.zig,
+  fw_cfg.zig; `"interrupt_controller": {"kind": "microvm"}`); only the
+  RTC (plugins/mc146818.lua) and the 16550 stay plugins. The PIC's
+  vector comes from an interrupt-acknowledge the CPU makes at delivery,
+  ISA lines feed the PIC and the IOAPIC both, the PIT drives line 0 on
+  every update as qemu_set_irq does (QEMU re-raises a high line, and an
+  edge-triggered IOAPIC pin takes each raise as an interrupt), and fw_cfg
+  is x86_load_linux's work on the -kernel file -- none of which the
+  plugin ABI says. The firmware is `qboot.rom` (microvm's with ACPI
+  off), not `bios-microvm.bin`.
+  **Done (2026-11-22).** firmware/build_x86_64.sh is Buildroot 2025.11.3
+  as for riscv32 (its own GCC 15.2, x86-64 baseline, musl, BusyBox) and
+  Linux 6.12.47 from a defconfig of its own for microvm: one CPU, no PCI,
+  ACPI, KASLR or CPU-bug mitigations, an LZ4 bzImage holding an
+  uncompressed initramfs, the command line built in (console=ttyS0); it
+  pins the bzImage (one build) and QEMU's qboot.rom by SHA-256 and drops
+  its 8 GB build tree when done. machines/x86-microvm-linux.json is
+  `qemu-system-x86_64 -M microvm,acpi=off,x-option-roms=off,pic=on,pit=on,
+  rtc=on,auto-kernel-cmdline=off -m 128M -icount shift=3,sleep=off -rtc
+  clock=vm,base=...`: qboot in 64 KiB of RAM at the top of 4 GiB, aliased
+  at 0xf0000 (x86_bios_rom_init's writable isa-bios), from the reset
+  vector; fw_cfg on ports 0x510/0x514 with DMA (QEMU's items, the setup
+  sectors with x86_load_linux's header patches, the files in QEMU's
+  sorted order); qboot builds the e820 map and MP table and enters the
+  kernel's 32-bit entry. board.zig ports QEMU 11's i8259.c (ELCR, poll,
+  rotation, the cascade), i8254.c (its transition arithmetic, truncation
+  and the +1 ns included: a mode-2 rising edge is often seen only a tick
+  late, as in QEMU), ioapic.c (version 0x20, remote IRR, EOI broadcast,
+  an MSI to the LAPIC) and apic.c (TPR/PPR, ISR/IRR/TMR, LINT0 ExtINT,
+  the timer from initial_count_load_time, spurious, a disabled APIC);
+  the CPU takes CPU_INTERRUPT_HARD between instructions with IF set and
+  no STI/MOV SS/POP SS shadow (now modelled: one instruction, the block
+  under it is one instruction long), through cpu_get_pic_interrupt,
+  pushing RFLAGS with RF set (QEMU's exception_is_fault calls an external
+  interrupt a fault). Time is the icount clock in ns: the TSC, the PIT and
+  the APIC timer read it at the instruction (counting itself); their
+  deadlines become clocks, fired earliest first; HLT sleeps until one, a
+  wake landing on the deadline itself (the skew, as RISC-V's), and a
+  wake stops at the event that woke it. What the lifter raises (INT n,
+  INT3, a decoded #UD, a translate-time #GP) takes its instruction's
+  time (`exceptionTimed`), as QEMU raises it without rewinding icount --
+  qboot's real-mode INT 10h/15h calls had put the kernel's first RDTSC
+  22 instructions behind. tests/firmware/linux/x86_microvm.py boots it
+  (75 s on a Debug build) and the console -- timestamps, the login,
+  `uname -a`, the arithmetic -- is QEMU's word for word
+  (linux/expected/x86-microvm.{qemu,ladybug}.console); the first 20M
+  instructions from reset match QEMU's trace (50M checked once; tests/firmware/x86/
+  expected/x86-microvm.kernel.sha1, `x86-kernel` in the gate, 2 min);
+  oracle_x86.py --linux traces it. Elsewhere: the engine no longer writes
+  a chain link into a block its lookup freed (a flush or a dropped stale
+  block: alternatives patching hit it); kernel_check.py takes x86's
+  lines of varying width; the System can forward a raise of a line
+  already high (`repeat_raises`, x86 only). Not done: the snapshot of a
+  microvm session keeps the board's state in the core but fw_cfg's
+  contents come from the image again; plugins' time ignores the core's
+  wake skew (the RTC and the 16550 read time a few ns off after a wake --
+  nothing at boot looks); the PIC's special mask and poll mode are
+  ported but unexercised; NMI, SMI, INIT/SIPI are dropped; kvmcheck
+  still delivers no interrupts. X86-7 inherits: the board's devices
+  (PIC, PIT, IOAPIC, LAPIC) for the pc machine as they are; fw_cfg for
+  SeaBIOS needs pc's items (etc/e820 with the BIOS ranges, the ACPI
+  tables QEMU builds, bootorder, etc/smbios); the mc146818 plugin with
+  pc's CMOS bytes; no port 0x61 (pc has the speaker and its PIT gate,
+  microvm does not), no i8042, no PCI config space yet.
+
+- **X86-7. SeaBIOS on the PC.** QEMU's `pc` board as far as SeaBIOS
+  (`bios-256k.bin`, QEMU's own) needs to reach its boot prompt: the
+  i440FX and PIIX3 PCI config space, the i8042, the CMOS, the DMA and
+  ISA bridges as plugins, and the VGA text buffer as RAM. x86 firmware
+  is mostly BIOS and UEFI; this is the one that can be checked against
+  QEMU instruction for instruction. Acceptance: SeaBIOS's serial log
+  and trace match QEMU's from reset to the boot prompt. OVMF (UEFI on
+  q35) comes later, if this one goes well.
+  **Design change (2026-11-23).** The board is pinned minimal:
+  `-M pc-i440fx-11.1,acpi=off,hpet=off,smbus=off,smm=off,vmport=off,
+  graphics=off -global apic-common.vapic=off -nodefaults -boot menu=on`
+  -- no PIIX4 PM (so no ACPI tables to build: fw_cfg's are the e820,
+  SMBIOS, boot-fail-wait, bootorder, bios-geometry and the fixed items),
+  no kvmvapic option ROM, no VGA (with no graphics SeaBIOS's console is
+  COM1, its sercon; the debug port is compiled out of the bios-256k.bin
+  QEMU ships here, Arch's seabios 1.17.0-2, so the serial port is the
+  log). Without a VGA, 0xa0000-0xbffff is QEMU's unassigned PCI space,
+  not a text buffer. The chipset goes in the core (src/arch/x86/pc.zig,
+  `"interrupt_controller": {"kind": "pc"}`) with the PIC/PIT/APICs: PCI
+  configuration and PAM remap memory, port 0x61 reads the PIT's channel
+  2, and the i8042 owns ports 0x60 and 0x64 around the speaker's 0x61 --
+  none of which a plugin can (a peripheral is one port range). The DMA
+  controllers are a plugin (plugins/i8257.lua); the CMOS is
+  plugins/mc146818.lua with the pc's bytes.
+  **Done (2026-11-23).** machines/x86-pc-seabios.json runs QEMU's
+  bios-256k.bin (the image, a 256 KiB ROM at the top of 4 GiB) from the
+  reset vector; oracle_x86.py --pc traces QEMU's board. pc.zig ports
+  QEMU 11's pci_host.c (0xcf8/0xcfc, PIIX3's RCR at 0xcf9), pci.c's
+  write and write-1-to-clear masks and BAR sizing for 00.0 i440FX, 01.0
+  PIIX3 and 01.1 its IDE (reset values as QEMU's config space holds
+  them, subsystem 1af4:1100), pam.c (thirteen segments plus SMRAM's
+  D_OPEN window: each a RAM region whose bytes swap with a shadow
+  region at 2^44 when a mode shows the PCI side -- the isa-bios, the
+  ROM's top 128 KiB -- or RAM, read-only with writes dropped for mode 1
+  and the PCI side), pcspk.c (port 0x61: channel 2's gate, which
+  board.zig's PIT now takes, its output, the refresh toggle), port92.c,
+  pckbd.c with extended state and ps2.c's keyboard and mouse, and IDE
+  with no drives (every register 0). fw_cfg gains the pc's items (the
+  e820 with AMD's HyperTransport hole for 40 physical bits, SMBIOS's
+  anchor and tables as a dump of QEMU's fw_cfg shows them -- for 128
+  MiB, the only size the pc takes --, numa, hpet, nographic and
+  boot_menu). CPUID answers QEMU's TCG hypervisor leaves
+  (0x40000000: "TCGTCGTCGTCG", max 0x40000001), which SeaBIOS reads 63
+  instructions in; nothing else needed changing in the CPU. SeaBIOS
+  prints its banner and "Press ESC for boot menu." (1.58M instructions),
+  waits out the menu on the PIT's interrupt with HLT, tries the floppy
+  and the disk (none) and prints "No bootable device." (5.84M): the
+  console is QEMU's byte for byte (tests/firmware/x86/expected/
+  x86-pc-seabios.console) and the first 10M instructions from reset
+  match QEMU's trace (x86-pc-seabios.sha1; tests/firmware/x86/
+  seabios_check.py, `x86-seabios` in the gate, about 70 s; skipped
+  without QEMU's bios-256k.bin of the pinned SHA-256). A snapshot taken
+  in the menu wait and restored runs on as the straight run does. Not
+  done: the IDE's bus-master DMA (BAR4 is sized and programmed but maps
+  nothing), PCI INTx routing (PIIX3's PIRQ registers are kept, nothing
+  raises an INTx), the floppy controller (QEMU's is there but SeaBIOS
+  leaves it alone with no drive in the CMOS; its ports read as nothing
+  here), A20 off and a guest reset through ports 0x92/0xcf9 or the i8042
+  (logged, not done), keyboard input from the host (ESC reaches SeaBIOS
+  through the serial console), and option ROMs. OVMF on q35 next, if
+  wanted.
+
+**Order (revised 2026-11-22):** X86-1, X86-2, X86-3, then X86-5, then
+X86-4, X86-6, X86-7. Handing a KVM snapshot to the interpreter was
+the reason x86 is on the roadmap, and it needs only the integer ISA
+and the system.
+
+Not in scope: SSSE3 and later, AVX, XSAVE, AES-NI, SMM, VMX/SVM,
+task switches, the I/O permission bitmap (IOPL alone decides),
+segment-limit checks on data, and multiple CPUs. The KVM half stays as
+it is.
+
+### M15 — Structure (proposed 2026-11-22)
+
+Refactors that the next architectures would otherwise pay for, one at
+a time, between the milestones' phases. None of them changes behaviour:
+the gate is the acceptance for each.
+
+- **R1. One frontend interface.** src/session.zig switches over the
+  core 69 times, and 31 of those name architectures one by one. Each
+  arch module (src/arch/{arm/m,arm/a,arm/a64,mips,riscv}.zig) exports
+  one `Frontend` declaration: its name, ELF machine and trace schema;
+  `create(session, machine, image)`; its disassembler; its named status
+  register; the snapfile layout; and its reset. `Core` becomes a union
+  generated at comptime from a list of frontends. Every switch that
+  only forwarded to the engine becomes `inline else`, and the rest call
+  the frontend's declaration. Adding x86 is then one entry in the list
+  and one module. Acceptance: no `.riscv =>`-style arm left in
+  session.zig outside the frontend list, and the gate.
+
+  **Done (2026-11-22).** Each frontend is a frontend.zig beside its
+  cpu.zig, exported as the module's `Frontend`: `name`, `arch_names`,
+  `Cpu`, `State`, `status_reg`/`status`, `claims(desc)`,
+  `create(*Setup)`, `elfArch`, `loadAddr` (MIPS's KSEG mapping),
+  `reset`, `traceFlags`, `saveCore` (the M profile's drops a
+  plugin-error stop) and `listing`. `session.frontends` lists them,
+  `Core` is a union generated from it with `@Union`, and all 38
+  switches on it are `inline else`; the snapshot layout hash and schema
+  come from `F.Cpu.Core` and `F.State`. `Setup` gives a frontend's
+  create the image and device-tree loading (`loadImage`, `loadDtb`,
+  `readBeside`, `dtbSize`) and `adopt`; the Malta PROM environment, the
+  RISC-V reset ROM and the arm64 Image header moved into their
+  frontends. `mCpu`/`aCpu` became `cpuOf(F)`; the fuzzer stays the M
+  profile's (`emu.fuzz.Cpu`, compared at comptime). Left alone:
+  `ladybug disas` in main.zig/cli.zig, whose `--arch` names are its own
+  and which the x86 disassembler is changing, could later map to a
+  frontend's listing. The gate on a Debug build against the previous
+  commit's ReleaseFast reference: every check identical; arch's MIPS
+  t_except differed from QEMU once and matched on the rerun with both
+  builds (a QEMU-side flake under load); python (55 passed) ran on
+  the rerun with LADYBUG_PYTHON set.
+- **R2. One QEMU oracle.** The seven tests/firmware/oracle_*.py
+  scripts each launch QEMU, stream its log through a FIFO, parse `-d
+  cpu`, and handle --start-pc, --stream and --max-insns.
+  tests/firmware/qemu_oracle.py takes all of that; each arch keeps a
+  short module with its machine, CPU pin, state regex and line format.
+  Acceptance: every oracle's output on the suites is unchanged, byte
+  for byte.
+
+  **Done (2026-11-23).** tests/firmware/qemu_oracle.py has the QEMU
+  side: `run_until_done` (the UART poll, the done marker and its
+  settle time, SIGTERM-then-SIGKILL or straight SIGKILL), `Stream`
+  (QEMU's -D log through a FIFO, read as it comes, ending at the
+  caller's limit, the timeout, QEMU's exit or a quiet log with the done
+  marker seen), `states_of` (a whole log's dumps less the TBs that
+  stopped before running), `regex_events`/`stream_regex_trace` (the
+  same, streamed, for MIPS and RISC-V), `Tracer` (states before each
+  instruction in, lines out: the start pc and its comment line,
+  --max-insns, --stop-pc) and `write_trace`/`write_entry_trace` (the
+  two file forms the oracles had). oracle_qemu.py (M profile),
+  oracle_a32.py, oracle_a64.py, oracle_mips.py, oracle_riscv.py and
+  oracle_x86.py keep their board, CPU pin, state regex, line format
+  and CLI, and every name others import; run_arch.py's UART run uses
+  `run_until_done` too. 1,900 lines of oracle became 1,497 plus 372
+  shared. Cleanup: QEMU runs in its own process group with
+  PR_SET_PDEATHSIG = SIGKILL (an oracle killed outright takes its QEMU
+  along), and is SIGKILLed on every way out of `run_until_done` and
+  `Stream` -- exceptions, KeyboardInterrupt, and SIGTERM/SIGHUP, which
+  become SystemExit -- and the FIFO and the oracle's scratch directory
+  go with it. Before, an oracle that died between starting QEMU and
+  opening the FIFO's read end (oracle_riscv.py --stream on a raw Image
+  without --start-pc: entry_of raised) left QEMU blocked in its open
+  forever. Non-stream runs still log to a file in the scratch
+  directory: QEMU running ahead of the reader is what their traces'
+  ends (the instructions after the done marker) are made of.
+  Verified: each oracle's output -- the trace's SHA-256, the UART's,
+  stderr and the exit status -- for every test of every run_arch.py
+  arch (QEMU, and Unicorn where run_arch uses it), the other modes
+  (--from-reset, --start-pc, --stream, --census, --pc-mode next,
+  UART-only, --print-cmd) and the kernels and BIOS 400k instructions
+  in (Malta BE and LE, RISC-V 32 and 64 under OpenSBI, x86 microvm
+  --linux, x86 --pc SeaBIOS), old scripts against new, 163 runs each,
+  twice before and twice after (the second after merging
+  emu/multiarch). 131-133 are identical byte for byte, every kernel
+  and BIOS trace among them. The other 30-34 are the ones two runs of
+  the old scripts disagree on too: A32/v7-A runs without -icount, whose
+  traces end where QEMU was stopped after the done marker; the timer
+  tests (t_irq, t_gic2, t_timer, Malta's t_timer); RISC-V t_csr and
+  v7-A t_neon, whose UART is how far they got before the timeout; the
+  MIPS census from reset; and Malta t_except's PIT (the same trace in
+  5 of 6 runs old and new, one odd one each). For those, the traces
+  were compared a thousand lines at a time over the length both runs
+  have: old against new agrees exactly where old against old does
+  (everywhere, or diverging at the same early point for the timer
+  tests). run_arch.py --trace --ladybug (ReleaseFast) on all 13 arches:
+  every test passes.
+- **R3. A faster gate.** percommit.py runs about 25 checks one after
+  another, for about an hour, with `reader` and `instr` taking ~500 s
+  each. The checks become jobs on a pool (`-j`, default nproc/2), each
+  writing to its own scratch directory, and the report keeps the
+  current order. A `--quick` tier (trace, determinism, snapshot, the
+  arch suites, the disassemblers, the unit tests) covers each commit,
+  and the full run covers each milestone. Acceptance: the same verdicts
+  as the serial run, with the full gate under 15 minutes on this
+  machine.
+
+  **Done (2026-11-22).** percommit.py runs its checks as jobs on a
+  pool: `-j` (default nproc/2, capped at one per GB of MemAvailable),
+  each job in its own scratch directory as cwd and `$TMPDIR`, a CPU
+  weight for the checks that run their own threads, and a memory
+  budget (`--mem`) that the few big ones (revcheck, arch-v7a,
+  arch-riscv) count against. arch is one job per architecture, instr
+  four, reader checks its runs three at a time; each still reports one
+  line, in the old order. Before the pool, the arch suites are built
+  and then the reference traces recorded. `--quick` is the per-commit
+  tier (unit -- a new `zig build test` check -- trace, determinism,
+  snapshot, the disassemblers, arch): 4 minutes. Verdicts: the full
+  gate at `-j 1` (77 min) and three runs at `-j 12` agree line for
+  line, all passing. The full run took 16-18 min at `-j 12` with
+  other agents' builds holding the load at 18-24 on the 24 CPUs; its
+  jobs add up to 4,630 s serially, so an idle machine is under 10.
+  Races the pool exposed, fixed: tracecheck.py's v4t machine file at a
+  fixed temp path (every check that lists the runs rewrote it);
+  bench.py's workload builds, a_fastmem's demand pager and the hazard
+  programs built in place with a shared common.o; run.py's work
+  directory shared by run-c and run-lua, and its oracle cache and
+  generated machine files written in place; pytest's cache in the
+  tree; the capi test looking in /tmp, not `$TMPDIR`. And two QEMU
+  oracles that a loaded host changes: a32/v7a's UART runs now use
+  `-icount` (t_irq differed), and Malta's PIT, which runs from reset
+  on host time whatever `-icount` says, can raise IP2 before
+  t_except reads Cause -- run_arch.py reruns QEMU twice before a
+  trace difference from ladybug counts. instr_check.py's observe
+  step held two 6M-line traces in memory (9.6 GB); it streams them.
+- **R4. engine.zig, split.** It is 2,641 lines. The block cache with
+  its invalidation and SMC accounting (emu/tbcache.zig), and trace
+  forming and chaining (emu/chain.zig), move out. The run loop stays.
+
+  **Done (2026-11-23).** engine.zig is 2,042 lines (the toy-arch tests,
+  ~520 of them, stay with it), tbcache.zig 501, chain.zig 317. The
+  block types -- `Key`, `Tb`, `Opt`, `Epi`, `Deferred` -- never
+  depended on the arch and are now plain types in tbcache.zig, with the
+  jump cache's size and `jumpSlot`; `Link` is chain.zig's. The
+  functions stay `Engine`'s methods, unchanged: each file has an
+  `Ops(Self, Arch)` whose functions engine.zig aliases (`pub const
+  flush = cache_ops.flush`), so every call site, `self.find(...)` and
+  `self.freeTb(...)` alike, and the API other modules use are as they
+  were; pub, so the three files can call one another's (`optimizeTb`
+  and `needsExact`, which stay with the run loop, became pub for
+  chain.zig). tbcache.zig: lookup and find (the direct-exit chain, the
+  jump cache, the hash table), flush, eviction, the invalidation of
+  written code with its per-page counts, remaps, rechecks and stale
+  blocks, freeing. chain.zig: traceUsable, noteChain, joinTrace,
+  chainStep, linkTo, and linkExit -- the run loop's linking of the exit
+  it came through, moved as an inline fn. The epilogues (`settle`,
+  `discharge`, `stopped`) and the optimisation tiers stay in engine.zig
+  with the loop that drives them. The gate on a Debug build against
+  a89366f's ReleaseFast reference: `--quick` and trace, trace-opt1,
+  trace-defer, optcheck, jit, tracejoin, hazard, irqfz, snapshot,
+  revcheck, fastmem, a-fastmem, riscv-kernel and x86-kernel all agree,
+  but for MIPS t_except, which differed from QEMU at a different
+  instruction on each loaded run (Cause.IP2, the Malta PIT on host time,
+  as in R1) and matched four times out of four for both builds when the
+  machine was idle. bench.py, base against split (ReleaseFast, 5-15
+  interleaved runs; MIPS): loop 342/335 and 342/340 swapped, branchy
+  198/200, irq-loop 86/90, smc 9.6/9.7, a-mmu 307/306, a64-loop
+  273/282, a32-loop 309/310, a64-branchy 151/151, a32-branchy 134/132;
+  400M instructions of the riscv32 Linux boot 6.13-6.38 s against
+  6.13-6.22, of the x86 microvm one 17.9-18.3 s against 17.7-18.5.
+
+Order: R1 now, before X86-2 wires x86 in; R3 next; R2 and R4 between
+later phases.
+
+### M16 — A GDB stub (proposed 2026-11-22)
+
+`ladybug emu --gdb [HOST:]PORT` (and `gdb PORT` in the emu debugger)
+serves GDB's remote serial protocol over TCP. With it, gdb, IDA,
+Ghidra and Binary Ninja can attach to any architecture ladybug runs.
+It is a front end to src/emu_debug.zig and has no execution model of
+its own: breakpoints, watchpoints, stepping, snapshots and reverse
+execution are the debugger's.
+
+- Packets: `qSupported` (PacketSize, `qXfer:features:read+`,
+  `ReverseStep+`, `ReverseContinue+`, `swbreak+`, `hwbreak+`,
+  `vContSupported+`), `?`, `g/G/p/P`, `m/M/X`, `c/s`, `vCont` (`c`,
+  `s`, `r` ranges), `Z0-Z4/z0-z4`, `bc/bs`, `qRcmd` (passed through to
+  the emu REPL, so `monitor goto 1234` and `monitor snap save` work),
+  `D`, `k`, and Ctrl-C (0x03) to stop a run. One thread, `qfThreadInfo`
+  answers `m1`.
+- **target.xml** for each frontend, using GDB's standard features so
+  gdb's own register names and pretty-printers apply:
+  `org.gnu.gdb.arm.m-profile` (and `.m-system`/`.secext` where the core
+  has them), `org.gnu.gdb.arm.core` + `.vfp`/`.neon`,
+  `org.gnu.gdb.aarch64.core` + `.fpu`, `org.gnu.gdb.mips.cpu` + `.cp0`,
+  `org.gnu.gdb.riscv.cpu` + `.csr`, and `org.gnu.gdb.i386.core` and
+  `.sse` (with `.64bit`). The register numbering maps to the state
+  schema (emu/trace.zig's `schemaOf`) through one table per frontend,
+  so it does not depend on the state's layout. That table is R1's
+  frontend's.
+- A software breakpoint never writes guest memory; it is the debugger's
+  pc breakpoint, so code hashes, traces and snapshots don't see it.
+  Hardware watchpoints are its watchpoints. A memory read goes through
+  the MMU as the CPU's current privilege would (`m` on a virtual
+  address), with a `monitor phys` switch.
+- Acceptance: tests/firmware/gdbstub_check.py drives `gdb -nx -batch`
+  against each arch's t_hello (Cortex-M, A32, A64, MIPS both endians,
+  RISC-V, x86 once it runs): break at `main`, `info registers`, `x/4x`,
+  `stepi`, `finish`, a watchpoint hit, `reverse-stepi` and
+  `reverse-continue`, a `monitor` command. Every value is checked
+  against the trace at the same instruction. It is a gate check.
+
+**Done (2026-11-22).** src/gdbstub.zig is the server, over
+src/gdbstub/packet.zig (framing, checksums, `}` escapes, run-length
+decoding, hex; unit-tested) and src/gdbstub/regs.zig (the table types and
+target.xml). Each frontend declares `gdb`: `arch`, `features` (registers
+in GDB's names, each a state-schema register by name, resolved at compile
+time, or a `special` the frontend reads and writes), optional `has`,
+`bigEndian` and `watch_before`. The tables: M profile (m-profile, vfp on
+an FPU, m-system, secext with the Security Extension), A32 (core, vfp
+D16 or D32, neon), A64 (core, fpu), MIPS (cpu, cp0, and an FPU of zeros,
+since GDB refuses a MIPS description without one), RISC-V (cpu, 20
+M/S-mode CSRs at 65 + n, virtual `priv`), and x86-64 (core with the x87
+registers as zeros, sse as zeros, segments), merged from emu/multiarch.
+Packets: `qSupported` (PacketSize, qXfer:features:read+, swbreak+,
+hwbreak+, ReverseStep+, ReverseContinue+, vContSupported+,
+QStartNoAckMode+), `QStartNoAckMode`, `?`, `g/G/p/P`, `m/M/X`, `c/C/s/S`,
+`vCont?`, `vCont` (c, C, s, S, `r` ranges), `vKill`, `Z0-Z4/z0-z4`,
+`bc/bs`, `qRcmd`, `qXfer:features:read:target.xml`, `qfThreadInfo` (m1),
+`qsThreadInfo`, `qC`, `qAttached`, `qSymbol`, `H`, `T`, `D`, `k`, Ctrl-C;
+anything else gets the empty reply. Stop replies carry `swbreak`,
+`watch`/`rwatch`/`awatch`, `replaylog:begin` at the start of the
+timeline, T02 for Ctrl-C, W00 for a guest that halted. GDB's ARM,
+AArch64, MIPS and RISC-V take a watchpoint as stopping before the access
+and single-step over it themselves (`have_nonsteppable_watchpoint`: seen
+in the packet log, gdb steps again after the report), so for those the
+stub goes back the one instruction (the debugger's `seek`); going
+backwards it stops after the access, which gdb steps back over. `c` runs
+in 200,000-instruction slices with the socket polled between them; a
+slice that ends on a breakpoint is that breakpoint. `monitor` lines go
+through `debugger.execute`, which `replOn` now calls too; `monitor phys
+on|off` and `monitor icount` are the stub's. `emu --gdb` waits for one
+connection before the first instruction (127.0.0.1 without a host; port
+0 is printed), and when gdb detaches the guest runs to its stop; `gdb
+[HOST:]PORT` in the REPL serves from where the guest is and returns to
+the REPL. tests/firmware/gdbstub_check.py (in percommit.py as `gdbstub`,
+~10 s): gdb -nx -batch on M3, M4F (D registers checked), M33, A32 v5TE,
+v7-A, A64, MIPS both endians, RISC-V and x86, each passing every step,
+with every register gdb shows equal to the trace at `monitor icount`
+(the next line's pc), and a raw-protocol client for Ctrl-C, X/m,
+`monitor phys`, P/p and qXfer in pieces. Gaps: no `qXfer:memory-map`
+(gdb's `load` to flash and IDA's segment list), `vFile`, non-stop mode,
+`qXfer:threads`, conditional breakpoints evaluated in the stub, or
+`qOffsets`; MMIO is not readable (`m` errs); x86 in 16/32-bit modes is
+still described as 64-bit; A32/A64 CPSR writes change only the flags,
+MIPS CP0 is read-only; a `monitor` command that moves the guest needs
+`maint flush register-cache`; gdb's breakpoints outlive a dropped
+connection in the REPL's debugger.
+
+### M17 — Firmware images (proposed 2026-11-22)
+
+Real dumps rarely arrive as ELF.
+
+- **Formats**, detected by content (`--format` overrides): Intel HEX
+  (with extended segment and linear addresses), Motorola S-records
+  (S1/S2/S3, the S7-S9 entry), U-Boot legacy uImage (header CRCs
+  checked, load and entry addresses taken, gzip and none compressions;
+  lzma/lzo named and refused), FIT images (the FDT parser that
+  RISC-V's device tree needed, extended to read `/images` and the
+  default `/configurations` entry: kernel, fdt, ramdisk and their load
+  addresses), and Android boot images (v0-v2 headers: kernel, ramdisk
+  and second stage at their addresses). A raw binary keeps `--base`.
+- **`--base auto`** for raw images: a base finder.
+  - For Cortex-M, the vector table: the initial SP lands in a RAM
+    region of the machine, and the reset and fault handlers are odd
+    addresses in the image at a common base.
+  - For everything else, pointers: every aligned word that, taken as
+    an address under a candidate base, lands on a string start or on a
+    function prologue the frontend's disassembler recognises. Bases are
+    tried on 4 KiB steps across the machine's ROM and RAM, and the
+    highest-scoring one wins, if it clearly beats the runner-up.
+  - `ladybug inspect FILE [--machine M]` prints the detected format,
+    the segments, the entry, and the base finder's top candidates with
+    their scores.
+- Acceptance: every test ELF in tests/firmware, converted by `objcopy -O
+  ihex/srec/binary` (and a uImage/FIT written by a test helper, since
+  mkimage is not installed), runs to the same trace as its ELF. The
+  base finder recovers the base of every stripped raw test image and
+  of the four Linux kernels, and it says "no clear base" on random data.
+
+**Done (2026-11-22).** src/image_formats.zig reads the five containers
+and `loader.parseOwnedWith` detects them by content, so `emu`, `fuzz`,
+`disas` and the C API all take them. Intel HEX: records 00-05 (03 is
+CS:IP, which GNU objcopy writes for an entry under 1 MiB). S-records:
+S0-S3, S5-S9, the end record required. uImage: header and data CRC32s,
+none or gzip, a multi-file image loads its first file, kernel_noload goes
+to `--base`; lzma, lzo, bzip2, lz4 and zstd are named and refused, and an
+`ih_arch` for another frontend is WrongMachine. FIT, through a new
+src/fdt.zig (the device tree work had none to extend): the default (or
+first) configuration's kernel, firmware, loadables, fdt and ramdisk at
+their `load`s, an image without one left in place, inline or external
+data (`data-offset`, `data-position`), and crc32/md5/sha1/sha256 hash nodes
+checked. Android boot v0-v2: kernel (gunzipped when it is gzip), ramdisk,
+second stage and v2's dtb, entry the kernel's; v3+ refused. std's flate
+reads the gzip trailer but does not check it, so ladybug checks its CRC32
+and size. Errors carry a line (hex, S-records) or a detail (the image,
+the compression), and a fuzz test over all five parsers finds no panic or
+leak. `emu --base ADDR|auto --entry ADDR --format F` (session.zig gained
+three options and nothing else); `ladybug inspect FILE [--machine M]`.
+The base finder (src/basefind.zig) is as designed, with three findings
+from the test images: ARM `movw`/`movt` pairs had to count as pointers
+(v7-M code builds addresses that way, not in literal pools), "the
+instruction after a return and its padding" as a function start (a leaf
+function has no prologue), and in the vector-table case the table's
+constraint alone decides when it leaves one base. A winner needs a score
+of 3, twice the runner-up's and 3 more. The arm64, RISC-V and ARM zImage
+kernels are placed by their headers (as QEMU's `-kernel` does): they are
+position-independent or hold no physical pointers, so pointers cannot
+place them; the Malta vmlinux images stripped to raw are found by pointers
+(0x80100000, score 31117 vs 2329 big-endian, 33174 vs 2716 little).
+tests/firmware/formats_check.py (in percommit as `formats`, ~50 s): all
+105 tracecheck runs (the real firmware at 300k instructions) as HEX,
+S-records, raw at `--base`, raw at `--base auto`, uImage, gzip uImage, FIT
+(gzip, external data, two hashes) and Android image, written by objcopy and
+tests/firmware/mkimage.py: every one matches its ELF's trace, console and
+stop, and `--base auto` finds every raw image's base (Cortex-M scores 5-83,
+A32 4-22, MIPS 8-53, RISC-V 9-47; runner-ups 0-4); the five kernels; random
+data on six machines; and a bad data CRC, a bad hex checksum and a truncated
+S-record file refused with exit 3. A 504-image sweep of random, text-like
+and sparse data on eight machines had no false base. Gaps: MicroPython's
+ELF has no sections (firmware/tools/mkelf.py wrapped it from the release
+.hex), so objcopy cannot convert it and the release .hex is checked against
+it instead; FIT signatures are not verified (hashes are); the pointer
+scorer reads 32-bit words except on A64.
+
+### M18 — Input record and replay (proposed 2026-11-22)
+
+A run is deterministic except for what comes from outside: console
+input (the UART's receive side) and nothing else today. Fuzz input is
+already its own file, and plugins have no host clock. Record and replay
+make an interactive session reproducible: a shell session typed into
+Linux can be replayed, traced, reverse-executed and diffed later.
+
+- `--record-input FILE` logs each byte the guest consumes, and each
+  `pending` answer that changed, with the instruction count at which
+  it happened. `--replay-input FILE` answers the same questions from the
+  log at the same counts, and the live console is not read. The log is a
+  small binary file with a header naming the image and machine hashes,
+  so a replay against the wrong run is refused.
+- Snapshots (snapfile, the snap tree) record the log position, so a
+  restore mid-replay resumes the input there. The debugger's reverse
+  execution, which already replays from keyframes, uses the log instead
+  of muting the console.
+- Acceptance: a scripted session (`ls`, `cat /proc/cpuinfo`, `echo`)
+  typed into the RISC-V and armv8 Linux boots through a pty, recorded,
+  and replayed twice, gives identical console output and binary trace
+  hashes all three times, and a snapshot taken mid-session and restored
+  under replay finishes the same.
+
+**Done (2026-11-22).** src/emu/input_log.zig. Console input that is
+live, recorded or replayed gets a timeline: each query (`console_read`,
+`console_pending`) is keyed by the clock the device sees (`icount`) and
+its place among the queries at that clock, and the guest sees only the
+bytes that had arrived by then. The log holds the arrivals rather than
+every read and pending answer -- both follow from the arrivals and the
+guest's own reads: header (magic `LBINPUT\0`, version, SHA-256 of the
+machine file and image, the retired count the recording started at),
+then `'A'` (clock, ord, bytes) and `'E'` (clock, ord) records, each with
+a CRC-32. A truncated, corrupt or foreign log is refused saying why.
+`--record-input` records the terminal by default. When the input closes
+and the guest has read it all, it writes `'E'` and stops the run; a
+replay stops at the same query, so both end on the same instruction.
+Snapshots (snapfile ENGN, and so snap-tree nodes) record the log
+position (bytes seen, their hash, the last query key). A restore under
+replay is refused if the log does not match. A recording may start from
+a snapshot taken before any input. Only a query at the latest key reads
+the terminal, so the debugger's reverse execution replays input from
+the timeline at the times it first came. The engine now takes a stop
+that arrives while the core sleeps. A guest in WFI waiting for input
+that may still come is exempt from the idle-wake limit. Before, a
+firmware idling on a UART poll timer stopped with `wfi` after 2^20
+wakes. tests/firmware/replay_check.py: `echo` (riscv/src/echo.c, WFI on
+the 16550's receive interrupt, ~5 s, in percommit as `replay`), and
+`riscv`/`armv8` Linux from a boot snapshot at the login prompt with
+`ls /`, `cat /proc/cpuinfo` and `echo`, traced through a FIFO (0.55 GB
+and 2 GB). Console, trace hash and state are identical over the
+recording and two replays, and a mid-session snapshot finishes the
+same. Nondeterminism the log does not cover: native plugins can read
+host time themselves, and a Lua script can see table addresses
+(`tostring`, `pairs` over table keys). The Lua stall watchdog's wall
+clock only ends a runaway callback.
+
+### M19 — Multiple cores (proposed 2026-11-22)
+
+The threading decision (§6): **one thread, cores in turn**, because
+determinism and every gate check depend on it. Each core is its own CPU
+and engine over the shared address space. They take turns as QEMU's
+round-robin TCG does under -icount: a core runs until its quantum of
+instructions is spent or it sleeps (WFI/WFE/WAIT/HLT), then the next
+one runs. The quantum is the machine file's, and it defaults to QEMU's
+so that the oracle's interleaving can be matched.
+
+- The address space notes which core made an access. A store
+  invalidates the other cores' exclusive monitors and LR reservations
+  on that granule, and code invalidation reaches every engine's cache.
+- Per-core state goes into traces (a `cpu=` field when there are
+  several) and into snapfiles and snapshot trees. The debugger and the
+  GDB stub (M16) get threads, one per core.
+- Interrupt controllers grow their per-core parts: GICv2/v3
+  redistributors and SGIs, the CLINT's per-hart MSIP and mtimecmp, the
+  PLIC's per-hart contexts, the MIPS GIC is out of scope. PSCI CPU_ON
+  (ARM) and SBI HSM (RISC-V, through OpenSBI) start cores.
+- Acceptance: the armsr armv8 kernel and the RISC-V Buildroot kernel
+  boot to a shell with two CPUs, and `/proc/cpuinfo` lists both. Runs
+  are deterministic, and snapshot, revcheck and the trace checks pass
+  across cores. The console matches QEMU's (with `-smp 2` and the same
+  quantum) as far as the interleaving allows. Where it doesn't, the
+  first difference is explained in this section.
+
+Phases (written 2026-11-23, when the work started):
+
+- **SMP-1. Cores in turn.** A machine file's `"cpus": N` (default 1)
+  gives the session N cores of its frontend -- each its own CPU and
+  engine over the one address space -- and `run` schedules them as
+  QEMU 11's round-robin TCG does under -icount
+  (accel/tcg/tcg-accel-ops-rr.c, -icount.c): a round computes the
+  instructions to the soonest virtual-clock deadline (the devices',
+  the cores' timers, and rr's own 100 ms kick timer) and gives each
+  core that divided by N (`icount_percpu_budget`); a core's turn ends
+  when its budget, or the deadline, is reached or when it sleeps (WFI)
+  or yields (WFE, YIELD: EXCP_YIELD in a non-parallel TB); a deadline
+  ends the round; with every core asleep the clock warps to the next
+  deadline (sleep=off). One machine clock: every core's instructions
+  plus the warps, which is QEMU's icount. Switching cores switches the
+  space's MMU and fast-path TLB to the running core, hands the code
+  writes one engine took to every other engine, and clears an
+  exclusive monitor whose granule another core changed (QEMU's
+  store-exclusive compares the value, so a store of a different value
+  is what fails it). With one core nothing of this runs: single-core
+  behaviour and traces stay byte-identical.
+- **SMP-2. RISC-V harts.** mhartid; the ACLINT's per-hart MSIP and
+  mtimecmp; the PLIC's per-hart M and S contexts; every hart runs
+  QEMU's reset ROM from 0x1000 (OpenSBI's lottery picks the boot hart
+  and HSM starts the other with an IPI). machines/riscv-virt-linux-smp2
+  .json and .dts/.dtb (riscv-virt-linux's with a second hart);
+  tests/firmware/linux/riscv_virt.py --smp 2. Acceptance: the Buildroot
+  kernel boots to a shell, /proc/cpuinfo lists both, the console as
+  QEMU's -smp 2 under the same -icount.
+- **SMP-3. ARM cores.** The GICv2's banked parts per CPU (SGIs and
+  PPIs, their enables/priorities/pending, the CPU interface,
+  GICD_SGIR, ITARGETSR routing of SPIs), MPIDR's affinity, PSCI
+  CPU_ON/CPU_OFF/AFFINITY_INFO as QEMU's built-in PSCI answers them
+  (secondaries start powered off), WFE and YIELD ending the turn.
+  machines/virt-a57-linux-smp2.json with QEMU's -smp 2 tree; the armsr
+  armv8 kernel to a shell with two CPUs.
+- **SMP-4. Seeing several cores.** Text and binary traces get a
+  `cpu=` field (only with several cores), snapfiles and snapshot trees
+  carry every core and the scheduler's position, the debugger and the
+  GDB stub have one thread per core; revcheck and the trace checks
+  across cores.
+- **SMP-5. RV64 and the gate.** The RISC-V work on RV64; gate entries
+  fingerprinting the first instructions of each SMP boot across both
+  cores (skipped without the images).
+
+  **Done (2026-11-23).** SMP-1 to SMP-5, GICv3 redistributors aside.
+  *The scheduler* (src/session.zig `Smp`, `runSmp`): QEMU 11.1.1's
+  rr_cpu_thread_fn and icount_percpu_budget as read from its source --
+  a round's budget is the instructions to the soonest deadline (device
+  timers, the cores' own, rr's 100 ms kick timer; never host polls,
+  which plugins now mark with `dev:host_poll(key)`) divided by the
+  cores; a core with no time left fires the timers due, and the kick
+  timer firing then is an exit request that skips the core's next turn;
+  every core idle warps the clock to the next deadline and restarts the
+  kick timer from there; a PSCI CPU_ON is queued work that ends the
+  round as QEMU's cpu_work_list does. Two QEMU behaviours found by
+  comparing per-core turn lists against `-d exec` traces: a timer armed
+  that becomes the soonest deadline kicks the running core
+  (qemu_timer_notify_cb: its turn ends after that instruction, via
+  `AddressSpace.deadlineArmed`), and a turn starts afresh (interrupts
+  first) even in the middle of a block. One clock: each engine's
+  `sleep_offset` is set so its clock is the machine's for its turn.
+  The address space switches its MMU and flushes the fast path per turn
+  (`switchCore`); code writes one engine took reach the others
+  (`peer_written`); an exclusive monitor whose 16-byte granule changed
+  while its core was out is cleared (QEMU compares the value). With one
+  core none of this runs. *RISC-V*: mhartid, the ACLINT's MSIP and
+  mtimecmp per hart, the PLIC's sources on hart 0 and two contexts per
+  hart (plic.zig `readHarts`), shared minstret/skew bookkeeping across
+  harts (`onWarp`), every hart through QEMU's reset ROM. A bug found on
+  the way, single-core too: a CSRRS/CSRRC of mip copied the PLIC's
+  SEIP into the software bit, leaving SEIP stuck (an interrupt storm
+  once the line dropped); SEIP's software bit now changes only when
+  written. *ARM*: a GICv2 per CPU (`Gic.createBanked`) with the banked
+  SGI/PPI state and CPU interface its own and the SPIs and GICD_CTLR
+  shared (`share`), ITARGETSR routing, GICD_SGIR with the source CPU in
+  GICC_IAR, SPENDSGIR/CPENDSGIR per source, TYPER's CPU count; MPIDR's
+  Aff0; PSCI CPU_ON/AFFINITY_INFO/CPU_OFF as arm-powerctl.c (secondaries
+  start powered off); WFE and YIELD end the turn (EXCP_YIELD, lifted
+  only on a machine with several cores); TLBI's Inner Shareable forms
+  reach every core's TLB (without that, module loading oopsed).
+  *Seeing several cores*: ` cpu=N` on text trace lines and a `core`
+  record in binary traces (`trace render` reproduces the text with
+  them), an SMP section in snapfiles (every core and the scheduler; a
+  snapshot at 40M restored to 60M equals the straight run's, byte for
+  byte, on RV32), the debugger's `cpu [n]`, the GDB stub's threads
+  (qfThreadInfo `m1,2`, Hg, the stopping core in T replies).
+  *Boots*: machines/riscv-virt-linux-smp2.json, riscv64-virt-linux-smp2
+  .json and virt-a57-linux-smp2.json (QEMU's -smp 2 tree; -icount
+  shift=4); riscv_virt.py and armsr_armv8.py take `--smp 2`. All three
+  reach a shell with `grep -c ^processor /proc/cpuinfo` = 2. RV32 and
+  RV64: every console line QEMU's (tests/firmware/linux/expected/
+  riscv*-smp2.*.console), timestamps aside. *First differences*:
+  (1) RV32/RV64 timestamps move by 1 us from "ASID allocator" (RV32
+  line 120; RV64 line 133) -- the start of the run interleaves
+  differently: QEMU ends hart 0's first turn right after OpenSBI's
+  first UART RBR read (instruction 905532) for no virtual-clock
+  deadline ladybug can see, so hart 1 runs its reset ROM and its 416
+  instructions of OpenSBI before Linux starts its clock; ladybug's hart
+  0 runs on to its budget. Core 0's own pc stream is QEMU's over the
+  first 5M instructions. QEMU's own start is not repeatable under
+  `-d exec` (one traced run had hart 1 first). (2) From the per-CPU
+  "Ratio of byte access time" probes on (RV32 0.082 s) the timestamps
+  drift by milliseconds: those probes time each CPU against the other,
+  and the interleaving decides them. (3) ARM: the same machine
+  differences the single-core armsr boot has (no GICv2m frame: "Invalid
+  MSI base SPI"; 28K of reserved memory from the tree's size), so its
+  timestamps differ from the first; the console otherwise follows
+  QEMU's to the shell. *Gate*: rv32-smp-kernel, rv64-smp-kernel and
+  a64-smp-kernel fingerprint the first 20M lines of both cores' trace
+  (ladybug's own, see above; skipped without the images).
+  *Not done*: GICv3 redistributors for several CPUs (a GICv3 machine
+  with "cpus" > 1 is refused), the A32 (ARMv7-A) and MIPS cores (one
+  core each), the GICv2m MSI frame.
+
+### M20 — More architectures (proposed 2026-11-22)
+
+In this order, each a phase list of its own when it starts:
+
+- **RV64.** RV64IMAC with Sv39/Sv48, on the same lifter made
+  generic over XLEN (the `W` instructions, 64-bit CSRs; RV32's halves
+  stay RV32's). The material is ready as RISC-V's was: QEMU's virt with
+  an rv64 CPU pinned the same way, OpenSBI, and a Buildroot rv64 Linux
+  from firmware/build_riscv64.sh. Acceptance: the RISC-V suite in
+  RV64, then a boot to a shell whose console is QEMU's word for word.
+
+  **RV64 phases (2026-11-22).** The hart is RV32's pin made 64-bit:
+  `rv64,` and the same `...=off` list, plus `sv57=off`, so QEMU 11's
+  virt has RV64IMAC, Zicsr, Zifencei, M/S/U, Sdtrig, and Sv39/Sv48
+  (`mmu-type = "riscv,sv48"`); no F/D, so the Linux userland is
+  soft-float lp64, as RV32's is ilp32. RV32 stays what it is: the core
+  and the lifter become generic over XLEN at compile time (two
+  instantiations, two frontends: `rv32imac` and `rv64imac`), so an RV32
+  block, trace, state layout and snapshot are the bytes they were.
+  - **RV64-1. The ISA in 64 bits.** lift.zig and cpu.zig generic over
+    XLEN: i64 GPRs and pc; LD, SD, LWU; ADDIW/SLLIW/SRLIW/SRAIW and
+    the OP-32 group (ADDW ... SRAW, MULW, DIVW, DIVUW, REMW, REMUW);
+    six-bit shift amounts; 64-bit MULH/MULHSU/MULHU and division's
+    special cases; LR.D, SC.D and the AMO .D forms; RV64's compressed
+    set (C.LD, C.SD, C.LDSP, C.SDSP, C.ADDIW in place of C.JAL,
+    C.ADDW/C.SUBW, six-bit C.SLLI/SRLI/SRAI). oracle_riscv.py `--xlen
+    64` (qemu-system-riscv64, %016x lines); machines/riscv64-virt-bare.json;
+    tests/firmware/riscv built a second time for rv64 (`make XLEN=64`,
+    build/rv64/, expected/rv64/) with what is XLEN-wide in the sources
+    made so, and a t_rv64 of the 64-bit-only instructions; run_arch.py
+    `riscv64`; tools/riscv_fuzz_diff.py `--xlen 64` against unicorn's
+    RISCV64. Acceptance: t_hello, t_alu, t_branch, t_ldst, t_muldiv,
+    t_atomic, t_rvc and t_rv64 match QEMU's UART and full trace; RV32's
+    suite unchanged; the fuzz differ agrees in every mode.
+  - **RV64-2. The privileged architecture in 64 bits.** The CSRs at
+    XLEN: misa's MXL 2, mstatus's UXL/SXL (and SD), sstatus's view, no
+    `h` CSRs (mstatush, medelegh, menvcfgh, cycleh..., the counters'
+    halves: illegal), pmpcfg0/2 only, mcause's interrupt bit 63, the
+    64-bit tdata registers; the reset ROM's RV64 form (LD, and a 64-bit
+    fw_dynamic_info). Acceptance: t_csr, t_trap, t_timer, t_pmp and
+    t_plic in RV64 match QEMU's UART and full trace.
+  - **RV64-3. Sv39 and Sv48.** satp's MODE 8 and 9 (others WARL-ignored
+    as QEMU has them), the 3- and 4-level walk with 8-byte PTEs,
+    gigapages and terapages, the canonical-address check, the reserved
+    PTE bits (no Svnapot/Svpbmt: a fault), A/D as Sv32's, 16-bit ASIDs.
+    Acceptance: t_sv39 (t_sv32's cases at Sv39, plus a gigapage, a
+    non-canonical address and the reserved bits) and t_sv48 match QEMU.
+  - **RV64-4. The disassembler.** disas.zig at XLEN 64 as capstone 5's
+    riscv64 prints it, `ladybug disas --arch rv64imac`,
+    tools/riscv_disas_diff.py `--xlen 64` on random words (and the
+    RV64 kernel's vmlinux once RV64-5 has one). Acceptance: no line
+    ladybug prints differs from capstone's.
+  - **RV64-5. Linux.** firmware/build_riscv64.sh: Buildroot 2025.11.3
+    (the RV32 build's release and download cache), its own GCC for an
+    RV64IMAC lp64 musl/BusyBox userland, Linux 6.12.47 defconfig with
+    the initramfs, OpenSBI 1.6 fw_dynamic, reproducible and pinned by
+    SHA-256; machines/riscv64-virt-linux.json (+ .dts/.dtb: QEMU's own,
+    less what RV32's drops), the kernel at the 2 MiB after OpenSBI as
+    QEMU loads an RV64 one; tests/firmware/linux/riscv_virt.py `--xlen
+    64`; a kernel_check fingerprint (riscv64-kernel in the gate,
+    skipped without the image). Acceptance: the boot reaches the shell
+    with its console QEMU's word for word under -icount, and the
+    fingerprint of the first 20M instructions matches QEMU's trace.
+
+  **Done (2026-11-22).**
+  cpu.zig is `Hart(xlen)`, lift.zig `Lifter(xlen)`, frontend.zig
+  `For(xlen)`: RV32 is the 32-bit instantiation, its suite still 13/13
+  on QEMU's traces and its test binaries byte-for-byte what they were
+  (the sources now build at either width: `ureg`, `reportr`, `INTR`,
+  start.S's SR/LR). The RV64 suite -- the twelve shared tests, t_rv64,
+  t_sv39, t_sv48 -- matches QEMU's UART and full trace (run_arch.py
+  `riscv64`, in the gate as arch-riscv64); riscv_fuzz_diff.py `--xlen
+  64` agrees with unicorn's RISCV64 in every mode; the disassembler
+  matches capstone's RISCV64 on 400k random words (riscv64-disas in the
+  gate). What QEMU showed: an RV64 hart's UXL takes 1 or 2 from a
+  write to mstatus or sstatus and keeps its value for 0 or 3 (Linux's
+  compat_mode_detect writes 1 -- "ELF compat mode supported" -- and
+  ladybug keeps it, though its U-mode still runs RV64); every odd pmpcfg number is RV32's, not
+  just 1 and 3; mhpmevent lacks VSINH/VUINH (bits 59-58), tdata3 keeps
+  bits 63-50 and mcontext 13 bits; satp ignores a write whose MODE is
+  not 0, 8 or 9 and keeps all 16 ASID bits; A, D or U in a pointer PTE
+  is a page fault (checked for RV64 only -- RV32's t_sv32 has no such
+  case, so whether QEMU's Sv32 does the same is open); a PPN past the
+  physical address space is an access fault, not a page fault. capstone
+  keeps RV32's rdcycleh/rdtimeh/rdinstreth names at XLEN 64. Linux:
+  firmware/build_riscv64.sh (Buildroot 2025.11.3, its own GCC 15.2,
+  musl/BusyBox lp64, Linux 6.12.47 defconfig without modules -- by
+  BR2_LINUX_KERNEL_USE_ARCH_DEFAULT_CONFIG -- OpenSBI 1.6), its two
+  outputs pinned (one build: the disk had no room for a second); the
+  btrfs root's metadata filled with small files on the first try, so
+  the script prunes the toolchain's trees once it is built and removes
+  build/ at the end. machines/riscv64-virt-linux.json (+ .dts/.dtb: QEMU's
+  rv64 tree less what RV32's drops), the kernel at the 2 MiB after
+  OpenSBI, the RV64 reset ROM (LD, a 64-bit fw_dynamic_info), 64-bit
+  ACLINT accesses. The boot (riscv_virt.py --xlen 64) reaches the shell
+  in about 12 s, and its console -- OpenSBI's banner, the kernel's log
+  with timestamps, the login, `uname -a`, the shell's arithmetic -- is
+  QEMU's byte for byte (linux/expected/riscv64-virt.{qemu,ladybug}.console),
+  once UXL took 1 as above. The kernel agrees with QEMU's trace for the
+  20M instructions riscv64-kernel fingerprints; kernel_check now skips
+  (2) when the fingerprint file is missing.
+- **AArch64 EL2 and EL3.** SCR_EL3, SMC, the EL3 and EL2 system
+  registers, HCR_EL2 with stage-2 translation, the EL2 timers and
+  virtual GIC interface as far as Linux at EL2 (KVM off) needs. The
+  target is the secure boot chain QEMU's `virt,secure=on` runs:
+  TF-A BL1, BL2 and BL31, OP-TEE at S-EL1, and Linux, all built by
+  Buildroot (firmware/build_tfa.sh). That is firmware people actually
+  reverse-engineer. Acceptance: the chain boots to a shell, with
+  OP-TEE's `xtest` smoke group passing; the A64 suites gain EL2/EL3
+  tests that match QEMU.
+
+  **EL2/EL3 phases (2026-11-22).** QEMU's oracle is `virt,secure=on,
+  virtualization=on` with a Cortex-A57 (A53 for the suite, as the rest of
+  it): a bare -kernel ELF there starts at EL3, secure; with only
+  `virtualization=on` at EL2. ID_AA64PFR0 then says EL2 and EL3 (0x2222
+  and 0x222). One physical address space: QEMU's secure-only regions
+  (the secure flash, SRAM and UART) are ordinary memory here, which the
+  normal world never touches in this chain. A machine without EL2/EL3
+  is the core it was, byte for byte (PSCI over HVC, SMC UNDEFINED).
+  - **EL3-1. EL3 and EL2 in the core.** PSTATE.EL 0-3 with SP_EL2 and
+    SP_EL3; SCR_EL3.NS as the Security state; the EL2 and EL3 system
+    registers (SCTLR, ACTLR, VBAR, ESR, FAR, ELR, SPSR, AFSR0/1, MAIR,
+    AMAIR, TCR, TTBR0, TPIDR of each; SCR_EL3, CPTR_EL2/EL3, MDCR_EL2/
+    EL3, HCR_EL2, HSTR_EL2, VPIDR/VMPIDR_EL2, RVBAR_EL3, the SPSR/ELR
+    access rules at each EL); exceptions routed as the architecture
+    says (the target EL from SCR_EL3.IRQ/FIQ/EA and RW, HCR_EL2.TGE/
+    IMO/FMO/AMO, never below the current EL), SMC to EL3 (SCR.SMD), HVC
+    to EL2 (SCR.HCE), ERET from any EL to any lower one with the illegal
+    returns QEMU makes (PSTATE.IL); the MMU's EL2 and EL3 regimes
+    (TTBR0_ELx, TCR_ELx's one range, no ASID) with the TLB and blocks
+    flushed when the regime changes. Machine files: `"el3": true`,
+    `"el2": true` (reset at the highest). Acceptance: new t_el3 (from
+    reset at EL3: SMC and ERET round trips through S-EL1, NS EL1, EL2
+    and EL0; routing of SVC/HVC/SMC/aborts; ESR/ELR/SPSR/FAR at each EL;
+    the EL3 and EL2 MMUs) matches QEMU's trace; the a64 suite unchanged.
+  - **EL3-2. HCR_EL2 and stage 2.** VTTBR_EL2/VTCR_EL2, the two-stage
+    walk of the EL1&0 regime under HCR_EL2.VM (stage-2 faults to EL2 with
+    HPFAR_EL2, IPA in the TLB key), the HCR_EL2 traps a hypervisor sets
+    (TSC, TWI/TWE, TVM/TRVM, TID*, TACR...) with their EC 0x01/0x17/0x18
+    syndromes, AT S12E1R/W and S1E2, TLBI ALLE2/VAE2/IPAS2E1/VMALLS12E1,
+    virtual IRQ/FIQ/SError (HCR_EL2.VI/VF/VSE with IMO/FMO/AMO), VPIDR/
+    VMPIDR as EL1 sees MIDR/MPIDR. Acceptance: new t_el2 (from reset at
+    EL2 on `virt,virtualization=on`: stage-2 identity and remapped, its
+    faults, the traps, virtual interrupts) matches QEMU's trace.
+  - **EL3-3. Timers and the GIC for EL2/EL3.** CNTHCTL_EL2 (EL1's
+    access to the physical counter and timer), CNTVOFF_EL2, the EL2
+    physical timer (CNTHP_*, PPI 26) and the secure physical timer
+    (CNTPS_*, PPI 29, EL3 or S-EL1 with SCR_EL3.ST); the GICv2's Security
+    Extensions as QEMU has them for `secure=on` (IGROUPR secure-only,
+    group 0 secure and signalled as FIQ by FIQEn, banked GICD_CTLR/
+    GICC_CTLR, the non-secure view of priorities, AckCtl), and the
+    virtualization extension's GICH/GICV frames as far as Linux at EL2
+    with KVM off reads them. Acceptance: a t_el3 timer and GIC part (the
+    secure timer as FIQ to EL3, the hyp timer at EL2, a non-secure IRQ
+    at NS EL1 while group 0 stays secure) matches QEMU's UART, and its
+    trace where the timer does not decide it.
+  - **EL3-4. The chain's machine.** firmware/build_tfa.sh (Buildroot
+    2025.11.3: TF-A v2.12 for `qemu`, OP-TEE 4.6.0 `vexpress-qemu_armv8a`,
+    Linux 6.12.47 with optee-client and optee-test in its initramfs, the
+    Bootlin aarch64 glibc toolchain); flash.bin (BL1 + the FIP at 0x40000)
+    and the Image, preloaded at 0x60000000 (TF-A's PRELOADED_BL33_BASE,
+    ARM_LINUX_KERNEL_AS_BL33: no U-Boot, no semihosting).
+    machines/virt-a57-secure-linux.json: the secure flash, the secure
+    SRAM, 1 GiB of DRAM, QEMU's device tree for that command line (seeds
+    fixed) at 0x40000000, the Image as a preloaded blob, UART0 (normal
+    world) and UART1 (the secure world's), the GICv2 with both
+    extensions. Acceptance: BL1, BL2, BL31, OP-TEE and Linux boot to a
+    shell, with both UARTs' output QEMU's.
+  - **EL3-5. xtest and the gate.** tests/firmware/linux/tfa_virt.py
+    drives the boot to the shell, starts tee-supplicant and runs xtest's
+    smoke level, and compares the consoles with QEMU's (`-icount`); a
+    kernel_check fingerprint of the chain's first instructions
+    (`a64-secure` in the gate, skipped without the image). Acceptance:
+    xtest's smoke group passes; the consoles match QEMU's where
+    deterministic; the fingerprint matches QEMU's trace.
+
+  **Done (2026-11-23).** EL3-1..EL3-5 as planned, every acceptance met.
+  *Core* (a64/cpu.zig, mmu.zig; machine files' `"exception_levels"`):
+  EL0-EL3 with SP_EL0..SP_EL3, SCR_EL3.NS, the EL2/EL3 system registers,
+  routing by SCR_EL3/HCR_EL2 (QEMU's target table and its unmaskable
+  "higher EL" rule), SMC/HVC/SVC targets and their UNDEFINED cases in
+  QEMU's order (PSCI's SMC conduit for an EL2 machine), ERET's illegal
+  returns with PSTATE.IL and the Illegal State exception (MODE_IL), CPTR
+  FP traps, WFI traps, VPIDR/VMPIDR, the EL2 and EL3 stage 1 regimes (one
+  range, one privilege) with translation flushed on a regime change,
+  stage 2 (VTCR/VTTBR, concatenated start tables, S1PTW, HPFAR_EL2 and
+  QEMU's data abort instruction syndrome), AT S1E2/S1E3/S12E1x, HCR_EL2
+  VI/VF, CNTHP_* and CNTPS_* (PPIs 26, 29), the A53/A57 IMPLEMENTATION
+  DEFINED and AArch32 ID registers QEMU has, SCTLR's MTE bits RES0,
+  PAR_EL1's NS/SH as QEMU reports them, the A57's PMCR. The GICv2 has
+  the Security Extensions on a core with EL3 (a/gic.zig: the GIC asks the
+  core whether an access is Secure; IIDRs now QEMU 11.1.1's). A64 has
+  exact time with a machine "timebase" (deadlines on their instruction,
+  memory faults untimed), a counter read counts its own instruction as
+  QEMU's icount does, and a faulting fetch has no trace line (as RISC-V
+  and x86). *Tests*: new t_el3 (from reset at EL3 on
+  virt,secure=on,virtualization=on: 55,662 instructions) and t_el2 (from
+  EL2 on virt,virtualization=on, stage 2, traps, virtual interrupts:
+  35,199) match QEMU's traces (run_arch.py, oracle_a64.py `--board`); the
+  a64 suite is 15/15, the fuzz differs clean, both OpenWrt armv8 boots
+  unchanged. *The chain*: firmware/build_tfa.sh (Buildroot 2025.11.3,
+  Bootlin's aarch64 glibc toolchain -- five minutes, no GCC built -- TF-A
+  v2.12 qemu, OP-TEE 4.6.0 vexpress-qemu_armv8a, Linux 6.12.47 small
+  config without modules or KVM, optee-client/optee-test; the host's
+  python3 signs the TAs and the host's CMake builds the client)
+  gives flash.bin (BL1 + FIP at 0x40000) and the Image, preloaded at
+  0x60000000 (PRELOADED_BL33_BASE, ARM_LINUX_KERNEL_AS_BL33: no U-Boot,
+  no semihosting). machines/virt-a57-secure-linux.json (the a64
+  frontend's `"bios"` boot: firmware at 0, Image at RAM + 512 MiB, the tree
+  at RAM) with QEMU's device tree as it is in RAM at reset under -seed 1
+  (`-dtb` with `-bios` stops QEMU 11.1.1 after BL31), uart.lua `"out":
+  "log"` for the secure UART. tests/firmware/linux/tfa_virt.py boots
+  QEMU or ladybug to the login and runs `xtest -l 0`: **142 cases, 39,195
+  subtests, 0 failed on ladybug** (59 min; QEMU 9 min), BL1 -> BL2 -> BL31
+  -> OP-TEE at S-EL1 -> Linux entered at EL2 ("CPU: All CPU(s) started at
+  EL2"). The normal world's console, timestamps included, is QEMU's
+  (-icount shift=4) byte for byte but for xtest's "read concurrency"
+  statistics (linux/expected/tfa-virt.{qemu,ladybug}.console); the
+  secure world's matches until xtest's timing-dependent lines. The whole
+  boot to the login prompt, 121.5M instructions, agrees with QEMU's trace
+  instruction for instruction (oracle_a64.py `--stream`, on
+  qemu_oracle.Stream/Tracer after R2), and the gate's
+  `a64-secure-kernel` checks the first 20M by fingerprint. What the trace
+  found, beyond the above: QEMU's PMCR IDCODE, ID_DFR0, GICC_IIDR, the
+  counter's +1, an IRQ three instructions late (exact time), the user
+  page fault on ERET (the fetch-fault line), and an engine bug -- a
+  machine-code direct link ran past a deadline inside the next block
+  (chain.zig now refuses the link with exact time). Not done: Secure
+  EL2, AArch32 at any EL, GICv3 with two Security states, the GICv2's
+  virtual interface (GICH/GICV: Linux without KVM does not touch it),
+  HCR_EL2's TVM/TRVM/TID traps (EC 0x18 needs the register number the
+  helpers are not given), separate Secure/Non-secure physical spaces.
+- **Xtensa.** A core lifter parameterised by an Xtensa core
+  configuration, as QEMU's are: windowed registers (ENTRY, RETW, the
+  window overflow and underflow exceptions), loops (LBEG/LEND), the
+  special registers, interrupts by level, the MMU of dc233c. The
+  configurations are dc233c (MMU; QEMU's lx60 board runs Linux on it,
+  and Buildroot's qemu_xtensa_lx60_defconfig builds that Linux and
+  the toolchain, since clang has no Xtensa backend) and lx106 (the
+  ESP8266's core: no windows, no MMU), both in QEMU as the oracle.
+  Acceptance: an Xtensa suite in both configurations matching QEMU,
+  then lx60 Linux to a shell. The ESP32's LX6 and its SoC need
+  Espressif's QEMU fork as the oracle. That is a decision for then,
+  not now.
+
+  **Xtensa phases (2026-11-23).** What is here: QEMU 11.1's
+  qemu-system-xtensa (little-endian) with `-cpu dc233c` and `lx106`
+  among eight cores, and the lx60, lx60-nommu, ... and `sim` boards; no
+  Xtensa toolchain (Buildroot builds one); capstone 5.0.7, which has no
+  Xtensa (it arrived in capstone 6), so the disassembler's reference is
+  the Buildroot toolchain's objdump; no unicorn Xtensa, so no fuzz
+  differ against unicorn -- QEMU's trace is the only oracle. The core
+  configuration is a comptime value (`Config`, from QEMU's
+  core-<name>/core-isa.h: the options, NAREG, the interrupts with their
+  levels and types, the timers, the vectors, the MMU kind) and the CPU
+  and lifter are generic over it, as RISC-V's are over XLEN: dc233c and
+  lx106 are two instantiations and two frontends. The register window is
+  QEMU's: a0-a15 are IR globals, the physical file is copied in and out
+  when WINDOWBASE moves; a block key carries what QEMU's TB flags do
+  (ring, EXCM, the free window frames, CALLINC, the loop end in this
+  block's page, ...), so ENTRY's and an access past the window's
+  overflow checks are QEMU's.
+  - **XT-1. Toolchain and oracle.** firmware/build_xtensa.sh
+    (Buildroot 2025.11.3's qemu_xtensa_lx60_defconfig made reproducible:
+    the dc233c overlay's GCC and binutils, uClibc-ng BusyBox, Linux
+    6.12.47 with the board's config); tests/firmware/xtensa/ built with
+    it (`make CORE=dc233c|lx106`, assembler and C, no libc) on the
+    output contract of the other suites; dc233c's on `-M lx60` (the
+    16550 at 0xfd050020, entered after the board's -kernel boot stub),
+    lx106's on `-M sim -semihosting` (SYS_write and SYS_exit by
+    SIMCALL, the ESP8266's IRAM/DRAM); tests/firmware/oracle_xtensa.py
+    on qemu_oracle.py (`pc a0-a15 sar lbeg lend lcount windowbase
+    windowstart ps`, %08x); run_arch.py `xtensa` and `xtensa-lx106`.
+    Acceptance: t_hello's UART and a trace from QEMU in both.
+  - **XT-2. The core ISA.** src/arch/xtensa/ (config.zig, cpu.zig,
+    lift.zig, frontend.zig): the 24-bit and density 16-bit formats,
+    ALU, shifts through SAR, branches (the B4CONST/B4CONSTU tables),
+    loads and stores with the unaligned exception, L32R with LITBASE,
+    MUL16/MULL/MULUH/MULSH, DIV32 (QUOS ... with the divide-by-zero
+    exception), NSA/NSAU, MIN/MAX, SEXT, CLAMPS, ABS, ADDX/SUBX, MAC16
+    (dc233c), S32C1I with ATOMCTL/SCOMPARE1, L32AI/S32RI, MEMW/EXTW,
+    the special registers by RSR/WSR/XSR as each config has them, SIMCALL
+    semihosting. machines/xtensa-lx60-bare.json, xtensa-sim-lx106.json.
+    Acceptance: t_hello, t_alu, t_branch, t_ldst, t_muldiv (and t_mac16
+    on dc233c) match QEMU's UART and full trace in both configurations.
+  - **XT-3. Windows and loops.** CALL4/8/12, CALLX4/8/12, ENTRY,
+    RETW(.N), MOVSP, ROTW, L32E/S32E, RFWO/RFWU, WINDOWBASE/WINDOWSTART,
+    the overflow and underflow exceptions (QEMU's window_check, ENTRY's
+    and RETW's own), alloca; LOOP/LOOPNEZ/LOOPGTZ with LBEG/LEND/LCOUNT,
+    a loop back-edge at LEND as QEMU's translator makes it. Acceptance:
+    t_window (recursion deep enough to spill and fill through the
+    handlers, MOVSP's alloca exception, ROTW) and t_loop match QEMU's
+    trace on dc233c; t_loop's illegal-instruction case on lx106.
+  - **XT-4. Exceptions, interrupts, timers.** XEA2: EXCCAUSE, EPC1,
+    DEPC and the double exception, EXCSAVEn, EXCVADDR, VECBASE, the user
+    and kernel vectors by PS.UM, PS.EXCM/INTLEVEL/RING, RSIL, RFE/RFDE/
+    RFI n, WAITI, SYSCALL, ILL, BREAK (debug: a stop, as QEMU without a
+    debugger), privileged-instruction and coprocessor-disabled
+    exceptions; INTERRUPT/INTSET/INTCLEAR/INTENABLE, interrupts by level
+    with EPCn/EPSn and EXCM_LEVEL, edge and level external lines, the
+    software interrupts; CCOUNT and CCOMPAREn under -icount as QEMU
+    counts them. Acceptance: t_except, t_irq and t_timer match QEMU's
+    trace in both configurations.
+  - **XT-5. The dc233c MMU.** The ITLB and DTLB as QEMU's mmu_helper.c
+    keeps them (autorefill ways 0-3, ways 4-6 with ITLBCFG/DTLBCFG, the
+    spanning way 6 out of reset), RASID and rings, PTEVADDR and the
+    autorefill walk, IxTLB/PxTLB/RxTLB/WxTLB and their faults
+    (miss, multi-hit, privilege, prohibited), the cache instructions as
+    nops; lx106's region protection is its own (8 regions). Acceptance:
+    t_mmu (both TLBs, a refill from a page table, the faults with
+    EXCVADDR, a user ring page, an ASID change, a remapped code page)
+    matches QEMU's trace on dc233c.
+  - **XT-6. A disassembler.** src/arch/xtensa/disas.zig as binutils'
+    objdump prints the instructions each config has, `ladybug disas
+    --arch xtensa-dc233c|xtensa-lx106`, tools/xtensa_disas_diff.py on
+    random words and on the kernel's vmlinux. Acceptance: no line
+    ladybug prints differs from objdump's.
+  - **XT-7. lx60 Linux.** machines/xtensa-lx60-linux.json (64 MiB at
+    0, the 16550 with console input, the FPGA registers, no ethernet:
+    QEMU runs with `-nic none`), the board's boot stub and boot
+    parameter tags in a2; tests/firmware/linux/xtensa_lx60.py on
+    riscv_virt.py's pattern under -icount; a kernel_check fingerprint
+    (xtensa-kernel in the gate, skipped without the image). Acceptance:
+    the boot reaches the shell with its console QEMU's word for word,
+    and the fingerprint of the first 20M instructions matches QEMU's
+    trace.
+
+  **Done (2026-11-23).** XT-1 to XT-7 as listed. src/arch/xtensa/:
+  config.zig (dc233c and lx106 from QEMU's core-isa.h), decode.zig (the
+  decoder the lifter and the disassembler share), lift.zig, cpu.zig,
+  mmu.zig, disas.zig, frontend.zig -- `Core(cfg)`/`Lifter(cfg)`, two
+  frontends (`xtensa_dc233c`, `xtensa_lx106`; machines say `"arch":
+  "xtensa"` and `"cpu"`). The suite (tests/firmware/xtensa: t_hello,
+  t_alu, t_branch, t_ldst, t_muldiv, t_except, t_irq, t_timer in both
+  configurations; t_window, t_loop, t_mmu on dc233c; MAC16 in t_muldiv)
+  matches QEMU's UART and full trace: 11/11 (run_arch.py `xtensa`) and
+  8/8 (`xtensa-lx106`), under -icount shift=7. The disassembler agrees
+  with the toolchain's objdump on random words for both cores and on all
+  880,859 instructions of the kernel's vmlinux. The lx60 Linux
+  (firmware/build_xtensa.sh) boots to the shell in about 150 s, its
+  console QEMU's byte for byte (linux/expected/xtensa-lx60.*.console),
+  and its first 20M instructions agree with QEMU's trace (xtensa-kernel,
+  by fingerprint, in the gate).
+  What QEMU showed, and ladybug now does: QEMU 11's lx60 writes its
+  -kernel boot stub at physical 0 (the core's pc before reset), not at
+  the reset vector, so the tests' and the kernel's entry is their own
+  reset vector, and the stub sits in low RAM in sight of the guest; the
+  board writes its tags (first, memory, an empty command line, last)
+  and starts the core with a2 at them. Every exception a helper raises
+  (window overflow/underflow, ILL, SYSCALL, alloca, divide by zero, the
+  debug exception) takes its instruction's time -- QEMU's cpu_loop_exit
+  rewinds icount only for memory faults; a CCOMPARE or CCOUNT write sets
+  QEMU's yield flag, and under -icount the next TB raises EXCP_YIELD
+  having counted its instruction, so one instruction's time passes with
+  none run (oracle_xtensa.py drops that TB's log by the flag); RET, RETW
+  and their .N forms ignore the s field; MAC16's unused fields must be
+  zero; the read-only and write-only special registers exist only in the
+  forms the ISA lists (wsr.176, no xsr.interrupt). Engine-facing: what
+  changes the block key (the window, PS, the loop registers, LITBASE,
+  RASID, CPENABLE: QEMU's EXIT_TB_M1) leaves its block unchained, else a
+  joined trace ran on into a block keyed for the old window; any TLB
+  entry change flushes the fast path and rechecks blocks (QEMU flushes
+  the pages). Shared code touched: loader.zig (ElfArch.xtensa, EM 94),
+  image_formats.zig (its switch), session.zig and root.zig (the
+  frontends), cli.zig/main.zig (`ladybug disas --arch xtensa-dc233c|
+  xtensa-lx106`), plugins/ns16550.lua (`regshift`), new
+  plugins/xtfpga_io.lua. Not done: capstone 6 as a second disassembler
+  reference; no unicorn Xtensa for a fuzz differ; lx106's BREAK/debug
+  and the NMI are exercised only through QEMU-equal traces of the
+  tests, not by an external source; the ICOUNT single-step registers
+  are stored, not acted on.
+- **ESP32-C3.** RV32IMC with Espressif's interrupt matrix, SYSTIMER,
+  UART and the boot ROM's calls, enough for ESP-IDF's `hello_world`,
+  with Espressif's QEMU fork as the oracle (the same decision as the
+  ESP32's).
+
+  **ESP32-C3 phases (2026-11-23).** The oracle is Espressif's QEMU fork
+  (github.com/espressif/qemu, release esp-develop-9.2.2-20261109, built
+  from its source tarball for riscv32-softmmu only) running `-M esp32c3`
+  as ESP-IDF's `idf.py qemu` does -- the 4 MiB flash image on the SPI
+  flash, the eFuse image with chip revision 0.3, the timer groups'
+  watchdogs off -- with `-nic none` and `-icount shift=3,sleep=off`. The
+  fork boots its own image of the chip's mask ROM (pc-bios/esp32c3-rom.bin,
+  which is the code of esp32c3_rev3_rom.elf from Espressif's esp-rom-elfs,
+  Apache-2.0, so redistributable; the script takes it from the fork's
+  install and the ELF from ESP-IDF's tool download, for symbols). The
+  image is ESP-IDF v5.5.6's hello_world for the esp32c3, built with its
+  riscv32-esp-elf GCC 14.2 (esp-14.2.0_20260121). The core is the RV32
+  hart with a third model, `esp32c3`, as the fork's `EspRISCVCPU` makes
+  QEMU's rv32: RV32IMC (no A, no S or U), M-mode only, the mstatus WARL
+  mask, Espressif's CSRs, mcycle as its cycle counter, and 31 interrupt
+  lines fed by the interrupt matrix in place of MEIP. The SoC around it
+  follows the fork's hw/riscv/esp32c3.c: the matrix in the core (as the
+  PLIC is), the rest as Lua plugins (plugins/esp32c3_*.lua), each the
+  fork's model of that block reduced to what its read and write callbacks
+  do.
+  - **C3-1. Material and oracle.** firmware/build_esp32c3.sh (QEMU fork,
+    ESP-IDF v5.5.6 with only the submodules hello_world needs, its
+    toolchain and ROM ELFs from tools.json, hello_world's flash image
+    and the eFuse image; pinned by tag, commit and SHA-256);
+    tests/firmware/oracle_esp32c3.py on qemu_oracle.py (the fork's
+    command line, `pc x1-x31` lines from reset, streamed). Acceptance:
+    two runs of the fork give the same console and the same trace.
+  - **C3-2. The core.** cpu.zig's `esp32c3` model: misa I M C, no A
+    (an AMO is illegal), no S or U (their CSRs illegal, MRET to M), the
+    fork's mstatus WARL mask (MIE, MPIE, MPP, TW), the CSRs esp_cpu.c
+    adds (user trap CSRs reading 0, 0x7a0-0x7a5, mtvt, the performance
+    counters 0x7e0-0x7e2 and 0x800-0x802, the GPIO CSRs 0x803-0x805, ...),
+    mcycle/cycle as esp_cpu_get_cycles counts virtual time at the CPU
+    clock, and interrupts as esp_cpu_exec_interrupt takes them (the
+    lowest asserted of lines 1-31 while MEIE and MIE allow; mcause the
+    line; vectored by it). Acceptance: the RV32 and RV64 suites unchanged;
+    the ROM's first instructions match the fork's trace.
+  - **C3-3. The SoC.** machines/esp32c3.json: IROM and its DROM alias,
+    SRAM1 as IRAM with DRAM aliasing it, RTC fast memory, the cache
+    windows (dcache at 0x3c000000, icache aliasing it, read-only), the
+    flash image itself in a region of its own the flash and the cache
+    models read; the interrupt matrix in the core
+    (`"interrupt_controller": {"kind": "esp32c3"}`); the I/O space's
+    catch-all reading 0 but for SYSCON's "QEMU" word; the ROM loaded from
+    the machine's `"bios"` and entered at 0x40000000. Acceptance: the ROM
+    prints its banner as the fork's does.
+  - **C3-4. The boot's peripherals.** As Lua plugins: UART0/1, the eFuse
+    controller (the image's blocks), RTC_CNTL (reset reasons, software
+    reset), SYSTEM and the clock (the CPU frequency the cycle counter
+    follows), GPIO (the strap), SPI1 and the flash chip (the fork's
+    m25p80 gd25q32: JEDEC ID, reads, status), EXTMEM (the cache MMU:
+    a page mapped is copied in, an invalid one is 0xdeadbeef), SHA (the
+    bootloader's image hash), the timer groups (watchdogs off), SYSTIMER
+    (counters, alarms: FreeRTOS's tick), USB-serial-JTAG, and the other
+    blocks hello_world touches as far as the fork answers them.
+    Acceptance: hello_world's console is the fork's byte for byte, from
+    the ROM banner through the countdown, "Restarting now." and the
+    second boot's ROM banner.
+  - **C3-5. Trace and gate.** tests/firmware/linux/esp32c3_hello.py (the
+    console check, skipped without the images) and a kernel_check
+    fingerprint of the trace from reset (esp32c3-hello in the gate,
+    skipped without the images); docs/machine-file.md's ESP32-C3
+    section. Acceptance: the fingerprinted prefix matches the fork's
+    trace; where the fork cannot be followed exactly under -icount, the
+    first difference documented and what was matched instead.
+
+  **Done (2026-11-23).** C3-1 to C3-5 as listed. firmware/build_esp32c3.sh
+  builds the fork (esp-develop-9.2.2-20261109, its source tarball less
+  roms/, riscv32-softmmu only; the build tree deleted once installed),
+  clones ESP-IDF v5.5.6 (880a203a) shallow with five submodules (tlsf,
+  esp-mqtt, CMock, mbedtls, micro-ecc: what a minimal hello_world's CMake
+  reads), installs only riscv32-esp-elf and esp-rom-elfs from its
+  tools.json and its Python environment, and builds hello_world into a
+  4 MiB flash image (CONFIG_APP_REPRODUCIBLE_BUILD: two builds give the same
+  bytes, pinned by SHA-256; its build tree deleted)
+  with idf.py qemu's eFuse image beside it. ladybug: src/arch/riscv/
+  esp32c3.zig (the interrupt matrix, RTC_CNTL, the CSRs and the cycle
+  counter) under cpu.zig's `esp32c3` model, machines/esp32c3.json, and
+  plugins/esp32c3.lua (UART, SYSTEM, GPIO, SPI1 with m25p80's gd25q32,
+  EXTMEM's MMU, SHA, eFuse, SYSTIMER, TIMG, and the I/O catch-all).
+  hello_world's console is the fork's byte for byte for two whole boots --
+  ROM banner, bootloader, app log with its timestamps, the countdown, the
+  software reset and the second boot (linux/esp32c3_hello.py,
+  esp32c3-hello in the gate, 4 s) -- and the trace from the reset vector
+  agrees with the fork's for 60M instructions, about seventeen boots
+  (esp32c3-kernel: the fingerprint's first 20M in the gate, 3 min on a
+  Debug build). Two runs of the fork give the same trace (20M compared by
+  fingerprint) once its random number is fixed (below).
+  What the fork showed, and ladybug now does: its EspRISCVCPU sets misa to
+  I M C, but QEMU 9.2's property defaults win -- misa reads 0x401411ad
+  (A C D F H I M S U), so the hart has S and U (MRET leaves MPP U), A, and
+  the H CSRs, while the mstatus WARL mask (MIE, MPIE, MPP, TW) keeps FS
+  off; mie takes 0xfffffeee and the matrix's reset writes it 0xeee; `time`
+  is illegal (no ACLINT); MRET out of M-mode with PMP on and no entry set
+  is an instruction access fault (helper_mret). The cycle counter
+  (0x7e2, mcycle, cycle; 0x802 its own) converts virtual time at 6.25 ns a
+  cycle between reads, carrying the remainder, and its first read only notes
+  the time -- so a CSRRW to x0, which QEMU does not read, must not read it
+  here either. A system reset keeps the GPRs, mtvec, mepc and the rest (QEMU's
+  riscv_cpu_reset_hold clears little), unlocks and turns off PMP's first n
+  entries, n the number that were on, and RTC_CNTL keeps its reason and
+  scratch registers. Under -icount with sleep=off the reset stops the CPU,
+  and a stopped CPU's clock jumps to the next timer's deadline; the reset
+  then deletes that timer before it fires. The core sleeps to the soonest
+  device deadline before resetting, and SYSTIMER undoes the comparator tick
+  that sleep ran (it matters: a disabled counter's base moves only on such
+  updates, and the app's first reprogramming adds the time since). Device
+  quirks kept: SPI's txrx stores a received byte by the value of the byte
+  sent, not its index; the UART reads MEM_CONF at the ESP32's offset (the
+  C3's reads RX status); the systimer brings a counter up to date even when
+  it is disabled; an eFuse command takes 100 us of virtual time.
+  The first difference that needed the oracle changed: SYSCON_RND_DATA_REG
+  is the host's rand() seeded with the time of day (621k instructions in,
+  the bootloader's bootloader_fill_random), so no two runs agree; the
+  oracle preloads tests/firmware/esp32c3_rand.c, a rand() of a fixed
+  sequence, which the `io` model computes too -- the console is the same
+  either way. Shared code touched: cpu.zig (the model flag and its branches:
+  CSRs, mstatus mask, mie, MRET's PMP rule, the reset, the matrix and
+  RTC_CNTL as core MMIO, the reset-waits-for-a-deadline in beforeBlock; the
+  Core snapshot gains the ESP state, so RV32/RV64 snapshot layouts change),
+  frontend.zig (the ROM as "bios" at the reset vector), riscv.zig; the RV32
+  and RV64 suites are unchanged (13/13, 15/15 on QEMU's traces). Not
+  modelled: the watchdogs' timers (the fork's wdt_disable leaves them
+  firing to no effect, so a reset's clock jump in QEMU could land on one
+  first), UART receive, GDMA and the AES/RSA/HMAC/DS/XTS-AES/TWAI/USB-JTAG
+  blocks (they read 0, as the catch-all does -- right for USB-JTAG,
+  whose model is empty, not for the rest), SHA's DMA and SHA-512 family,
+  BLOCK0's per-bit eFuse write protection, and the cycle counter's
+  run-the-timers yield (it changes nothing under -icount).
+
+### M21 — Leftovers (proposed 2026-11-22)
+
+- The MIPS Malta timer interrupt taken one instruction early around the
+  600Mth instruction (MIPS-5).
+- arm64 runs at about a third of A32's speed per instruction. Profile
+  bench.py's A64 runs, look at the flags lifting and the system
+  register helpers first, then the JIT's coverage of what A64 lifts to.
+- ARMv8.2 half-precision arithmetic.
+
+**Done (2026-11-22).** All three, verified against QEMU:
+1. *The Malta timer interrupt.* The cause was not time: Count, read by
+   the kernel ~290k times to that point, agreed with QEMU's at every read
+   (a TCG plugin noting each MFC0 Count's instruction count, and QEMU's
+   `-d cpu -dfilter` of the block after each one for the value -- MIPS
+   plugins get no registers). It was order. At instruction 627.5M the
+   timer falls due exactly at the boundary after a JALR whose target page
+   is not in the TLB. QEMU looks the next block up from inside the one
+   that jumps there (`lookup_and_goto_ptr`, for a jump to a register or
+   to another page), before its loop looks at interrupts or an expired
+   icount budget, so the fetch's TLB refill is taken first and the
+   interrupt waits for the handler's ERET; ladybug took the interrupt
+   first. Now `beforeBlock` leaves a pending interrupt for later when the
+   pc's fetch would fault, except right after an ERET (which returns to
+   QEMU's loop) or in a delay slot. With it the exception and interrupt
+   sequence (tools/qemu_plugins/discon.c) agrees with QEMU's through
+   6.7G instructions, the console with no input through 2095 s of guest
+   time (the first difference used to be at 374 s), and malta.py's
+   transcripts, both byte orders, are QEMU's line for line, timestamps
+   included, up to the shell prompt -- after which they depend on when
+   the Enter was typed (re-recorded in linux/expected/).
+2. *arm64 speed.* There was no perf here (and no ptrace), so
+   `LADYBUG_HOSTPROF=FILE` samples the RIP on SIGPROF (src/hostprof.zig;
+   tools/hostprof.py symbolizes it). Measured first, the premise did not
+   hold: bench.py's new a64-loop/a32-loop and a64-branchy/a32-branchy (the
+   same C, built for each, the data a page away from the code: on the
+   tests' own link script every store retranslated the loop's page) run
+   A64 at A32's speed or better (294 against 327 MIPS on loop, 159
+   against 143 on branchy). The boots differ by workload, not
+   instruction set (armv8 to the prompt in 9.6 s, armv7 in 24 s). What
+   the armv8 boot spends its time on is the engine: block boundaries
+   (5.5 A64 instructions a block), the full cache flushes, the
+   translations after them. Done: `lookup_and_goto_ptr` chains in machine
+   code through the jump cache as `goto_tb` does (61% of the loop's
+   block exits were computed: returns and indirect calls); a direct
+   link carries what `chainStep` checks of its target; a full block
+   cache drops the blocks not current before it drops everything
+   (translations 1.15M -> 0.89M in 3G instructions); and the ops A64
+   lifts to that fell back to the interpreter -- ext32s/ext32u, bswap64,
+   the divisions, LDXR/STXR's exclusive pair -- have compact steps,
+   ext32s/ext32u/bswap64 inline machine code. armsr armv8 to "Please
+   press Enter": 9.62 s -> 8.75 s (three alternating runs each); to
+   `Run /init` 2.31 -> 2.13 s. The tight loops are within 2-3% either
+   way. A run with --max-insns takes `insn_start`'s slow step in machine
+   code (the budget), which skews any bench with a fixed count.
+3. *Half precision.* Not implemented: the modelled cores, and the
+   oracle's, are the Cortex-A53/A57, ARMv8.0, whose ID_AA64PFR0.FP and
+   AdvSIMD (0) say no FEAT_FP16; a core that has it (an A55, an A76)
+   advertises LSE, RDM, dot product and more besides, which would have to
+   come first. arch/a64's new t_fp16 holds the absence to QEMU's
+   cortex-a53 -- every FP16 encoding UNDEFINED, ARMv8.0's FCVT to and
+   from half working -- and found a difference: with CPACR_EL1.FPEN
+   trapping, ladybug trapped (EC 7) encodings the architecture leaves
+   unallocated, which QEMU decodes first and makes UNDEFINED (EC 0). The
+   lifter now asks, by lifting the instruction alone into a scratch
+   block. (unicorn's A53 has no FP16 for the fuzz diff to compare.)
+
+**Order of all of the above (2026-11-22):** M15 R1 while X86-1 runs;
+then X86-2, X86-3 and X86-5 with M15 R3 between them; M16 (the GDB
+stub, with x86 targets once X86-3 is in); M17; M18; the rest of M14;
+M15 R2 and R4; M21; M20's RV64; M19; M20's EL2/EL3, Xtensa and ESP32-C3.

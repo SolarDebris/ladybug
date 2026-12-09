@@ -67,7 +67,7 @@ release directory from `tools/release.py build`) or `tools/setup.sh
 | `tools/ghidra/`, `tools/ida/` | importers of identify/triage JSON and drcov coverage into Ghidra and IDA |
 | `tests/firmware/` | the firmware checks and the gate (`percommit.py`; its checks by area in `gate/`, a new check goes into its area's module) |
 | `firmware/images/` | large images (fetched or built by `firmware/*.sh`; not in git) |
-| `PLAN.md` | the roadmap: each milestone's design, results and findings. Read the milestone you are working in before coding |
+| `PLAN.md` | the roadmap: each milestone's design, results and findings, M22 on (M1-M21 in `docs/history/plan-m1-m21.md`; a code comment's "PLAN.md M12.4" is there). Read the milestone you are working in before coding |
 
 ## Build and test
 
