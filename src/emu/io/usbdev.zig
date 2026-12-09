@@ -60,6 +60,12 @@ pub const Spec = struct {
 
 /// The most an URB may carry: a firmware's endpoint, not a disk.
 pub const MAX_URB = 1 << 20;
+/// The most of a client's stream held unread: one whole largest message
+/// (a CMD_SUBMIT with MAX_URB bytes and 1024 ISO descriptors) and one
+/// read. Past it the port stops reading until a message is consumed; the
+/// rest waits in the socket (PLAN.md M32 BUG-5: `rbuf` had no bound).
+pub const MAX_RBUF = usbip.HEADER_LEN + MAX_URB + 1024 * 16 + READ_CHUNK;
+const READ_CHUNK = 16384;
 
 pub const Stats = struct {
     urbs: u64 = 0,
@@ -560,8 +566,9 @@ pub const Port = struct {
             setBlocking(fd, false);
             self.conn = .{ .fd = fd };
         }
-        var buf: [16384]u8 = undefined;
+        var buf: [READ_CHUNK]u8 = undefined;
         while (self.conn) |*c| {
+            if (c.rbuf.items.len + buf.len > MAX_RBUF) break;
             const n = std.c.read(c.fd, &buf, buf.len);
             if (n == 0) return self.detach();
             if (n < 0) {
@@ -589,6 +596,16 @@ pub const Port = struct {
                 },
             };
             if (b.len < need) return false;
+            // OP_REQ_IMPORT names a bus ID: the probe's device is the only
+            // one, so a client asking for another is refused (status 1).
+            if (code == usbip.OP_REQ_IMPORT and !std.mem.eql(u8, std.mem.sliceTo(b[8..40], 0), self.info.busid)) {
+                self.consume(need);
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(self.gpa);
+                usbip.repImport(&out, self.gpa, null) catch return false;
+                self.send(out.items);
+                return self.conn != null;
+            }
             self.consume(need);
             if (!self.probe_done) {
                 c.waiting = code;
@@ -642,8 +659,8 @@ pub const Port = struct {
             self.send(out.items);
             return;
         }
-        // OP_REQ_IMPORT: the bus ID asked for (consumed already: the probe
-        // knows only "1-1", and a client asking for another is refused).
+        // OP_REQ_IMPORT: the bus ID asked for is the probe's (`step`
+        // refused any other).
         usbip.repImport(&out, self.gpa, &self.info) catch return;
         self.send(out.items);
         if (self.conn) |*c| c.imported = true;
@@ -727,17 +744,23 @@ pub const Port = struct {
         self.fuzz_started = blob[0] != 0;
         self.drained_at = if (blob[1] != 0) std.mem.readInt(u64, blob[8..16], .little) else null;
         self.next_id = std.mem.readInt(u32, blob[4..8], .little);
-        if (self.fuzz) {
-            // A fuzzer's restore: what the last input left is gone (the
-            // model's own state is restored with it).
-            for (self.events.items) |e| switch (e) {
-                .urb => |u| self.gpa.free(u.data),
-                else => {},
-            };
-            self.events.clearRetainingCapacity();
-            self.inflight.clearRetainingCapacity();
-        }
+        self.resetTransient();
         return STATE_LEN;
+    }
+
+    /// What no snapshot holds, dropped at every restore. A fuzzer's
+    /// events and URBs in flight came from the last input and go (the
+    /// model's own state is restored with them); a USB/IP client's are
+    /// the host's, and dropping them would leave the client waiting on
+    /// URBs nobody answers, so they stay.
+    pub fn resetTransient(self: *Port) void {
+        if (!self.fuzz) return;
+        for (self.events.items) |e| switch (e) {
+            .urb => |u| self.gpa.free(u.data),
+            else => {},
+        };
+        self.events.clearRetainingCapacity();
+        self.inflight.clearRetainingCapacity();
     }
 };
 
@@ -952,6 +975,57 @@ test "usbdev: a USB/IP session over a socket pair" {
     // A late completion of the unlinked URB is dropped.
     p.complete(11, bulk.id, 0, "late", 0);
     try std.testing.expectEqual(@as(u64, 18 + 9 + 18 + 18), p.stats.in_bytes); // the probe too
+}
+
+test "usbdev: an import of another bus ID is refused" {
+    const gpa = std.testing.allocator;
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    const p = try Port.create(gpa, ".", .{});
+    defer p.destroy();
+    p.backend = "usbip";
+    p.listen_fd = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    setBlocking(fds[0], false);
+    p.conn = .{ .fd = fds[0] };
+    p.probe_done = true;
+    writeAll(fds[1], "\x01\x11\x80\x03\x00\x00\x00\x00" ++ "2-9" ++ "\x00" ** 29);
+    p.service(0);
+    var rep: [8]u8 = undefined;
+    setBlocking(fds[1], true);
+    try std.testing.expectEqual(@as(isize, 8), std.c.read(fds[1], &rep, 8));
+    try std.testing.expectEqual(@as(u8, 1), rep[7]); // status 1
+    try std.testing.expect(!p.conn.?.imported);
+    try std.testing.expectEqual(@as(u64, 0), p.stats.imports);
+}
+
+test "usbdev: a client's unread stream is bounded" {
+    const gpa = std.testing.allocator;
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer _ = std.c.close(fds[1]);
+    const p = try Port.create(gpa, ".", .{});
+    defer p.destroy();
+    p.backend = "usbip";
+    p.listen_fd = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    setBlocking(fds[0], false);
+    setBlocking(fds[1], false);
+    p.conn = .{ .fd = fds[0] };
+    // A DEVLIST that waits for the probe, then a flood behind it: nothing
+    // is consumed while it waits.
+    writeAll(fds[1], "\x01\x11\x80\x05\x00\x00\x00\x00");
+    const junk: [65536]u8 = @splat(0x5a);
+    var sent: usize = 0;
+    var rounds: usize = 0;
+    while (sent < 3 * MAX_RBUF and rounds < 10_000) : (rounds += 1) {
+        const n = std.c.write(fds[1], &junk, junk.len);
+        if (n > 0) sent += @intCast(n);
+        p.service(0);
+        try std.testing.expect(p.conn != null);
+        try std.testing.expect(p.conn.?.rbuf.items.len <= MAX_RBUF);
+        if (n <= 0 and p.conn.?.rbuf.items.len + READ_CHUNK > MAX_RBUF) break;
+    }
+    try std.testing.expect(p.conn.?.rbuf.items.len > MAX_RBUF / 2);
 }
 
 test "usbdev: parse the machine file's object" {

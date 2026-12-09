@@ -366,6 +366,42 @@ pub fn identifier(buf: []u8, name: []const u8) []const u8 {
 
 // -- the Lua model -------------------------------------------------------------
 
+/// Text from outside (an SVD's names, a report's sentences, a path) put into
+/// the generated Lua, the one way it goes in (PLAN.md M32 BUG-5: an SVD
+/// name with a quote or a newline wrote Lua of its own). `.string` writes a
+/// quoted string literal, escaped; `.comment` writes text that stays inside
+/// the `--` comment it is in: a line break or other control byte becomes a
+/// space.
+const LuaText = struct {
+    s: []const u8,
+    as: enum { string, comment },
+
+    pub fn format(self: LuaText, w: *Io.Writer) Io.Writer.Error!void {
+        if (self.as == .comment) {
+            for (self.s) |c| try w.writeByte(if (c < 0x20 or c == 0x7f) ' ' else c);
+            return;
+        }
+        try w.writeByte('"');
+        for (self.s) |c| switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => if (c < 0x20 or c == 0x7f) try w.print("\\{d:0>3}", .{c}) else try w.writeByte(c),
+        };
+        try w.writeByte('"');
+    }
+};
+
+fn luaString(s: []const u8) LuaText {
+    return .{ .s = s, .as = .string };
+}
+
+fn luaComment(s: []const u8) LuaText {
+    return .{ .s = s, .as = .comment };
+}
+
 /// One register's line in the generated table, from the report.
 pub const RegPlan = struct {
     offset: u64,
@@ -383,8 +419,8 @@ pub const RegPlan = struct {
 /// The Lua model for one device. `polls` are the report's sentences for it.
 pub fn writeLua(w: *Io.Writer, name: []const u8, title: []const u8, base: u64, source: []const u8, regs: []const RegPlan, polls: []const []const u8) !void {
     try w.print(
-        \\-- {s}.lua: a starting model for {s} at 0x{x:0>8}, written by
-        \\-- `ladybug scaffold` from {s}.
+        \\-- {f}.lua: a starting model for {f} at 0x{x:0>8}, written by
+        \\-- `ladybug scaffold` from {f}.
         \\--
         \\-- GUESSES. Every value below comes from one run: what the firmware
         \\-- wrote, what it read back, and which bits its poll loops test (M10f's
@@ -392,10 +428,10 @@ pub fn writeLua(w: *Io.Writer, name: []const u8, title: []const u8, base: u64, s
         \\-- this with a real model (docs/plugins.md); `ladybug emu
         \\-- --mmio-report` again shows what the firmware does with it.
         \\
-    , .{ name, title, base, source });
+    , .{ luaComment(name), luaComment(title), base, luaComment(source) });
     if (polls.len > 0) {
         try w.writeAll("--\n-- What the report saw:\n");
-        for (polls) |p| try w.print("--   {s}\n", .{p});
+        for (polls) |p| try w.print("--   {f}\n", .{luaComment(p)});
     }
     try w.writeAll(
         \\
@@ -404,9 +440,9 @@ pub fn writeLua(w: *Io.Writer, name: []const u8, title: []const u8, base: u64, s
         \\
     );
     for (regs) |r| {
-        try w.print("  [0x{x:0>3}] = {{ name = \"{s}\", reset = 0x{x:0>8}, rw = {s} }},", .{ r.offset, r.name orelse "?", r.value, if (r.rw) "true" else "false" });
-        try w.print(" -- guess: {s}; read {d}, written {d}", .{ r.why, r.reads, r.writes });
-        if (r.site) |s| try w.print(" ({s})", .{s});
+        try w.print("  [0x{x:0>3}] = {{ name = {f}, reset = 0x{x:0>8}, rw = {s} }},", .{ r.offset, luaString(r.name orelse "?"), r.value, if (r.rw) "true" else "false" });
+        try w.print(" -- guess: {f}; read {d}, written {d}", .{ luaComment(r.why), r.reads, r.writes });
+        if (r.site) |s| try w.print(" ({f})", .{luaComment(s)});
         try w.writeByte('\n');
     }
     try w.writeAll(
@@ -445,9 +481,9 @@ pub fn writeLua(w: *Io.Writer, name: []const u8, title: []const u8, base: u64, s
         \\  for off, r in pairs(REGS) do self.regs[off] = r.reset end
         \\end
         \\
-        \\return {{ name = "{s}", models = {{ ["{s}"] = m }} }}
+        \\return {{ name = {f}, models = {{ [{f}] = m }} }}
         \\
-    , .{ name, name });
+    , .{ luaString(name), luaString(name) });
 }
 
 // -- the command ------------------------------------------------------------------
@@ -622,7 +658,9 @@ const Gen = struct {
         try self.plugins.append(a, .{ .file = try std.fmt.allocPrint(a, "{s}.lua", .{ident}), .name = ident, .svd_name = svd_name, .base = base, .size = size, .regs = dedup.items.len, .text = lua.written() });
 
         var p: std.json.ObjectMap = .empty;
-        try p.put(a, "name", .{ .string = if (svd_name) |n| try a.dupe(u8, identifier(&nb, n)) else ident });
+        // The machine's name for it, unique among the machine's (two SVD
+        // names can make one identifier, and a library model may hold it).
+        try p.put(a, "name", .{ .string = if (svd_name) |n| try self.uniqueName(try a.dupe(u8, identifier(&nb, n))) else ident });
         try p.put(a, "plugin", .{ .string = try std.fmt.allocPrint(a, "{s}.lua", .{ident}) });
         try p.put(a, "model", .{ .string = ident });
         try p.put(a, "base", try hexStr(a, base));
@@ -1379,6 +1417,39 @@ test "the Lua model holds a poll's bits and keeps rw registers" {
     try testing.expect(std.mem.indexOf(u8, t, "[0x008] = { name = \"CFGR\", reset = 0x00000000, rw = true },") != null);
     try testing.expect(std.mem.indexOf(u8, t, "return { name = \"periph_rcc\", models = { [\"periph_rcc\"] = m } }") != null);
     try testing.expect(std.mem.indexOf(u8, t, "--   waits for bit 17") != null);
+}
+
+test "SVD and report text cannot write Lua of its own into a stub (M32 BUG-5)" {
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const regs = [_]RegPlan{
+        .{ .offset = 0, .name = "CR\"}\nos.exit()--\\", .rw = true, .value = 0, .set_bits = 0, .clear_bits = 0, .why = "x\ny = 1", .reads = 1, .writes = 1, .site = "f\r\n" },
+    };
+    try writeLua(&out.writer, "periph_x", "EVIL\nerror('pwned')", 0x4000_0000, "r\n.json", &regs, &.{"line\nbreak"});
+    const t = out.written();
+    try testing.expect(std.mem.indexOf(u8, t, "name = \"CR\\\"}\\nos.exit()--\\\\\", reset") != null);
+    try testing.expect(std.mem.indexOf(u8, t, "\nerror(") == null);
+    try testing.expect(std.mem.indexOf(u8, t, "\ny = 1") == null);
+    try testing.expect(std.mem.indexOf(u8, t, "\nbreak") == null);
+    try testing.expect(std.mem.indexOf(u8, t, "\n.json") == null);
+    try testing.expect(std.mem.indexOf(u8, t, "for EVIL error('pwned') at") != null);
+}
+
+test "two stubs whose SVD names make one identifier get two machine names (M32 BUG-5)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var machine: std.json.ObjectMap = .empty;
+    var plugins: std.ArrayList(PluginOut) = .empty;
+    var plan = Plan{ .arena = a };
+    var gen = Gen{ .a = a, .machine = &machine, .plugins = &plugins, .plan = &plan, .report = "r.json", .patterns = &.{} };
+    const regs = [_]RegPlan{.{ .offset = 0, .name = "CR", .rw = true, .value = 0, .set_bits = 0, .clear_bits = 0, .why = "storage", .reads = 1, .writes = 1, .site = null }};
+    try gen.stub("UART-1", 0x4000_0000, 0x400, null, &regs);
+    try gen.stub("UART_1", 0x4000_1000, 0x400, null, &regs);
+    const ps = machine.get("peripherals").?.array.items;
+    try testing.expectEqual(2, ps.len);
+    try testing.expectEqualStrings("uart_1", ps[0].object.get("name").?.string);
+    try testing.expect(!std.mem.eql(u8, ps[0].object.get("name").?.string, ps[1].object.get("name").?.string));
 }
 
 test "library models for a report's windows, a stub for what they leave (M28 RH-1)" {

@@ -775,20 +775,29 @@ end
 -- ---------------- usart ----------------
 local TXE, TC, RXNE = 1 << 7, 1 << 6, 1 << 5
 local usart = {}
+-- Console input also arrives by a poll (console_rx.lua, every args.poll
+-- instructions, default 10000), not only when the guest reads a register:
+-- RXNE (and its interrupt) then wakes a core waiting in WFI.
+local crx = require("console_rx")
+local K_RXPOLL = 0
 function usart.create(dev, args)
   local lay = args.layout or "v1"
   if lay ~= "v1" and lay ~= "v2" then dev:log("usart: args.layout must be v1 or v2"); return nil end
-  return { v2 = (lay == "v2"), rx = args.rx or "console",
-           cr1 = 0, cr2 = 0, cr3 = 0, brr = 0, gtpr = 0, rtor = 0, presc = 0, rxdata = 0, rxne = false }
+  local poll = math.tointeger(args.poll) or 10000
+  return { v2 = (lay == "v2"), rx = args.rx or "console", poll = poll >= 1 and poll or 1,
+           cr1 = 0, cr2 = 0, cr3 = 0, brr = 0, gtpr = 0, rtor = 0, presc = 0, rxdata = 0, rxne = false, crx_armed = false }
 end
 function usart.reset(self, dev, kind)
   self.cr1, self.cr2, self.cr3, self.brr, self.gtpr, self.rtor, self.presc, self.rxdata, self.rxne = 0, 0, 0, 0, 0, 0, 0, 0, false
+  self.crx_armed = false
+  if self.rx == "console" then crx.keep(self, dev, K_RXPOLL, self.poll) end
 end
 local function ue(self) if self.v2 then return (self.cr1 & 1) ~= 0 else return (self.cr1 >> 13 & 1) ~= 0 end end
 local function te(self) return (self.cr1 >> 3 & 1) ~= 0 end
 local function re(self) return (self.cr1 >> 2 & 1) ~= 0 end
+local function rx_ready(self) return not self.rxne and ue(self) and re(self) end
 local function poll_rx(self, dev)
-  if self.rxne or not ue(self) or not re(self) then return end
+  if not rx_ready(self) then return end
   local b
   if self.rx == "fuzz" then b = dev:fuzz_input(1)
   elseif self.rx == "console" then b = dev:console_read() end
@@ -805,7 +814,15 @@ local function usart_irq(self, dev)
   dev:irq(0, lvl and ue(self))
 end
 local function tx(self, dev, value) if ue(self) and te(self) then dev:console_write(string.char(value & 0xff)) end end
+local function rx_take(self, dev, b)
+  self.rxdata = b & 0x1ff; self.rxne = true
+  usart_irq(self, dev)
+end
+function usart.tick(self, dev, key, now)
+  if key == K_RXPOLL and self.rx == "console" then crx.tick(self, dev, K_RXPOLL, self.poll, rx_ready, rx_take) end
+end
 function usart.read(self, dev, offset, size)
+  if self.rx == "console" then crx.keep(self, dev, K_RXPOLL, self.poll) end
   local w = offset & ~3; local v = 0; poll_rx(self, dev)
   if not self.v2 then
     if w == 0x00 then v = status(self) elseif w == 0x04 then v = self.rxdata; self.rxne = false
@@ -821,6 +838,7 @@ function usart.read(self, dev, offset, size)
   return extract(v, offset, size)
 end
 function usart.write(self, dev, offset, size, value)
+  if self.rx == "console" then crx.keep(self, dev, K_RXPOLL, self.poll) end
   local w = offset & ~3
   if not self.v2 then
     if w == 0x04 then tx(self, dev, value) elseif w == 0x08 then self.brr = merge(self.brr, offset, size, value)

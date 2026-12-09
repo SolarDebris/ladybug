@@ -288,7 +288,22 @@ pub const Port = struct {
         if (blob.len < STATE_LEN) return null;
         self.next = @intCast(@min(std.mem.readInt(u64, blob[0..8], .little), self.frames.len));
         self.last_at = std.mem.readInt(u64, blob[8..16], .little);
+        self.resetTransient();
         return STATE_LEN;
+    }
+
+    /// What no snapshot holds, dropped at every restore (PLAN.md M32
+    /// BUG-5): the frames queued and not yet received -- a loopback frame
+    /// the last fuzz exec sent would otherwise be pending in the next --
+    /// and the frame last handed out. A socket's partial frame (`sbuf`)
+    /// stays: it is the host stream's framing, and dropping half a frame
+    /// would read its rest as a length. (Frames the socket delivered
+    /// whole and the guest had not taken are lost, as on a wire.)
+    pub fn resetTransient(self: *Port) void {
+        for (self.queue.items) |q| self.gpa.free(q);
+        self.queue.clearRetainingCapacity();
+        if (self.last.len != 0) self.gpa.free(self.last);
+        self.last = &.{};
     }
 };
 
@@ -492,6 +507,24 @@ test "netdev: frames from the fuzz input, and loopback" {
     defer l.destroy();
     l.send(1, "ping");
     try std.testing.expectEqualStrings("ping", l.recv(2, &input).?);
+}
+
+test "netdev: a restore drops the loopback frames queued after the snapshot" {
+    // PLAN.md M32 BUG-5: restoreFrom reset `next` and `last_at` only, so a
+    // frame queued late in one fuzz exec was pending in the next.
+    const gpa = std.testing.allocator;
+    var input: InputStream = .{};
+    const l = try Port.create(gpa, null, ".", .{ .loopback = true });
+    defer l.destroy();
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(gpa);
+    try l.saveInto(gpa, &snap);
+    l.send(1, "late");
+    l.send(2, "later");
+    try std.testing.expectEqualStrings("late", l.recv(3, &input).?);
+    _ = l.restoreFrom(snap.items).?;
+    try std.testing.expect(!l.pending(4, &input));
+    try std.testing.expect(l.recv(4, &input) == null);
 }
 
 test "netdev: the socket's stream framing" {

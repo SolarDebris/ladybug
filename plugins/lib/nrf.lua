@@ -167,16 +167,31 @@ local function timer_update(self, dev)
   irq(self, dev)
 end
 
+local function uart_rx_ready(self)
+  return self.kind == "uart" and self.rx ~= "none" and self.rx_started and self.rx_taken and R(self, 0x108) == 0
+end
+local function uart_rx_take(self, dev, b)
+  setR(self, 0x518, b & 0xff); setR(self, 0x108, 1); self.rx_taken = false
+end
 local function uart_rx_refill(self, dev)
-  if self.kind ~= "uart" or self.rx == "none" or not self.rx_started then return end
-  if not self.rx_taken or R(self, 0x108) ~= 0 then return end
+  if not uart_rx_ready(self) then return end
   local now = clk(dev)
   if now < self.rx_next then return end
   self.rx_next = now + self.rx_gap
   local b
   if self.rx == "console" then b = dev:console_read() else b = dev:fuzz_input(1) end
-  if not b then if self.rx == "console" then self.rx_started = false end return end
-  setR(self, 0x518, b & 0xff); setR(self, 0x108, 1); self.rx_taken = false
+  -- An empty console leaves the receiver running: live input may come
+  -- later, by the poll below (it used to stop RX until the next STARTRX).
+  if not b then return end
+  uart_rx_take(self, dev, b)
+end
+-- Console input also arrives by a poll every rx_gap instructions
+-- (console_rx.lua; timer key 1), not only when the guest reads a
+-- register: RXDRDY then wakes a core waiting in WFI.
+local crx = require("console_rx")
+local K_RXPOLL = 1
+local function uart_rx_keep(self, dev)
+  if self.kind == "uart" and self.rx == "console" then crx.keep(self, dev, K_RXPOLL, self.rx_gap) end
 end
 
 local function task(self, dev, off)
@@ -246,7 +261,7 @@ local common = {}
 function common.reset(self, dev, kind)
   for i = 0, NREGS - 1 do self.regs[i] = 0 end
   self.running=false; self.last=0; self.prev=0; self.rx_started=false
-  if self.kind == "uart" then setR(self,0x524,0x04000000) end
+  if self.kind == "uart" then setR(self,0x524,0x04000000); self.crx_armed = false; uart_rx_keep(self, dev) end
   -- The host keeps shadows across a reset: zero the shadowed EVENTS/CC too,
   -- or timer_pull_cc would read the old CC values back.
   if SHADOW[self.kind] then
@@ -261,7 +276,7 @@ function common.read(self, dev, offset, size)
   -- timer_update can clear or stop the timer (COMPARE shortcuts): resync
   -- the host counter the capture tasks read.
   if self.kind == "timer" then timer_pull_cc(self, dev); timer_update(self,dev); timer_sync(self, dev) end
-  if self.kind == "uart" then uart_rx_refill(self,dev) end
+  if self.kind == "uart" then uart_rx_refill(self,dev); uart_rx_keep(self, dev) end
   if self.kind == "rng" and w == 0x100 and self.running then fire(self, 0x100, dev) end
   local v = R(self, w)
   if w == 0x304 or w == 0x308 then v = self.inten end
@@ -312,8 +327,14 @@ function common.write(self, dev, offset, size, value)
     reschedule(self, dev)
   end
   if self.kind == "timer" then timer_sync(self, dev) end
+  uart_rx_keep(self, dev)
 end
 function common.tick(self, dev, key, now)
+  if key == K_RXPOLL and self.kind == "uart" and self.rx == "console" then
+    crx.tick(self, dev, K_RXPOLL, self.rx_gap, uart_rx_ready, uart_rx_take)
+    irq(self, dev)
+    return
+  end
   if self.kind == "timer" then timer_pull_cc(self, dev); timer_update(self, dev); timer_sync(self, dev)
   elseif self.kind == "rtc" then rtc_update(self, dev)
   elseif self.kind == "uart" then uart_rx_refill(self, dev) end

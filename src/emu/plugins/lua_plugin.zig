@@ -358,6 +358,8 @@ pub const Script = struct {
     /// The running callback's remaining hook ticks and its wall deadline.
     ticks: i64 = 0,
     deadline: u64 = 0,
+    /// C-side loop steps charged (`charge`) short of one hook period.
+    c_work: u64 = 0,
     /// Why the running callback was stopped, once it has been: sticky until
     /// control returns to ladybug.
     tripped: ?enum { instructions, time } = null,
@@ -486,6 +488,7 @@ pub const Script = struct {
     fn armBudget(self: *Script) void {
         self.ticks = self.limits.ticks;
         self.deadline = 0;
+        self.c_work = 0;
         if (self.tripped != null or !self.hook_normal) {
             self.tripped = null;
             c.lua_sethook(self.L, budgetHook, c.LUA_MASKCOUNT, HOOK_EVERY);
@@ -624,25 +627,62 @@ pub const Script = struct {
         w.flush() catch {};
     }
 
-    /// The sandbox, built in a protected call.
+    /// The sandbox, by allowlist (PLAN.md M32 BUG-5). Each library is opened,
+    /// then every name not in its `keep` list below is removed, so a name
+    /// the stock libraries gain (or one nobody vetted) is absent rather
+    /// than present by default. What stays was checked for work a script
+    /// can start in one C call, where neither the count hook nor the stall
+    /// watchdog (which acts only on the next VM instruction) can stop it:
+    ///
+    /// - O(1), or linear in strings that already fit the memory cap, so one
+    ///   call ends in milliseconds and a loop of them is the watchdog's:
+    ///   the base functions kept, `math`, `utf8`, `string` but `dump`
+    ///   (bytecode, of no use without `load`) and the ones below.
+    /// - Wrapped: `string.find/match/gmatch/gsub` (cost-checked patterns),
+    ///   `string.rep` (size cap; an empty result is answered without the
+    ///   original's 2^40 zero-byte copies), `setmetatable` and `rawset`
+    ///   (the metatable rules, at `luaSetmetatable`).
+    /// - `table`: each function's element loop is charged to the
+    ///   instruction budget before it runs (`charge`): `move` and `concat`
+    ///   by their explicit bounds, `insert` and `remove` (ported, so `#t`
+    ///   is read once) by the elements they shift, `unpack` by its count,
+    ///   `sort` per comparison (its comparator is wrapped). `#t` is
+    ///   whatever a `__len` returns, so it alone bounds nothing.
+    /// - Replaced: `pcall`, `xpcall`, `print`, `collectgarbage`, `require`,
+    ///   `math.random`, `math.randomseed`. Not opened at all: io, os,
+    ///   debug, coroutine, package.
     fn openSandbox(L0: ?*State) callconv(.c) c_int {
         const L = L0.?;
         const self = ctxOf(Script, L);
-        const libs = [_]struct { [*:0]const u8, c.lua_CFunction }{
-            .{ "_G", c.luaopen_base },
-            .{ "string", c.luaopen_string },
-            .{ "table", c.luaopen_table },
-            .{ "math", c.luaopen_math },
-            .{ "utf8", c.luaopen_utf8 },
+        const libs = [_]struct { [*:0]const u8, c.lua_CFunction, []const []const u8 }{
+            .{ "_G", c.luaopen_base, &.{
+                "_G",       "_VERSION", "assert", "error",  "getmetatable", "ipairs", "next",   "pairs",
+                "rawequal", "rawlen",   "rawget", "rawset", "select",       "setmetatable", "tonumber",
+                "tostring", "type",     "string", "table",  "math",         "utf8",
+            } },
+            .{ "string", c.luaopen_string, &.{
+                "byte",  "char", "find",    "format",  "gmatch", "gsub", "len",    "lower",
+                "match", "rep",  "reverse", "sub",     "upper",  "pack", "packsize", "unpack",
+            } },
+            .{ "table", c.luaopen_table, &.{ "concat", "insert", "move", "pack", "remove", "sort", "unpack" } },
+            .{ "math", c.luaopen_math, &.{
+                "abs",  "acos", "asin", "atan",   "ceil",       "cos",  "deg",  "exp",  "tointeger", "floor",
+                "fmod", "ult",  "log",  "max",    "min",        "modf", "rad",  "sin",  "sqrt",      "tan",
+                "type", "pi",   "huge", "maxinteger", "mininteger", "random", "randomseed",
+            } },
+            .{ "utf8", c.luaopen_utf8, &.{ "char", "charpattern", "codepoint", "codes", "len", "offset" } },
         };
         for (libs) |l| {
             c.luaL_requiref(L, l[0], l[1], 1);
             pop(L, 1);
         }
-        // Take out what reaches the host or loads arbitrary code.
-        for ([_][*:0]const u8{ "load", "dofile", "loadfile", "collectgarbage", "require" }) |g| {
-            c.lua_pushnil(L);
-            c.lua_setglobal(L, g);
+        for (libs) |l| {
+            if (std.mem.eql(u8, std.mem.span(l[0]), "_G"))
+                _ = c.lua_rawgeti(L, REGISTRY, c.LUA_RIDX_GLOBALS)
+            else
+                _ = c.lua_getglobal(L, l[0]);
+            pruneTo(L, l[2]);
+            pop(L, 1);
         }
         pushFn(L, luaCollect);
         c.lua_setglobal(L, "collectgarbage");
@@ -657,10 +697,34 @@ pub const Script = struct {
         c.lua_setglobal(L, "pcall");
         pushFn(L, luaXpcall);
         c.lua_setglobal(L, "xpcall");
-        // setmetatable without finalizers, to-be-closed or weak tables.
+        // setmetatable without finalizers, to-be-closed or weak tables, now
+        // or later: the guard every metatable is given (luaSetmetatable).
         _ = c.lua_getglobal(L, "setmetatable");
-        c.lua_pushcclosure(L, luaSetmetatable, 1);
+        c.lua_createtable(L, 0, 2);
+        pushFn(L, guardNewindex);
+        c.lua_setfield(L, -2, "__newindex");
+        _ = c.lua_pushstring(L, "locked metatable");
+        c.lua_setfield(L, -2, "__metatable");
+        c.lua_pushcclosure(L, luaSetmetatable, 2);
         c.lua_setglobal(L, "setmetatable");
+        _ = c.lua_getglobal(L, "rawset");
+        c.lua_pushcclosure(L, luaRawset, 1);
+        c.lua_setglobal(L, "rawset");
+        // table: every C-side element loop charged to the budget.
+        _ = c.lua_getglobal(L, "table");
+        for ([_]struct { [*:0]const u8, c.lua_CFunction }{
+            .{ "move", tabMove },
+            .{ "concat", tabConcat },
+            .{ "unpack", tabUnpack },
+            .{ "sort", tabSort },
+            .{ "insert", tabInsert },
+            .{ "remove", tabRemove },
+        }) |w| {
+            _ = c.lua_getfield(L, -1, w[0]);
+            c.lua_pushcclosure(L, w[1], 1);
+            c.lua_setfield(L, -2, w[0]);
+        }
+        pop(L, 1);
         // math.random: per instance, snapshotted.
         _ = c.lua_getglobal(L, "math");
         pushFn(L, luaRandom);
@@ -830,14 +894,95 @@ fn xpcallHandler(L0: ?*State) callconv(.c) c_int {
     return 1;
 }
 
+/// Remove from the table on top of the stack every key not in `keep`.
+/// (Clearing a field during `lua_next` is allowed.)
+fn pruneTo(L: *State, keep: []const []const u8) void {
+    const t = c.lua_gettop(L);
+    c.lua_pushnil(L);
+    while (c.lua_next(L, t) != 0) {
+        pop(L, 1);
+        const kept = if (toSlice(L, -1)) |k| for (keep) |n| {
+            if (std.mem.eql(u8, k, n)) break true;
+        } else false else false;
+        if (!kept) {
+            c.lua_pushvalue(L, -1);
+            c.lua_pushnil(L);
+            c.lua_rawset(L, t);
+        }
+    }
+}
+
+/// Charge `work` C-side loop steps to the running callback's instruction
+/// budget, one step for one VM instruction, before the loop runs: a
+/// function whose loop the count hook cannot see (table.move's 2^40
+/// lua_geti/lua_seti pairs) must not get it for free. A remainder below
+/// one hook period is carried, so many small calls add up. Raises the
+/// budget error when the budget is spent.
+fn charge(L: *State, work: u64) void {
+    const s = scriptOf(L);
+    const total = s.c_work +| work;
+    const ticks = total / HOOK_EVERY;
+    s.c_work = total % HOOK_EVERY;
+    if (s.tripped == null and ticks < @as(u64, @intCast(@max(s.ticks, 0)))) {
+        s.ticks -= @intCast(ticks);
+        return;
+    }
+    if (s.tripped == null) s.tripped = .instructions;
+    s.hook_normal = false;
+    c.lua_sethook(L, budgetHook, c.LUA_MASKCOUNT, 1);
+    _ = raiseSentinel(L);
+}
+
+/// The metamethods a plugin may not use: a finalizer runs with hooks off
+/// (no budget), `__close` likewise at unwinding, and a weak table makes a
+/// model's state depend on when the collector ran -- which a snapshot
+/// restore or a fuzz replay does not reproduce.
+const forbidden_meta = [_][*:0]const u8{ "__gc", "__close", "__mode" };
+
+/// The forbidden metamethod name the value at `idx` is, if it is one.
+fn forbiddenKey(L: *State, idx: c_int) ?[*:0]const u8 {
+    const k = toSlice(L, idx) orelse return null;
+    for (forbidden_meta) |f| if (std.mem.eql(u8, k, std.mem.span(f))) return f;
+    return null;
+}
+
+/// setmetatable(t, mt), with the rules on `mt` enforced where Lua reads
+/// them, not only now.
+///
+/// Lua reads `__gc` once, here (an object is marked for finalization by
+/// lua_setmetatable; a `__gc` added later is never seen). But `__mode` is
+/// read by every collection and `__close` whenever a to-be-closed variable
+/// takes the value, so a metatable must not be able to gain them later.
+/// A table gains a key by an assignment to an absent key, which consults
+/// its metatable's `__newindex`, by `rawset`, or by a C function (none of
+/// the sandbox's writes string keys into a script's table). So:
+///   - `mt` may not hold any of the three now (a raw check);
+///   - `mt` gets the guard as its own metatable: its `__newindex` refuses
+///     the three and stores anything else raw, and its `__metatable` locks
+///     it (setmetatable(mt, x) is "cannot change a protected metatable",
+///     getmetatable(mt) a string), so it stays for the table's life;
+///   - `rawset` refuses the three as keys on any table (luaRawset);
+///   - an `mt` that already has a metatable of its own (other than the
+///     guard: it has been a metatable before) is refused, since the guard
+///     cannot be put in its place. Inheritance through a chain of
+///     metatables is the one idiom this costs; no shipped plugin uses it.
+/// The guard is upvalue 2, the stock setmetatable upvalue 1.
 fn luaSetmetatable(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
     if (c.lua_type(L, 2) == c.LUA_TTABLE) {
-        for ([_][*:0]const u8{ "__gc", "__close", "__mode" }) |k| {
+        for (forbidden_meta) |k| {
             _ = c.lua_pushstring(L, k);
             const t = c.lua_rawget(L, 2);
             pop(L, 1);
             if (t != c.LUA_TNIL) return c.luaL_error(L, "setmetatable: %s is not available to plugins", k);
+        }
+        if (c.lua_getmetatable(L, 2) != 0) {
+            const guarded = c.lua_rawequal(L, -1, upvalue(2)) != 0;
+            pop(L, 1);
+            if (!guarded) return c.luaL_error(L, "setmetatable: a table with its own metatable cannot be a metatable in a plugin");
+        } else {
+            c.lua_pushvalue(L, upvalue(2));
+            _ = c.lua_setmetatable(L, 2);
         }
     }
     c.lua_pushvalue(L, upvalue(1));
@@ -845,6 +990,165 @@ fn luaSetmetatable(L0: ?*State) callconv(.c) c_int {
     c.lua_callk(L, c.lua_gettop(L) - 1, 1, 0, null);
     return 1;
 }
+
+/// The guard's __newindex(t, k, v): a metatable gains no forbidden key.
+fn guardNewindex(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    if (forbiddenKey(L, 2)) |k| return c.luaL_error(L, "%s is not available to plugins (on a metatable)", k);
+    c.lua_settop(L, 3);
+    c.lua_rawset(L, 1);
+    return 0;
+}
+
+/// rawset(t, k, v) that cannot add a forbidden metamethod behind the guard.
+fn luaRawset(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    if (forbiddenKey(L, 2)) |k| return c.luaL_error(L, "rawset: %s is not available to plugins", k);
+    return callOriginal(L);
+}
+
+// -- the table library, its C-side loops charged ---------------------------------
+
+const TAB_R = 1;
+const TAB_W = 2;
+const TAB_L = 4;
+
+/// ltablib.c's checktab: a table, or something with the metamethods `what`
+/// needs.
+fn checkTab(L: *State, arg: c_int, what: u8) void {
+    if (c.lua_type(L, arg) == c.LUA_TTABLE) return;
+    var ok = c.lua_getmetatable(L, arg) != 0;
+    var n: c_int = 1;
+    for ([_]struct { u8, [*:0]const u8 }{ .{ TAB_R, "__index" }, .{ TAB_W, "__newindex" }, .{ TAB_L, "__len" } }) |f| {
+        if (ok and what & f[0] != 0) {
+            _ = c.lua_pushstring(L, f[1]);
+            n += 1;
+            ok = c.lua_rawget(L, -n) != c.LUA_TNIL;
+        }
+    }
+    if (ok) pop(L, n) else c.luaL_checktype(L, arg, c.LUA_TTABLE);
+}
+
+/// `hi - lo + 1` elements, 0 for an empty range, saturating.
+fn countOf(lo: i64, hi: i64) u64 {
+    if (hi < lo) return 0;
+    return @as(u64, @bitCast(hi -% lo)) +| 1;
+}
+
+/// Replace argument `arg` with the integer `v`.
+fn setArgInt(L: *State, arg: c_int, v: i64) void {
+    if (c.lua_gettop(L) < arg) c.lua_settop(L, arg);
+    c.lua_pushinteger(L, v);
+    c.lua_copy(L, -1, arg);
+    pop(L, 1);
+}
+
+fn tabMove(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const f = c.luaL_checkinteger(L, 2);
+    const e = c.luaL_checkinteger(L, 3);
+    // The original refuses (cheaply) a range whose count overflows.
+    if (e >= f and (f > 0 or e < std.math.maxInt(i64) + f)) charge(L, countOf(f, e));
+    return callOriginal(L);
+}
+
+/// The bounds read once here and handed to the original, so it does not
+/// read `#t` for itself (its own `#t` read is ignored once j is given).
+fn tabConcat(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const last: i64 = if (c.lua_type(L, 4) <= c.LUA_TNIL) blk: {
+        checkTab(L, 1, TAB_R | TAB_L);
+        break :blk c.luaL_len(L, 1);
+    } else c.luaL_checkinteger(L, 4);
+    const i = c.luaL_optinteger(L, 3, 1);
+    charge(L, countOf(i, last));
+    setArgInt(L, 4, last);
+    return callOriginal(L);
+}
+
+fn tabUnpack(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const i = c.luaL_optinteger(L, 2, 1);
+    const e: i64 = if (c.lua_type(L, 3) <= c.LUA_TNIL) c.luaL_len(L, 1) else c.luaL_checkinteger(L, 3);
+    // Past the stack's limit the original refuses before its loop.
+    charge(L, @min(countOf(i, e), 1_000_000));
+    setArgInt(L, 3, e);
+    return callOriginal(L);
+}
+
+/// sort, with every comparison charged: the comparator (or `<`) goes
+/// through sortLess, so the quicksort's loops -- each step a comparison --
+/// are paid for whatever `#t` the original reads.
+fn tabSort(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    if (c.lua_type(L, 2) > c.LUA_TNIL) c.luaL_checktype(L, 2, c.LUA_TFUNCTION);
+    c.lua_settop(L, 2);
+    c.lua_pushvalue(L, 2);
+    c.lua_pushcclosure(L, sortLess, 1);
+    c.lua_copy(L, -1, 2);
+    pop(L, 1);
+    return callOriginal(L);
+}
+
+fn sortLess(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    charge(L, 1);
+    if (c.lua_type(L, upvalue(1)) == c.LUA_TNIL) {
+        c.lua_pushboolean(L, c.lua_compare(L, 1, 2, c.LUA_OPLT));
+        return 1;
+    }
+    c.lua_settop(L, 2);
+    c.lua_pushvalue(L, upvalue(1));
+    c.lua_rotate(L, 1, 1);
+    c.lua_callk(L, 2, 1, 0, null);
+    return 1;
+}
+
+/// ltablib.c's tinsert, `#t` read once and the shift charged.
+fn tabInsert(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    checkTab(L, 1, TAB_RW_L);
+    const e = c.luaL_len(L, 1) +% 1; // first empty element
+    var pos = e;
+    switch (c.lua_gettop(L)) {
+        2 => {},
+        3 => {
+            pos = c.luaL_checkinteger(L, 2);
+            if (@as(u64, @bitCast(pos)) -% 1 >= @as(u64, @bitCast(e)))
+                return c.luaL_argerror(L, 2, "position out of bounds");
+            if (e > pos) charge(L, @bitCast(e -% pos));
+            var i = e;
+            while (i > pos) : (i -= 1) {
+                _ = c.lua_geti(L, 1, i - 1);
+                c.lua_seti(L, 1, i); // t[i] = t[i - 1]
+            }
+        },
+        else => return c.luaL_error(L, "wrong number of arguments to 'insert'"),
+    }
+    c.lua_seti(L, 1, pos); // t[pos] = v
+    return 0;
+}
+
+/// ltablib.c's tremove, `#t` read once and the shift charged.
+fn tabRemove(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    checkTab(L, 1, TAB_RW_L);
+    const size = c.luaL_len(L, 1);
+    var pos = c.luaL_optinteger(L, 2, size);
+    if (pos != size and @as(u64, @bitCast(pos)) -% 1 > @as(u64, @bitCast(size)))
+        return c.luaL_argerror(L, 2, "position out of bounds");
+    _ = c.lua_geti(L, 1, pos); // result = t[pos]
+    if (size > pos) charge(L, @bitCast(size -% pos));
+    while (pos < size) : (pos += 1) {
+        _ = c.lua_geti(L, 1, pos + 1);
+        c.lua_seti(L, 1, pos); // t[pos] = t[pos + 1]
+    }
+    c.lua_pushnil(L);
+    c.lua_seti(L, 1, pos); // remove entry t[pos]
+    return 1;
+}
+
+const TAB_RW_L = TAB_R | TAB_W | TAB_L;
 
 fn luaPrint(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
@@ -1024,6 +1328,12 @@ fn strRep(L0: ?*State) callconv(.c) c_int {
     var sepl: usize = 0;
     if (c.lua_type(L, 3) > 0) _ = c.luaL_checklstring(L, 3, &sepl);
     if (n > 0) {
+        // The original copies n times even when there is nothing to copy:
+        // string.rep("", 1 << 40) is 2^40 empty memcpys in one C call.
+        if (l + sepl == 0) {
+            _ = c.lua_pushstring(L, "");
+            return 1;
+        }
         const total = std.math.mul(u64, @intCast(n), l + sepl) catch std.math.maxInt(u64);
         if (total > MAX_REP) return c.luaL_error(L, "string.rep: result too large for a plugin (limit %d bytes)", @as(c_int, MAX_REP));
     }
@@ -1663,6 +1973,17 @@ pub const LuaDev = struct {
                     }
                 };
                 var x = Ctx{ .d = self, .body = body };
+                // No collection between the clear and the refill: one that
+                // traversed `self` there would turn its cleared keys dead,
+                // and a dead key is not found again -- the refill would then
+                // place keys by a different path (newkey, not the old node),
+                // so `pairs` order, and the next save's bytes, would depend
+                // on when the collector last ran (M32 BUG-5).
+                const was_running = c.lua_gc(L, c.LUA_GCISRUNNING) != 0;
+                if (was_running) _ = c.lua_gc(L, c.LUA_GCSTOP);
+                defer if (was_running) {
+                    _ = c.lua_gc(L, c.LUA_GCRESTART);
+                };
                 if (!protect(L, Ctx.run, &x, null) or !x.ok) return device.RestoreError.RestoreRefused;
             },
             else => return device.RestoreError.RestoreRefused,
@@ -1898,6 +2219,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "console_write", devConsoleWrite },
     .{ "console_read", devConsoleRead },
     .{ "console_pending", devConsolePending },
+    .{ "console_live", devConsoleLive },
     .{ "log", devLog },
     .{ "icount", devIcount },
     .{ "schedule", devSchedule },
@@ -2029,6 +2351,12 @@ fn devSchedule(L0: ?*State) callconv(.c) c_int {
 
 /// dev:host_poll(key): timer `key` polls the host (console input), and is
 /// no deadline of the machine's (PLAN.md M19).
+fn devConsoleLive(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    c.lua_pushboolean(L, @intFromBool(d.inst.consoleLive()));
+    return 1;
+}
 fn devHostPoll(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
     const d = devOf(L);
@@ -2653,6 +2981,153 @@ test "the Lua UART prints, reports its flags and IDs, and maps its IRQ" {
     try testing.expect(Seen.level);
 }
 
+fn shippedPlugin(comptime name: []const u8) []const u8 {
+    return comptime std.fs.path.dirname(build_options.lua_uart).? ++ "/" ++ name;
+}
+
+test "cmsdk_uart rx console: QEMU's one-byte buffer, filled by a poll that wakes WFI" {
+    // PLAN.md M32 BUG-5: STATE showed RX full whenever RXEN was set, DATA
+    // read 0 from an empty console (endless NULs), INTSTATUS.RX was never
+    // set. QEMU's hw/char/cmsdk-apb-uart.c is the reference.
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "u", "plugin": "cmsdk_uart", "model": "cmsdk-uart", "base": "0x40004000", "size": "0x1000",
+        \\    "irqs": [5, 6, 7], "args": { "rx": "console", "poll": 100 } } ] }
+    , &.{shippedPlugin("cmsdk_uart.lua")});
+    defer ts.deinit();
+    const Seen = struct {
+        var level = [_]bool{false} ** 8;
+        fn f(ctx: ?*anyopaque, source: usize, i: u32, l: bool) void {
+            _ = ctx;
+            _ = source;
+            level[i] = l;
+        }
+    };
+    ts.sys.setIrqSink(.{ .func = Seen.f });
+    ts.sys.space.console_in.reset("ab");
+    try ts.store(0x4000_4008, 0x0a); // CTRL: RXEN, RXINTEN
+    // Nothing has arrived yet.
+    try testing.expectEqual(0, try ts.load(0x4000_4004));
+    try testing.expectEqual(0, try ts.load(0x4000_400c));
+    // The poll is a timer: a core asleep in WFI is woken by it.
+    try testing.expectEqual(100, ts.sys.nextDeadline().?);
+    ts.clock = 100;
+    try testing.expect(ts.sys.wakeSoonestTimer());
+    try testing.expectEqual(2, try ts.load(0x4000_4004)); // STATE.RXFULL
+    try testing.expectEqual(2, try ts.load(0x4000_400c)); // INTSTATUS.RX
+    try testing.expect(Seen.level[5]);
+    try testing.expectEqual('a', try ts.load(0x4000_4000));
+    try testing.expectEqual(0, try ts.load(0x4000_4004));
+    try ts.store(0x4000_400c, 2); // W1C
+    try testing.expect(!Seen.level[5]);
+    // The second byte, then none: the console is spent and the poll stops.
+    ts.clock = 300;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(2, try ts.load(0x4000_4004));
+    try testing.expectEqual('b', try ts.load(0x4000_4000));
+    ts.clock = 600;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(0x4000_4004));
+    try testing.expect(ts.sys.nextDeadline() == null);
+    // An empty buffer reads its last byte again, as QEMU's rxbuf does.
+    try testing.expectEqual('b', try ts.load(0x4000_4000));
+}
+
+/// For the console-RX tests: the last level each IRQ line was set to.
+const IrqLevels = struct {
+    var level = [_]bool{false} ** 64;
+    fn f(ctx: ?*anyopaque, source: usize, i: u32, l: bool) void {
+        _ = ctx;
+        _ = source;
+        level[i] = l;
+    }
+};
+
+test "stm32 USART: console input wakes a core waiting in WFI for RXNE" {
+    // PLAN.md M32 BUG-5: poll_rx ran only from read, so firmware asleep
+    // until the RXNE interrupt never woke.
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "usart1", "plugin": "lib-stm32", "model": "usart", "base": "0x40011000", "size": "0x400",
+        \\    "irq": 37, "args": { "layout": "v1", "poll": 100 } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    ts.sys.space.console_in.reset("z");
+    try ts.store(0x4001_100c, (1 << 13) | (1 << 5) | (1 << 2)); // CR1: UE, RXNEIE, RE
+    try testing.expect(!IrqLevels.level[37]);
+    ts.clock = 50;
+    try testing.expect(ts.sys.wakeSoonestTimer()); // WFI: the poll is the wake
+    try testing.expect(IrqLevels.level[37]);
+    try testing.expect(try ts.load(0x4001_1000) & (1 << 5) != 0); // SR.RXNE
+    try testing.expectEqual('z', try ts.load(0x4001_1004)); // DR
+    try testing.expect(!IrqLevels.level[37]);
+}
+
+test "nrf UART: console input wakes a core waiting in WFI for RXDRDY" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "uart0", "plugin": "lib-nrf", "model": "uart", "base": "0x40002000", "size": "0x1000",
+        \\    "irq": 2, "args": { "rx_gap": 100 } } ] }
+    , &.{shippedPlugin("lib/nrf.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    ts.sys.space.console_in.reset("q");
+    try ts.store(0x4000_2500, 4); // ENABLE
+    try ts.store(0x4000_2304, 1 << 2); // INTENSET: RXDRDY
+    try ts.store(0x4000_2000, 1); // STARTRX
+    try testing.expect(!IrqLevels.level[2]);
+    ts.clock = 50;
+    try testing.expect(ts.sys.wakeSoonestTimer());
+    try testing.expect(IrqLevels.level[2]);
+    try testing.expectEqual(1, try ts.load(0x4000_2108)); // EVENTS_RXDRDY
+    try testing.expectEqual('q', try ts.load(0x4000_2518)); // RXD
+}
+
+test "sp804 as QEMU's arm_timer.c: one-shot keeps EN, CONTROL stored whole, prescale 3 is 1" {
+    // PLAN.md M32 BUG-5, diffed against QEMU 11.1.1's hw/timer/arm_timer.c.
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "t", "plugin": "sp804", "model": "sp804", "base": "0x101e2000", "size": "0x1000", "irq": 4 } ] }
+    , &.{shippedPlugin("sp804.lua")});
+    defer ts.deinit();
+    // One-shot, 32-bit, IE: expires at 10, stops at zero, EN stays set.
+    try ts.store(0x101e_2000, 10);
+    try ts.store(0x101e_2008, 0xa3);
+    ts.clock = 20;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(0x101e_2010)); // RIS
+    try testing.expectEqual(0, try ts.load(0x101e_2004)); // VALUE
+    try testing.expectEqual(0xa3, try ts.load(0x101e_2008)); // CONTROL.EN kept
+    ts.clock = 40;
+    try testing.expectEqual(0, try ts.load(0x101e_2004));
+    // A CONTROL write restarts it from LOAD.
+    try ts.store(0x101e_200c, 1);
+    try ts.store(0x101e_2000, 10);
+    try ts.store(0x101e_2008, 0xa3);
+    ts.clock = 45;
+    try testing.expectEqual(5, try ts.load(0x101e_2004));
+    // Timer 2: prescale field 3 divides by 1; reserved bit 4 reads back.
+    try ts.store(0x101e_2020, 100);
+    try ts.store(0x101e_2028, 0xde);
+    ts.clock = 55;
+    try testing.expectEqual(90, try ts.load(0x101e_2024));
+    try testing.expectEqual(0xde, try ts.load(0x101e_2028));
+}
+
+test "cmsdk_uart rx console with no console input has no poll timer" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "u", "plugin": "cmsdk_uart", "model": "cmsdk-uart", "base": "0x40004000", "size": "0x1000",
+        \\    "irqs": [5, 6, 7], "args": { "rx": "console" } } ] }
+    , &.{shippedPlugin("cmsdk_uart.lua")});
+    defer ts.deinit();
+    try ts.store(0x4000_4008, 0x0b);
+    try ts.store(0x4000_4000, 'x');
+    try testing.expectEqual(0, try ts.load(0x4000_4004));
+    try testing.expect(ts.sys.nextDeadline() == null);
+}
+
 test "Lua: create sees dev and args, require loads siblings, the sandbox holds" {
     const ts = try TestSys.init(regs_machine, &.{testdev()});
     defer ts.deinit();
@@ -2953,6 +3428,48 @@ test "containment: a huge string.rep is refused" {
 test "containment: finalizers and weak tables are refused" {
     try expectContained(0x0c, "__gc is not available");
     try expectContained(0x24, "__mode is not available");
+}
+
+test "containment: C-side table loops are charged to the instruction budget" {
+    // table.move({}, 1, 1<<40, 2): no VM instruction and no allocation in
+    // 2^40 steps; before M32 BUG-5 it ran past the count hook, the memory
+    // cap and the stall watchdog.
+    try expectContained(0x44, "instruction budget");
+    // table.insert/remove shifting a `#t` of 2^40, table.concat over a
+    // C __index.
+    try expectContained(0x48, "instruction budget");
+    try expectContained(0x50, "instruction budget");
+    try expectContained(0x4c, "instruction budget");
+}
+
+test "containment: a metatable cannot gain __gc, __close or __mode after setmetatable" {
+    try expectContained(0x54, "__mode is not available");
+    try expectContained(0x58, "__mode is not available");
+    try expectContained(0x5c, "__gc is not available");
+    try expectContained(0x60, "protected metatable");
+    try expectContained(0x64, "own metatable");
+}
+
+test "sandbox: ordinary table, string and metatable use still works" {
+    const ts = try TestSys.initWith(evil_machine, &.{evil()}, tight);
+    defer ts.deinit();
+    try testing.expectEqual(1, try ts.load(0x4000_0068));
+}
+
+test "sandbox: the globals and libraries are exactly the allowlist" {
+    const ts = try TestSys.initWith(evil_machine, &.{evil()}, tight);
+    defer ts.deinit();
+    try testing.expectEqual(1, try ts.load(0x4000_006c));
+    const want =
+        \\[e] G: _G _VERSION assert bignum collectgarbage error getmetatable ipairs math next pairs pcall print rawequal rawget rawlen rawset require select setmetatable string table tonumber tostring type utf8 xpcall
+        \\[e] string: byte char find format gmatch gsub len lower match pack packsize rep reverse sub unpack upper
+        \\[e] table: concat insert move pack remove sort unpack
+        \\[e] math: abs acos asin atan ceil cos deg exp floor fmod huge log max maxinteger min mininteger modf pi rad random randomseed sin sqrt tan tointeger type ult
+        \\[e] utf8: char charpattern codepoint codes len offset
+        \\[e] bignum: mul mulm powm
+        \\
+    ;
+    try testing.expectEqualStrings(want, ts.log.buffered());
 }
 
 test "containment: an xpcall handler that loops is stopped" {

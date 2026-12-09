@@ -353,19 +353,22 @@ pub const Sanitizer = struct {
         }
         switch (f.role) {
             .malloc => {
-                p.size = abi.arg(call, f.size_arg);
+                p.size = self.padded(abi.arg(call, f.size_arg));
                 abi.setArg(call, f.size_arg, p.size + 2 * redzone);
             },
             .calloc => {
                 const n = abi.arg(call, f.n_arg);
                 const sz = abi.arg(call, f.size_arg);
-                p.size = n *% sz;
+                // calloc's own overflow check, which the rewrite to one
+                // block takes away: an n*sz past the word cannot be had.
+                const total = std.math.mul(u64, n, sz) catch std.math.maxInt(u64);
+                p.size = self.padded(total);
                 abi.setArg(call, f.n_arg, 1);
                 abi.setArg(call, f.size_arg, p.size + 2 * redzone);
             },
             .realloc => {
                 const ptr = abi.arg(call, f.ptr_arg);
-                p.size = abi.arg(call, f.size_arg);
+                p.size = self.padded(abi.arg(call, f.size_arg));
                 if (ptr != 0) {
                     const i = self.find(ptr) orelse {
                         // Not ours (allocated before we looked): let it be.
@@ -420,17 +423,35 @@ pub const Sanitizer = struct {
         try self.pending.append(self.gpa, p);
     }
 
+    /// The largest request the guest's word can carry.
+    fn wordMax(self: *const Sanitizer) u64 {
+        return if (self.opts.ptr_size >= 8) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(8 * self.opts.ptr_size)) - 1;
+    }
+
+    /// The user size to record for a request of `size`, such that
+    /// `result + 2 * redzone` fits the guest's word. A request too big for
+    /// that is made the word's maximum less the redzones, so the allocator
+    /// is asked for all-ones -- which fails, as the request would have:
+    /// truncated to the register it would have become a small block
+    /// recorded as a huge one (malloc(0xFFFFFFF0) as malloc(0x10)).
+    fn padded(self: *const Sanitizer, size: u64) u64 {
+        const most = self.wordMax() - 2 * redzone;
+        return if (size > most) most else size;
+    }
+
     fn returned(self: *Sanitizer, p: Pending) Allocator.Error!void {
         const abi = self.abi;
         const r = abi.result(p.call);
         switch (p.func.role) {
             .free => {},
             .malloc, .calloc, .realloc => {
+                // A failed call changes nothing: after a failed realloc the
+                // old chunk is still the guest's (free(old) must find it).
+                if (r == 0) return;
                 if (p.func.role == .realloc and p.old_base != 0) {
                     // The old chunk is the allocator's again (moved or not).
                     if (self.findBase(p.old_base)) |j| _ = self.chunks.orderedRemove(j);
                 }
-                if (r == 0) return;
                 var c = Chunk{ .base = r, .size = p.size, .alloc_pc = p.call.ret_addr };
                 c.frames = p.frames;
                 c.n_frames = p.n_frames;
@@ -751,4 +772,109 @@ test "a task switch reads the stack bottom, and a write there or a spoilt fill i
     mem[0x104] = 0;
     _ = Sanitizer.onAccess(&san, .{ .kind = .write, .phase = .after, .addr = 0x10, .size = 4, .value = 0 });
     try testing.expectEqual(Kind.stack_overflow, san.finding.?.kind);
+}
+
+const CALLOC = 0x300;
+const REALLOC = 0x400;
+
+/// One call: the arguments in, the allocator's answer out. Returns what
+/// the guest got back.
+fn call2(san: *Sanitizer, fa: *FakeAbi, entry_pc: u64, a0: u64, a1: u64, got: u64) u64 {
+    fa.args[0] = a0;
+    fa.args[1] = a1;
+    san.onPc(entry_pc);
+    fa.ret = got;
+    san.onPc(fa.ra);
+    return fa.ret;
+}
+
+test "a failed realloc keeps the old chunk: freeing it after passes its base" {
+    // PLAN.md M32 BUG-5: the old chunk was forgotten before `r == 0` was
+    // tested, so free(old) then passed `base + redzone` to the guest's free.
+    const space = try testSpace();
+    defer {
+        space.deinit();
+        testing.allocator.destroy(space);
+    }
+    var fa = FakeAbi{};
+    var st = Stopped{};
+    const funcs = [_]Func{
+        .{ .addr = MALLOC, .role = .malloc },
+        .{ .addr = FREE, .role = .free },
+        .{ .addr = REALLOC, .role = .realloc, .ptr_arg = 0, .size_arg = 1 },
+    };
+    var san = Sanitizer.init(testing.allocator, space, fa.abi(), .{ .funcs = &funcs, .null_page = false }, &st, Stopped.hit);
+    defer san.deinit();
+    san.armed = true;
+    const p = malloc(&san, &fa, 16, 0x2000_0000);
+    // realloc(p, 64) fails.
+    try testing.expectEqual(0, call2(&san, &fa, REALLOC, p, 64, 0));
+    try testing.expectEqual(0x2000_0000, fa.args[0]); // the allocator saw the base
+    // p is still the guest's, redzones and all.
+    san.check(p + 16, 1, true, 0x404);
+    try testing.expectEqual(Kind.heap_buffer_overflow, san.finding.?.kind);
+    san.finding = null;
+    // And freeing it holds it (nothing passed on), not a raw pointer.
+    try testing.expectEqual(0, free(&san, &fa, p));
+    try testing.expectEqual(null, san.finding);
+    // A realloc that succeeds does replace it.
+    const q = malloc(&san, &fa, 8, 0x2000_1000);
+    try testing.expectEqual(0x2000_2000 + redzone, call2(&san, &fa, REALLOC, q, 32, 0x2000_2000));
+    san.check(q, 4, false, 0x408);
+    try testing.expectEqual(null, san.finding);
+    san.check(0x2000_2000 + redzone + 31, 1, false, 0x40c);
+    try testing.expectEqual(null, san.finding);
+}
+
+test "a size the redzones would wrap, or calloc's n*sz overflow, asks for the impossible" {
+    // PLAN.md M32 BUG-5: size + 2*redzone was truncated to the register:
+    // malloc(0xFFFFFFF0) became malloc(0x10), recorded as 4 GiB.
+    const space = try testSpace();
+    defer {
+        space.deinit();
+        testing.allocator.destroy(space);
+    }
+    var fa = FakeAbi{};
+    var st = Stopped{};
+    const funcs = [_]Func{
+        .{ .addr = MALLOC, .role = .malloc },
+        .{ .addr = CALLOC, .role = .calloc, .n_arg = 0, .size_arg = 1 },
+        .{ .addr = REALLOC, .role = .realloc, .ptr_arg = 0, .size_arg = 1 },
+    };
+    var san = Sanitizer.init(testing.allocator, space, fa.abi(), .{ .funcs = &funcs, .null_page = false, .ptr_size = 4 }, &st, Stopped.hit);
+    defer san.deinit();
+    san.armed = true;
+    // malloc(0xFFFFFFF0): the allocator is asked for the most a word can
+    // say, and fails as it would have.
+    fa.args[0] = 0xFFFF_FFF0;
+    san.onPc(MALLOC);
+    try testing.expectEqual(0xFFFF_FFFF, fa.args[0]);
+    fa.ret = 0;
+    san.onPc(fa.ra);
+    try testing.expectEqual(0, fa.ret);
+    try testing.expectEqual(0, san.chunks.items.len);
+    // calloc(0x10000, 0x10001): n*sz overflows 32 bits.
+    fa.args[0] = 0x10000;
+    fa.args[1] = 0x10001;
+    san.onPc(CALLOC);
+    try testing.expectEqual(1, fa.args[0]);
+    try testing.expectEqual(0xFFFF_FFFF, fa.args[1]);
+    fa.ret = 0;
+    san.onPc(fa.ra);
+    try testing.expectEqual(0, san.chunks.items.len);
+    // realloc(p, 0xFFFFFFF8): the same, and p stays.
+    const p = malloc(&san, &fa, 4, 0x2000_0000);
+    fa.args[0] = p;
+    fa.args[1] = 0xFFFF_FFF8;
+    san.onPc(REALLOC);
+    try testing.expectEqual(0x2000_0000, fa.args[0]);
+    try testing.expectEqual(0xFFFF_FFFF, fa.args[1]);
+    fa.ret = 0;
+    san.onPc(fa.ra);
+    try testing.expectEqual(1, san.chunks.items.len);
+    try testing.expectEqual(4, san.chunks.items[0].size);
+    // An ordinary calloc is still one padded block.
+    try testing.expectEqual(0x2000_1000 + redzone, call2(&san, &fa, CALLOC, 3, 4, 0x2000_1000));
+    try testing.expectEqual(12, san.chunks.items[1].size);
+    try testing.expectEqual(null, san.finding);
 }
