@@ -10150,7 +10150,14 @@ later "0 failed, 0 skipped" rests on it.
   symbol and program-header walks (32 and 64), gzip streams and FIT
   data offsets, inflate (gzip, zlib, raw), snapfile files, traces
   (render text/tenet, summarize; and every OOM point), SVD, `--sigs`
-  files; `overlaps` against u128 arithmetic.
+  files; `overlaps` against u128 arithmetic. With the fixes undone and
+  the tests kept, every new crash test aborts (checked for snapfile,
+  snapdiff, trace, identify, emu_debug; the rest by `zig test` of the
+  file). Valid input unchanged: `--only formats,snapfile,reader,render,
+  snapshot,gdbstub,memwatch,revcheck,identify,triage` (Debug against
+  bddc64a's ReleaseFast) 0 failed, 0 skipped (gdbstub's own line says
+  "9 passed, 0 failed, 2 skipped": two cases whose test ELF or machine
+  this worktree's build did not have, which the gate does not count).
   Not done: src/frontend/capi.zig's `watchHook` (capi.zig:1412) has the
   same `wt.addr + wt.len` for `lb_watchpoint_add` -- not this item's
   files; it should take `emu_debug.overlaps` and clamp in
