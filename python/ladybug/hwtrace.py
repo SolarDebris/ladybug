@@ -37,6 +37,7 @@ import json
 import os
 import re
 import sys
+from fractions import Fraction
 
 SCHEMA = "ladybug.hw-trace/1"
 DIFF_SCHEMA = "ladybug.hw-diff/1"
@@ -126,6 +127,38 @@ def dump(header: dict, recs: list[dict], out) -> None:
     out.write(json.dumps(h) + "\n")
     for r in recs:
         out.write(json.dumps(r) + "\n")
+
+
+def scale(v) -> Fraction:
+    """A time scale: a positive number, or "N/D" (exact)."""
+    try:
+        if isinstance(v, str) and "/" in v:
+            n, d = v.split("/", 1)
+            f = Fraction(int(n.strip(), 0), int(d.strip(), 0))
+        else:
+            f = Fraction(str(v).strip()) if isinstance(v, str) else Fraction(v)
+    except (ValueError, ZeroDivisionError):
+        raise TraceError(f"not a time scale: {v!r} (a number or N/D)") from None
+    if f <= 0:
+        raise TraceError(f"not a time scale: {v!r} (it must be positive)")
+    return f
+
+
+def scale_time(recs: list[dict], factor) -> list[dict]:
+    """The records with each `t` in clock units: `t * factor`, rounded to
+    the nearest unit (`factor`: clock units per unit of the recorder's
+    clock, as `scale`). Only rates and delays carry over: where the
+    recorder's clock started is its own."""
+    f = scale(factor)
+    out = []
+    for r in recs:
+        if r.get("t") is None:
+            out.append(r)
+            continue
+        r = dict(r)
+        r["t"] = int(round(r["t"] * f))
+        out.append(r)
+    return out
 
 
 # -- importers ---------------------------------------------------------------------------

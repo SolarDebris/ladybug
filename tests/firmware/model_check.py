@@ -194,7 +194,7 @@ def sim_agrees(model_obj: dict, recs_all, log_recs, window) -> tuple[int, int, o
             continue
         off = r["addr"] - b
         if r["op"] == "w":
-            sim.write(off, r["value"])
+            sim.write(off, r["value"], r.get("t"))
             continue
         v = sim.read(off, r.get("t"))
         n += 1
