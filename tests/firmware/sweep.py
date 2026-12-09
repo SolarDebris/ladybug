@@ -51,6 +51,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 import oracle_unicorn  # noqa: E402
+import proc  # noqa: E402
 
 SCRATCH = 0x2000A000          # 4 KiB scratch buffer, pre-filled with a pattern
 STACK = 0x2000F000
@@ -184,11 +185,11 @@ SECTIONS {{
 """)
     obj = os.path.join(workdir, "sweep.o")
     elf = os.path.join(workdir, "sweep.elf")
-    r = subprocess.run(["clang", "--target=thumbv7m-none-eabi", "-mcpu=cortex-m3", "-c",
-                        "-o", obj, src], capture_output=True, text=True)
+    r = proc.run(["clang", "--target=thumbv7m-none-eabi", "-mcpu=cortex-m3", "-c",
+                  "-o", obj, src], 300, text=True)
     if r.returncode:
         raise SystemExit("assemble failed:\n" + r.stderr[-3000:])
-    r = subprocess.run(["ld.lld", "-T", ld, "-o", elf, obj], capture_output=True, text=True)
+    r = proc.run(["ld.lld", "-T", ld, "-o", elf, obj], 300, text=True)
     if r.returncode:
         raise SystemExit("link failed:\n" + r.stderr[-3000:])
     # map snippet index -> address of the instruction under test
@@ -223,13 +224,11 @@ def run_batch(a, snips, active, wd, stopped, oracle_skip, results):
         elf, at, syms = build(cur, a.seed, wd)
         ltrace = os.path.join(wd, "ladybug.trace")
         with open(ltrace, "w") as f:
-            subprocess.run([a.ladybug, "emu", "--machine", a.machine, "--trace",
-                            "--max-insns", "2000000", elf], stdout=subprocess.DEVNULL, stderr=f,
-                           timeout=600)
+            proc.run([a.ladybug, "emu", "--machine", a.machine, "--trace",
+                      "--max-insns", "2000000", elf], 600, stdout=subprocess.DEVNULL, stderr=f, raises=True)
         otrace = os.path.join(wd, "oracle.trace")
-        subprocess.run([sys.executable, os.path.join(HERE, "oracle_unicorn.py"), "--board",
-                        "lm3s6965evb", "--max-insns", "2000000", "--trace-file", otrace, elf],
-                       capture_output=True)
+        proc.run([sys.executable, os.path.join(HERE, "oracle_unicorn.py"), "--board",
+                  "lm3s6965evb", "--max-insns", "2000000", "--trace-file", otrace, elf], 600)
         lt, ot = read_trace(ltrace), read_trace(otrace)
         # oracle stops first? drop that snippet and retry
         ostop = ot.get("stop") or open(otrace).read()[-200:]

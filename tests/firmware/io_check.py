@@ -63,6 +63,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "python"))
 from ladybug import hwtrace  # noqa: E402
+import proc  # noqa: E402
 
 IMG = os.path.join(ROOT, "firmware", "images", "io")
 BUS_APP = os.path.join(IMG, "stm32g474-bus", "app.elf")
@@ -97,8 +98,7 @@ def check(ok, line):
 
 
 def run(cmd, timeout=600, **kw):
-    return subprocess.run(["timeout", "-s", "KILL", str(timeout)] + cmd, capture_output=True, text=True,
-                          errors="replace", **kw)
+    return proc.run(cmd, timeout, text=True, errors="replace", **kw)
 
 
 def machine_in(d: str, src: str = BUS_MACHINE, edit=None) -> str:
@@ -514,12 +514,12 @@ def with_peer(cmd, sock, timeout=120):
     th.start()
     import time
     time.sleep(0.3)
-    proc = subprocess.Popen(["timeout", "-s", "KILL", str(timeout + 30)] + cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, errors="replace")
+    p = subprocess.Popen(proc.timed(cmd, timeout + 30), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, errors="replace")
     th.join()
     time.sleep(0.3)
-    proc.kill()
-    o, e = proc.communicate()
+    p.kill()
+    o, e = p.communicate()
     return out, o, e
 
 
@@ -683,8 +683,8 @@ def with_usb_client(cmd, sock, fn, timeout=120):
     """Run ladybug (`cmd`, exporting on `sock`) and `fn(client)` against
     it; fn's result, the run's stdout and stderr."""
     from ladybug import usbip as usbipclient
-    proc = subprocess.Popen(["timeout", "-s", "KILL", str(timeout + 30)] + cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, errors="replace")
+    p = subprocess.Popen(proc.timed(cmd, timeout + 30), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, errors="replace")
     c = usbipclient.Client(sock, 30)
     try:
         res = fn(c)
@@ -693,10 +693,10 @@ def with_usb_client(cmd, sock, fn, timeout=120):
     finally:
         c.close()
     try:
-        o, e = proc.communicate(timeout=timeout)
+        o, e = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        o, e = proc.communicate()
+        p.kill()
+        o, e = p.communicate()
     return res, o, e
 
 
@@ -1000,9 +1000,8 @@ def main():
     parts = [p for p in a.only.split(",") if p]
     missing = sorted({f for p in parts if p in PARTS for f in PARTS[p][1] if not os.path.exists(f)})
     if missing:
-        print("SKIP: missing " + ", ".join(os.path.relpath(f, ROOT) for f in missing)
-              + " (firmware/build_io.sh)")
-        return 77
+        return proc.skip("SKIP: missing " + ", ".join(os.path.relpath(f, ROOT) for f in missing)
+                         + " (firmware/build_io.sh)")
     tmp = a.keep or tempfile.mkdtemp(prefix="io-check-")
     os.makedirs(tmp, exist_ok=True)
     for p in parts:

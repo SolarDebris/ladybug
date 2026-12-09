@@ -106,6 +106,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -149,12 +150,12 @@ def build_loop(iters: int, prog: str = "loop") -> str:
         for src, name in ((os.path.join(HERE, "bench", prog + ".c"), f"{prog}_{iters}.o"),
                           (os.path.join(HERE, "src", "common.c"), "common.o")):
             o = os.path.join(d, name)
-            subprocess.run(CC + [f"-DITERS={iters}", "-c", "-o", o, src], check=True)
+            proc.run(CC + [f"-DITERS={iters}", "-c", "-o", o, src], 300, check=True, stdout=None, stderr=None)
             objs.append(o)
         out = os.path.join(d, "out.elf")
-        subprocess.run(["ld.lld", "-T", os.path.join(HERE, "src", "link.ld"), "--gc-sections", "-nostdlib",
-                        "--defsym=FLASH_BASE=0x00000000", "--defsym=RAM_SIZE=0x10000", "-o", out] + objs,
-                       check=True)
+        proc.run(["ld.lld", "-T", os.path.join(HERE, "src", "link.ld"), "--gc-sections", "-nostdlib",
+                  "--defsym=FLASH_BASE=0x00000000", "--defsym=RAM_SIZE=0x10000", "-o", out] + objs, 300,
+                 check=True, stdout=None, stderr=None)
         return out
     return build_atomic(os.path.join(BENCH_BUILD, f"{prog}_{iters}.elf"), build)
 
@@ -175,10 +176,11 @@ def build_v8m(iters: int, prog: str = "b_ramloop") -> str:
         for src, name in ((os.path.join(V8M, "src", prog + ".c"), f"{prog}_m33_{iters}.o"),
                           (os.path.join(V8M, "src", "rt.c"), f"rt_m33_{iters}.o")):
             o = os.path.join(d, name)
-            subprocess.run(CC_V8M + [f"-DITERS={iters}", "-c", "-o", o, src], check=True)
+            proc.run(CC_V8M + [f"-DITERS={iters}", "-c", "-o", o, src], 300, check=True, stdout=None, stderr=None)
             objs.append(o)
         out = os.path.join(d, "out.elf")
-        subprocess.run(["ld.lld", "-T", os.path.join(V8M, "src", "link.ld"), "-o", out] + objs, check=True)
+        proc.run(["ld.lld", "-T", os.path.join(V8M, "src", "link.ld"), "-o", out] + objs, 300,
+                 check=True, stdout=None, stderr=None)
         return out
     return build_atomic(os.path.join(BENCH_BUILD, f"{prog}_m33_{iters}.elf"), build)
 
@@ -202,13 +204,14 @@ def build_v7a(iters: int, prog: str = "b_mmuram") -> str:
                 # The workload itself as ARMv5TE: see the note in b_mmuram.c.
                 cc = [x for x in CC_V7A if not x.startswith(("--target", "-mcpu"))] + \
                      ["--target=armv5te-none-eabi", "-mcpu=arm926ej-s"]
-            subprocess.run(cc + [f"-DITERS={iters}", "-c", "-o", o, os.path.join(V7A, "src", src)],
-                           check=True)
+            proc.run(cc + [f"-DITERS={iters}", "-c", "-o", o, os.path.join(V7A, "src", src)], 300,
+                     check=True, stdout=None, stderr=None)
             objs.append(o)
         # start.o first, as arch/v7a's Makefile links it: the vector table leads.
         objs = [objs[1], objs[0]] + objs[2:]
         out = os.path.join(d, "out.elf")
-        subprocess.run(["ld.lld", "-T", os.path.join(V7A, "src", "link.ld"), "-o", out] + objs, check=True)
+        proc.run(["ld.lld", "-T", os.path.join(V7A, "src", "link.ld"), "-o", out] + objs, 300,
+                 check=True, stdout=None, stderr=None)
         return out
     return build_atomic(os.path.join(BENCH_BUILD, f"{prog}_v7a_{iters}.elf"), build)
 
@@ -236,12 +239,12 @@ def build_aprof(isa: str, prog: str, iters: int) -> str:
     objs = []
     for src in srcs:
         o = os.path.join(BENCH_BUILD, f"{os.path.splitext(os.path.basename(src))[0]}_{prog}_{isa}_{iters}.o")
-        subprocess.run(cc + [f"-DITERS={iters}", "-c", "-o", o, src], check=True)
+        proc.run(cc + [f"-DITERS={iters}", "-c", "-o", o, src], 300, check=True, stdout=None, stderr=None)
         objs.append(o)
     # The runtime's start.o first, as the arch Makefiles link it.
     objs = [objs[1]] + [objs[0]] + objs[2:]
-    subprocess.run(["ld.lld", "-T", os.path.join(HERE, "bench", "aprof", isa + ".ld"), "-o", elf] + objs,
-                   check=True)
+    proc.run(["ld.lld", "-T", os.path.join(HERE, "bench", "aprof", isa + ".ld"), "-o", elf] + objs, 300,
+             check=True, stdout=None, stderr=None)
     return elf
 
 
@@ -319,7 +322,8 @@ def bench_fuzz(builds, a, only, copies, results):
             print(f"{wname:<12} missing {t['image']}")
             continue
         if name == "linux":
-            subprocess.run(["make", "-s", "-C", F.ARCH, "build/fz-linux-rv32.cpio"], check=True)
+            proc.run(["make", "-s", "-C", F.ARCH, "build/fz-linux-rv32.cpio"], 1800,
+                     check=True, stdout=None, stderr=None)
         iters = FUZZ_ITERS[name]
         for label, exe, inc in builds:
             build_plugins(inc)
@@ -341,7 +345,7 @@ def bench_fuzz(builds, a, only, copies, results):
                           ["--corpus", os.path.join(out, "seeds"), "--out", os.path.join(out, "out"),
                            "--seed", str(t["seed"]), "--iters", str(iters), "--max-insns", str(t["max_insns"])]
                     t0 = time.monotonic()
-                    p = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+                    p = proc.run(cmd, 3600, text=True, raises=True)
                     times.append(time.monotonic() - t0)
                     os.unlink(cp)
                     m = re.search(r"done: (\d+) execs", p.stdout)
@@ -474,8 +478,8 @@ def time_boot(argv, b, timeout, env=None, serial=None):
     """Launch argv, follow its console (stdout, or the file `serial`) through
     b's marks, typing each one's input; the seconds from launch to each mark,
     or None from the first that never came."""
-    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL if serial else subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, env=env)
+    p = proc.popen(argv, timeout + 60, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL if serial else subprocess.PIPE,
+                   stderr=subprocess.DEVNULL, env=env)
     import select
     buf, start, times = b"", 0, []
     t0 = time.perf_counter()
@@ -591,19 +595,18 @@ def bench_boots(builds, a, only, copies, results):
 
 
 def build_commit(rev: str, cache: str) -> tuple[str, str]:
-    sha = subprocess.run(["git", "-C", REPO, "rev-parse", "--short=10", rev], check=True,
-                         capture_output=True, text=True).stdout.strip()
+    sha = proc.run(["git", "-C", REPO, "rev-parse", "--short=10", rev], 60, check=True, text=True).stdout.strip()
     root = os.path.join(cache, sha)
     exe = os.path.join(root, "zig-out", "bin", "ladybug")
     if not os.path.exists(exe):
         shutil.rmtree(root, ignore_errors=True)
         os.makedirs(root)
-        archive = subprocess.run(["git", "-C", REPO, "archive", sha], check=True, capture_output=True).stdout
-        subprocess.run(["tar", "-x", "-C", root], input=archive, check=True)
+        archive = proc.run(["git", "-C", REPO, "archive", sha], 600, check=True).stdout
+        proc.run(["tar", "-x", "-C", root], 600, input=archive, check=True, stdout=None, stderr=None)
         deps = os.path.join(REPO, "deps")
         if os.path.isdir(deps) and not os.path.exists(os.path.join(root, "deps")):
             shutil.copytree(deps, os.path.join(root, "deps"), symlinks=True)
-        r = subprocess.run(["zig", "build", "-Doptimize=ReleaseFast"], cwd=root, capture_output=True, text=True)
+        r = proc.run(["zig", "build", "-Doptimize=ReleaseFast"], 3600, cwd=root, text=True)
         if r.returncode != 0:
             sys.exit(f"build of {sha} failed:\n{r.stderr[-2000:]}")
     return sha, root
@@ -626,9 +629,9 @@ def build_plugins(include_dir: str):
         final = os.path.join(out, f"liblbt_{p}.so")
         tmp = f"{final}.{os.getpid()}.new"
         try:
-            subprocess.run(["cc", "-O2", "-g", "-shared", "-fPIC", "-std=c11", "-fvisibility=hidden",
-                            "-I", include_dir, "-o", tmp, os.path.join(HERE, "plugins", f"{p}.c")],
-                           check=True)
+            proc.run(["cc", "-O2", "-g", "-shared", "-fPIC", "-std=c11", "-fvisibility=hidden",
+                      "-I", include_dir, "-o", tmp, os.path.join(HERE, "plugins", f"{p}.c")], 300,
+                     check=True, stdout=None, stderr=None)
             os.replace(tmp, final)          # atomic within the directory
         finally:
             if os.path.exists(tmp):
@@ -653,7 +656,7 @@ def run_ladybug(exe, w, image, max_insns, trace=False):
     if trace:
         cmd += ["--trace"]
     t0 = time.perf_counter()
-    p = subprocess.run(cmd + [image], capture_output=True, timeout=1800)
+    p = proc.run(cmd + [image], 1800, raises=True)
     dt = time.perf_counter() - t0
     return dt, p.stdout.decode("latin-1"), p.stderr.decode("latin-1")
 
@@ -661,16 +664,15 @@ def run_ladybug(exe, w, image, max_insns, trace=False):
 def count_insns(exe, w, image) -> int:
     """Instructions a self-terminating workload retires, from --state-hash's
     `retired=`, which costs one untraced run rather than reading a trace."""
-    p = subprocess.run([exe, "emu", "--machine", w["machine"], "--state-hash",
-                        "--max-insns", "200000000"] + FLAGS + [image],
-                       capture_output=True, text=True, errors="replace")
+    p = proc.run([exe, "emu", "--machine", w["machine"], "--state-hash",
+                  "--max-insns", "200000000"] + FLAGS + [image], 1800, text=True, errors="replace")
     m = re.search(r"^state: \S+ retired=(\d+)", p.stderr, re.M)
     if m:
         return int(m.group(1))
     # An older build without --state-hash: count the trace's lines instead.
-    q = subprocess.Popen([exe, "emu", "--machine", w["machine"], "--trace",
-                          "--max-insns", "20000000"] + FLAGS + [image],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    q = proc.popen([exe, "emu", "--machine", w["machine"], "--trace",
+                    "--max-insns", "20000000"] + FLAGS + [image], 1800,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     n = sum(1 for line in q.stderr if line.startswith(b"pc="))
     q.wait()
     return n
@@ -683,7 +685,7 @@ def time_qemu(w, image, timeout=600.0) -> float | None:
         cmd = ["qemu-system-arm"] + w["qemu"] + ["-display", "none", "-monitor", "none",
                                                  "-serial", f"file:{ser}", "-kernel", image]
         t0 = time.perf_counter()
-        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = proc.popen(cmd, timeout + 60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             while time.perf_counter() - t0 < timeout:
                 if os.path.exists(ser) and rx.search(open(ser, "rb").read().decode("latin-1")):

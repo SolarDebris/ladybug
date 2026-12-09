@@ -27,7 +27,6 @@ import argparse
 import hashlib
 import os
 import struct
-import subprocess
 import sys
 import tempfile
 import zlib
@@ -36,6 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import tracecheck  # noqa: E402
 import trace_reader_check as trc  # noqa: E402
+import proc  # noqa: E402
 
 def wanted(only, name):
     """--only is a comma-separated list of substrings; no --only means every run."""
@@ -172,14 +172,14 @@ def check(lb, w, at, tmp):
     snap, lbt = os.path.join(tmp, "s.snap"), os.path.join(tmp, "s.lbt")
     base = [lb, "emu", "--machine", w["machine"]] + w.get("extra", [])
     lim = ["--max-insns", str(w["max_insns"])] if w["max_insns"] else []
-    r = subprocess.run(base + ["--state-hash"] + lim + [w["image"]], capture_output=True, text=True, errors="replace")
+    r = proc.run(base + ["--state-hash"] + lim + [w["image"]], 1800, text=True, errors="replace")
     st = [l for l in r.stderr.splitlines() if l.startswith("state:")]
     total = int(st[-1].split("retired=")[1]) if st else 0
     n = at or total // 2
     if not 0 < n < total:
         return None
-    subprocess.run(base + ["--snapshot-at", f"insn={n}", "--snapshot-out", snap, w["image"]], capture_output=True)
-    subprocess.run(base + ["--trace-out", lbt, "--max-insns", str(n), w["image"]], capture_output=True)
+    proc.run(base + ["--snapshot-at", f"insn={n}", "--snapshot-out", snap, w["image"]], 1800)
+    proc.run(base + ["--trace-out", lbt, "--max-insns", str(n), w["image"]], 1800)
     if not os.path.exists(snap):
         return ["no snapshot written"]
     s = read_snapshot(open(snap, "rb").read())

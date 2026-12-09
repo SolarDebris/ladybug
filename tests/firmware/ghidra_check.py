@@ -29,9 +29,9 @@ import json
 import os
 import shutil
 import struct
-import subprocess
 import sys
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -51,12 +51,8 @@ def check(ok, line):
     return ok
 
 
-def run(cmd, timeout=600):
-    return subprocess.run(["timeout", "-s", "KILL", str(timeout), *cmd], capture_output=True, text=True)
-
-
 def jrun(cmd):
-    r = run(cmd)
+    r = proc.run(cmd, text=True)
     try:
         return r.returncode, json.loads(r.stdout)
     except ValueError:
@@ -129,10 +125,10 @@ def headless(ah, tmp, name, image, script_args, timeout=600):
 
 
 def _headless(ah, tmp, name, image, script_args, out, timeout):
-    r = run([ah, tmp, f"proj_{name}","-import", image, "-overwrite", "-noanalysis",
-             "-processor", "ARM:LE:32:Cortex", "-scriptPath", f"{TOOLS};{DUMP}",
-             "-postScript", "LadybugImport.java", *script_args,
-             "-postScript", "LadybugDump.java", out, "-deleteProject"], timeout)
+    r = proc.run([ah, tmp, f"proj_{name}","-import", image, "-overwrite", "-noanalysis",
+                  "-processor", "ARM:LE:32:Cortex", "-scriptPath", f"{TOOLS};{DUMP}",
+                  "-postScript", "LadybugImport.java", *script_args,
+                  "-postScript", "LadybugDump.java", out, "-deleteProject"], timeout, text=True)
     log = r.stdout + r.stderr
     try:
         return json.load(open(out)), log
@@ -147,18 +143,15 @@ def main():
     ap.add_argument("--keep", help="keep the outputs here")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
-    if "--max-blocks" not in run([lb, "triage", "--help"]).stdout:
-        print("ghidra: this ladybug has no triage (before PLAN.md M28): skipped")
-        return 77
+    if "--max-blocks" not in proc.run([lb, "triage", "--help"], 60, text=True).stdout:
+        return proc.skip("ghidra: this ladybug has no triage (before PLAN.md M28): skipped")
     missing = [p for p in (PLC, UPY) if not os.path.exists(p)]
     if missing:
-        print(f"ghidra: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 77
+        return proc.skip(f"ghidra: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
     try:
         import elftools  # noqa: F401
     except ImportError:
-        print("ghidra: skipped (no pyelftools)")
-        return 77
+        return proc.skip("ghidra: skipped (no pyelftools)")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-ghidra-")
     os.makedirs(tmp, exist_ok=True)
     try:
@@ -190,7 +183,7 @@ def main():
         mp = os.path.join(tmp, "plc.json")
         json.dump(m, open(mp, "w"))
         cov = os.path.join(tmp, "PLC.drcov")
-        r = run([lb, "emu", "-M", mp, "--max-insns", "300000", "--coverage", cov, bare])
+        r = proc.run([lb, "emu", "-M", mp, "--max-insns", "300000", "--coverage", cov, bare], text=True)
         mods, bbs = drcov(cov)
         inside = all(mods[mod][1] + s < mods[mod][2] for s, _, mod in bbs)
         check(mods and os.path.basename(mods[0][3]) == "PLC.elf" and mods[0][1] == 0x08000000 and bbs and inside,

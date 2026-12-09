@@ -30,9 +30,9 @@ import gzip
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -102,8 +102,7 @@ def names_of(f):
 
 
 def identify(lb, path, extra=()):
-    r = subprocess.run(["timeout", "-s", "KILL", "600", lb, "identify", path, "--json", *extra],
-                       capture_output=True, text=True)
+    r = proc.run([lb, "identify", path, "--json", *extra], 600, text=True)
     try:
         return r.returncode, json.loads(r.stdout), r.stderr
     except ValueError:
@@ -150,21 +149,18 @@ def main():
     ap.add_argument("--json", help="write the numbers here")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
-    r = subprocess.run([lb, "identify", "--help"], capture_output=True, text=True)
+    r = proc.run([lb, "identify", "--help"], 60, text=True)
     if "--min-bytes" not in r.stdout:
-        print("identify: this ladybug has no identify (before PLAN.md M28): skipped")
-        return 77
+        return proc.skip("identify: this ladybug has no identify (before PLAN.md M28): skipped")
     try:
         import elftools  # noqa: F401
     except ImportError:
-        print("identify: skipped (no pyelftools for the truth)")
-        return 77
+        return proc.skip("identify: skipped (no pyelftools for the truth)")
     present = [x for x in IMAGES if os.path.exists(x[1])]
     if len(present) < len(IMAGES) or not os.path.exists(UPY):
         missing = [os.path.relpath(x[1], ROOT) for x in IMAGES if not os.path.exists(x[1])]
-        print(f"identify: skipped (no {', '.join(missing[:3]) or os.path.relpath(UPY, ROOT)}"
-              f"{' ...' if len(missing) > 3 else ''})")
-        return 77
+        return proc.skip(f"identify: skipped (no {', '.join(missing[:3]) or os.path.relpath(UPY, ROOT)}"
+                         f"{' ...' if len(missing) > 3 else ''})")
     names = db_names()
     rows = {}
     for name, path, pmin, rmin in IMAGES:
@@ -202,8 +198,8 @@ def main():
         polls = {}
         for tag, extra in (("bare", []), ("named", ["--names", names])):
             rep = os.path.join(tmp, f"{tag}.report.json")
-            subprocess.run(["timeout", "-s", "KILL", "300", lb, "emu", "-M", mp, "--max-insns", "3000000",
-                            "--mmio-report", rep, *extra, bare], capture_output=True, text=True)
+            proc.run([lb, "emu", "-M", mp, "--max-insns", "3000000",
+                      "--mmio-report", rep, *extra, bare], 300, text=True)
             pats = json.load(open(rep)).get("patterns", [])
             polls[tag] = next((p.get("symbol") for p in pats if p.get("kind") == "poll" and p.get("address") == "0x40007004"), "(no poll)")
         check(polls["bare"] is None and (polls["named"] or "").startswith("HAL_PWREx_EnableOverDrive+"),

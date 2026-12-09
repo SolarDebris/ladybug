@@ -29,7 +29,6 @@ import random
 import re
 import shutil
 import struct
-import subprocess
 import sys
 import tempfile
 
@@ -38,6 +37,7 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 import mkimage  # noqa: E402
 import tracecheck  # noqa: E402
+import proc  # noqa: E402
 
 RM = lambda f: os.path.join(REPO, "machines", f)
 IMG = lambda f: os.path.join(REPO, "firmware", "images", f)
@@ -77,10 +77,10 @@ def objcopy(fmt, bfd, src, dst):
     """objcopy -O FMT (GNU binutils' generic ELF reader; llvm-objcopy if
     there is no GNU one)."""
     if shutil.which("objcopy"):
-        r = subprocess.run(["objcopy", "-I", bfd, "-O", fmt, src, dst], capture_output=True)
+        r = proc.run(["objcopy", "-I", bfd, "-O", fmt, src, dst], 60)
         if r.returncode == 0:
             return
-    subprocess.run(["llvm-objcopy", "-O", fmt, src, dst], check=True, capture_output=True)
+    proc.run(["llvm-objcopy", "-O", fmt, src, dst], 60, check=True)
 
 
 def has_sections(path):
@@ -151,7 +151,7 @@ def run_full(lb, w):
     if w["max_insns"]:
         cmd += ["--max-insns", str(w["max_insns"])]
     cmd.append(w["image"])
-    p = subprocess.run(cmd, capture_output=True)
+    p = proc.run(cmd, 600)
     import hashlib
     th, n, other = hashlib.sha256(), 0, []
     for line in p.stderr.splitlines(keepends=True):
@@ -166,7 +166,7 @@ def run_full(lb, w):
 
 
 def inspect_base(lb, machine, image):
-    r = subprocess.run([lb, "inspect", "--machine", machine, image], capture_output=True, text=True)
+    r = proc.run([lb, "inspect", "--machine", machine, image], 60, text=True)
     m = re.search(r"^base: (0x[0-9a-f]+|no clear base)(.*)$", r.stdout, re.M)
     if not m:
         return None, (r.stdout + r.stderr).strip()[-200:]
@@ -233,8 +233,7 @@ def check_refusals(lb, d):
     out, bad = [], 0
     for path, want in ((raw + ".uimage", "DataCrcMismatch"), (hexf, "BadChecksum at line 4"),
                        (srec, "MissingEndRecord")):
-        r = subprocess.run([lb, "emu", "--machine", RM("versatilepb.json"), "--max-insns", "10", path],
-                           capture_output=True, text=True)
+        r = proc.run([lb, "emu", "--machine", RM("versatilepb.json"), "--max-insns", "10", path], 60, text=True)
         ok = r.returncode == 3 and want in r.stderr
         bad += not ok
         out.append(f"refuse {os.path.basename(path):<20} {'ok  ' if ok else 'FAIL'} "
@@ -260,8 +259,7 @@ def main(argv=None) -> int:
             w = dict(w, max_insns=REAL_BUDGET)
         ws.append(w)
     if not ws:
-        print("formats_check: no test ELFs built (make in tests/firmware and its arch dirs)")
-        return 77
+        return proc.skip("formats_check: no test ELFs built (make in tests/firmware and its arch dirs)")
     bad = runs = 0
     with tempfile.TemporaryDirectory(prefix="ladybug-formats-") as d:
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:

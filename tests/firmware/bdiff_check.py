@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -58,8 +59,7 @@ def check(ok: bool, what: str):
 
 
 def bdiff(lb, args, timeout=600):
-    r = subprocess.run(["timeout", "-s", "KILL", str(timeout), lb, "bdiff", *args], stdin=subprocess.DEVNULL,
-                       capture_output=True)
+    r = proc.run([lb, "bdiff", *args], timeout, stdin=subprocess.DEVNULL)
     try:
         obj = json.loads(r.stdout)
     except ValueError:
@@ -71,7 +71,7 @@ def build_app(out: str, v2: bool) -> None:
     cmd = ["zig", "cc", "-target", "thumb-freestanding-eabi", "-mcpu=cortex_m3", "-Os", "-g", "-ffreestanding",
            "-nostdlib", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-Wall", "-Werror", "-T", LINK,
            "-Wl,-e,reset_handler"] + (["-DV2"] if v2 else []) + [APP, "-o", out]
-    subprocess.run(cmd, check=True, timeout=300)
+    proc.run(cmd, 300, check=True, stdout=None, stderr=None, raises=True)
 
 
 def calls(obj):
@@ -195,16 +195,13 @@ def main() -> int:
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
     if not shutil.which("zig"):
-        print("skipped: no zig on PATH for the test app")
-        return 77
+        return proc.skip("skipped: no zig on PATH for the test app")
     if not os.path.exists(PLC):
-        print(f"skipped: no {os.path.relpath(PLC, ROOT)} (firmware/fetch.sh)")
-        return 77
+        return proc.skip(f"skipped: no {os.path.relpath(PLC, ROOT)} (firmware/fetch.sh)")
     try:
         import elftools  # noqa: F401
     except ImportError:
-        print("skipped: no pyelftools")
-        return 77
+        return proc.skip("skipped: no pyelftools")
     wd = a.keep or tempfile.mkdtemp(prefix="bdiff-check-")
     os.makedirs(wd, exist_ok=True)
     try:

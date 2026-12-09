@@ -14,6 +14,9 @@ instrumentation, the debugger stub, image formats and the firmware tests
                  QEMU fork's source tarball firmware/build_esp32c3.sh
                  fetches; ~15-40 s); and python/ladybug/_capi.py's ctypes
                  declarations against include/ladybug.h (M32 ST-8)
+  proc           proc.py --self-test: the gate's process runner (PLAN.md
+                 M32 ST-11) -- every process killed at its timeout, output
+                 captured or streamed, the exit-77 skip (~3 s)
   corpus        tracecheck.py --corpus: every run trace_corpus.txt lists is
                  built and no other exists -- the floor for the checks
                  below that walk the corpus (PLAN.md M32 BUG-1)
@@ -72,6 +75,7 @@ CHECKS = [
     C("unit", ["zig", "build", "test"], script=False, cpu=4, mem=2, est=30),
     # PLAN.md M31 ST-4: the generated tables against their generators.
     C("gen-tables", [f"{HERE}/gen_tables_check.py"], est=15),
+    C("proc", [f"{HERE}/proc.py", "--self-test"], est=3),
     C("corpus", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--corpus"], est=2),
     C("trace", TRACE, est=130),
     C("trace-opt1", TRACE + ["--flags=--opt-after 1"], est=155),

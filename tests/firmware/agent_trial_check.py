@@ -29,9 +29,9 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -52,9 +52,7 @@ def check(ok, line):
 
 
 def run(lb, args, timeout=600):
-    r = subprocess.run(["timeout", "-s", "KILL", str(timeout), lb] + args,
-                       capture_output=True)
-    return r.returncode, r.stdout.decode("latin-1"), r.stderr.decode("latin-1")
+    return proc.ladybug(lb, args, timeout, encoding="latin-1")
 
 
 def last_stop(err):
@@ -156,8 +154,7 @@ def main():
     a = ap.parse_args()
     missing = [p for p in (G474, G474_SVD, G474_EXP, FE310, FE310_EXP) if not os.path.exists(p)]
     if missing:
-        print(f"agent_trial: SKIP, missing {missing[0]} (firmware/build_agent_trial.sh)")
-        return 77
+        return proc.skip(f"agent_trial: SKIP, missing {missing[0]} (firmware/build_agent_trial.sh)")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-agent-trial-")
     os.makedirs(tmp, exist_ok=True)
     try:

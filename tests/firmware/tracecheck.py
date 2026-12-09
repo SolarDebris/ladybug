@@ -28,7 +28,6 @@ import glob
 import hashlib
 import json
 import os
-import subprocess
 import sys
 import tempfile
 
@@ -36,6 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 import boards  # noqa: E402
+import proc  # noqa: E402
 
 M = lambda f: os.path.join(HERE, "machines", f)
 RM = lambda f: os.path.join(REPO, "machines", f)
@@ -152,21 +152,18 @@ def run_one(lb, w, keep=None):
     if w["max_insns"]:
         cmd += ["--max-insns", str(w["max_insns"])]
     cmd.append(w["image"])
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    th, n, other = hashlib.sha256(), 0, []
-    out = p.stdout
-    # read stderr (the trace) line by line; stdout (console) is small
+    th, n = hashlib.sha256(), 0
     f = open(keep, "wb") if keep else None
-    for line in p.stderr:
-        if line.startswith(b"pc="):
-            th.update(line)
-            n += 1
-            if f:
-                f.write(line)
-        else:
-            other.append(line.decode("latin-1").rstrip())
-    console = out.read()
-    p.wait()
+
+    def traced(line):
+        nonlocal n
+        th.update(line)
+        n += 1
+        if f:
+            f.write(line)
+
+    # stderr (the trace) line by line, stdout (the console) beside it
+    _, console, other = proc.split_trace(cmd, 1800, traced)
     if f:
         f.close()
     stop = next((l for l in reversed(other) if l.startswith("stop:")), other[-1] if other else "")

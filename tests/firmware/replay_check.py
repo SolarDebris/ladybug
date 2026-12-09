@@ -48,6 +48,7 @@ import tempfile
 import threading
 import time
 import tty
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -110,10 +111,11 @@ def echo_setup(tmp):
     objs = []
     for f in ("start.S", "echo.c", "common.c"):
         o = os.path.join(tmp, f + ".o")
-        subprocess.run(["clang"] + flags + ["-c", "-o", o, os.path.join(src, f)], check=True)
+        proc.run(["clang"] + flags + ["-c", "-o", o, os.path.join(src, f)], 300, check=True, stdout=None, stderr=None)
         objs.append(o)
     elf = os.path.join(tmp, "echo.elf")
-    subprocess.run(["ld.lld", "--no-relax", "-T", os.path.join(src, "link.ld"), "-o", elf] + objs, check=True)
+    proc.run(["ld.lld", "--no-relax", "-T", os.path.join(src, "link.ld"), "-o", elf] + objs, 300,
+             check=True, stdout=None, stderr=None)
     base = os.path.join(REPO, "machines", "riscv-virt-bare.json")
     m = json.load(open(base))
     for p in m["peripherals"]:
@@ -166,7 +168,7 @@ def run(lb, t, flags, tmp, trace=True, stdin=subprocess.DEVNULL, drive=None):
     cmd.append(t["image"])
     errp = os.path.join(tmp, "stderr.txt")
     with open(errp, "wb") as err:
-        p = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=err)
+        p = proc.popen(cmd, t["timeout"] + 60, stdin=stdin, stdout=subprocess.PIPE, stderr=err)
         try:
             if drive:
                 out = drive(p)
@@ -285,7 +287,7 @@ def check_target(lb, name, t, tmp, notes):
     def refused(flags, want, label, machine=None):
         tt = dict(t, machine=machine or t["machine"])
         cmd = [lb, "emu", "-M", tt["machine"]] + flags + [tt["image"]]
-        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        p = proc.run(cmd, 120, stdin=subprocess.DEVNULL, raises=True)
         e = p.stderr.decode("latin-1")
         if p.returncode == 0 or want not in e:
             bad.append(f"refuse {label}: want exit != 0 and {want!r}; got {p.returncode}: {e.strip()[-300:]}")

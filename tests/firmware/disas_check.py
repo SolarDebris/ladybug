@@ -23,10 +23,10 @@ import argparse
 import glob
 import os
 import re
-import subprocess
 import sys
 
 import capstone
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -82,7 +82,7 @@ def norm_ops(o: str, mn: str = "") -> str:
 
 
 def ladybug_lines(bin_, image):
-    p = subprocess.run([bin_, "disas", image], capture_output=True, text=True)
+    p = proc.run([bin_, "disas", image], 600, text=True)
     out = []
     for line in p.stdout.splitlines():
         m = LINE_RE.match(line)

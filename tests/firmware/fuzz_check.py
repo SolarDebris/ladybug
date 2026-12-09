@@ -53,9 +53,9 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -156,8 +156,8 @@ PARSER_DONE = "done: 10000 execs, 25 edges, 6 queue finds, 0 crash input(s) save
 PARSER_QUEUE = "58abbcc45aea13002acfd4eee08b938cec62c00d"
 
 
-def sh(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+def sh(cmd, timeout=1800, **kw):
+    return proc.run(cmd, timeout, text=True, **kw)
 
 
 def build():
@@ -214,7 +214,7 @@ def campaign(lb, machine, image, start, seed, rng, out, models=None, extra=()):
         cmd += ["--start", f"pc={start:#x}"]
     if models:
         cmd += ["--mmio-models-out", models]
-    r = sh(["timeout", "-s", "KILL", "900"] + cmd + [image])
+    r = sh(cmd + [image], 900)
     text = r.stdout + r.stderr
     m = re.search(r"first crash: exec (\d+)", text)
     crash = os.path.join(out, "crashes", "id-000001")
@@ -229,7 +229,7 @@ def replay(lb, machine, image, start, crash, out):
     cmd = [lb, "emu", "--machine", machine, "--input", path, "--stop-on-fault", "--max-insns", "20000000"]
     if start is not None:
         cmd += ["--start", f"pc={start:#x}"]
-    r = sh(["timeout", "-s", "KILL", "300"] + cmd + [image])
+    r = sh(cmd + [image], 300)
     m = re.search(r"^stop: (.*)$", r.stdout + r.stderr, re.M)
     return m.group(1) if m else "(no stop line)"
 
@@ -347,9 +347,9 @@ def heap_family(lb, name, tmp):
         corpus = out + ".seeds"
         os.makedirs(corpus, exist_ok=True)
         open(os.path.join(corpus, "packet.bin"), "wb").write(HEAP_SEED)
-        r = sh(["timeout", "-s", "KILL", "900", lb, "fuzz", "--json", "--sanitize", "--cmplog", "--machine", machine,
+        r = sh([lb, "fuzz", "--json", "--sanitize", "--cmplog", "--machine", machine,
                 "--corpus", corpus, "--out", out, "--iters", str(BUDGET), "--max-insns", str(MAX_INSNS),
-                "--seed", str(rng), image])
+                "--seed", str(rng), image], 900)
         try:
             runs.append(json.loads(r.stdout))
         except ValueError:
@@ -377,8 +377,8 @@ def heap_family(lb, name, tmp):
     clean, again = [], []
     for c in a.get("crashes", []):
         for san, into in ((["--sanitize"], again), ([], clean)):
-            rr = sh(["timeout", "-s", "KILL", "300", lb, "emu", "--machine", machine, "--input", c["minimized"],
-                     "--stop-on-fault", "--max-insns", str(MAX_INSNS)] + san + [image])
+            rr = sh([lb, "emu", "--machine", machine, "--input", c["minimized"],
+                     "--stop-on-fault", "--max-insns", str(MAX_INSNS)] + san + [image], 300)
             m = re.search(r"^stop: (.*)$", rr.stdout + rr.stderr, re.M)
             into.append((c["class"], rr.returncode, m.group(1) if m else "?"))
     ok = bool(again) and all(code == 1 and s.startswith(f"sanitizer {k} ") for k, code, s in again)
@@ -402,9 +402,9 @@ def cm_models(lb, name, tmp):
     os.makedirs(seeds, exist_ok=True)
     open(os.path.join(seeds, "z"), "wb").write(bytes(64))
     models = out + ".models.json"
-    r = sh(["timeout", "-s", "KILL", "900", lb, "fuzz", "--machine", os.path.join(FZ, "machines", mach),
+    r = sh([lb, "fuzz", "--machine", os.path.join(FZ, "machines", mach),
             "--corpus", seeds, "--out", out, "--iters", "10000", "--max-insns", "20000",
-            "--mmio-models-out", models, image])
+            "--mmio-models-out", models, image], 900)
     done = next((l for l in (r.stdout + r.stderr).splitlines() if l.startswith("done:")), "(no done line)")
     kinds = {}
     if os.path.exists(models):
@@ -419,9 +419,9 @@ def cm_models(lb, name, tmp):
 
 def parser(lb, tmp):
     out = os.path.join(tmp, "parser")
-    r = sh(["timeout", "-s", "KILL", "900", lb, "fuzz", "--machine", os.path.join(FZ, "machines", "parser.json"),
+    r = sh([lb, "fuzz", "--machine", os.path.join(FZ, "machines", "parser.json"),
             "--corpus", os.path.join(FZ, "seeds"), "--out", out, "--iters", "10000", "--max-insns", "20000",
-            os.path.join(FZ, "parser.elf")])
+            os.path.join(FZ, "parser.elf")], 900)
     done = next((l for l in (r.stdout + r.stderr).splitlines() if l.startswith("done:")), "(no done line)")
     h = hashlib.sha1()
     for d, _, files in sorted(os.walk(out)):
@@ -442,17 +442,15 @@ def main():
                     help="PLAN.md M28's campaigns (CmpLog, the sanitizers, triage) instead of FZ-1's")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
-    r = sh([lb, "fuzz", "--help"])
+    r = sh([lb, "fuzz", "--help"], 60)
     if "--stop-on-crash" not in r.stdout:
-        print("fuzz_check: this ladybug has no --stop-on-crash (before FZ-1): skipped")
-        return 77
+        return proc.skip("fuzz_check: this ladybug has no --stop-on-crash (before FZ-1): skipped")
     xt = build()
-    fz_help = sh([lb, "fuzz", "--help"]).stdout
+    fz_help = sh([lb, "fuzz", "--help"], 60).stdout
     cmplog = [f"{n}-cmplog" for n in FAMILIES] if "--cmplog" in fz_help else []
     heap = list(HEAP) if "--sanitize" in fz_help else []
     if a.m28 and not (cmplog and heap):
-        print("fuzz_check: this ladybug has no --cmplog/--sanitize (before PLAN.md M28): skipped")
-        return 77
+        return proc.skip("fuzz_check: this ladybug has no --cmplog/--sanitize (before PLAN.md M28): skipped")
     every = list(FAMILIES) + ["parser"] + list(CM_MODELS) + cmplog + heap
     default = cmplog + heap if a.m28 else list(FAMILIES) + ["parser"] + list(CM_MODELS)
     names = [n for n in every if n in a.only.split(",")] if a.only else default

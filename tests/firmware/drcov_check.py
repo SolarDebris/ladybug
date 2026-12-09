@@ -29,6 +29,7 @@ import re
 import struct
 import subprocess
 import sys
+import proc
 
 KNOWN_COLS = {"id", "containing_id", "base", "start", "end", "entry", "offset", "preferred_base",
               "checksum", "timestamp", "path"}
@@ -110,7 +111,7 @@ def traced_pcs(a, extra):
     cmd = [a.ladybug, "emu", "--machine", a.machine, "--trace"] + extra
     if a.max_insns:
         cmd += ["--max-insns", str(a.max_insns)]
-    p = subprocess.Popen(cmd + [a.elf], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    p = proc.popen(cmd + [a.elf], 1800, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     pcs = set()
     for l in p.stderr:
         if l.startswith(b"pc="):

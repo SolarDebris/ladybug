@@ -32,13 +32,13 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(HERE, "arch"))
+import proc  # noqa: E402
 IMG = os.path.join(ROOT, "firmware", "images")
 G474 = os.path.join(IMG, "agent-trial/stm32g474/app.elf")
 G474_SVD = os.path.join(IMG, "agent-trial/stm32g474/STM32G474xx.svd")
@@ -56,17 +56,7 @@ def check(ok, line):
     return ok
 
 
-def run(lb, args, timeout=600):
-    r = subprocess.run(["timeout", "-s", "KILL", str(timeout), lb] + args, capture_output=True, text=True)
-    return r.returncode, r.stdout, r.stderr
-
-
-def jrun(lb, args, timeout=600):
-    rc, out, err = run(lb, args + ["--json"], timeout)
-    try:
-        return rc, json.loads(out), err
-    except ValueError:
-        return rc, {"_bad": out[:300]}, err
+run, jrun = proc.ladybug, proc.ladybug_json
 
 
 def hle_by_name(j):
@@ -136,7 +126,7 @@ def build_suite(arch):
     # The gate's prerequisites build each suite's default variant; the
     # others (mipsel, rv64, lx106) are built here, as run_arch does.
     if not os.path.exists(os.path.join(d, os.path.dirname(a["elfs"]), "t_hello.elf")):
-        subprocess.run(a["make"], cwd=d, capture_output=True)
+        proc.run(a["make"], 600, cwd=d)
     return d, a
 
 
@@ -220,14 +210,12 @@ def main():
     ap.add_argument("--keep", help="keep the outputs here")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
-    r = subprocess.run([lb, "emu", "--help"], capture_output=True, text=True)
+    r = proc.run([lb, "emu", "--help"], 60, text=True)
     if "--hle" not in r.stdout + r.stderr:
-        print("hle: this ladybug has no --hle (before PLAN.md M28 RH-2): skipped")
-        return 77
+        return proc.skip("hle: this ladybug has no --hle (before PLAN.md M28 RH-2): skipped")
     missing = [p for p in (G474, G474_SVD, G474_EXPECTED, C3, C3_ELF, C3_ROM) if not os.path.exists(p)]
     if missing:
-        print(f"hle: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
-        return 77
+        return proc.skip(f"hle: skipped (no {', '.join(os.path.relpath(p, ROOT) for p in missing)})")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-hle-")
     os.makedirs(tmp, exist_ok=True)
     try:

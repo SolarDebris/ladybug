@@ -28,7 +28,6 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 
@@ -38,6 +37,7 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 sys.path.insert(0, HERE)
 
 from ladybug import hwtrace, modelgen  # noqa: E402
+import proc  # noqa: E402
 
 IMG = os.path.join(ROOT, "firmware", "images")
 BUS_APP = os.path.join(IMG, "io", "stm32g474-bus", "app.elf")
@@ -110,15 +110,14 @@ class Target:
     def run(self, machine, log=None, ranges=()):
         if self.spec.get("fresh"):
             self.spec["fresh"](self.d)
-        cmd = ["timeout", "-s", "KILL", "600", self.lb, "emu", "-M", machine, self.spec["image"], "--max-insns",
-               str(self.spec["budget"]), "--json"]
+        cmd = [self.lb, "emu", "-M", machine, self.spec["image"], "--max-insns", str(self.spec["budget"]), "--json"]
         if self.spec["end"]:
             cmd += ["--end-output", self.spec["end"]]
         if log:
             cmd += ["--mmio-log", log]
             for b, s in ranges:
                 cmd += ["--mmio-log-range", f"{b:#x}+{s:#x}"]
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", cwd=self.d)
+        r = proc.run(cmd, 600, text=True, errors="replace", cwd=self.d)
         try:
             o = json.loads(r.stdout)
         except ValueError:
@@ -292,11 +291,11 @@ def t_library(lb, tmp):
     with open(nolp, "w") as f:
         json.dump(m, f, indent=1)
     rep = os.path.join(t.d, "report.json")
-    subprocess.run(["timeout", "-s", "KILL", "300", lb, "emu", "-M", nolp, t.spec["image"], "--max-insns", "300000",
-                    "--mmio-report", rep], capture_output=True, cwd=t.d)
-    r = subprocess.run(["timeout", "-s", "KILL", "300", lb, "scaffold", t.spec["image"], "--machine", nolp, "--report",
-                        rep, "--out", os.path.join(t.d, "r2"), "--library", lib, "--family", "stm32g4", "--json",
-                        "--force"], capture_output=True, text=True, cwd=t.d)
+    proc.run([lb, "emu", "-M", nolp, t.spec["image"], "--max-insns", "300000",
+              "--mmio-report", rep], 300, cwd=t.d)
+    r = proc.run([lb, "scaffold", t.spec["image"], "--machine", nolp, "--report",
+                  rep, "--out", os.path.join(t.d, "r2"), "--library", lib, "--family", "stm32g4", "--json",
+                  "--force"], 300, text=True, cwd=t.d)
     try:
         wired = [p.get("library") for p in json.loads(r.stdout).get("plugins", []) if p.get("library")]
     except ValueError:
@@ -319,9 +318,8 @@ def main():
     need = [TARGETS[n]["image"] for n in names] + ([BUS_FLASH] if "g474-bus" in names else [])
     missing = [f for f in need if not os.path.exists(f)]
     if missing:
-        print("SKIP: missing " + ", ".join(os.path.relpath(f, ROOT) for f in missing)
-              + " (firmware/build_io.sh, firmware/build_agent_trial.sh, firmware/fetch.sh)")
-        return 77
+        return proc.skip("SKIP: missing " + ", ".join(os.path.relpath(f, ROOT) for f in missing)
+                         + " (firmware/build_io.sh, firmware/build_agent_trial.sh, firmware/fetch.sh)")
     tmp = a.keep or tempfile.mkdtemp(prefix="model-check-")
     os.makedirs(tmp, exist_ok=True)
     rows: list = []
@@ -341,11 +339,10 @@ def main():
             # The command line: `ladybug model --from-log ... --check`.
             t = res["g474-bus"]["target"]
             t.spec["fresh"](t.d)
-            r = subprocess.run(["timeout", "-s", "KILL", "600", lb, "model", "--from-log", t.rec, "-M", t.machine,
-                                "--window", "i2c1=0x40005400+0x400", "-o", os.path.join(t.d, "cli.lua"),
-                                "--machine-out", os.path.join(t.d, "m-cli.json"), "--check", t.spec["image"],
-                                "--emu-args", "--end-output 'io-bus done'", "--json"],
-                               capture_output=True, text=True, cwd=t.d)
+            r = proc.run([lb, "model", "--from-log", t.rec, "-M", t.machine,
+                          "--window", "i2c1=0x40005400+0x400", "-o", os.path.join(t.d, "cli.lua"),
+                          "--machine-out", os.path.join(t.d, "m-cli.json"), "--check", t.spec["image"],
+                          "--emu-args", "--end-output 'io-bus done'", "--json"], 600, text=True, cwd=t.d)
             try:
                 o = json.loads(r.stdout)
             except ValueError:

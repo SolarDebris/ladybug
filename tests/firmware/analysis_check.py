@@ -26,7 +26,6 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -35,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 from mcp_check import Client  # noqa: E402
+import proc  # noqa: E402
 
 CNC = os.path.join(ROOT, "firmware/images/fuzzware/02-comparison-with-state-of-the-art/P2IM/CNC/CNC.elf")
 MACHINE = os.path.join(HERE, "machines", "stm32f4.json")
@@ -61,10 +61,9 @@ def flow_cli(lb, tmp):
         f.write(INPUT)
     out = os.path.join(tmp, "flow.json")
     t = time.time()
-    p = subprocess.run(["timeout", "-s", "KILL", "600", lb, "emu", "--machine", MACHINE, "--max-insns", str(INSNS),
-                        "--console-in", cin, "--taint", "console", "--taint-branch", BRANCH,
-                        "--taint-branch", "main", "--dataflow", out, CNC],
-                       capture_output=True, text=True, errors="replace")
+    p = proc.run([lb, "emu", "--machine", MACHINE, "--max-insns", str(INSNS),
+                  "--console-in", cin, "--taint", "console", "--taint-branch", BRANCH,
+                  "--taint-branch", "main", "--dataflow", out, CNC], 600, text=True, errors="replace")
     dt = time.time() - t
     if not check(p.returncode == 0 and os.path.exists(out), f"flow-cli: emu --dataflow exits 0 ({p.returncode}, {dt:.1f} s)"):
         print(p.stderr[-800:])
@@ -94,17 +93,17 @@ def flow_cli(lb, tmp):
 def flow_mmio(lb, tmp):
     cin = os.path.join(tmp, "grbl.in")
     out = os.path.join(tmp, "flow-mmio.json")
-    p = subprocess.run(["timeout", "-s", "KILL", "600", lb, "emu", "--machine", MACHINE, "--max-insns", str(INSNS),
-                        "--console-in", cin, "--taint", f"mmio:{USART2_DR}", "--dataflow", out, CNC],
-                       capture_output=True, text=True, errors="replace")
+    p = proc.run([lb, "emu", "--machine", MACHINE, "--max-insns", str(INSNS),
+                  "--console-in", cin, "--taint", f"mmio:{USART2_DR}", "--dataflow", out, CNC], 600,
+                 text=True, errors="replace")
     if not check(p.returncode == 0, f"flow-mmio: exits 0 ({p.returncode})"):
         return
     d = json.load(open(out))
     check([l["name"] for l in d["labels"]] == [f"mmio {USART2_DR}"] and
           {"protocol_process"} <= syms(d["decisions"]),
           f"flow-mmio: one label, the register, deciding protocol_process: {[l['name'] for l in d['labels']]}")
-    p = subprocess.run([lb, "emu", "--machine", MACHINE, "--taint", "disk", "--dataflow", out, CNC],
-                       capture_output=True, text=True, errors="replace")
+    p = proc.run([lb, "emu", "--machine", MACHINE, "--taint", "disk", "--dataflow", out, CNC], 600,
+                 text=True, errors="replace")
     check(p.returncode == 2 and "--taint disk" in p.stderr, f"flow-mmio: a bad source is a usage error ({p.returncode})")
 
 
@@ -174,12 +173,10 @@ def main():
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
     if not os.path.exists(CNC):
-        print(f"analysis: skipped (no {os.path.relpath(CNC, ROOT)}: firmware/fetch.sh)")
-        return 77
-    h = subprocess.run([lb, "emu", "--help"], capture_output=True, text=True)
+        return proc.skip(f"analysis: skipped (no {os.path.relpath(CNC, ROOT)}: firmware/fetch.sh)")
+    h = proc.run([lb, "emu", "--help"], 60, text=True)
     if "--dataflow" not in h.stdout + h.stderr:
-        print("analysis: this ladybug has no --dataflow (before PLAN.md M28 AN-1): skipped")
-        return 77
+        return proc.skip("analysis: this ladybug has no --dataflow (before PLAN.md M28 AN-1): skipped")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-analysis-")
     os.makedirs(tmp, exist_ok=True)
     cli = flow_cli(lb, tmp)

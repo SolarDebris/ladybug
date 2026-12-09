@@ -55,6 +55,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
 import boards  # noqa: E402
+import proc  # noqa: E402
 
 LADYBUG = os.environ.get("LADYBUG", os.path.join(ROOT, "zig-out", "bin", "ladybug"))
 MACHINES = os.path.join(ROOT, "machines")
@@ -99,7 +100,7 @@ def discover(args) -> list[Case]:
     if args.suite in ("all", "tests"):
         bdir = os.path.join(HERE, "build")
         if not os.path.isdir(bdir):
-            subprocess.run(["make", "-s", "-C", HERE], check=False)
+            proc.run(["make", "-s", "-C", HERE], 1800, check=False, stdout=None, stderr=None)
         for board in TEST_BOARDS:
             d = os.path.join(bdir, board)
             for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
@@ -234,7 +235,7 @@ def machine_path(name):
 def ladybug_has_emu() -> tuple[bool, str]:
     if not os.path.exists(LADYBUG):
         return False, f"{LADYBUG} not built (run `zig build`)"
-    p = subprocess.run([LADYBUG, "emu"], capture_output=True, text=True, timeout=10)
+    p = proc.run([LADYBUG, "emu"], 10, text=True, raises=True)
     text = p.stdout + p.stderr
     if "unknown command" in text.lower():
         return False, "`ladybug emu` not recognised: " + text.strip().splitlines()[0]
@@ -249,7 +250,7 @@ def run_ladybug(case: Case, workdir: str, timeout: float):
     t0 = time.time()
     with open(trace, "w") as ferr:
         try:
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=ferr, timeout=timeout)
+            p = proc.run(cmd, timeout, stdout=subprocess.PIPE, stderr=ferr, raises=True)
             rc, out, to = p.returncode, p.stdout.decode("latin-1"), False
         except subprocess.TimeoutExpired as e:
             rc, out, to = None, (e.stdout or b"").decode("latin-1"), True
@@ -291,7 +292,7 @@ def run_oracle(case: Case, kind: str, workdir: str):
                "--trace-file", trace, "--max-insns", str(case.max_insns), case.image]
         if case.cpu:
             cmd[2:2] = ["--cpu", case.cpu]
-    p = subprocess.run(cmd, capture_output=True, timeout=900)
+    p = proc.run(cmd, 900, raises=True)
     err = p.stderr.decode("latin-1").strip().splitlines()
     stop = next((l[6:] for l in reversed(err) if l.startswith("stop: ")), "unknown")
     res = dict(trace=trace, uart=p.stdout.decode("latin-1"), stop=stop, rc=p.returncode,
@@ -646,7 +647,7 @@ def main(argv=None):
         return record(a)
 
     if not a.no_build and os.path.exists(os.path.join(ROOT, "build.zig")):
-        b = subprocess.run(["zig", "build"], cwd=ROOT, capture_output=True, text=True)
+        b = proc.run(["zig", "build"], 3600, cwd=ROOT, text=True)
         if b.returncode != 0:
             print("zig build failed:\n" + b.stderr[-2000:])
             return 1
@@ -703,9 +704,8 @@ def record(a):
     for c in cases:
         os.makedirs(os.path.dirname(c.expect_uart), exist_ok=True)
         b = boards.get(c.board)
-        p = subprocess.run([sys.executable, os.path.join(HERE, "oracle_qemu.py"),
-                            "--machine", b.qemu_machine, c.image],
-                           capture_output=True, timeout=120)
+        p = proc.run([sys.executable, os.path.join(HERE, "oracle_qemu.py"),
+                      "--machine", b.qemu_machine, c.image], 120, raises=True)
         out = p.stdout.decode("latin-1")
         with open(c.expect_uart, "w") as f:
             f.write(out)

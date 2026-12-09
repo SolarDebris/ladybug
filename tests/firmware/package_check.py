@@ -34,12 +34,12 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import zipfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -57,9 +57,7 @@ def check(ok: bool, what: str):
 
 
 def run(cmd, timeout=600, env=None, inp=None, cwd=None):
-    r = subprocess.run(["timeout", "-s", "KILL", str(timeout), *cmd], input=inp, capture_output=True, env=env,
-                       cwd=cwd)
-    return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+    return proc.call(cmd, timeout, input=inp, env=env, cwd=cwd, errors="replace")
 
 
 def clean_env(**extra):
@@ -231,8 +229,7 @@ def main() -> int:
     a = ap.parse_args()
     prefix = os.path.dirname(os.path.dirname(os.path.abspath(a.ladybug)))
     if not os.path.exists(os.path.join(prefix, "lib", "libladybug.so")):
-        print(f"skipped: {prefix} is not an installed prefix with lib/libladybug.so")
-        return 77
+        return proc.skip(f"skipped: {prefix} is not an installed prefix with lib/libladybug.so")
     wd = a.keep or tempfile.mkdtemp(prefix="package-check-")
     os.makedirs(wd, exist_ok=True)
     try:
@@ -240,7 +237,7 @@ def main() -> int:
         if r:
             packdir, whl = r
             if wheel_case(whl, wd) == "skip":
-                return 77
+                return proc.SKIP
             setup_case(packdir, wd)
         if not a.no_cross:
             cross_case(wd)

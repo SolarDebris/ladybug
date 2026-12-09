@@ -24,9 +24,9 @@ import argparse
 import glob
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -50,10 +50,12 @@ def build_dpage5() -> str:
         objs = []
         for src, isa in (("start.S", A15), ("t_dpage.c", V5), ("rt.c", A15), ("svc.c", A15)):
             o = os.path.join(d, f"dp5_{os.path.splitext(src)[0]}.o")
-            subprocess.run(["clang"] + isa + CF + ["-c", "-o", o, os.path.join(V7A, "src", src)], check=True)
+            proc.run(["clang"] + isa + CF + ["-c", "-o", o, os.path.join(V7A, "src", src)], 300,
+                     check=True, stdout=None, stderr=None)
             objs.append(o)
         out = os.path.join(d, "out.elf")
-        subprocess.run(["ld.lld", "-T", os.path.join(V7A, "src", "link.ld"), "-o", out] + objs, check=True)
+        proc.run(["ld.lld", "-T", os.path.join(V7A, "src", "link.ld"), "-o", out] + objs, 300,
+                 check=True, stdout=None, stderr=None)
         os.replace(out, elf)
     finally:
         shutil.rmtree(d, ignore_errors=True)
@@ -61,8 +63,8 @@ def build_dpage5() -> str:
 
 
 def run(lb, elf, flags, insns):
-    p = subprocess.run([lb, "emu", "--machine", MACHINE, "--max-insns", str(insns), "--state-hash"]
-                       + flags + [elf], capture_output=True, text=True, errors="replace", timeout=600)
+    p = proc.run([lb, "emu", "--machine", MACHINE, "--max-insns", str(insns), "--state-hash"]
+                 + flags + [elf], 600, text=True, errors="replace", raises=True)
     err = p.stderr.splitlines()
     return (next((l for l in reversed(err) if l.startswith("stop:")), "(no stop)"),
             next((l for l in reversed(err) if l.startswith("state:")), "(no state)"), p.stdout)
@@ -74,7 +76,7 @@ def main(argv=None) -> int:
     ap.add_argument("--insns", type=int, default=3_000_000)
     a = ap.parse_args(argv)
     lb = os.path.abspath(a.ladybug)
-    subprocess.run(["make", "-s"], cwd=V7A, capture_output=True)
+    proc.run(["make", "-s"], 1800, cwd=V7A)
     elfs = sorted(glob.glob(os.path.join(V7A, "build", "t_*.elf")))
     dpage = build_dpage5()
     bad = 0

@@ -38,9 +38,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 import tempfile
+import proc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -170,9 +170,8 @@ def run_app(lb, app, tmp, record):
         machine = esp_machine(app[:-5], os.path.join(tmp, app + ".json"), bus2=True)
     else:
         machine = esp_machine(app, os.path.join(tmp, app + "-bus.json"))
-    p = subprocess.run([lb, "emu", "--machine", machine, "--max-insns", str(a["insns"]),
-                        "--end-output", "failed\r\n", a["image"]],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    p = proc.run([lb, "emu", "--machine", machine, "--max-insns", str(a["insns"]),
+                  "--end-output", "failed\r\n", a["image"]], 600, raises=True)
     out = p.stdout.decode("latin-1")
     at = out.find(mark)
     console = out[:out.find("\n", at) + 1] if at >= 0 else out
@@ -229,7 +228,7 @@ def main(argv=None):
         print(f"bus_check: {failed} failed")
         return 1
     if skipped:
-        return 77
+        return proc.SKIP
     print("bus_check: all agree")
     return 0
 

@@ -20,6 +20,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import tracecheck  # noqa: E402
+import proc  # noqa: E402
 
 
 def text_trace(lb, w, out):
@@ -27,7 +28,7 @@ def text_trace(lb, w, out):
     if w["max_insns"]:
         cmd += ["--max-insns", str(w["max_insns"])]
     with open(out, "wb") as f:
-        p = subprocess.Popen(cmd + [w["image"]], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        p = proc.popen(cmd + [w["image"]], 1800, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for line in p.stderr:
             if line.startswith(b"pc="):
                 f.write(line)
@@ -38,12 +39,12 @@ def binary_trace(lb, w, bin_path, out):
     cmd = [lb, "emu", "--machine", w["machine"], "--trace-out", bin_path] + w.get("extra", [])
     if w["max_insns"]:
         cmd += ["--max-insns", str(w["max_insns"])]
-    p = subprocess.run(cmd + [w["image"]], capture_output=True)
+    p = proc.run(cmd + [w["image"]], 1800)
     if b"unknown option" in p.stderr:
         return "no --trace-out: " + p.stderr.decode("latin-1").strip().splitlines()[0]
     with open(out, "wb") as f:
-        r = subprocess.Popen([lb, "trace", "render", bin_path, "--format", "text"], stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE)
+        r = proc.popen([lb, "trace", "render", bin_path, "--format", "text"], 1800, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE)
         for line in r.stdout:
             if line.startswith(b"pc="):
                 f.write(line)
@@ -88,7 +89,7 @@ def main(argv=None) -> int:
             if err:
                 print(f"{w['name']:<40} {err}")
                 if err.startswith("no --trace-out"):
-                    return 77
+                    return proc.SKIP
                 diff += 1
                 continue
             fd = compare(t, r)
