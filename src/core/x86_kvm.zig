@@ -40,10 +40,10 @@ const Io = std.Io;
 
 const kvm = @import("../kvm.zig");
 const abi = kvm.abi;
-const devices = @import("devices.zig");
+const devices = @import("../kvm/devices.zig");
 const loader = @import("loader.zig");
-const machine = @import("machine.zig");
-const Snapshot = @import("snapshot.zig").Snapshot;
+const machine = @import("../kvm/machine.zig");
+const Snapshot = @import("../kvm/snapshot.zig").Snapshot;
 const emu = @import("../emu.zig");
 const MachineDesc = emu.machine_file.Machine;
 const session_mod = @import("session.zig");

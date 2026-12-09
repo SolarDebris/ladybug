@@ -49,8 +49,9 @@ release directory from `tools/release.py build`) or `tools/setup.sh
 | Where | What |
 |---|---|
 | `src/main.zig`, `src/root.zig` | the two entry points: the `ladybug` command's dispatch, the library root |
-| `src/frontend/` | what a person or program talks to: option parsing (`cli.zig`), `--json` objects, the C API, the GDB stub, the debuggers, the Python launcher |
-| `src/core/` | one emulated machine (`session.zig`: build it from a machine file, run, snapshot), machine files, loaders and image formats, snapshots and the snapshot tree, the timeline, the KVM machine |
+| `src/frontend/` | what a person or program talks to: option parsing (`cli.zig`), `--json` objects, the C API, the GDB stub, the debuggers, the Python launcher, the KVM commands (`kvm_cli.zig`) |
+| `src/core/` | one emulated machine (`session.zig`: build it from a machine file, run, snapshot), machine files, loaders and image formats, snapshots and the snapshot tree, the timeline, KVM to the interpreter (`x86_kvm.zig`) |
+| `src/kvm.zig`, `src/kvm/` | the x86 KVM hypervisor (M1-M4): the KVM ABI and handles, the machine (`machine.zig`), its memory, boot modes (`x86_64.zig`), port and MMIO devices, snapshots, the debugger's target |
 | `src/emu/` | the engine: address space (`space.zig`), engine and block cache, chaining, the system, traces, snapshot files, coverage; `emu/modelling/` the MMIO report and inferred models, `emu/plugins/` Lua and native plugins, `emu/io/` USB, network, host I/O, console input |
 | `src/fuzz/` | the fuzzer, crash buckets and triage, the sanitizer, `ladybug fuzz` |
 | `src/rehost/` | scaffold, the model library, high-level handlers |

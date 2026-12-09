@@ -10,8 +10,8 @@ const Allocator = std.mem.Allocator;
 
 const kvm = @import("../kvm.zig");
 const abi = kvm.abi;
-const arch = @import("../arch/x86_64.zig");
-const loader = @import("loader.zig");
+const arch = @import("x86_64.zig");
+const loader = @import("../core/loader.zig");
 const devices = @import("devices.zig");
 const Snapshot = @import("snapshot.zig").Snapshot;
 const GuestMemory = @import("mem.zig").GuestMemory;

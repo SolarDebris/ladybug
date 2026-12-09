@@ -8,8 +8,8 @@ const std = @import("std");
 
 pub const kvm = @import("kvm.zig");
 
-pub const mem = @import("core/mem.zig");
-pub const arch = @import("arch/x86_64.zig");
+pub const mem = @import("kvm/mem.zig");
+pub const arch = @import("kvm/x86_64.zig");
 pub const arm = @import("arch/arm.zig");
 /// The M-profile ARM frontend (Cortex-M0 to M7).
 pub const arm_m = arm.m;
@@ -28,9 +28,9 @@ pub const fdt = @import("core/fdt.zig");
 pub const basefind = @import("analysis/basefind.zig");
 /// `ladybug inspect`.
 pub const inspect = @import("analysis/inspect.zig");
-pub const devices = @import("core/devices.zig");
-pub const machine = @import("core/machine.zig");
-pub const snapshot = @import("core/snapshot.zig");
+pub const devices = @import("kvm/devices.zig");
+pub const machine = @import("kvm/machine.zig");
+pub const snapshot = @import("kvm/snapshot.zig");
 /// KVM to the interpreter: `emu --from-kvm` and `kvmcheck` (x86).
 pub const x86_kvm = @import("core/x86_kvm.zig");
 pub const dump = @import("core/dump.zig");
@@ -52,6 +52,10 @@ pub const capi = @import("frontend/capi.zig");
 /// Host calls outside the KVM layer, portable to a non-Linux build (PLAN.md M28 PK-1).
 pub const host = @import("core/host.zig");
 pub const debugger = @import("frontend/debugger.zig");
+/// The KVM machine under that debugger (`ladybug run -i`).
+pub const kvm_debugger = @import("kvm/debugger.zig");
+/// The KVM commands: `run`, `info`, `snapshot FILE`, `kvmcheck` (PLAN.md M32 ST-14).
+pub const kvm_cli = @import("frontend/kvm_cli.zig");
 pub const cli = @import("frontend/cli.zig");
 /// `--json` output (PLAN.md M27 AG-1).
 pub const agent_json = @import("frontend/agent_json.zig");
@@ -108,6 +112,8 @@ test {
     _ = capi;
     _ = host;
     _ = debugger;
+    _ = kvm_debugger;
+    _ = kvm_cli;
     _ = cli;
     _ = agent_json;
     _ = emu_run;
