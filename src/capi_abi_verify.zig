@@ -131,10 +131,10 @@ fn resolve(comptime text: []const u8) type {
     if (std.mem.startsWith(u8, t, "[*]const ")) return [*]const resolve(t["[*]const ".len..]);
     if (std.mem.startsWith(u8, t, "[*]")) return [*]resolve(t["[*]".len..]);
     const builtins = .{
-        .{ "void", void },       .{ "anyopaque", anyopaque }, .{ "bool", bool },
-        .{ "u8", u8 },           .{ "u16", u16 },             .{ "u32", u32 },
-        .{ "u64", u64 },         .{ "i32", i32 },             .{ "i64", i64 },
-        .{ "usize", usize },     .{ "isize", isize },         .{ "c_int", c_int },
+        .{ "void", void },     .{ "anyopaque", anyopaque }, .{ "bool", bool },
+        .{ "u8", u8 },         .{ "u16", u16 },             .{ "u32", u32 },
+        .{ "u64", u64 },       .{ "i32", i32 },             .{ "i64", i64 },
+        .{ "usize", usize },   .{ "isize", isize },         .{ "c_int", c_int },
         .{ "c_uint", c_uint },
     };
     inline for (builtins) |b| if (std.mem.eql(u8, t, b[0])) return b[1];
@@ -179,7 +179,7 @@ fn mismatch(comptime Z: type, comptime C: type) ?[]const u8 {
             else => {},
         },
         .@"enum" => |ze| switch (@typeInfo(C)) {
-            .int => |ci| if (@typeInfo(ze.tag_type).int.bits == ci.bits and C == c_uint) return null,
+            .int => |ci| if (@typeInfo(ze.tag_type).int.bits == ci.bits and (C == c_uint or C == c_int)) return null,
             else => {},
         },
         .@"struct" => return structMismatch(Z, C),
