@@ -113,11 +113,12 @@ pub const Model = struct {
     /// SDIV/UDIV in A32 and T32 (ID_ISAR0.Divide_instrs 2), as ARMv7VE
     /// has them; without, neither (0).
     idiv: bool = false,
-    /// The identification registers as QEMU reports them for this core on
-    /// virt (no EL2, no EL3), where ladybug models them (the Cortex-A15):
-    /// a guest decides from them -- Linux's tlb_ops_need_broadcast reads
-    /// ID_MMFR3, its cache maintenance CCSIDR (PLAN.md M30 EX-4). Null:
-    /// ladybug's own description of what the core does.
+    /// The identification registers as QEMU reports them for this core
+    /// (the Cortex-A15 and `max` on virt, no EL2 or EL3; the Cortex-A9 on
+    /// vexpress-a9): a guest decides from them -- Linux's
+    /// tlb_ops_need_broadcast reads ID_MMFR3, its cache maintenance CCSIDR
+    /// (PLAN.md M30 EX-4, M32 EX-7). Null (the pre-v7 cores, which have
+    /// none of them): ladybug's own description.
     ids: ?Ids = null,
 
     pub const Ids = struct {
@@ -131,6 +132,7 @@ pub const Model = struct {
         isar: [5]u32,
         /// By CSSELR: L1 data, L1 instruction, L2.
         ccsidr: [3]u32,
+        clidr: u32 = 0x0a20_0023,
     };
 
     pub fn named(name: []const u8) ?Model {
@@ -142,7 +144,19 @@ pub const Model = struct {
         // the guests being compared against see: Linux prints the MIDR
         // ("CPU: ARMv7 Processor [414fc0f0]") and sizes its cache
         // maintenance from the CTR.
-        if (eql(name, "cortex-a9")) return .{ .arch = .v7a, .midr = 0x410f_c090, .ctr = 0x8000_3003, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4103_3090, .mvfr0 = 0x1111_0222, .mvfr1 = 0x0111_1111 };
+        // The Cortex-A9's are QEMU's (cpu32.c's cortex_a9_initfn, as
+        // vexpress-a9 reports them: REVIDR the MIDR, no L2 in CLIDR), read
+        // back by v7a t_idregs_a9.
+        if (eql(name, "cortex-a9")) return .{ .arch = .v7a, .midr = 0x410f_c090, .ctr = 0x8003_8003, .fpu = .{ .double = true, .d32 = true, .neon = true }, .fpsid = 0x4103_3090, .mvfr0 = 0x1111_0222, .mvfr1 = 0x0111_1111, .ids = .{
+            .revidr = 0x410f_c090,
+            .pfr0 = 0x0000_1031,
+            .pfr1 = 0x0000_0011,
+            .dfr0 = 0x0000_0000,
+            .mmfr = .{ 0x0010_0103, 0x2000_0000, 0x0123_0000, 0x0000_2111 },
+            .isar = .{ 0x0010_1111, 0x1311_2111, 0x2123_2041, 0x1111_2131, 0x0011_1142 },
+            .ccsidr = .{ 0xe00f_e019, 0x200f_e019, 0 },
+            .clidr = 0x0900_0003,
+        } };
         // The Cortex-A15's identification registers are QEMU's (cpu32.c's
         // cortex_a15_initfn, less EL2's and EL3's fields as virt clears
         // them), read back by tests/firmware/arch/v7a t_idregs.
@@ -160,8 +174,20 @@ pub const Model = struct {
         // Cryptographic Extension and CRC32 -- and what aa32_max_features
         // adds (PLAN.md M30 CV-3): FP16, RDM, DotProd, FHM, BF16, I8MM,
         // FCMA, JSCVT, SB, as ID_ISAR5 (RDM, VCMA), ID_ISAR6 and MVFR1
-        // (FPHP 3, SIMDHP 2) say.
-        if (eql(name, "max")) return .{ .arch = .v8a, .midr = 0x411f_d070, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true, .max = true }, .fpsid = 0x4103_4070, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1321_1111, .mvfr2 = 0x0000_0043, .isar5 = 0x1101_1121, .isar6 = 0x0111_1111 };
+        // (FPHP 3, SIMDHP 2) say. Its other identification registers are
+        // QEMU's too (cpu-max.c: aarch64_aa32_a57_init with
+        // aa32_max_features' CSV2, DIT, RAS, PAN2, COPDBG, PerfMon; less
+        // EL2's and EL3's fields as virt clears them), read back by v8a32
+        // t_idregs (PLAN.md M32 EX-7).
+        if (eql(name, "max")) return .{ .arch = .v8a, .midr = 0x411f_d070, .ctr = 0x8444_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true, .max = true }, .fpsid = 0x4103_4070, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1321_1111, .mvfr2 = 0x0000_0043, .isar5 = 0x1101_1121, .isar6 = 0x0111_1111, .ids = .{
+            .revidr = 0,
+            .pfr0 = 0x1102_0131,
+            .pfr1 = 0x0001_0001,
+            .dfr0 = 0x0600_000a,
+            .mmfr = .{ 0x1010_1105, 0x4000_0000, 0x0126_0000, 0x0212_2211 },
+            .isar = .{ 0x0210_1110, 0x1311_2111, 0x2123_2042, 0x0111_2131, 0x0001_1142 },
+            .ccsidr = .{ 0x700f_e01a, 0x201f_e012, 0x70ff_e07a },
+        } };
         return null;
     }
 
@@ -1513,7 +1539,7 @@ pub const Cpu = struct {
                 },
                 1 => switch (op2) {
                     0 => if (self.cfg.model.ids) |ids| (if (c.csselr < 3) ids.ccsidr[c.csselr] else 0) else 0x700f_e01a, // CCSIDR, as QEMU reports for a 32K L1
-                    1 => 0x0a20_0023, // CLIDR: one level, instruction and data
+                    1 => if (self.cfg.model.ids) |ids| ids.clidr else 0x0a20_0023, // CLIDR
                     7 => 0, // AIDR
                     else => 0,
                 },
@@ -1526,8 +1552,8 @@ pub const Cpu = struct {
                     // ACTLR: QEMU's is a constant (reset_auxcr, 0 on its
                     // Cortex-A9, A15 and max) that ignores writes; Linux's
                     // secondary_startup reads its SMP bit back. As QEMU's
-                    // on the core whose ID registers are QEMU's (`ids`, the
-                    // A15; PLAN.md M30 EX-4).
+                    // on the cores whose ID registers are QEMU's (`ids`;
+                    // PLAN.md M30 EX-4, M32 EX-7).
                     1 => if (self.cfg.model.ids != null) 0 else c.actlr,
                     2 => c.cpacr,
                     else => 0,

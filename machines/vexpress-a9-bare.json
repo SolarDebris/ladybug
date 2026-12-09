@@ -1,0 +1,28 @@
+{
+  "name": "vexpress-a9-bare",
+  "description": "QEMU's vexpress-a9 with its Cortex-A9 (ARMv7-A), as much of it as bare-metal test firmware uses, as qemu-system-arm -M vexpress-a9 -cpu cortex-a9 -m 256 lays it out: 256 MiB of DRAM at 0x60000000 (a -kernel ELF loads where it says; the tests' at 0x60010000) and the motherboard's PL011 UART0 at 0x10009000. No GIC or timers: for tests/firmware/arch/v7a t_idregs_a9, the Cortex-A9's identification registers against QEMU's (PLAN.md M32 EX-7). The rest reads as zero and is logged.",
+  "arch": "armv7a",
+  "cpu": "cortex-a9",
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x60000000",
+      "size": "256M"
+    }
+  ],
+  "flash": "dram",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/uart.lua",
+      "model": "pl011",
+      "base": "0x10009000",
+      "size": "0x1000",
+      "args": {
+        "id": "arm"
+      }
+    }
+  ],
+  "unmapped": "log"
+}

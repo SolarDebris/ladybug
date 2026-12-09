@@ -74,7 +74,12 @@ ARCHES = {
         lmachine="../../../machines/virt-a15.json",
         # t_smp has two cores, core 1 started by PSCI (PLAN.md M30 EX-4).
         qemu_test_extra={"t_smp": ["-smp", "2"]},
-        lmachines={"t_smp": "../../../machines/virt-a15-smp2.json"}),
+        # t_idregs_a9: the Cortex-A9's identification registers, on the
+        # board QEMU has it on (virt takes no A9; PLAN.md M32 EX-7).
+        boards={"t_idregs_a9": "vexpress-a9"}, cpus={"t_idregs_a9": "cortex-a9"},
+        omachines={"t_idregs_a9": "vexpress-a9"}, otest_flags={"t_idregs_a9": ["--cpu", "cortex-a9"]},
+        lmachines={"t_smp": "../../../machines/virt-a15-smp2.json",
+                   "t_idregs_a9": "../../../machines/vexpress-a9-bare.json"}),
     # ARMv8-A's AArch32 on QEMU's 32-bit `max` (PLAN.md M29 CV-1).
     "v8a32": dict(
         dir="v8a32", make=["make", "-s"],
@@ -328,7 +333,7 @@ def oracle_trace(a, elf, kind, max_insns, out):
     cmd += a.get("oflags", [])
     cmd += a.get("otest_flags", {}).get(os.path.splitext(os.path.basename(elf))[0], [])
     if a.get("omachine"):
-        cmd += ["--machine", a["omachine"]]
+        cmd += ["--machine", a.get("omachines", {}).get(os.path.splitext(os.path.basename(elf))[0], a["omachine"])]
     subprocess.run(cmd + [elf], capture_output=True, timeout=900)
     # Comment lines (oracle_mips.py's boot state) are not instructions.
     return [l for l in open(out).read().splitlines() if not l.startswith("#")] if os.path.exists(out) else []

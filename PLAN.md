@@ -7524,6 +7524,25 @@ on one core; a riscv two-hart turn list was not added. A known edge
 left: QEMU's MIPS DISAS_STOP looks up pc+4 at a `.end` exit, ladybug's
 lifter leaves by exit_tb there with beforeBlock's deferral standing in.
 
+*Done (2026-12-09), identification registers.* The Cortex-A9's and
+`max`'s are now QEMU's (`Model.ids`, with CLIDR now in it), and their
+ACTLR QEMU's constant 0 (reset_auxcr: neither initfn sets one).
+- Cortex-A9 (cpu32.c cortex_a9_initfn): virt takes no A9, so on QEMU's
+  vexpress-a9 -- new machines/vexpress-a9-bare.json (RAM at 0x60000000,
+  PL011 at 0x10009000) and v7a t_idregs_a9 (t_idregs built for it;
+  run_arch's per-test board, cpu and oracle machine). CTR was ladybug's
+  own too (0x80003003; QEMU's 0x80038003), and CLIDR (QEMU: L1 only,
+  0x09000003, so CCSIDR's L2 reads 0); REVIDR reads the MIDR as QEMU's.
+- `max` (cpu-max.c aarch64_aa32_a57_init with aa32_max_features; virt
+  clears EL2's and EL3's ID_PFR1 fields): v8a32 t_idregs, the v7a test
+  built there. REVIDR, ID_PFR0/1, ID_DFR0, ID_MMFR2/3, ID_ISAR0-4 and the
+  L1I/L2 CCSIDRs were ladybug's.
+Both traced equal to QEMU (35,503 and 35,930 insns); the reference
+build fails both by UART. No machine in the gate's kernels uses either
+core. Not taken: ID_MMFR4, ID_PFR2 and ID_MMFR5 (c0,c2,6; c0,c3,4;
+c0,c3,6), which `max` sets and ladybug reads as 0 -- t_idregs does not
+read them.
+
 **Coverage (CV-4), on demand only.** Listed so they are not rediscovered,
 taken up when an image in hand needs one, each then checked against
 QEMU as CV-1..3 were: AArch32 FP16 and the other v8.x additions of
