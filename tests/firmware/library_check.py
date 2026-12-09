@@ -47,6 +47,10 @@ note says, to its console:
   rp2040-pio         pio/addition: a PIO state machine adds two numbers
                      by counting down (PULL, MOV with invert, JMP X--/Y--,
                      PUSH)
+  rp2040-usb         usb/device/dev_lowlevel: the SDK's own driver for the
+                     USB controller, enumerated by a USB/IP client (port
+                     resets, SET_ADDRESS, the descriptors, SET_CONFIGURATION)
+                     and two packets echoed through its bulk endpoints
   rp2040-pio-spi     pio/spi/spi_loopback: SPI in its four modes on PIO
                      programs, side-set clock, autopush/autopull at 8
                      bits, MOSI read back as MISO
@@ -113,6 +117,49 @@ EXAMPLES = {
                         "RX: 51 b1 b5 03 70 fd 8b 29 89 03 cd 77 a3 e4 83 e1 2d 1f 03 f7\r\nOK",
                         "CPHA = 1, CPOL = 1\r\nTX: f3 48 eb 11 e5 41 70 b4 69 89 9a ba 6d e3 9e b9 27 83 1e 11\r\n"
                         "RX: f3 48 eb 11 e5 41 70 b4 69 89 9a ba 6d e3 9e b9 27 83 1e 11\r\nOK"]),
+    "rp2040-usb": (os.path.join(LIB, "rp2040/dev_lowlevel.elf"), os.path.join(LIB, "rp2040/rp2040.svd"),
+                   os.path.join(LIB, "rp2040/bootrom.bin"), 4_000_000_000,
+                   ["BUS RESET", "Set address 2", "Device Enumerated", "RX 19 bytes from host",
+                    "Sent 19 bytes to host", "RX 64 bytes from host"]),
+}
+
+
+def usb_lowlevel(c):
+    """dev_lowlevel's host: what the Linux usb core does to enumerate it
+    (it answers no GET_STATUS or GET_CONFIGURATION: neither is asked),
+    then two packets through its bulk loopback (EP1 OUT to EP2 IN)."""
+    from ladybug import usbip as U
+    r = {"steps": []}
+    dl = c.devlist()
+    r["devlist"] = [(d["vid"], d["pid"], d["interfaces"]) for d in dl]
+    c.imp(dl[0]["busid"])
+    port_reset = lambda: c.control(0x23, 3, 4, 1, 0)  # noqa: E731 - as vhci-hcd sends it
+    for name, fn in (("port reset", port_reset), ("device (64)", lambda: U.get_descriptor(c, 1, 0, 64)),
+                     ("port reset", port_reset), ("set address 2", lambda: c.control(0, 5, 2, 0, 0)),
+                     ("device", lambda: U.get_descriptor(c, 1, 0, 18)),
+                     ("configuration (9)", lambda: U.get_descriptor(c, 2, 0, 9)),
+                     ("configuration", lambda: U.get_descriptor(c, 2, 0, 255)),
+                     ("string 0", lambda: U.get_descriptor(c, 3, 0, 255)),
+                     ("string 1", lambda: U.get_descriptor(c, 3, 1, 255, 0x409)),
+                     ("set configuration 1", lambda: c.control(0, 9, 1, 0, 0))):
+        st, v = fn()
+        r["steps"].append((name, st, v if isinstance(v, int) else len(v)))
+        if name == "string 1":
+            r["product"] = U.string_of(v)
+    r["echo"] = []
+    for msg in (b"hello from the host", b"x" * 64):
+        so, n = c.bulk_out(1, msg)
+        si, back = c.bulk_in(2, 64)
+        r["echo"].append((so, n, si, back == msg))
+    return r
+
+
+# The examples whose check is a USB host's session as well as the console:
+# the session (on a USB/IP client), what it must give.
+USB_SESSIONS = {
+    "rp2040-usb": (usb_lowlevel, lambda r: r.get("devlist") == [(0, 1, [[255, 0, 0]])]
+                   and all(s[1] == 0 for s in r.get("steps", [])) and r.get("product") == "Raspberry Pi"
+                   and r.get("echo") == [(0, 19, 0, True), (0, 64, 0, True)]),
 }
 
 
@@ -199,6 +246,33 @@ def target(lb, name, tmp, rounds):
     return name, res, time.time() - t0
 
 
+def usb_run(lb, mpath, image, budget, sock, fn, timeout=300):
+    """emu of `image` exporting its USB device on `sock`, `fn(client)`
+    against it: fn's result, the run's exit code, --json and stderr."""
+    import subprocess
+    sys.path.insert(0, os.path.join(ROOT, "python"))
+    from ladybug import usbip as U
+    p = subprocess.Popen(proc.timed([lb, "emu", "-M", mpath, "--max-insns", str(budget), "--json", image], timeout),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    c = U.Client(sock, 60)
+    try:
+        r = fn(c)
+    except Exception as e:  # noqa: BLE001 - reported as the check's failure
+        r = {"error": f"{type(e).__name__}: {e}"}
+    finally:
+        c.close()
+    try:
+        o, e = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        o, e = p.communicate()
+    try:
+        j = json.loads(o)
+    except ValueError:
+        j = {}
+    return r, p.returncode, j, e
+
+
 def example(lb, name, tmp):
     """An SDK example on scaffold's first round of its family: its console."""
     image, svd, rom, budget, want = EXAMPLES[name]
@@ -215,8 +289,17 @@ def example(lb, name, tmp):
             if reg.get("name") == "bootrom":
                 reg["file"] = rom
     m.pop("unmapped", None)
+    sess = USB_SESSIONS.get(name)
+    sock = f"@lb-library-{os.getpid()}-{name}"
+    if sess:
+        for p in m.get("peripherals", []):
+            if p.get("model") == "usbctrl":
+                p["usb"] = {"usbip": sock, "exit_on_detach": True}
     json.dump(m, open(mpath, "w"), indent=1)
-    rc, j, err = jrun(lb, ["emu", "-M", mpath, "--max-insns", str(budget), image])
+    if sess:
+        r, rc, j, err = usb_run(lb, mpath, image, budget, sock, sess[0])
+    else:
+        rc, j, err = jrun(lb, ["emu", "-M", mpath, "--max-insns", str(budget), image])
     con = j.get("console", "")
     st = j.get("stop", {})
     missing = [w for w in want if w not in con]
@@ -224,6 +307,11 @@ def example(lb, name, tmp):
     line = (f"{name}: {sj.get('family')} first round ({len(sj.get('plugins', []))} library models, cpus "
             f"{m.get('cpus', 1)}): {len(con)} B of console, stop {st.get('kind')} at {st.get('symbol')}"
             + (f"; missing {missing!r}" if missing else "") + (f"; {err.strip()[-200:]}" if rc != 0 else ""))
+    if sess:
+        ok = ok and sess[1](r)
+        line += (f"; USB/IP: {r.get('devlist')}, {len(r.get('steps', []))} control transfers "
+                 f"{[s[1] for s in r.get('steps', [])]}, product {r.get('product')!r}, echoes {r.get('echo')}"
+                 + (f" -- {r['error']}" if r.get("error") else ""))
     return name, [(ok, line)], time.time() - t0
 
 

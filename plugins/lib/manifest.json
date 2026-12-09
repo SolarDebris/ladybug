@@ -23,12 +23,11 @@
     },
     "rp2040": {
       "match": ["rp2040"],
-      "description": "Raspberry Pi RP2040 (Pico), Cortex-M0+: 2 MiB QSPI flash executed in place at 0x10000000, 264 KiB SRAM, the 16 KiB boot ROM at 0, USB DPRAM",
+      "description": "Raspberry Pi RP2040 (Pico), Cortex-M0+: 2 MiB QSPI flash executed in place at 0x10000000, 264 KiB SRAM, the 16 KiB boot ROM at 0 (the USB DPRAM is rp2040.usbctrl's)",
       "memory": [
         { "name": "flash", "kind": "rom", "base": "0x10000000", "size": "2M" },
         { "name": "bootrom", "kind": "rom", "base": "0x00000000", "size": "16K" },
-        { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "264K" },
-        { "name": "usb_dpram", "kind": "ram", "base": "0x50100000", "size": "4K" }
+        { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "264K" }
       ],
       "machine": { "cpus": 2, "vector_table": "0x0" },
       "note": "the boot ROM region is erased (0xff): give it the B2 ROM's bytes, \"file\": \"bootrom.bin\" (docs/machine-file.md). Both cores start in it (\"cpus\": 2, \"vector_table\": \"0x0\"): core 0 reads boot2 from the flash through XIP_SSI, checks its CRC and runs it, and boot2 puts the SSI in XIP mode and enters the image's vector table; the ROM parks core 1 until the SDK launches it over the SIO FIFOs. The pico-sdk also calls into the ROM (rom_func_lookup at 0x14/0x18: memcpy, the float library)"
@@ -289,6 +288,10 @@
       "size": "0x4000", "instances": [{ "name": "PIO0", "base": "0x50200000", "irqs": [7, 8] }, { "name": "PIO1", "base": "0x50300000", "irqs": [9, 10] }],
       "covers": "four state machines running their programs from the 32-word instruction memory, one instruction per their clock (clk_sys over CLKDIV, one cycle a guest instruction), caught up whenever the block is touched and by a timer while one is not stalled: every instruction, side-set, delays, wrap, autopush/autopull, the EXEC executees, SM_RESTART, the FIFOs and their joins, FSTAT/FLEVEL/FDEBUG, the IRQ flags, INTR and both interrupt lines, the DMA's DREQs; the aliases, narrow writes replicated across the word (PLAN.md M32 RE-6)",
       "leaves_out": "the pins beyond the PIO's own drive (an output reads back, an input reads 0: no GPIO function select, pads or other drivers), the input synchroniser, a state machine's lag past 65,536 cycles behind the clock" },
+    { "id": "rp2040.usbctrl", "families": ["rp2040"], "svd": ["USBCTRL_DPRAM", "USBCTRL_REGS"], "plugin": "rp2040_usb.lua", "model": "usbctrl",
+      "size": "0x14000", "instances": [{ "name": "USBCTRL", "base": "0x50100000", "irq": 5 }],
+      "covers": "the USB controller in device mode over its DPRAM and registers: CONTROLLER_EN and PULLUP_EN (the connect), SETUP into the DPRAM with SETUP_REC, buffer 0 of each endpoint's BUF_CTRL taken by an IN token or filled by an OUT packet (AVAILABLE, FULL, LEN, BUFF_STATUS, TRANS_COMPLETE for LAST), STALL with EP_STALL_ARM, bus reset, INTR/INTE/INTF/INTS, DEV_SOF and SOF_RD; URBs from the machine file's \"usb\" (docs/devices.md). No idle cost: it polls its port only once the firmware connects (PLAN.md M32 RE-6)",
+      "leaves_out": "host mode, double buffering, isochronous endpoints, data toggles, per-endpoint NAK/STALL interrupts, suspend/resume, the PHY, timing" },
     { "id": "rp2040.xip_ctrl", "families": ["rp2040"], "svd": ["XIP_CTRL"], "plugin": "rp2040.lua", "model": "regs",
       "size": "0x4000", "instances": [{ "name": "XIP_CTRL", "base": "0x14000000" }],
       "covers": "CTRL, FLUSH, STAT and the counters as storage (a cache flush is done at once)", "leaves_out": "the cache itself, the streaming FIFO" },

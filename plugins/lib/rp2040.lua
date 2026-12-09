@@ -42,7 +42,8 @@ local function aliased(m)
   t.read = function(self, dev, off, size) return m.read(self, dev, off & 0xfff) end
   t.write = function(self, dev, off, size, v)
     local kind, o = (off >> 12) & 3, off & 0xfff
-    if kind ~= 0 then
+    -- A write-1-to-clear register (m.w1c) clears what any alias names.
+    if kind ~= 0 and not (m.w1c and m.w1c[o]) then
       local cur = m.peek and m.peek(self, dev, o) or (self.r[o] or 0)
       if kind == 1 then v = cur ~ v elseif kind == 2 then v = cur | v else v = cur & ~v end
     end
@@ -684,9 +685,9 @@ function dma.peek(self, dev, o)
     if r == "ctrl" then return c.ctrl elseif r == "count" then return c.reload end
     return c[r]
   end
-  if o == 0x400 or o == 0x40c or o == 0x41c then return 0 end   -- W1C: an alias clears only what it names
   return dma.read(self, dev, o)
 end
+dma.w1c = { [0x400] = true, [0x40c] = true, [0x41c] = true }
 
 -- PIO: four state machines running their programs (RP2040 datasheet 3.4),
 -- the 32-word instruction memory, the FIFOs (four deep, eight joined),
@@ -1070,6 +1071,7 @@ function pio.peek(self, dev, o)
   if o == 0x138 then return self.inte[2] elseif o == 0x13c then return self.intf[2] end
   return 0
 end
+pio.w1c = { [0x008] = true, [0x030] = true }
 -- The aliases, with narrow accesses as the bus makes them: a narrow write
 -- replicated across the word, a narrow read the word's lane (a FIFO read
 -- pops once).
@@ -1083,7 +1085,7 @@ local function bus_aliased(m)
   t.write = function(self, dev, off, size, v)
     if size == 1 then v = (v & 0xff) * 0x01010101 elseif size == 2 then v = (v & 0xffff) * 0x00010001 end
     local kind, o = (off >> 12) & 3, off & 0xffc
-    if kind ~= 0 then
+    if kind ~= 0 and not (m.w1c and m.w1c[o]) then
       local cur = m.peek(self, dev, o)
       if kind == 1 then v = cur ~ v elseif kind == 2 then v = cur | v else v = cur & ~v end
     end

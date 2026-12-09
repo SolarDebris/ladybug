@@ -20,6 +20,9 @@
 #   rp2040/pio_spi_loopback.elf  pio/spi/spi_loopback: SPI in the four modes
 #                                on PIO programs (side-set clock, autopush/
 #                                autopull, MOSI read back as MISO)
+#   rp2040/dev_lowlevel.elf      usb/device/dev_lowlevel: the SDK's own USB
+#                                device driver (no TinyUSB), enumerated over
+#                                USB/IP, a bulk loopback
 #   rp2040/bootrom.bin           the B2 mask ROM (build_agent_bench.sh's),
 #                                where both cores start
 #
@@ -63,6 +66,7 @@ RP2040_EXAMPLES=(
     "sniff_crc 5bea4fac0467f7b185fd1e89eeab88c85c79016dc4efdcc66f2ea51f9981f8c3"
     "pio_addition 035e08499eb08b62415416cde715d8c8b36accd4723b17252f06d120c43f3e19"
     "pio_spi_loopback adf9535802ce5825edc5fb40c44c92d3315f1b0e64a12a380964a0fa35350141"
+    "dev_lowlevel 0fd47e72f9a05ee19c70db9ecbcacfac4ef4c8502d06679c50f988977a50806d"
 )
 BOOTROM_BIN_SHA=9c19b46f068c21f90d200c514faad4a0d5cecfc978f155b8c9d25cb6bc2efd81
 
