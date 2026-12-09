@@ -16,8 +16,10 @@ around the divergence), the reference's from
                    is one of its arches: v6m, dspvfp, v8m, v8m23, v81m,
                    a32, v7a, a64, mips, mipsel, riscv, riscv64, xtensa,
                    xtensa-lx106, x86); without -M, the preset's machine
-  qemu-m:BOARD     any Cortex-M board QEMU has (oracle_qemu.py --machine
-                   BOARD): what tools/qemu_trace_diff.py compares
+  qemu-m:BOARD     any Cortex-M board QEMU has, traced as oracle_qemu.py
+                   --machine BOARD traces it but stopped at --max-insns
+                   (qemu_m_trace); --console-in feeds both sides' UART:
+                   what tools/qemu_trace_diff.py compares
   esp32c3, esp32   Espressif's QEMU fork (oracle_esp32c3.py, oracle_esp32.py)
   oracle:SCRIPT    any tests/firmware/oracle_*.py, with --oracle-args
   trace:FILE       a recorded trace: a text trace (`emu --trace`'s stderr,
@@ -215,9 +217,98 @@ def render_binary(lb: str, path: str, timeout: float = 900) -> list[str]:
 
 PRESET_ORACLES = {"esp32c3": "oracle_esp32c3.py", "esp32": "oracle_esp32.py"}
 
+# diff.py run as a script with this first argument is a qemu-m: reference's
+# QEMU (qemu_m_trace), under the oracles' Python (pyelftools).
+QEMU_M_ENTRY = "--qemu-m-reference"
+IDLE_S = 10.0
+DONE_RE = r"^DONE [0-9a-f]{8}$|^FAULT "  # oracle_qemu.py's --done-regex
+
+
+def qemu_m_trace(board: str, image: str, max_insns: int, out: str, timeout: float,
+                 console_in: str | None = None, idle: float = IDLE_S) -> dict:
+    """A Cortex-M board under QEMU, traced as oracle_qemu.py traces it (its
+    log, parser and line format) but streamed: QEMU stops once `max_insns`
+    lines are out, after `timeout` seconds, when its log goes quiet with
+    the done marker printed (as oracle_qemu.py stops) or has been quiet
+    for `idle` (asleep in a WFI nothing wakes), and what was traced by then
+    is the reference. oracle_qemu.py runs QEMU to its done marker (`DONE
+    ...`) or its timeout and cuts the log afterwards, so a program that
+    never prints the marker -- one waiting for UART input -- ran, logging
+    every instruction, for the whole timeout (M32 RW-1). `console_in` is
+    the UART's input (the serial chardev's input-path). Returns {"command",
+    "stop"}: max-insns, done-marker, idle, timeout or `qemu-exited N`."""
+    import time
+
+    d = oracle_dir()
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import oracle_qemu as O  # noqa: E402  (tests/firmware)
+    import qemu_oracle as Q  # noqa: E402
+
+    wd = os.path.dirname(os.path.abspath(out))
+    serial = os.path.join(wd, "serial.txt")
+    lines: list[str] = []
+    tracer = Q.Tracer(lines.append, lambda ppc, st: O._line(ppc, st[1]), max_insns=max_insns)
+
+    def feed(events):
+        for k, m in events:
+            if k == "x":
+                tracer.drop(int(m.group(1), 16))
+                continue
+            st = O.parse_states(m.group(0))
+            if st and tracer.feed(st[0]):
+                return
+
+    chardev = f"file,id=uart0,path={serial}"
+    if console_in:
+        chardev += f",input-path={os.path.abspath(console_in)}"
+    with Q.Stream(wd, serial, timeout, DONE_RE) as s:
+        cmd = ["qemu-system-arm", "-M", board, "-display", "none", "-monitor", "none", "-chardev", chardev,
+               "-serial", "chardev:uart0", "-kernel", os.path.abspath(image)] + \
+            Q.trace_args("cpu,exec,nochain,int", s.fifo)
+        s.start(cmd)
+        last = time.time()
+        buf = ""
+        for chunk in s.chunks(lambda: tracer.done or time.time() - last > idle):
+            last = time.time()
+            ev, buf = Q.regex_events(buf + chunk, O.STATE_RE)
+            feed(ev)
+        if tracer.done:
+            stop = "max-insns"
+        elif s.p.poll() is not None:
+            stop = f"qemu-exited {s.p.returncode}"
+        elif time.time() - last > idle:
+            stop = "idle"
+        elif re.search(DONE_RE, Q.read_uart(serial), re.M):
+            stop = "done-marker"
+        else:
+            stop = "timeout"
+        if not tracer.done and buf:
+            # The last dump, held back as perhaps cut short: QEMU is quiet
+            # or gone, so it is whole.
+            ev = [(m.start(), "s", m) for m in O.STATE_RE.finditer(buf)]
+            ev += [(m.start(), "x", m) for m in Q.STOPPED_RE.finditer(buf)]
+            feed([(k, m) for _, k, m in sorted(ev, key=lambda e: e[0])])
+    # As oracle_qemu.py: QEMU logs nothing after a WFI that sleeps for good,
+    # which retires without changing a register.
+    prev = tracer.prev
+    if not tracer.done and prev is not None and O.is_wfi(image, prev[0]):
+        lines.append(O._line(prev[0], prev[1]))
+    with open(out, "w", encoding="latin-1") as f:
+        f.write("".join(x + "\n" for x in lines))
+    return {"command": cmd, "stop": stop}
+
+
+def _qemu_m_main(argv: list[str]) -> int:
+    board, image, n, out, meta, timeout = argv[:6]
+    r = qemu_m_trace(board, image, int(n), out, float(timeout), argv[6] if len(argv) > 6 else None)
+    with open(meta, "w", encoding="utf-8") as f:
+        json.dump(r, f)
+    return 0
+
 
 def run_reference(ref: str, image: str, max_insns: int, workdir: str, *, lb: str, oracle_args: str = "",
-                  timeout: float = 900) -> dict:
+                  timeout: float = 900, console_in: str | None = None) -> dict:
     """The reference's side: {"kind", "lines", "command"?, "mmio"?}."""
     kind, _, arg = ref.partition(":")
     if kind == "trace":
@@ -231,6 +322,8 @@ def run_reference(ref: str, image: str, max_insns: int, workdir: str, *, lb: str
         with open(arg, encoding="latin-1") as f:
             return {"kind": "trace", "path": arg, "lines": trace_lines(f.read())}
     out = os.path.join(workdir, "reference.trace")
+    if console_in and kind != "qemu-m":
+        raise DiffError(f"console input reaches only a qemu-m: reference's UART, not {kind}:'s")
     if kind == "qemu":
         ra = _run_arch()
         if arg not in ra.ARCHES:
@@ -247,10 +340,28 @@ def run_reference(ref: str, image: str, max_insns: int, workdir: str, *, lb: str
             sys.executable = saved
         cmd = [a["oracle"]] + a.get("oflags", [])
         return {"kind": "qemu", "preset": arg, "lines": lines, "command": cmd}
-    if kind in ("qemu-m", "oracle") or kind in PRESET_ORACLES:
-        if kind == "qemu-m":
-            script, extra = "oracle_qemu.py", ["--machine", arg or "mps2-an385", "--timeout", str(int(timeout))]
-        elif kind == "oracle":
+    if kind == "qemu-m":
+        # Streamed and cut at max_insns here, not oracle_qemu.py's whole
+        # log (which runs QEMU to its done marker or the timeout): a
+        # program that never prints `DONE` -- one waiting on its UART --
+        # ran QEMU, logging every instruction, for the whole timeout.
+        meta = os.path.join(workdir, "reference.json")
+        cmd = [oracle_python(), os.path.abspath(__file__), QEMU_M_ENTRY, arg or "mps2-an385", image,
+               str(max_insns), out, meta, str(timeout)] + ([console_in] if console_in else [])
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout + 120)
+        except subprocess.TimeoutExpired:
+            raise DiffError(f"QEMU's trace did not end within {timeout:g} s") from None
+        if r.returncode != 0 or not os.path.exists(meta):
+            raise DiffError(f"QEMU traced nothing (exit {r.returncode}): " + r.stderr.decode("latin-1").strip()[-300:])
+        with open(meta, encoding="utf-8") as f:
+            m = json.load(f)
+        with open(out, encoding="latin-1") as f:
+            lines = trace_lines(f.read())
+        return {"kind": "oracle", "oracle": "oracle_qemu.py", "board": arg or "mps2-an385", "lines": lines,
+                "command": m["command"], "stop": m["stop"]}
+    if kind == "oracle" or kind in PRESET_ORACLES:
+        if kind == "oracle":
             script, extra = arg, []
         else:
             script, extra = PRESET_ORACLES[kind], []
@@ -354,8 +465,10 @@ def compare(ref: list[str], got: list[str], got_mmio: list[dict], *, window: int
 def diff(image: str, ref: str, *, machine: str | None = None, plugins=(), max_insns: int = 100_000,
          window: int = 64, last: int = 16, oracle_args: str = "", emu_args=(), ladybug: str | None = None,
          timeout: float = 900, workdir: str | None = None, fold: bool | None = None,
-         symbolize: Callable[[int], str | None] | None = None) -> dict:
-    """Run both sides and compare: the `ladybug.diff/1` object."""
+         symbolize: Callable[[int], str | None] | None = None, console_in: str | None = None) -> dict:
+    """Run both sides and compare: the `ladybug.diff/1` object. `console_in`:
+    a file both sides' UART receives (emu --console-in; a qemu-m: board's
+    serial input)."""
     obj = {"schema": SCHEMA, "image": image, "machine": machine, "plugins": list(plugins),
            "reference": {"spec": ref}, "ladybug": None, "compared": 0, "diverged": False,
            "divergence": None, "ended": None, "exit_code": EXIT_SETUP, "error": None}
@@ -368,12 +481,15 @@ def diff(image: str, ref: str, *, machine: str | None = None, plugins=(), max_in
             obj["machine"] = machine
             if machine is None:
                 raise DiffError("no machine file: give -M (only a qemu: preset implies one)")
-        r = run_reference(ref, image, max_insns, wd, lb=lb, oracle_args=oracle_args, timeout=timeout)
+        r = run_reference(ref, image, max_insns, wd, lb=lb, oracle_args=oracle_args, timeout=timeout,
+                          console_in=console_in)
         obj["reference"].update({k: v for k, v in r.items() if k not in ("lines", "mmio")})
         obj["reference"]["insns"] = len(r["lines"])
         if not r["lines"]:
             raise DiffError("the reference traced nothing")
         want = min(max_insns, len(r["lines"]))
+        if console_in:
+            emu_args = ["--console-in", console_in] + list(emu_args)
         g = run_ladybug(lb, machine, image, want, wd, plugins=plugins, emu_args=emu_args, timeout=timeout)
         obj["ladybug"] = {"insns": len(g["lines"]), "stop": g["stop"], "command": g["command"]}
         ref_lines, got = r["lines"][:want], g["lines"]
@@ -435,6 +551,8 @@ def main(argv=None) -> int:
     ap.add_argument("--last", type=int, default=16, help="instructions before the divergence to list")
     ap.add_argument("--oracle-args", default="", help="more arguments for the oracle")
     ap.add_argument("--emu-args", default="", help="more arguments for `ladybug emu`")
+    ap.add_argument("--console-in", help="a file both sides' UART receives (emu --console-in; for qemu-m: "
+                                         "references, QEMU's serial input)")
     ap.add_argument("--ladybug", help="the ladybug binary (default: $LADYBUG_BIN)")
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--fold-fetch-faults", action="store_true", default=None,
@@ -465,7 +583,7 @@ def main(argv=None) -> int:
     sym = _symbolizer(machine, a.image, a.plugin)
     obj = diff(a.image, a.ref, machine=machine, plugins=a.plugin, max_insns=a.max_insns, window=a.window,
                last=a.last, oracle_args=a.oracle_args, emu_args=shlex.split(a.emu_args), ladybug=a.ladybug,
-               timeout=a.timeout, fold=a.fold_fetch_faults, symbolize=sym)
+               timeout=a.timeout, fold=a.fold_fetch_faults, symbolize=sym, console_in=a.console_in)
     print(summary(obj) if a.text else json.dumps(obj, indent=1))
     return obj["exit_code"]
 
@@ -485,4 +603,6 @@ def _symbolizer(machine, image, plugins):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == [QEMU_M_ENTRY]:
+        sys.exit(_qemu_m_main(sys.argv[2:]))
     sys.exit(main())
