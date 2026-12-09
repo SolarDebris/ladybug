@@ -10168,6 +10168,82 @@ later "0 failed, 0 skipped" rests on it.
   sanitizer's table changed in `returned()` once the result is known;
   one `resetTransient()` every host port's restore calls; one quoting
   function in scaffold.
+
+  *Done (2026-12-08).*
+  - Sandbox (lua_plugin.zig `openSandbox`): each library is pruned to an
+    explicit `keep` list (string loses `dump`; base keeps no
+    load/dofile/loadfile/warn); the reasoning per function is in the doc
+    comment. `charge()` bills C-side loop steps to the instruction budget
+    (a remainder below one hook period carried): table.move/concat by
+    their bounds (concat and unpack are handed explicit bounds so the
+    original does not re-read `#t`), insert/remove ported from ltablib so
+    `#t` is read once, sort per comparison through a wrapped comparator.
+    `string.rep` of an empty result no longer makes 2^40 empty memcpys.
+    Metatables: every table given to setmetatable gets a locked guard
+    metatable whose `__newindex` refuses `__gc/__close/__mode`, `rawset`
+    refuses them, and a metatable with a metatable of its own is refused
+    (Lua reads `__gc` only at setmetatable; `__mode` every collection,
+    `__close` at each `<close>`). Not done: inheritance through a chain of
+    metatables is refused (no shipped plugin uses metatables at all), and
+    a `self` table used as a metatable is no longer snapshot-copyable (it
+    has the guard). Tests: "containment: C-side table loops are charged",
+    "... cannot gain __gc, __close or __mode", "sandbox: the globals and
+    libraries are exactly the allowlist", "sandbox: ordinary ... still
+    works" (tests/plugins/lua/evil.lua 0x44-0x6c).
+  - Found doing it: a restore of `self` (Deserializer.intoTable) cleared
+    then refilled the table with the collector running; a collection
+    between the two turned cleared keys dead, so the refill placed keys
+    differently and `pairs` order and the next save's bytes depended on GC
+    timing ("snapshots restore exactly" failed once the sandbox allocated
+    more). The restore now runs with the GC stopped. `pairs` order after a
+    key is deleted and re-added in ordinary model code still depends on GC
+    timing (Lua's own behaviour, not ours to fix); and Lua's table.sort
+    picks a random pivot (`l_randomizePivot`: clock() and time()) above
+    100 elements, so a stateful comparator sees a different call order
+    per run.
+  - Console RX: plugins/lib/console_rx.lua (`keep`, `tick`), a host-poll
+    timer that hands a byte to the model's own receive while its receiver
+    can take one, running only while the new `dev:console_live()` holds
+    (input waiting, or more can come), so a run without console input has
+    no timer and its trace is unchanged. cmsdk_uart "console" is now
+    QEMU's hw/char/cmsdk-apb-uart.c (11.1.1 fetched, and the 5.2 copy
+    under ~/build/AFLplusplus/qemu_mode/qemuafl): one-byte rxbuf,
+    STATE.RXFULL, INTSTATUS.RX with RXINTEN, an empty DATA read returns
+    the last byte; "fuzz" is unchanged. stm32 USART keeps its read-time
+    pull and gains the poll (RXNE wakes WFI); nrf UART gains it on timer
+    key 1 and no longer stops RX for good at an empty console. Tests:
+    lua_plugin.zig "cmsdk_uart rx console: ...", "... no console input has
+    no poll timer", "stm32 USART: console input wakes ... WFI", "nrf UART:
+    ...". Left as found (QEMU differs, corpus runs rx "none"): the model
+    sets INTSTATUS.TX on every transmit and gates the IRQ lines by CTRL,
+    where QEMU sets INTSTATUS.TX only with TXINTEN and drives the lines
+    from INTSTATUS alone.
+  - sp804 against QEMU 11.1.1's hw/timer/arm_timer.c (fetched) and the
+    5.2 copy on this machine: all three audited points are real. A
+    one-shot expiry no longer clears CONTROL.EN (a `stopped` flag instead,
+    every other path as before), CONTROL is stored whole (no 0xef mask),
+    prescale 3 divides by 1. No corpus trace runs sp804 (machines/
+    versatilepb.json only, whose gate firmware does not program it).
+    Further differences left as found: QEMU reloads the count from LOAD
+    on every CONTROL write with EN set (the model continues from the
+    current value unless it was stopped at zero); a LOAD write in
+    free-running mode reloads 0xffff/0xffffffff, not the value; VALUE is
+    not masked to 16 bits; ptimer's period is LOAD ticks, the model's
+    LOAD + 1. Test: "sp804 as QEMU's arm_timer.c ...".
+  - Sanitizer: a failed call changes no chunk (a failed realloc keeps the
+    old one); a request whose `size + 2*redzone` passes the guest word, or
+    a calloc whose n*sz overflows, asks the allocator for all-ones, which
+    fails as the original would. Tests: "a failed realloc keeps the old
+    chunk ...", "a size the redzones would wrap ...".
+  - netdev and usbdev: `resetTransient()` from each restoreFrom. netdev
+    drops its queue and `last`, not `sbuf` (a socket's partial frame is
+    the stream's framing: dropping half a frame would read its rest as a
+    length); usbdev's is its fuzz-only clear (a USB/IP client's URBs are
+    the host's). usbdev refuses an import of another bus ID (status 1) and
+    stops reading past MAX_RBUF. plugin.zig's save reallocates to what was
+    written. scaffold: one `LuaText` formatter (string literals escaped,
+    comment text kept on its line), and a stub's machine name made
+    unique. Tests beside each.
 - **BUG-6. `--json` when the guest stops during boot** (main.zig:1109;
   run). `emuRun` returns before the JSON writer; cmdEmu's fallback
   prints the setup-failure form (`exit_code` 1, `error` "stop: ...", no
