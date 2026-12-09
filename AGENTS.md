@@ -107,8 +107,10 @@ worktree needs, before its first run:
   `agent_trial` check's from `build_agent_trial.sh`);
 - the C test plugins: `python3 -c "import sys; sys.path.insert(0,'tests/firmware'); import bench; bench.build_plugins('include')"`
   (reference traces recorded without them differ);
-- `make` in each of `tests/firmware/arch/*`, `mips`, `riscv`, `xtensa`,
-  `x86` and `tests/firmware/fuzz/arch`, and `tests/firmware/fuzz/build.sh`
+- `make` in `tests/firmware` and in each of `tests/firmware/arch/*`,
+  `mips` (and again with `ENDIAN=el`), `riscv`, `xtensa`, `x86` and
+  `tests/firmware/fuzz/arch`, with `make CPU=m23` in
+  `tests/firmware/arch/v8m`, and `tests/firmware/fuzz/build.sh`
   (the fuzz images; without them the `corpus` check counts fewer than
   every trace run);
 - `LADYBUG_PYTHON` set to a Python with the bindings' requirements (the
