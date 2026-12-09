@@ -15,7 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const elf = std.elf;
 const Allocator = std.mem.Allocator;
-const GuestMemory = @import("mem.zig").GuestMemory;
+const GuestMemory = @import("../kvm/mem.zig").GuestMemory;
 const formats = @import("image_formats.zig");
 const cursor = @import("cursor.zig");
 /// The file's bytes, every read bounds-checked.

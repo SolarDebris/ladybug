@@ -287,7 +287,7 @@ const Writer = struct {
 /// The file read through the one checked cursor (cursor.zig; PLAN.md M32
 /// BUG-3 made this reader's `take` the model for every parser's).
 const Reader = struct {
-    c: @import("cursor.zig").Bytes(Error.Truncated),
+    c: @import("../core/cursor.zig").Bytes(Error.Truncated),
 
     fn init(data: []const u8) Reader {
         return .{ .c = .init(data) };

@@ -10722,6 +10722,34 @@ next changed.
   machine_file.zig and emu/system.zig, its snapshot emu/snapfile.zig).
   To src/kvm/, renames only; main.zig, core/x86_kvm.zig and
   x86/kvm_state.zig are all that touch it.
+  *Done (2026-12-09).* `git mv` to src/kvm/: machine.zig, snapshot.zig,
+  devices.zig, devices/{serial,debug,signal}.zig, mem.zig and
+  x86_64.zig; only their imports changed. Three users outside the list
+  above: core/loader.zig (`Image.loadInto(*GuestMemory)`, called only by
+  kvm/machine.zig; the type now comes from kvm/mem.zig), frontend/cli.zig
+  (`run`'s options are kvm/x86_64.zig's `CpuMode`, `BootLayout`,
+  watchpoints) and tests/guest.zig (through root.zig's names, which are
+  unchanged: `ladybug.machine`, `.snapshot`, `.devices`, `.mem`,
+  `.arch`). frontend/debugger.zig is not the KVM's alone: emu_debug and
+  the GDB stub use its parser, `Target`, `replOn`, `execute` and
+  `EMU_HELP`, so it stays; its KVM part (`MachineTarget`, `repl`, the
+  snap/restore helpers, ~170 lines) moved verbatim to
+  src/kvm/debugger.zig (`ladybug.kvm_debugger`). `HELP` (the KVM REPL's
+  list) stays beside the parser and its test. main.zig's KVM commands
+  moved verbatim to src/frontend/kvm_cli.zig (`ladybug.kvm_cli`):
+  `cmdRun` (now given the usage text, as `emu_run.command` is),
+  `cmdInfo`, `cmdKvmcheck`, `kvmOnly`, `reportDevices`,
+  `explainMachineError`, and the KVM half of `snapshot FILE`
+  (`cmdSnapshotKvm`; `snapshot info/diff` of an emulator snapshot stay in
+  main.zig's `cmdSnapshot`). frontend/ rather than kvm/: they parse
+  options and write `--json`, and src/kvm/ stays the library.
+  core/x86_kvm.zig (KVM to the interpreter) stays in core/. Help, usage,
+  `run`/`info`/`kvmcheck`/`snapshot` diagnostics and `run -i` byte for
+  byte cdfde4e's (diffed). AGENTS.md's layout and README.md's file list
+  updated. Gate (Debug against cdfde4e's ReleaseFast, -j 4): unit;
+  corpus 123/123; trace 123 of 123; x86-kvm 11/11; arch x86 14/14;
+  x86-seabios; x86-disas; x86-fuzz, -mem, -32, -16, -sse, -sse-mem;
+  gdbstub 11; package; python 148: 0 failed, 0 skipped.
 - **ST-15. Smaller.** A comptime mixin for what every cpu.zig repeats
   (`stop`, `redirect`, `sleeping`, `takeStop`, `resyncClock`, ...: 69
   trivial contract functions over seven files, the timebase mapping in

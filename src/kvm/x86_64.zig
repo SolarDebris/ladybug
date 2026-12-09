@@ -7,8 +7,8 @@
 //! `buildIdentityPageTables` in particular.
 
 const std = @import("std");
-const abi = @import("../kvm/abi.zig");
-const GuestMemory = @import("../core/mem.zig").GuestMemory;
+const abi = @import("abi.zig");
+const GuestMemory = @import("mem.zig").GuestMemory;
 
 // --- CR0 -------------------------------------------------------------------
 pub const CR0_PE: u64 = 1 << 0; // protected mode enable

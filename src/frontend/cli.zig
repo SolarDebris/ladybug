@@ -5,7 +5,7 @@
 //! bug that wastes an afternoon of reverse engineering.
 
 const std = @import("std");
-const arch = @import("../arch/x86_64.zig");
+const arch = @import("../kvm/x86_64.zig");
 const HwBreakpoint = arch.HwBreakpoint;
 const loader = @import("../core/loader.zig");
 

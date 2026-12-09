@@ -523,15 +523,17 @@ examples/cortex-m/       example firmware
 src/main.zig             CLI front end
 src/frontend/cli.zig     argument parsing
 src/root.zig             library root -- the binary is a thin shell over this
-src/core/machine.zig     memory + vCPU + the exit loop
-src/core/mem.zig         guest physical memory
-src/arch/x86_64.zig      CPU modes, GDT, page tables
+src/kvm/machine.zig      memory + vCPU + the exit loop
+src/kvm/mem.zig          guest physical memory
+src/kvm/x86_64.zig       CPU modes, GDT, page tables
 src/core/loader.zig      flat and ELF images
-src/core/devices.zig     port I/O and MMIO buses
-src/core/devices/serial.zig 16550A UART
-src/core/devices/debug.zig exit port, debug console, control port
-src/core/snapshot.zig    whole-machine save and restore
+src/kvm/devices.zig      port I/O and MMIO buses
+src/kvm/devices/serial.zig 16550A UART
+src/kvm/devices/debug.zig exit port, debug console, control port
+src/kvm/snapshot.zig     whole-machine save and restore
 src/frontend/debugger.zig the interactive REPL
+src/kvm/debugger.zig     the KVM machine under it
+src/frontend/kvm_cli.zig run, info, snapshot FILE, kvmcheck
 src/core/dump.zig        hexdumps
 src/ir.zig               the intermediate representation
 src/ir/op.zig            opcodes, operands, validation
