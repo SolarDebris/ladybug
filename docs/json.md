@@ -489,13 +489,17 @@ docs/hw-trace.md, "A model from a recording").
   "models": [
     { "name": "timer1", "base": "0x40009000", "size": "0x1000", "lua": "timer1.lua", "accesses": 59343,
       "registers": [
+        { "offset": "0x140", "kind": "flag", "reads": 2906, "writes": 2663,
+          "rule": ["bit 0: set when the timer reaches +0x540's value, else as last written"] },
         { "offset": "0x14c", "kind": "status", "reads": 18890, "writes": 243,
           "rule": ["bit 0: after w:0x48, 0x0", "..."] },
-        { "offset": "0x548", "kind": "replay", "reads": 15984, "writes": 0, "replayed_bits": "0xffffffff",
-          "rule": ["bits 0-31: no rule fits; the recording's 15984 values replayed, from each w:0x48 on"] } ],
-      "irqs": [ { "exc": 25, "entries": 2906, "mode": "after", "on": { "r:0x14c": 124452 },
-                  "lower": ["r:0x140"], "precision": { "r:0x14c": [2662, 18890] }, "machine_irq": 9 } ],
-      "kinds": { "replay": 2, "status": 1, "wo": 10 }, "replayed_registers": 2,
+        { "offset": "0x548", "kind": "capture", "reads": 15984, "writes": 0,
+          "rule": ["bits 0-15 hold the timer as w:0x48 captured it (reset 0x0)"] } ],
+      "irqs": [ { "exc": 25, "entries": 2906, "mode": "compare", "regs": [1344, 1356],
+                  "lower": ["r:0x140"], "machine_irq": 9 } ],
+      "timer": { "period": 7808, "mask": 65535, "base": 60355, "start": "w:0x0" },
+      "kinds": { "capture": 1, "flag": 1, "status": 1, "wo": 10 }, "replayed_registers": 0,
+      "replay_left": { "values": 0, "lines": 0 },
       "agreement": { "reads": 34874, "agree": 34874, "first_difference": null, "registers": { "0x14c": { "reads": 18890, "agree": 18890 } } },
       "peripheral": { "name": "timer1", "plugin": "/abs/timer1.lua", "model": "timer1",
                       "base": "0x40009000", "size": "0x1000", "irq": 9 } } ],
@@ -509,8 +513,10 @@ docs/hw-trace.md, "A model from a recording").
 | Field | |
 |---|---|
 | `models[]` | one per device window: the machine file's peripheral the records fall in, else the 1 KiB windows touched (adjacent ones merged), else `--window`. `lua` is where the draft was written (`null` without `-o`/`--library`) |
-| `registers[].kind` | what the register is, `+`-joined: `const`, `rw` (bits read back from the last write), `wo` (never read), `console` (written bytes are text: printed), `counter`, `status` (bits that follow events), `replay` (bits no rule explains, replayed). `rule` says it in words, a line per rule; `replayed_bits` the mask replayed |
-| `irqs[]` | each exception whose handler touched the window: `mode` `after` (raised `on[event]` clock units after the event; `precision`: per event, the entries it preceded and the times it occurred), `periodic` (`first`, `period`), `times` (how many recorded instants), `none` (the recording has no clock); `lower` the event that lowers the line (`any`); `machine_irq` the machine file's `irq` on the M profile |
+| `registers[].kind` | what the register is, `+`-joined: `const`, `rw` (bits read back from the last write), `wo` (never read), `console` (written bytes are text: printed), `counter`, `capture` (the device's `timer` as an event stored it), `status` (bits that follow events), `flag` (bits the `timer` sets reaching a compare value), `replay` (bits no rule explains, replayed). `rule` says it in words, a line per rule; `replayed_bits` the mask replayed |
+| `irqs[]` | each interrupt whose handler touched the window: `mode` `after` (raised `on[event]` clock units after the event; `precision`: per event, the entries it preceded and the times it occurred), `periodic` (`first`, `period`), `compare` (when `timer` reaches the value in one of `regs`, the offsets, as last written or captured), `times` (how many recorded instants), `none` (the recording has no clock); `lower` the event that lowers the line (`any`); `source` the interrupt the handler claimed from the interrupt controller (off the M profile: a PLIC's claim); `machine_irq` the machine file's `irq` (the M profile's exception - 16, a PLIC's source) |
+| `countdown`, `timer` | a countdown a write loads (`load`, the field `shift`/`width`, the events `dec` that count it down; the one that leaves it at zero is the event `KEY/0`), the device's free-running timer (`period` clock units a tick, `mask`, `base`, the write `start` that starts it) (PLAN.md M32 RE-7) |
+| `replay_left` | what the draft still replays: the recorded `values` in its trajectories and per-occurrence delays, and the Lua `lines` holding them |
 | `agreement` | the recording replayed through the draft (modelgen's simulator of the Lua runtime): reads answered as recorded. All of them unless a counter is off by a tick: a check of the inference, not of the device |
 | `peripheral` | the machine file entry for the draft; `machine` the copy of `-M` with it in place (`--machine-out`) |
 | `check` | `--check IMAGE`: the image run on `machine` against the recording's drafted windows (as `diff --ref hw:`): `matched`, `events`, `first_divergence` (`ladybug.hw-diff/1`'s), `stuck_polls` (the peripheral report's, in words), `retired` |

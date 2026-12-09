@@ -9,6 +9,10 @@ never change (fixed), a counter, and for each other bit "after this
 event, v0 for K reads, then v1" -- and replays the recording only for
 the bits no rule explains. The interrupt: the exception whose handler
 touches the device, raised after the access that preceded each entry.
+Across registers (PLAN.md M32 RE-7): a countdown a write loads (an I2C
+controller's NBYTES), a free-running timer its registers capture, the
+interrupt when that timer reaches a value written, the event flags it
+sets; off the M profile the interrupt's source from the handler's claim.
 
     ladybug model --from-log i2c1.jsonl -o i2c1_draft.lua -M board.json \\
         --machine-out board-draft.json --check fw.elf --json
@@ -64,8 +68,7 @@ def windows(recs: list[dict], machine: dict | None = None, given=()) -> list[dic
     the M profile the private peripheral bus (0xe0000000 up: the NVIC,
     SysTick, the SCB) is the core's, never a draft's."""
     addrs = sorted({r["addr"] for r in recs if "op" in r})
-    cpu = (machine or {}).get("cpu") or ""
-    if cpu.startswith("cortex-m") or str((machine or {}).get("arch", "")).endswith("m"):
+    if _m_machine(machine):
         addrs = [a for a in addrs if a < 0xE0000000]
     # A machine-level interrupt controller (the CLINT's mtime, a PLIC's
     # claim) is the machine file's, not a peripheral.
@@ -927,7 +930,7 @@ def _fit_compare(evs: list[dict], key, entries: list[int], timer, capmap, lower)
     return None
 
 
-def infer_irqs(evs: list[dict], owned=None, timer: dict | None = None, capmap=None):
+def infer_irqs(evs: list[dict], owned=None, timer: dict | None = None, capmap=None, compare: bool = True):
     """The interrupts whose handlers touch the window, each with when the
     device raises it and what lowers it: ([irq], the timer a compare rule
     uses). `owned`: only these (exception, source) keys (`irq_owners`:
@@ -1035,7 +1038,7 @@ def infer_irqs(evs: list[dict], owned=None, timer: dict | None = None, capmap=No
         n, ts = irq.pop("_key", None), irq.pop("_ts", None)
         replayed = irq["mode"] == "times" or (irq["mode"] == "after" and
                                               not all(len(v) == 1 for v in irq["on"].values()))
-        if n is None or not replayed:
+        if n is None or not replayed or not compare:
             continue
         cmp = _fit_compare(evs, n, ts, used or timer, capmap, irq["lower"][0])
         if cmp is not None:
@@ -1057,6 +1060,14 @@ def _periodic(ts: list[int]):
 
 def _m_profile(cpu: str | None) -> bool:
     return cpu is None or cpu.startswith("cortex-m")
+
+
+def _m_machine(machine: dict | None) -> bool:
+    """A machine file of the M profile (its `cpu` a Cortex-M, or its
+    `arch` armv6m/armv7m/armv8m...)."""
+    arch = str((machine or {}).get("arch", ""))
+    return str((machine or {}).get("cpu") or "").startswith("cortex-m") or (
+        arch.startswith("armv") and arch.endswith("m"))
 
 
 def machine_irq(exc: int, cpu: str | None, source: int | None = None, ic_kind: str | None = None) -> int | None:
@@ -1125,13 +1136,14 @@ def _timers(evs: list[dict]):
     return []
 
 
-def infer(recs: list[dict], window: dict, names=None, owners=None) -> dict:
+def infer(recs: list[dict], window: dict, names=None, owners=None, beyond: bool = True) -> dict:
     """One window's draft: its registers and interrupts (`owners`:
     `irq_owners` of the recording, computed here if not given). Beyond
     the per-register rules: a countdown a write loads, a timer its
     registers capture, an interrupt at the timer's compare -- each kept
     only when the draft then replays less of the recording and still
-    answers every read as recorded."""
+    answers every read as recorded (`beyond` False: none of them, the
+    draft as PLAN.md M31 RE-2 made it)."""
     if owners is None:
         owners = irq_owners(recs)
     lo, hi = window["base"], window["base"] + window["size"]
@@ -1141,7 +1153,7 @@ def infer(recs: list[dict], window: dict, names=None, owners=None) -> dict:
         evs = device_events(recs, lo, window["size"], cd)
         model = dict(window)
         model["registers"] = _infer_regs(evs, timer, capmap)
-        model["irqs"], used = infer_irqs(evs, owned, timer, capmap)
+        model["irqs"], used = infer_irqs(evs, owned, timer, capmap, beyond)
         model["accesses"] = sum(1 for e in evs if "op" in e)
         tm = used or (timer if any(r.get("capture") for r in model["registers"]) else None)
         if tm:
@@ -1155,13 +1167,13 @@ def infer(recs: list[dict], window: dict, names=None, owners=None) -> dict:
 
     best, evs = build()
     score = replay_left(best)["values"]
-    for cd in _countdown_candidates(evs):
+    for cd in _countdown_candidates(evs) if beyond else ():
         m2, _ = build(cd)
         s2 = replay_left(m2)["values"]
         if s2 < score and _exact(m2, recs):
             best, score = m2, s2
     cd = best.get("countdown")
-    for tm, capmap in _timers(device_events(recs, lo, window["size"], cd)):
+    for tm, capmap in _timers(device_events(recs, lo, window["size"], cd)) if beyond else ():
         m2, _ = build(cd, tm, capmap)
         s2 = replay_left(m2)["values"]
         # A capture says what a counter read also says, and more (the
@@ -2051,6 +2063,19 @@ def _window_arg(s: str):
     return (r[0], r[1], name)
 
 
+def prepare(recs: list[dict], machine: dict | None = None, t_scale=None) -> list[dict]:
+    """A loaded recording made ready to infer from: its times in clock
+    units (`t_scale`), and off the M profile each exception entry marked
+    with the source its handler claimed (`claim_sources`). Without a
+    machine a recording with returns and exception numbers under 256 is
+    taken for the M profile's."""
+    if t_scale is not None:
+        recs = hwtrace.scale_time(recs, t_scale)
+    m_profile = _m_machine(machine) or (
+        machine is None and _returns(recs) and all(r["exc"] < 256 for r in recs if "exc" in r))
+    return claim_sources(recs, ic_ranges(machine), skip=m_profile)
+
+
 def draft(recording: str, *, output: str | None = None, machine: str | None = None, window=(),
           name: str | None = None, machine_out: str | None = None, library: str | None = None,
           family: str | None = None, check_image: str | None = None, max_insns: int = 30_000_000,
@@ -2060,15 +2085,11 @@ def draft(recording: str, *, output: str | None = None, machine: str | None = No
     `t_scale`: clock units per unit of the recording's `t` (a number or
     "N/D"), for a recorder with its own time unit."""
     header, recs = hwtrace.load(recording, exc=True)
-    if t_scale is not None:
-        recs = hwtrace.scale_time(recs, t_scale)
     m = _load_machine(machine)
+    recs = prepare(recs, m, t_scale)
     cpu = (m or {}).get("cpu")
     ic = (m or {}).get("interrupt_controller")
     ic_kind = ic.get("kind") if isinstance(ic, dict) else None
-    m_profile = (cpu or "").startswith("cortex-m") or str((m or {}).get("arch", "")).endswith("m") or (
-        m is None and _returns(recs) and all(r["exc"] < 256 for r in recs if "exc" in r))
-    recs = claim_sources(recs, ic_ranges(m), skip=m_profile)
     wins = windows(recs, m, [_window_arg(w) if isinstance(w, str) else w for w in window])
     if not wins:
         raise DraftError(f"{recording}: no register accesses")

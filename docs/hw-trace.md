@@ -134,9 +134,11 @@ ladybug model --from-log rec.jsonl -M board.json --window i2c1=0x40005400+0x400 
 ```
 
 ```
-i2c1 at 0x40005400: 9 registers (const 2, replay 1, rw 1, rw+replay 1, status+replay 1, wo 3), 3 with bits replayed; the recording's 1377 reads, 1377 answered as recorded -> i2c1_draft.lua
+i2c1 at 0x40005400: 9 registers (const 2, replay 1, rw 1, rw+replay 1, status 1, wo 3), 2 with bits replayed; the recording's 1377 reads, 1377 answered as recorded -> i2c1_draft.lua
+  a countdown: w:0x4 loads bits 16-23, r:0x24, w:0x28 count it down
+  replayed: 80 recorded values (62 lines of the draft)
   +0x0 i2c1+0x0: rw
-  +0x18 i2c1+0x18: status+replay
+  +0x18 i2c1+0x18: status
   +0x24 i2c1+0x24: replay
   ...
 machine with the draft: board-draft.json
@@ -146,7 +148,8 @@ check: 2584 events matched; no divergence
 The windows are the machine file's peripherals the records fall in (`-M`),
 else the 1 KiB windows touched, adjacent ones merged; `--window
 [NAME=]LO+LEN` picks them. On the M profile the private peripheral bus
-(0xe0000000 up) and a machine's CLINT are left out: they are the machine's.
+(0xe0000000 up) and a machine's CLINT and PLIC are left out: they are the
+machine's.
 
 Per register (by offset, as `replay.lua`), the bits of every read are
 explained in this order:
@@ -157,29 +160,55 @@ explained in this order:
 | fixed (`const`) | the same value in every read |
 | `counter` | three or more reads, increasing modulo the width, linear in the recording's clock to a tick: one tick every `period` clock units (with no clock: a constant step a read) |
 | `status` | for each bit left, per *event* -- an access to the window that is not a read of this register: `w:OFF` a write, `r:OFF` a read of another register -- "v0 for K reads after it, then v1" fits every read that follows it (BUSY then READY; RXNE cleared by reading the data register). An event that does not fit is split by the value written (`w:OFF=VAL`) |
+| `flag` | a bit the device's timer sets on reaching the value of another register (as written or captured), else what was last written to it: an nRF TIMER's EVENTS_COMPARE[n] and CC[n] |
 | `replay` | what is left, as recorded: each event that changes these bits starts a trajectory (the reads until the next), the last value held. A read of a register the firmware polls is no such event, so a data register's bytes and a status register's states stay in step with the firmware's writes when it polls longer or shorter than the recording |
 | `console` | written bytes that are text and not read back: printed (`dev:console_write`) |
 
-The interrupt: each exception (the recording's `exc` records) whose
-handler touches the window. Raised a delay after the window's access that
-preceded each entry (`after`: the smallest delay seen, per event), at a
-steady interval (`periodic`), or at the recorded instants (`times`);
-lowered by the access the handler starts with. On the M profile the
-peripheral entry gets `irq` = exception - 16. Delays are in the
-recording's clock: `emu --mmio-log`'s is the machine clock the draft runs
-on; a recorder's own unit needs converting.
+Across the registers of a window (PLAN.md M32 RE-7), each kept only when
+the draft then replays less and still answers every recorded read:
 
-The draft (`-o FILE`) is one Lua file in `plugins/lib/`'s shape: `REGS` (a
-commented entry per register: its rule in words, then the data) and
-`IRQS`, then a fixed runtime that applies them. To change what the device
+| Rule | What it says |
+|---|---|
+| a countdown | a write loads a count from an 8-bit field of its value; a set of events (one to three keys) takes one off each; the event that leaves it at zero is keyed apart, `KEY/0`, split by the rest of the loading value (`KEY/0=VAL`) -- an I2C controller's NBYTES: TXIS or RXNE while bytes are left, then TC or STOPF by the AUTOEND written, for a transfer of any length. Found when, between writes of the register, those events happen exactly the field's count times |
+| a timer, `capture` | reads of a register after a write to another give `((t - base) // period) & mask` at the write's time, exactly: the device's timer (the narrowest of 8, 16, 24, 32 bits), started by the write the base falls on (`start`: its time, each occurrence), else from a fixed base; the register holds what the write captured until the next capture or write -- an nRF TIMER's TASKS_CAPTURE[n] into CC[n] |
+
+The interrupt: each exception (the recording's `exc` records) whose
+handler touches the window first. Raised a delay after the window's access
+that preceded each entry (`after`: one delay per event, else the delays
+per occurrence), at a steady interval (`periodic`), when the device's
+timer reaches the value in one of its registers (`compare`: the delay a
+function of the value written; the timer from the captures, or fitted to
+the entries and the values written before them, taken only if raising at
+every match gives every entry of the recording and no other), or at the
+recorded instants (`times`); lowered by the access the handler starts
+with. On the M profile the peripheral entry gets `irq` = exception - 16.
+Off it every device's interrupt can be one exception (RISC-V's machine
+external interrupt): a handler whose first access reads a nonzero value
+from the machine's interrupt controller, or from an address it writes the
+same value back to before the next exception (a PLIC's claim and
+completion), claimed that `source`; the device it then touches first owns
+(exception, source), and behind a PLIC the peripheral entry's `irq` is the
+source. A recording with no exception returns (RISC-V's) ends a handler at
+the next entry.
+
+Delays and periods are in the recording's clock: `emu --mmio-log`'s is the
+machine clock the draft runs on. A recorder with its own unit gives
+`--t-scale F`, clock units per unit of its `t` (a number or `N/D`; an ITM
+timestamp prescaled by 64 on a core running one instruction a cycle is
+`--t-scale 64`), and every `t` is scaled before the inference.
+
+The draft (`-o FILE`) is one Lua file in `plugins/lib/`'s shape: `CD` (the
+countdown) and `TIMER`, `REGS` (a commented entry per register: its rule in
+words, then the data) and `IRQS`, then a fixed runtime that applies them. To change what the device
 does, edit the table. `--library DIR` writes it into DIR with an entry in
 DIR/manifest.json (`--family F`; docs/model-library.md) so `scaffold
 --library DIR` wires it; `--machine-out M2` writes a copy of `-M` with the
 draft in place of the window's peripheral. `--json` prints
 `ladybug.model-draft/1` (docs/json.md): each register's kind and rule,
-the interrupts, and `agreement` -- the recording replayed through a
-simulator of the runtime, every read answered as recorded unless a
-counter is a tick off.
+the interrupts, `replay_left` (the recorded values the draft still replays
+and the Lua lines they take), and `agreement` -- the recording replayed
+through a simulator of the runtime, every read answered as recorded unless
+a counter is a tick off.
 
 `--check IMAGE` (with `--machine-out`) runs the image on the drafted
 machine against the recording's drafted windows, as `diff --ref hw:`
@@ -189,7 +218,9 @@ passes options to the run (`--end-output`).
 
 What a draft does not know: anything the recording did not exercise (a
 register never read answers its last write; an event never seen changes
-nothing), state a value depends on beyond the last event (an I2C
-controller's byte count: its ISR is replayed, keyed by the writes), DMA,
-and a device another model reads through the script registry (an SPI
-model's GPIO chip select).
+nothing), state a value depends on beyond the last event other than a
+countdown or a timer (an SPI FIFO's level, which the access size moves),
+an interrupt line held high while the core has it masked (timed by its
+entries, it rises late: RISC-V's t_plic reads the PLIC's pending bit
+before the draft raises it), DMA, and a device another model reads
+through the script registry (an SPI model's GPIO chip select).
