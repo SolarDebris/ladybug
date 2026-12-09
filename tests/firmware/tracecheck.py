@@ -84,6 +84,12 @@ def corpus_check() -> int:
     return 1 if missing or extra else 0
 
 
+# t_lookup is an -icount test of a fetch fault against a timer at one
+# instruction (PLAN.md M32 EX-7): run_arch.py traces it against QEMU on
+# its icount machines; on the corpus's it shows nothing of its own.
+LOOKUP_ONLY = {"t_lookup.elf"}
+
+
 def runs():
     r = []
     arch = [("v6m", "build/*.elf", M("nrf51-microbit.json")),
@@ -102,10 +108,14 @@ def runs():
     # budget, JIT and snapshot check the ARM runs do.
     for e, mach in (("eb", RM("malta-bare.json")), ("el", RM("malta-bare-el.json"))):
         for elf in sorted(glob.glob(os.path.join(HERE, "mips", "build", e, "*.elf"))):
+            if os.path.basename(elf) in LOOKUP_ONLY:
+                continue
             r.append(dict(name=f"mips/{e}/{os.path.basename(elf)[:-4]}", machine=mach, image=elf,
                           max_insns=300_000))
     # RV32IMAC (PLAN.md M13, RV-1).
     for elf in sorted(glob.glob(os.path.join(HERE, "riscv", "build", "*.elf"))):
+        if os.path.basename(elf) in LOOKUP_ONLY:
+            continue
         r.append(dict(name=f"riscv/{os.path.basename(elf)[:-4]}", machine=RM("riscv-virt-bare.json"),
                       image=elf, max_insns=300_000))
     # x86-64 from the 64-bit entry (PLAN.md M14, X86-2), and X86-3's tests
