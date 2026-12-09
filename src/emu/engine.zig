@@ -1291,7 +1291,12 @@ pub fn Engine(comptime Arch: type) type {
             // unless the arch counts, as QEMU does for it, no instruction
             // for a fetch that never ran (RISC-V: the trap changes no
             // register a line shows, and icount leaves it out).
-            const counted = comptime !@hasDecl(Arch, "fetch_fault_uncounted");
+            // (An arch may decide per fault: MIPS counts the misaligned
+            // pc QEMU translates into an exception, not the TLB's.)
+            const counted = if (comptime @hasDecl(Arch, "fetchFaultCounted"))
+                self.arch.fetchFaultCounted(err)
+            else
+                comptime !@hasDecl(Arch, "fetch_fault_uncounted");
             // Uncounted, the fault's state belongs to the line of the
             // instruction before (QEMU's: x86's CALL into an NX page shows
             // the #PF taken), as an exception taken between blocks does.

@@ -7473,6 +7473,100 @@ profile since argues for the stores).
   armv8 budgets at 4.82G are QEMU's main loop racing its vCPU thread
   in host time.
 
+*Done (2026-12-09), the second boot.* No change: ladybug's rule is the
+fork's. A light gdb run (scratch espgdb.py: no breakpoint until
+qemu_system_reset after boot 1's PRO_CPU reset, then icount_percpu_budget
+for the next tops, each walking qemu_clocks' timerlists and
+timers_state) read the deadline at every post-reset top, three runs
+alike: the nearest VIRTUAL timer is rr_kick's at +100,000,000 ns (the
+eFuse's esp32_efuse_timer_cb at +100 ms behind it), and the budgets are
+6,249,988, halving (icount 83,167,267 -> 89,417,255, ...) -- ladybug's.
+That run's console, to the second MARK, is
+expected/esp32-hello.qemu.console byte for byte. The warp at the reset
+goes to the CCOMPARE timers (+60.8 s, a bias jump), not to a 34.8 ms
+deadline. EX-6's 2,173,476 came from its per-turn gdb run (a breakpoint
+on every turn of the reset's own round: the host thread races the reset's
+pause_all_vcpus there), so it is no rule of the fork's. *Not done:*
+kick-all judged by the console again -- EX-6's patch (S3-style kicks on
+the eFuse/cache blk_pread, memory_region_set_enabled and the UART's
+accept_input) is lost with its scratch, and today's console agreement
+above leaves nothing for it to explain on the second boot.
+
+*Done (2026-12-09), `lookup_probes_fetch`.* Read in QEMU 11.1.1 and the
+fork's 9.2 (the same in both): RISC-V looks up after JALR and a
+cross-page gen_goto_tb, MRET and SRET leave by exit_tb ("no chaining");
+MIPS after JR/JALR, a cross-page direct exit and DISAS_STOP, ERET and
+DERET by exit_tb (DISAS_EXIT); x86's gen_eob(DISAS_JUMP) looks up for
+RET, an indirect JMP/CALL and far JMP/CALL, but exits by exit_tb under
+TF or in an interrupt shadow, and its direct jumps chain only with
+jmp_opt (no TF, RF or shadow), else exit_tb; RETF, IRET and
+SYSCALL/SYSRET exit_tb. Xtensa never looks up (gen_jump_slot's slot -1
+is exit_tb(NULL,0)): no marker. The marker is now on MIPS, RISC-V and
+x86, and their lifters leave by exit_tb where QEMU does (riscv MRET/SRET
+and mips ERET were lookups; x86's jmp_opt and the shadow/TF rule for
+computed exits are new). Each has a new t_lookup, traced against QEMU
+under -icount: a NOP sled ending in a computed jump to a page that
+faults, entered k NOPs from its end with a timer armed the same distance
+ahead each time, so one k puts the interrupt due at the jump's block end.
+- riscv (S-mode Sv32, MTIMECMP): the reference build parts from QEMU at
+  #28031 (interrupt taken at 0x40000000 first); now 59,784 insns equal.
+- x86 (microvm with its LAPIC, machines/x86-bare-apic.json; one-shot
+  timer, vector 31): the reference build's "irq rip 40000000" first
+  parted at #29845; now 64,266 equal.
+- mips/mipsel (TLB refill at 0x00400000 against Count/Compare on
+  machines/malta-bare{,-el}-icount.json, the -icount time run_arch gives
+  the oracle; plus IP0 raised in JR's delay slot): the order was already
+  QEMU's (beforeBlock's deferral of a fetch that faults), but the trace
+  parted at #104 -- a TLB fetch fault was counted as an instruction with
+  a line. QEMU's tlb_fill raises it untranslated; a misaligned pc (AdEL)
+  it translates and counts, as t_cp0 has it. New `fetchFaultCounted`
+  (contract.zig) decides per fault; MIPS counts all but error.Translation.
+  51,347 insns equal, t_cp0 too.
+- xtensa (dc233c: CALLX8 to a no-access PTE page, CCOMPARE0): equal to
+  QEMU with no marker, on the reference build and this one (60,041) --
+  QEMU takes the interrupt (EPC1 0x20002000) and then the fault.
+*Not done:* two harts. ladybug's MIPS and x86 have no second core
+(no createSecondary), and the order the marker sets is the one-core
+order of fault, interrupt and turn end, which -icount's deadline shows
+on one core; a riscv two-hart turn list was not added. A known edge
+left: QEMU's MIPS DISAS_STOP looks up pc+4 at a `.end` exit, ladybug's
+lifter leaves by exit_tb there with beforeBlock's deferral standing in.
+
+*Done (2026-12-09), identification registers.* The Cortex-A9's and
+`max`'s are now QEMU's (`Model.ids`, with CLIDR now in it), and their
+ACTLR QEMU's constant 0 (reset_auxcr: neither initfn sets one).
+- Cortex-A9 (cpu32.c cortex_a9_initfn): virt takes no A9, so on QEMU's
+  vexpress-a9 -- new machines/vexpress-a9-bare.json (RAM at 0x60000000,
+  PL011 at 0x10009000) and v7a t_idregs_a9 (t_idregs built for it;
+  run_arch's per-test board, cpu and oracle machine). CTR was ladybug's
+  own too (0x80003003; QEMU's 0x80038003), and CLIDR (QEMU: L1 only,
+  0x09000003, so CCSIDR's L2 reads 0); REVIDR reads the MIDR as QEMU's.
+- `max` (cpu-max.c aarch64_aa32_a57_init with aa32_max_features; virt
+  clears EL2's and EL3's ID_PFR1 fields): v8a32 t_idregs, the v7a test
+  built there. REVIDR, ID_PFR0/1, ID_DFR0, ID_MMFR2/3, ID_ISAR0-4 and the
+  L1I/L2 CCSIDRs were ladybug's.
+Both traced equal to QEMU (35,503 and 35,930 insns); the reference
+build fails both by UART. No machine in the gate's kernels uses either
+core. Not taken: ID_MMFR4, ID_PFR2 and ID_MMFR5 (c0,c2,6; c0,c3,4;
+c0,c3,6), which `max` sets and ladybug reads as 0 -- t_idregs does not
+read them.
+
+*Done (2026-12-09), RE-6's proofreading (1) and (5): WFE on M.* Read in
+QEMU 11.1.1: trans_WFE on M ends the TB in helper_wfe, which takes a set
+event register or halts (HALT_WFE) until an interrupt or an event;
+v7m_exception_taken and do_v7m_exception_exit set the register (R_BPBR),
+SEV sets every core's, and the NVIC's 0->1 pending with SCR.SEVONPEND
+sets it. So QEMU's single-core M is *not* a WFE NOP, as ladybug's (and
+cpu.zig's old comment) has it -- a finding, left: ladybug's single-core
+traces are all QEMU's today, so no single-core test sleeps in WFE, and
+changing it is a single-core behaviour change with nothing to show it on.
+On several cores (the RP2040) an exception entry and return now set the
+core's event register, so a `while (!flag) __wfe();` whose IRQ comes
+between the test and the WFE goes on instead of sleeping with nothing to
+wake it (new cpu.zig test, failing before); a stop asleep in WFE names
+the WFE, as WFI's does (same test). Left: SEVONPEND (no hook at the
+NVIC's pending edges), and the single-core WFE above.
+
 **Coverage (CV-4), on demand only.** Listed so they are not rediscovered,
 taken up when an image in hand needs one, each then checked against
 QEMU as CV-1..3 were: AArch32 FP16 and the other v8.x additions of

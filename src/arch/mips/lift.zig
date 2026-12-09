@@ -916,9 +916,11 @@ const L = struct {
                 try self.b.movi(.i32, self.g.pc, self.pc);
                 try self.call(.cop0, null, &.{ try self.k(funct), try self.k(self.pc) });
                 // ERET and WAIT set PC themselves; the TLB ones change what
-                // addresses mean.
+                // addresses mean. ERET leaves by exit_tb, as QEMU's
+                // DISAS_EXIT: no lookup of the pc it returns to (PLAN.md
+                // M32 EX-7).
                 if (funct == 24) {
-                    try self.b.emit(.{ .op = .lookup_and_goto_ptr });
+                    try self.b.exitTb(0);
                     return .jumped;
                 }
                 if (funct == 32) {

@@ -272,12 +272,15 @@ pub const Cpu = struct {
     /// A stop that has to wait for a block boundary: a reset request from
     /// an SCS write, which happens inside a store.
     deferred_stop: ?Stop = null,
-    /// `wfe` only on one of several cores (on one, WFE is a NOP as QEMU's
-    /// M profile has it).
+    /// `wfe` only on one of several cores. On one, WFE is a NOP -- which
+    /// QEMU 11's M profile is not (it sleeps on an empty event register
+    /// until an interrupt), but every single-core trace is on it; PLAN.md
+    /// M32 EX-7.
     sleeping: enum { awake, wfi, idle, wfe } = .awake,
     sleep_pc: u32 = 0,
-    /// Several cores: the event register SEV sets on every core and WFE
-    /// takes, and YIELD's end of the turn (`takeYield`).
+    /// Several cores: the event register SEV sets on every core, an
+    /// exception entry or return on its own, and WFE takes (SEVONPEND is
+    /// not modelled); and YIELD's end of the turn (`takeYield`).
     event_reg: bool = false,
     yielded: bool = false,
     /// Several cores: every core of the machine, core 0's owning it.
@@ -1151,7 +1154,8 @@ pub const Cpu = struct {
                     return 0;
                 }
                 self.sleeping = .wfe;
-                self.sleep_pc = self.state.r[15];
+                // A stop asleep names the WFE, as WFI's names the WFI.
+                self.sleep_pc = @truncate(args[0]);
             },
             4 => {
                 if (self.peers) |p| {
@@ -1320,6 +1324,12 @@ pub const Cpu = struct {
     pub fn exceptionEntry(self: *Cpu, n: u32) ?Stop {
         const ret = self.state.r[15];
         const r = self.exceptionEntryArch(n);
+        // An exception entered is a WFE wake-up event (ARMv7-M B1.5.18;
+        // QEMU's v7m_exception_taken sets event_register, R_BPBR): a
+        // `while (!flag) __wfe();` whose IRQ comes between the test and
+        // the WFE goes on. Several cores only: on one, WFE is a NOP here
+        // (PLAN.md M32 EX-7 on QEMU's).
+        if (self.peers != null) self.event_reg = true;
         if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = n, .from = ret, .to = self.state.r[15] });
         return r;
     }
@@ -1793,7 +1803,10 @@ pub const Cpu = struct {
     fn bxWritePc(self: *Cpu, target: u32, at: u32) interp.HelperError!u64 {
         if (self.isV8()) {
             if (self.state.ipsr != 0 and target >= EXC_RETURN_MIN) {
-                if (self.exceptionReturnV8(target, at)) |s| return self.stopWith(s);
+                const r = self.exceptionReturnV8(target, at);
+                // A return is a WFE wake-up event (below).
+                if (self.peers != null) self.event_reg = true;
+                if (r) |s| return self.stopWith(s);
                 return self.redirectedOrNot();
             }
             if (self.nvic.security and target >= FNC_RETURN_MIN and target < EXC_RETURN_MIN) {
@@ -1821,6 +1834,8 @@ pub const Cpu = struct {
             }
             const number = self.state.ipsr;
             const r = self.exceptionReturn(target, at);
+            // ... and so is a return (QEMU's do_v7m_exception_exit).
+            if (self.peers != null) self.event_reg = true;
             if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = number, .from = at, .to = self.state.r[15] });
             if (r) |s| return self.stopWith(s);
             return 0;
@@ -2477,4 +2492,44 @@ test "two M-profile cores: each its own NVIC through the one SCS, the lines to b
     // YIELD ends the turn once.
     _ = try Cpu.hYield(c0, &.{ 0x200, 1 });
     try std.testing.expect(c0.takeYield() and !c0.takeYield());
+}
+
+test "two M-profile cores: exception entry and return set the event register, a stop in WFE is at the WFE (PLAN.md M32 EX-7)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    try space.addRom("flash", 0, 0x1000);
+    try space.addRam("sram", 0x2000_0000, 0x1000);
+    // SP, the reset vector (Thumb) at 0x100, IRQ 3's handler at 0x180.
+    try space.writeBytes(0, &.{ 0x00, 0x10, 0x00, 0x20, 0x01, 0x01, 0x00, 0x00 });
+    try space.writeBytes(0x4c, &.{ 0x81, 0x01, 0x00, 0x00 });
+    const c0 = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-m0+").?, .num_irq = 32, .prio_bits = 2, .cpus = 2 });
+    defer c0.destroy(gpa);
+    const c1 = try Cpu.createSecondary(gpa, c0, 1);
+    defer c1.destroy(gpa);
+    try space.setCores(2);
+    try std.testing.expect(c0.reset() == null and c1.reset() == null);
+
+    // `while (!flag) __wfe();` with the IRQ that sets the flag taken
+    // between the test and the WFE: the entry is a wake-up event (ARMv7-M
+    // B1.5.18; QEMU's v7m_exception_taken, R_BPBR), so the WFE goes on
+    // and the loop sees the flag -- it used to sleep with nothing to wake it.
+    try std.testing.expect(c1.exceptionEntry(nvic_mod.IRQ0 + 3) == null);
+    try std.testing.expectEqual(@as(u32, 0x180), c1.state.r[15]);
+    try std.testing.expect(c1.event_reg);
+    _ = try Cpu.hYield(c1, &.{ 0x180, 2 });
+    try std.testing.expect(c1.sleeping == .awake and !c1.event_reg);
+    // ... and so is the return (QEMU's do_v7m_exception_exit).
+    _ = try c1.bxWritePc(0xffff_fff9, 0x182);
+    try std.testing.expectEqual(@as(u32, 0x100), c1.state.r[15]);
+    try std.testing.expect(c1.event_reg);
+    _ = try Cpu.hYield(c1, &.{ 0x100, 2 });
+    try std.testing.expect(c1.sleeping == .awake);
+
+    // With no event it sleeps; a stop there names the WFE, as a WFI's
+    // names the WFI (the pc is already past it).
+    c1.state.r[15] = 0x102;
+    _ = try Cpu.hYield(c1, &.{ 0x100, 2 });
+    try std.testing.expect(c1.sleeping == .wfe);
+    try std.testing.expectEqual(@as(u64, 0x100), c1.sleepStop().halt);
 }

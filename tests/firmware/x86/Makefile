@@ -14,7 +14,7 @@ CFLAGS := -m64 -ffreestanding -fno-builtin -nostdlib -fno-pic -fno-pie -mcmodel=
           -mno-red-zone -mgeneral-regs-only -mno-sse -mno-mmx -mno-80387 \
           -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
           -fcf-protection=none -O1 -g -Wall -Wextra $(EXTRA_CFLAGS)
-TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_string t_atomic t_mode t_trap t_pf t_user t_sse t_sse_int t_fp
+TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_string t_atomic t_mode t_trap t_pf t_user t_sse t_sse_int t_fp t_lookup
 OUT := build
 
 all: $(TESTS:%=$(OUT)/%.bin)

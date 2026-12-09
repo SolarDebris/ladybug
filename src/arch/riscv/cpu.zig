@@ -953,6 +953,15 @@ pub fn Hart(comptime xlen: u8) type {
             /// it out, and the trap changes no register a line shows.
             pub const fetch_fault_uncounted = {};
 
+            /// A block that leaves through a lookup of its successor (JALR,
+            /// or a direct exit to another page: gen_goto_tb refuses those
+            /// goto_tb) has QEMU's helper_lookup_tb_ptr translate the next
+            /// pc with a fault: the page fault is taken at that block's
+            /// end, before the interrupts and before a turn ends. MRET and
+            /// SRET leave by exit_tb (trans_mret's "no chaining"), as the
+            /// lifter has them (PLAN.md M32 EX-7; riscv t_lookup).
+            pub const lookup_probes_fetch = {};
+
             /// What `pc` and `mode` read between blocks.
             pub const engine_state: []const [2]u32 = &.{
                 .{ @offsetOf(State, "pc"), xlen / 8 },

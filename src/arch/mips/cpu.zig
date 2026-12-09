@@ -576,9 +576,12 @@ pub const Cpu = struct {
             // there (lookup_and_goto_ptr: a jump to a register or to
             // another page), before its loop checks for an interrupt --
             // so a fetch that faults there is taken first, and the
-            // interrupt waits for the handler's ERET. After an ERET (which
-            // returns to the loop) or in a delay slot, the interrupt is
-            // first.
+            // interrupt waits for the handler's ERET; the engine's probe
+            // (`lookup_probes_fetch`) has taken that fault by now. What is
+            // left here is a block that ended otherwise (DISAS_STOP's
+            // lookup of the next pc, a cop0 write's `.end`). After an ERET
+            // (which returns to the loop) or in a delay slot, the
+            // interrupt is first.
             if (!after_eret and self.sleeping == .awake and self.state.ds == 0 and self.fetchFaults()) return null;
             settle.run();
             self.sleeping = .awake;
@@ -620,6 +623,27 @@ pub const Cpu = struct {
     /// it the same way on every path (a delay slot's state), so a direct exit
     /// may be patched to its target once (PLAN.md M31 SP-5).
     pub const direct_exit_mode_fixed = {};
+
+    /// A block that leaves through a lookup of its successor (JR, JALR, a
+    /// direct exit to another page: gen_goto_tb, mips_tr_tb_stop's
+    /// DISAS_STOP) has QEMU's helper_lookup_tb_ptr translate the next pc
+    /// with a fault: the TLB refill or address error is taken at that
+    /// block's end, before the interrupts and before a turn ends. ERET
+    /// leaves by exit_tb (DISAS_EXIT), as the lifter has it (PLAN.md M32
+    /// EX-7; mips t_lookup).
+    pub const lookup_probes_fetch = {};
+
+    /// Does a fetch that faults retire an instruction? Not one the MMU
+    /// refuses (a TLB exception, a segment the mode may not use): QEMU's
+    /// tlb_fill raises it before any translation, its icount leaves it
+    /// out, and the line of the instruction before (oracle_mips.py's)
+    /// shows it taken -- no register a line shows changes (mips t_lookup,
+    /// PLAN.md M32 EX-7). A misaligned pc or a bus error is an exception
+    /// QEMU translates (decode_opc's AdEL): a line, as t_cp0 has it.
+    pub fn fetchFaultCounted(self: *const Cpu, err: emu.space.AccessError) bool {
+        _ = self;
+        return err != error.Translation;
+    }
 
     /// Would fetching the instruction at the pc fault (a misaligned
     /// MIPS32 pc, a segment the mode may not use, a TLB miss)?

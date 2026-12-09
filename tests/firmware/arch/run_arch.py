@@ -74,7 +74,12 @@ ARCHES = {
         lmachine="../../../machines/virt-a15.json",
         # t_smp has two cores, core 1 started by PSCI (PLAN.md M30 EX-4).
         qemu_test_extra={"t_smp": ["-smp", "2"]},
-        lmachines={"t_smp": "../../../machines/virt-a15-smp2.json"}),
+        # t_idregs_a9: the Cortex-A9's identification registers, on the
+        # board QEMU has it on (virt takes no A9; PLAN.md M32 EX-7).
+        boards={"t_idregs_a9": "vexpress-a9"}, cpus={"t_idregs_a9": "cortex-a9"},
+        omachines={"t_idregs_a9": "vexpress-a9"}, otest_flags={"t_idregs_a9": ["--cpu", "cortex-a9"]},
+        lmachines={"t_smp": "../../../machines/virt-a15-smp2.json",
+                   "t_idregs_a9": "../../../machines/vexpress-a9-bare.json"}),
     # ARMv8-A's AArch32 on QEMU's 32-bit `max` (PLAN.md M29 CV-1).
     "v8a32": dict(
         dir="v8a32", make=["make", "-s"],
@@ -143,7 +148,11 @@ ARCHES = {
         # and t_except's trace differed. On instruction time it is 55M
         # instructions away, every run.
         oflags=["--qemu-args", MALTA_ICOUNT], oracle_retries=0,
-        lmachine="../../../machines/malta-bare.json"),
+        lmachine="../../../machines/malta-bare.json",
+        # t_lookup's interrupt falls on QEMU's instruction: -icount for its
+        # UART run too, and ladybug on that time (PLAN.md M32 EX-7).
+        qemu_test_extra={"t_lookup": MALTA_ICOUNT.split()},
+        lmachines={"t_lookup": "../../../machines/malta-bare-icount.json"}),
     "mipsel": dict(
         dir="../mips", make=["make", "-s", "ENDIAN=el"],
         board="malta", qemu="qemu-system-mipsel", cpu="24Kc", mem="128",
@@ -151,7 +160,9 @@ ARCHES = {
         trace="pc r1-r31 hi lo (as mips)",
         oracle="oracle_mips.py", omachine=None, unicorn=False, oflags=["--el", "--qemu-args", MALTA_ICOUNT],
         oracle_retries=0,
-        lmachine="../../../machines/malta-bare-el.json"),
+        lmachine="../../../machines/malta-bare-el.json",
+        qemu_test_extra={"t_lookup": MALTA_ICOUNT.split()},
+        lmachines={"t_lookup": "../../../machines/malta-bare-el-icount.json"}),
     # RV32IMAC on QEMU's virt, the hart pinned as oracle_riscv.py has it.
     "riscv": dict(
         dir="../riscv", make=["make", "-s"],
@@ -233,6 +244,8 @@ ARCHES = {
         lmachine="../../../machines/x86-bare.json", lmachine_optional=True,
         lmachines={**{t: "../../../machines/x86-bare-reset.json"
                       for t in ("t_mode", "t_trap", "t_pf", "t_user")},
+                   # t_lookup's local APIC timer (PLAN.md M32 EX-7).
+                   "t_lookup": "../../../machines/x86-bare-apic.json",
                    **{t: "../../../machines/x86-bare-fpu.json"
                       for t in ("t_sse", "t_sse_int", "t_fp")}}),
     # ARMv8-M: QEMU's mps2-an505 is the only v8-M board here (no mps2-an519, no
@@ -320,7 +333,7 @@ def oracle_trace(a, elf, kind, max_insns, out):
     cmd += a.get("oflags", [])
     cmd += a.get("otest_flags", {}).get(os.path.splitext(os.path.basename(elf))[0], [])
     if a.get("omachine"):
-        cmd += ["--machine", a["omachine"]]
+        cmd += ["--machine", a.get("omachines", {}).get(os.path.splitext(os.path.basename(elf))[0], a["omachine"])]
     subprocess.run(cmd + [elf], capture_output=True, timeout=900)
     # Comment lines (oracle_mips.py's boot state) are not instructions.
     return [l for l in open(out).read().splitlines() if not l.startswith("#")] if os.path.exists(out) else []

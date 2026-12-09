@@ -1096,12 +1096,15 @@ pub fn Lifter(comptime xlen: u8) type {
             }
 
             /// MRET, SRET, WFI, SFENCE.VMA: the helper decides (it may raise an
-            /// illegal instruction); the trap returns set the pc themselves.
+            /// illegal instruction); the trap returns set the pc themselves
+            /// and leave by exit_tb, as trans_mret and trans_sret ("no
+            /// chaining"): no lookup of the pc they return to, so a fault
+            /// there waits for the next block (PLAN.md M32 EX-7).
             fn sys(self: *L, what: u32) !Flow {
                 try self.b.movi(T, self.g.pc, self.pc);
                 try self.call(.system, null, &.{ try self.k(what), try self.k(self.pc), try self.k(self.raw) });
                 if (what == Sys.mret or what == Sys.sret) {
-                    try self.b.emit(.{ .op = .lookup_and_goto_ptr });
+                    try self.b.exitTb(0);
                     return .jumped;
                 }
                 if (what == Sys.wfi) {

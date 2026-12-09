@@ -1,0 +1,30 @@
+{
+  "name": "malta-bare-el-icount",
+  "description": "machines/malta-bare-el.json on QEMU's -icount shift=3,sleep=off time, as run_arch.py runs the Malta: 8 ns an instruction, Count at 160 MHz (half the 320 MHz CPU clock), the boot stub's 61 instructions before the entry. For the tests whose interrupts must fall on QEMU's instruction (mips t_lookup, PLAN.md M32 EX-7). Little-endian (qemu-system-mipsel).",
+  "arch": "mips32r2el",
+  "cpu": "24kc",
+  "memory": [
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x00000000",
+      "size": "128M"
+    }
+  ],
+  "flash": "ram",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/ns16550.lua",
+      "model": "ns16550",
+      "base": "0x180003f8",
+      "size": "8"
+    }
+  ],
+  "unmapped": "log",
+  "timebase": {
+    "tick_ns": 8,
+    "count_hz": 160000000,
+    "boot_ticks": 61
+  }
+}

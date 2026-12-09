@@ -21,7 +21,7 @@ OUT := build/rv64
 else
 CFLAGS := --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32
 GC_MARCH := -march=rv32gc_zba_zbb_zbc_zbs_zicond
-TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_atomic t_rvc t_csr t_trap t_timer t_pmp t_sv32 t_plic t_lrtrap t_seip t_plic2 t_qemu11 $(GC)
+TESTS := t_hello t_alu t_branch t_ldst t_muldiv t_atomic t_rvc t_csr t_trap t_timer t_pmp t_sv32 t_lookup t_plic t_lrtrap t_seip t_plic2 t_qemu11 $(GC)
 OUT := build
 endif
 CFLAGS += -mno-relax -ffreestanding -fno-builtin -nostdlib -O1 -g -Wall -Wextra

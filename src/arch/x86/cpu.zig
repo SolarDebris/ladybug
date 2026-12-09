@@ -838,6 +838,15 @@ pub const Cpu = struct {
     /// line: QEMU never translates it.
     pub const fetch_fault_uncounted = {};
 
+    /// A block that leaves through a lookup of its successor (gen_eob's
+    /// DISAS_JUMP: RET, an indirect or far JMP or CALL; a direct exit to
+    /// another page) has QEMU's helper_lookup_tb_ptr translate the next
+    /// RIP with a fault: the #PF is taken at that block's end, before the
+    /// interrupts. The lifter leaves by exit_tb where QEMU does (TF, RF,
+    /// the interrupt shadow; RETF, IRET, the fast system calls) (PLAN.md
+    /// M32 EX-7; x86 t_lookup).
+    pub const lookup_probes_fetch = {};
+
     /// A fetch, load or store failed. A translation that failed is #PF
     /// (CR2 the address) or, for a non-canonical address, #GP(0); anything
     /// else (a write to ROM, a fetch from nowhere) stops the run, as does
