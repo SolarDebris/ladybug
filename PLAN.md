@@ -7543,6 +7543,22 @@ core. Not taken: ID_MMFR4, ID_PFR2 and ID_MMFR5 (c0,c2,6; c0,c3,4;
 c0,c3,6), which `max` sets and ladybug reads as 0 -- t_idregs does not
 read them.
 
+*Done (2026-12-09), RE-6's proofreading (1) and (5): WFE on M.* Read in
+QEMU 11.1.1: trans_WFE on M ends the TB in helper_wfe, which takes a set
+event register or halts (HALT_WFE) until an interrupt or an event;
+v7m_exception_taken and do_v7m_exception_exit set the register (R_BPBR),
+SEV sets every core's, and the NVIC's 0->1 pending with SCR.SEVONPEND
+sets it. So QEMU's single-core M is *not* a WFE NOP, as ladybug's (and
+cpu.zig's old comment) has it -- a finding, left: ladybug's single-core
+traces are all QEMU's today, so no single-core test sleeps in WFE, and
+changing it is a single-core behaviour change with nothing to show it on.
+On several cores (the RP2040) an exception entry and return now set the
+core's event register, so a `while (!flag) __wfe();` whose IRQ comes
+between the test and the WFE goes on instead of sleeping with nothing to
+wake it (new cpu.zig test, failing before); a stop asleep in WFE names
+the WFE, as WFI's does (same test). Left: SEVONPEND (no hook at the
+NVIC's pending edges), and the single-core WFE above.
+
 **Coverage (CV-4), on demand only.** Listed so they are not rediscovered,
 taken up when an image in hand needs one, each then checked against
 QEMU as CV-1..3 were: AArch32 FP16 and the other v8.x additions of
