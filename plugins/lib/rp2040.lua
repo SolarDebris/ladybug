@@ -158,6 +158,9 @@ function timer.write(self, dev, o, v)
   timer_check(self, dev)
 end
 function timer.tick(self, dev, key, now) timer_check(self, dev) end
+-- INTR is write-1-to-clear through every alias (usb_hw_clear-style writes
+-- clear what they name; M32 RE-6 proofreading).
+timer.w1c = { [0x34] = true }
 
 -- UART (PL011)
 local IDS = { [0xfe0] = 0x11, [0xfe4] = 0x10, [0xfe8] = 0x34, [0xfec] = 0x00,
@@ -194,6 +197,8 @@ function uart.write(self, dev, o, v)
   else self.r[o] = v end
   uart_sync(self, dev)
 end
+-- ICR is write-1-to-clear through every alias.
+uart.w1c = { [0x44] = true }
 
 -- IO_QSPI: storage, whose GPIO_QSPI_SS_CTRL's OUTOVER the SSI sees (the
 -- boot ROM forces the flash's chip select around a command).
@@ -1109,4 +1114,7 @@ end
 return { name = "lib-rp2040", models = {
   regs = on_bus(aliased(regs)), io_qspi = on_bus(aliased(io_qspi)), ssi = on_bus(ssi), resets = on_bus(aliased(resets)),
   clocks = on_bus(aliased(clocks)), xosc = on_bus(aliased(xosc)), pll = on_bus(aliased(pll)), timer = on_bus(aliased(timer)),
-  uart = on_bus(aliased(uart)), sio = on_bus(sio), dma = on_bus(aliased(dma)), pio = on_bus(bus_aliased(pio)) } }
+  -- The SIO is on each core's IOPORT, not the bus: the DMA cannot reach
+  -- it (M32 RE-6 proofreading), so its accesses there read 0 as any
+  -- address it has no device for.
+  uart = on_bus(aliased(uart)), sio = sio, dma = on_bus(aliased(dma)), pio = on_bus(bus_aliased(pio)) } }

@@ -7201,6 +7201,14 @@ next changed.
   SIO, which on the RP2040 is on the cores' IOPORT only; (5) a stop asleep
   in WFE reports the pc after it (WFI's is its own); (6) rp2040_usb.lua's
   header still says idle_cost.
+  *(2), (3), (4), (6) fixed (2026-12-09, the orchestrator):* TIMER INTR
+  and UART ICR in `w1c`; rp2040_usb.lua drops aligned32 and takes narrow
+  accesses itself (a register write replicated across the word, the DPRAM
+  merging bytes); the SIO off the DMA's bus (its accesses read 0); the
+  header says no idle cost. Checked only by library 29, agent_bench 21,
+  agent_trial 7 and io 7 still passing -- no SDK path makes the narrow or
+  aliased writes, so no test shows the difference. (1) and (5) went to
+  EX-7, with the M-profile core.
 - **RE-7. `ladybug model` beyond replay.** RE-2's draft replays what it
   cannot explain. Recognise, from a recording alone: a countdown a
   write loads (the I2C NBYTES, its TXIS/TC/STOPF then derived, not

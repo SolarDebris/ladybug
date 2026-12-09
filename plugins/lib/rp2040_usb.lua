@@ -30,10 +30,14 @@
 -- nrf_usbd.lua's (args poll, debounce, gap, recovery, as there).
 --
 -- Idle cost: none until the firmware connects (PULLUP_EN); from then on
--- it polls its port every args.poll instructions (the manifest's
--- idle_cost).
+-- it polls its port every args.poll instructions, and stops at a
+-- disconnect -- so the manifest marks it with no idle_cost.
 
-local usb = { aligned32 = true }
+-- Not aligned32: a narrow write to a register is replicated across the
+-- word, as the RP2040's APB bridge does, where aligned32's read-modify-
+-- write would write every pending write-1-to-clear bit back as a 1 (M32
+-- RE-6 proofreading); the DPRAM merges the bytes it is given.
+local usb = {}
 
 local R0 = 0x10000                       -- the registers, past the DPRAM
 local MAIN_CTRL, SOF_RD, SIE_CTRL, SIE_STATUS = 0x40, 0x48, 0x4c, 0x50
@@ -357,7 +361,7 @@ end
 
 -- -- registers ----------------------------------------------------------------
 
-function usb.read(self, dev, offset, size)
+local function word_read(self, dev, offset)
   if offset < 0x1000 then return W(self, offset) end
   if offset < R0 then return 0 end
   local o = (offset - R0) & 0xfff
@@ -373,7 +377,7 @@ function usb.read(self, dev, offset, size)
   return R(self, o)
 end
 
-function usb.write(self, dev, offset, size, value)
+local function word_write(self, dev, offset, value)
   if offset < 0x1000 then
     self.m[offset] = value
     -- a buffer handed to the controller: the bus takes it a little later
@@ -405,6 +409,23 @@ function usb.write(self, dev, offset, size, value)
   self.r[o] = v
   if o == MAIN_CTRL or o == SIE_CTRL then update_connect(self, dev) end
   update_irq(self, dev)
+end
+
+function usb.read(self, dev, offset, size)
+  local v = word_read(self, dev, offset & ~3)
+  if size >= 4 then return v end
+  return (v >> (8 * (offset & 3))) & ((1 << (8 * size)) - 1)
+end
+function usb.write(self, dev, offset, size, value)
+  local a = offset & ~3
+  if size < 4 then
+    if a < 0x1000 then
+      local sh, mask = 8 * (offset & 3), (1 << (8 * size)) - 1
+      value = (W(self, a) & ~(mask << sh)) | ((value & mask) << sh)
+    elseif size == 1 then value = (value & 0xff) * 0x01010101
+    else value = (value & 0xffff) * 0x00010001 end
+  end
+  return word_write(self, dev, a, value & 0xffffffff)
 end
 
 return { name = "lib-rp2040-usb", models = { usbctrl = usb } }
