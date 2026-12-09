@@ -598,18 +598,43 @@ class Session:
         native = (".so", ".dylib", ".dll")
         if any(str(p).endswith(native) for p in args.get("plugins") or ()):
             return True
+        mach = Session._machine_of(args)
         try:
-            if args.get("machine_json") is not None:
-                mach = json.loads(args["machine_json"])
-            elif args.get("machine"):
-                with open(args["machine"]) as f:
-                    mach = json.load(f)
-            else:
-                return False
             return any(isinstance(p, dict) and str(p.get("plugin", "")).endswith(native)
                        for p in mach.get("peripherals") or ())
-        except (OSError, ValueError, AttributeError, TypeError):
+        except (AttributeError, TypeError):
             return False
+
+    @staticmethod
+    def _machine_of(args):
+        """The machine file `args` name, parsed, or None."""
+        try:
+            if args.get("machine_json") is not None:
+                return json.loads(args["machine_json"])
+            if args.get("machine"):
+                with open(args["machine"]) as f:
+                    return json.load(f)
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
+
+    @staticmethod
+    def _holds_host_port(args) -> bool:
+        """Whether the machine `args` build binds or connects something on
+        the host that a second machine of the same file cannot share while
+        the first is open: a USB/IP server (`"usbip"`: a TCP port, an
+        abstract name, or a socket path the first would unlink on close),
+        a packet port's `"socket"` or `"tap"`."""
+        def walk(v):
+            if isinstance(v, dict):
+                net = v.get("net")
+                if "usbip" in v or isinstance(net, dict) and ("socket" in net or "tap" in net):
+                    return True
+                return any(walk(x) for x in v.values())
+            if isinstance(v, list):
+                return any(walk(x) for x in v)
+            return False
+        return walk(Session._machine_of(args))
 
     def _replace(self, args: dict, *, fresh: bool):
         """Build a machine from `args` and put it in place of the open one,
@@ -620,13 +645,16 @@ class Session:
         dlopen hands back the copy already loaded, so an edited .so is read
         anew only once the old machine has let it go -- with one in play
         the old machine is closed first, and a failure leaves none open
-        (`self.m` None)."""
+        (`self.m` None). So is a machine holding a host port (a USB/IP
+        server, a packet socket or TAP): two cannot bind one address, and
+        the old one's close would unlink the new one's socket path."""
         old_m = self.m
         saved = (self.args, self.breaks, self.watches, self.timeline_every)
         self.args = args
         if fresh:
             self.breaks, self.watches, self.timeline_every = {}, {}, None
-        if old_m is not None and self._names_native_plugin(args):
+        if old_m is not None and (self._names_native_plugin(args) or self._holds_host_port(saved[0] or {})
+                                  or self._holds_host_port(args)):
             self.m = None
             old_m.close()
             old_m = None

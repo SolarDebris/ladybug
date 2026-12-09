@@ -10241,6 +10241,16 @@ later "0 failed, 0 skipped" rests on it.
   process. Found on the way: `run`'s and `console`'s `console_in`/`input`
   encode as latin-1 and a character outside it is a Python error, not a
   tool error saying so (now reported, not fatal).
+  *Proofreading after the merge (2026-12-08).* `_replace` building the
+  new machine before closing the old broke `open` and `reload` of any
+  machine with a USB/IP server: a TCP or `@abstract` address cannot be
+  bound twice (ListenFailed), and on a socket path the old machine's
+  close unlinked the new one's socket (reload "ok", no client could
+  connect). Fixed: a machine holding a host port (`"usbip"`, a packet
+  port's `"socket"` or `"tap"`), old or new, is closed first, as with a
+  `.so`; test_mcp.py `test_a_machine_holding_a_host_port_is_closed_before_its_successor`
+  (failed before), and the proofreader's three-address reproduction now
+  reloads and re-opens.
 - **BUG-5. The Lua sandbox, the models, the sanitizer.**
   - lua_plugin.zig:631 opens the stock table library: `table.move({},
     1, 1<<40, 2)` loops in C with no VM instruction and no allocation,
@@ -10356,6 +10366,14 @@ later "0 failed, 0 skipped" rests on it.
     written. scaffold: one `LuaText` formatter (string literals escaped,
     comment text kept on its line), and a stub's machine name made
     unique. Tests beside each.
+  *Proofreading after the merge (2026-12-08), not acted on:* sp804's
+  CONTROL write with EN set does not reload the count as QEMU's
+  arm_timer_write does (ptimer_set_limit with reload) -- the coder listed
+  it among the differences left; no gate run programs sp804, so it waits
+  for a firmware that does, with a trace against QEMU. And restoring a
+  Lua model with the collector stopped keeps the restore's garbage until
+  it ends: a state close to `memory_limit` could be refused
+  (RestoreRefused) where it restored before. Not run.
 - **BUG-6. `--json` when the guest stops during boot** (main.zig:1109;
   run). `emuRun` returns before the JSON writer; cmdEmu's fallback
   prints the setup-failure form (`exit_code` 1, `error` "stop: ...", no

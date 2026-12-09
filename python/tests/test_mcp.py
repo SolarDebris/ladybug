@@ -551,3 +551,43 @@ def test_a_dead_fork_is_reaped(hub):
         os.waitpid(pid, os.WNOHANG)
     _, err = call(hub, "status", target="a")
     assert err
+
+
+def test_a_machine_holding_a_host_port_is_closed_before_its_successor(tmp_path, monkeypatch):
+    """PLAN.md M32 BUG-4 (the proofreader's finding): `_replace` built the
+    new machine with the old one open. A USB/IP server cannot bind its
+    address twice (TCP, @abstract), and on a socket path the old one's
+    close unlinked the new one's socket. Such a machine is closed first."""
+    from ladybug import mcp
+    usb = tmp_path / "usb.json"
+    usb.write_text(json.dumps({"peripherals": [{"name": "otg_fs", "usb": {"usbip": "127.0.0.1:3240"}}]}))
+    net = tmp_path / "net.json"
+    net.write_text(json.dumps({"peripherals": [{"name": "eth", "net": {"socket": "peer.sock"}}]}))
+    plain = tmp_path / "plain.json"
+    plain.write_text(json.dumps({"peripherals": [{"name": "eth", "net": {"pcap": "eth.pcap"}}]}))
+    assert mcp.Session._holds_host_port({"machine": str(usb)})
+    assert mcp.Session._holds_host_port({"machine": str(net)})
+    assert not mcp.Session._holds_host_port({"machine": str(plain)})
+    assert not mcp.Session._holds_host_port({"machine": str(tmp_path / "missing.json")})
+
+    events = []
+
+    class Fake:
+        def __init__(self, name):
+            self.name = name
+
+        def close(self):
+            events.append(("close", self.name))
+
+    s = mcp.Session(str(tmp_path / "w"))
+    for old, new, closed_first in ((usb, usb, True), (plain, usb, True), (usb, plain, True), (plain, plain, False)):
+        events.clear()
+        s.m, s.args = Fake("old"), {"machine": str(old)}
+
+        def build():
+            events.append(("build", None))
+            s.m = Fake("new")
+        monkeypatch.setattr(s, "_build", build)
+        s._replace({"machine": str(new)}, fresh=False)
+        want = [("close", "old"), ("build", None)] if closed_first else [("build", None), ("close", "old")]
+        assert events == want, (old.name, new.name, events)
