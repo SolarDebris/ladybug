@@ -8775,6 +8775,117 @@ and are kept, so they have gaps.
   `mips` layout takes uncached RAM the image does not carry (a PIC32-style
   link's data and stack in KSEG1) for device registers, as the A
   profile's vector copy (docs/static-analysis.md says so now).
+
+  *Design, the STM32F0 and STM32L0 (2026-12-10).* The next family, the
+  Cortex-M0/M0+ parts. What is built: families `stm32f0` and `stm32l0`
+  in plugins/lib/manifest.json (match `stm32f0`/`stm32l0`: cmsis-svd-
+  data's `STM32F072x` and `STM32L0x3` devices, a HAL image's
+  `stm32f0xx_hal_*.c`; no family map -- the segments' flash and RAM and
+  the STM32 boot alias are right for both). In plugins/lib/stm32.lua,
+  added beside the existing families, which keep their code paths: `rcc`
+  family `f0` (RM0091 6.4: the F1's CR/CFGR/BDCR/CSR offsets, AHBENR's
+  reset 0x14, CR2's HSI14RDY and HSI48RDY following their enables,
+  CFGR.SWS following SW including HSI48's 0b11) and `l0` (RM0377 7.3: CR
+  with MSION/MSIRDY at reset, HSI16RDYF, HSI16DIVF, MSIRDY, HSERDY,
+  PLLRDY following their enables; ICSCR's MSIRANGE 5, the 2.097 MHz the
+  HAL reads back for SystemCoreClock; CRRCR's HSI48RDY; CFGR at 0x0c;
+  CSR's LSIRDY and LSERDY); `pwr` family `l0` (CR VOS range 2 at reset;
+  CSR.VOSF never set -- __HAL_PWR_VOLTAGESCALING_CONFIG's wait --,
+  VREFINTRDYF set, REGLPF following CR.LPRUN), the F0's PWR the F1's
+  storage; `flash` family `l0` (ACR; PECR at reset 0x7, PELOCK, PRGLOCK
+  and OPTLOCK each cleared by its key pair in PEKEYR/PRGKEYR/OPTKEYR; SR
+  reading READY and ENDHV: a key table and an SR value in the layout,
+  the F1/F4/L4/G4/H7 layouts without either and so unchanged), the F0's
+  FLASH the F1's layout with RM0091's ACR reset 0x30 as args; GPIO v2 at
+  0x48000000 (F0) and the L0's IOPORT 0x50000000 with their MODER/PUPDR
+  resets; USART v2 at the F0's and L0's bases (the F0's has no PRESC,
+  which the v2 model keeps as storage), the L0's LPUART1 on the same
+  layout; TIM at both; EXTI a new model `exti` (IMR/EMR/RTSR/FTSR,
+  SWIER setting PR for an unmasked line, PR write-1-to-clear, the
+  EXTI0_1/2_3/4_15 interrupt lines) and SYSCFG as storage; and a new
+  `dma_ch`, the channel DMA (RM0091 10, RM0377 11): seven channels of
+  CCR/CNDTR/CPAR/CMAR, ISR/IFCR with GIF, the request a channel serves
+  fixed per channel (F0: args.map, channel to request names) or chosen
+  by CSELR (L0: args.csel, channel and selection to name), interrupt
+  lines grouped as the NVIC has them (args.lines: channel 1, 2-3, 4-7),
+  normal and circular mode, memory-to-memory at once, TC/HT/TE. The
+  USART's DMA requests are the H7's DMAT/DMAR ones under a request name
+  (args.dma_tx "usart2_tx") instead of a DMAMUX id; the stream DMA's
+  code is shared, its H7 behaviour unchanged. Machine files
+  machines/nucleo-f072rb.json (STM32F072RB: 128 KiB flash, 16 KiB SRAM,
+  USART2 the ST-LINK console) and machines/nucleo-l073rz.json
+  (STM32L073RZ: 192 KiB flash, 20 KiB SRAM, the 6 KiB data EEPROM at
+  0x08080000; USART2 the console). Scaffold needs no code; unit tests in
+  modellib.zig check the shipped manifest names both from their SVD
+  devices and HAL strings and matches their RCC, DMA and USARTs. The
+  reference, the library's rule: STM32CubeF0 v1.12.0 (693b2501) and
+  STM32CubeL0 v1.12.4 (55f74a2b) examples built unchanged as their
+  SW4STM32 projects list them (each file of the tree by SHA-256, the
+  HAL, CMSIS device and BSP submodules as tarballs by SHA-256) by
+  firmware/build_library.sh with the H7's Arm GNU Toolchain 14.2.rel1;
+  QEMU has no F0 or L0 machine (its only STM32s are the F1/F2/F4 ones)
+  and there is no board here, so the reference is the console each
+  example's source says it prints, and for the timer the HAL's own
+  arithmetic (PSC and ARR from the clock tree it reads back, the tick
+  every 1 ms of instructions). The examples: F0 -- STM32072B_EVAL
+  UART_HyperTerminal_DMA (HSE and the PLL to 48 MHz, USART2 through DMA1
+  channels 4 and 5: its banner, then ten characters of --console-in
+  echoed back) and STM32F070RB-Nucleo HAL_TimeBase_TIM (TIM6 as the HAL
+  tick: the same NUCLEO-64 board and F07x register map as the F072RB;
+  STM32CubeF0 has no HAL_TimeBase or UART_Printf example for the F072,
+  and its TIM_TimeBase interrupts once a second, 48M instructions apart);
+  L0 -- STM32L073Z-EVAL UART_Printf (MSI range 5, USART2, printf),
+  UART_LowPower_HyperTerminal_DMA (LPUART1 through DMA1 channels 2 and 3
+  selected by CSELR) and NUCLEO-L053R8 HAL_TimeBase_TIM (TIM6 from the
+  MSI clock, PWR range 3). tests/firmware/library_check.py runs each on
+  scaffold's first round with the SVD (cmsis-svd-data's STM32F072x.svd
+  and STM32L0x3.svd at the H7's pin), and a DMA one of each on the
+  shipped machine file. The existing families must not move: the library
+  check's existing examples and targets as before, and a register-for-
+  register comparison of the touched shared models (FLASH, the USART's
+  DMA hook, the stream DMA) on the existing families' examples (--mmio-
+  log windows of the old and new plugins identical). Out of scope: ADC,
+  SPI/I2C over DMA, the F09x's DMA2 and CSELR, the SYSCFG DMA remaps
+  (the F0's default mapping only), USB, the L0's LCD, AES and RNG, data
+  EEPROM programming, low-power modes beyond the flags the HAL polls,
+  EXTI from GPIO edges (inputs do not change). Staging: this design; the
+  F0 (models, manifest, machine file, build and examples in the library
+  check), committed when verified; then the L0 the same way.
+
+  *Done, the STM32F0 and STM32L0 (2026-12-10).* As designed, in two
+  commits. Families `stm32f0` and `stm32l0` with every model the design
+  lists; `dma_ch` and `exti` in stm32.lua; the RCC `f0`/`l0`, PWR `l0`
+  and FLASH `l0` branches; the USART's DMA hook takes a request name
+  beside the H7's DMAMUX id; `dma_kick` runs an entry's own `run`, so the
+  stream DMA's entries are unchanged. One design call was wrong:
+  scaffold did need code. cmsis-svd-data's STM32F072x.svd has no
+  `<cpu>`, and scaffold took the default M4 for an M0 part. It now asks
+  `cpuAlias` for the SVD's device name when the SVD names no core (a
+  scaffold.zig test, which failed first; every check SVD has a `<cpu>`).
+  STM32L0x3.svd's interrupt numbers are wrong (shifted), so the manifest's
+  are used, and it names the LPUART `LPUSART1`, which the USART model's
+  globs match. The reference: the examples' own consoles and verdicts,
+  since QEMU has no F0 or L0 board. The two UART_HyperTerminal_DMA
+  examples print no closing line: the check reads their LEDs from
+  --mmio-log (LED1/LED2 on through BRR; the error LED never). The timer
+  checks are the HAL's PSC/ARR: F0 47/999 every 48000 instructions, L0
+  1/999 every 2000. All pass in library_check.py on scaffold's first
+  round from the SVD (f0-uart-dma, f0-timebase, l0-printf, l0-lpuart-dma,
+  l0-timebase), and the two DMA examples also on
+  machines/nucleo-f072rb.json and machines/nucleo-l073rz.json (the L0's
+  data EEPROM as RAM). build_library.sh pins both Cubes' files, the
+  submodule tarballs (the L0 EVAL BSP also needs the mfxstm32l152
+  component), the SVDs and each ELF; two clean builds gave the same
+  bytes. The existing families' check: the H7's three examples, the
+  G474, and P2IM PLC and CNC were run on scaffold's first round with the
+  base commit's stm32.lua and manifest and with the new ones. Machine
+  files, consoles, stops and --mmio-log over 0x40000000-0x60000000 were
+  byte-identical (3.2M lines for the H7's DMA example). Unit tests: the
+  new models in lua_plugin.zig (RCC/PWR/FLASH ready bits and keys,
+  dma_ch's fixed and CSELR requests and memory-to-memory with shared
+  lines, EXTI), and the shipped manifest's F0 and L0 in modellib.zig.
+  Not done: everything the design puts out of scope; the F0's USART3/4
+  and the L0's USART4/5 raise no DMA requests (no example uses them).
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

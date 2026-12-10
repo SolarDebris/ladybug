@@ -72,6 +72,29 @@ board either, so again the reference is what the source prints:
 
 Each H7 machine is the family's map (ITCM at 0, no boot alias of flash).
 
+And the Cortex-M0/M0+ families' (PLAN.md M33 FT-7), STM32CubeF0 v1.12.0's
+and STM32CubeL0 v1.12.4's examples as their SW4STM32 projects build them
+(build_library.sh). QEMU has no F0 or L0 board either:
+
+  f0-uart-dma        STM32072B_EVAL UART_HyperTerminal_DMA: HSE and the PLL
+                     to 48 MHz, USART2 through DMA1 channels 4 and 5, its
+                     banner and ten characters of console input echoed back;
+                     the example's own verdict from --mmio-log: LED1 and
+                     LED2 (PD8/PD9, active low) on, LED3 (the error) never
+  f0-timebase        STM32F070RB-Nucleo HAL_TimeBase_TIM: TIM6 as the HAL
+                     tick, PSC 47 and ARR 999 from the 48 MHz the HAL reads
+                     back, its interrupt every 48000 instructions
+  l0-printf          STM32L073Z-EVAL UART_Printf: printf on USART2 from MSI
+                     at 2.097 MHz to its "Test finished successfully" line
+  l0-lpuart-dma      STM32L073Z-EVAL UART_LowPower_HyperTerminal_DMA: LPUART1
+                     through DMA1 channels 2 and 3 as CSELR selects them, its
+                     banner and ten characters echoed back; LED1 and LED2
+                     (PE4/PE5, active low) on, LED3 (PD1, the error) never;
+                     also on machines/nucleo-l073rz.json
+  l0-timebase        NUCLEO-L053R8 HAL_TimeBase_TIM: TIM6 as the HAL tick at
+                     MSI range 5 (PSC 1: the HAL's 2097152 / 1000000 - 1),
+                     its interrupt every 2000 instructions
+
 Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
 images in firmware/images/agent-trial/; firmware/build_library.sh's).
 """
@@ -146,26 +169,64 @@ EXAMPLES = {
                                  "using keyboard :\n\r0123456789\n\r Example Finished\n\r"]),
     "h7-timebase": (os.path.join(LIB, "stm32h7/timebase_tim.elf"), os.path.join(LIB, "stm32h7/STM32H743x.svd"), None,
                     3_000_000, []),
+    "f0-uart-dma": (os.path.join(LIB, "stm32f0/uart_dma.elf"), os.path.join(LIB, "stm32f0/STM32F072x.svd"), None,
+                    3_000_000, ["\n\r ****UART-Hyperterminal communication based on DMA****\n\r Enter 10 characters "
+                                "using keyboard :\n\r0123456789"]),
+    "f0-timebase": (os.path.join(LIB, "stm32f0/timebase_tim.elf"), os.path.join(LIB, "stm32f0/STM32F072x.svd"), None,
+                    3_000_000, []),
+    "l0-printf": (os.path.join(LIB, "stm32l0/uart_printf.elf"), os.path.join(LIB, "stm32l0/STM32L0x3.svd"), None,
+                  3_000_000, ["\n\r UART Printf Example: retarget the C library printf function to the UART\n\r",
+                              "** Test finished successfully. **"]),
+    "l0-lpuart-dma": (os.path.join(LIB, "stm32l0/lpuart_dma.elf"), os.path.join(LIB, "stm32l0/STM32L0x3.svd"), None,
+                      3_000_000, ["\n\r ****UART-Hyperterminal communication based on DMA****\n\r Enter 10 characters "
+                                  "using keyboard :\n\r0123456789"]),
+    "l0-timebase": (os.path.join(LIB, "stm32l0/timebase_tim.elf"), os.path.join(LIB, "stm32l0/STM32L0x3.svd"), None,
+                    3_000_000, []),
 }
 
 
-def timebase_tim(log, stop):
-    """HAL_TimeBase_TIM's TIM6 from --mmio-log: the HAL's HAL_InitTick
-    programs it for 1 MHz (PSC 199: the 200 MHz timer clock it reads back
-    from the RCC's tree -- PCLK1 100 MHz, APB1 divided, so doubled) and a
-    1 ms period (ARR 999); its update interrupt (exception 70, TIM6_DAC)
-    then comes every 200000 instructions (one a cycle) and HAL_Delay waits
-    on the ticks. What the check reads: (ok, the line)."""
-    lines = [json.loads(x) for x in open(log)][1:] if os.path.exists(log) else []
-    w = {(x["addr"] - 0x40001000): x["value"] for x in lines if x.get("op") == "w"}
-    ent = [x["t"] for x in lines if x.get("exc") == 70 and x.get("event") != "return"]
-    gaps = sorted({b - a for a, b in zip(ent[1:], ent[2:])})
-    ok = (w.get(0x28) == 199 and w.get(0x2c) == 999 and len(ent) >= 10 and gaps
-          and gaps[0] >= 199_990 and gaps[-1] <= 200_010 and (stop.get("symbol") or "").split("+")[0] in
-          ("HAL_GetTick", "HAL_Delay", "main", "HAL_IncTick", "TIM6_DAC_IRQHandler", "HAL_TIM_IRQHandler",
-           "HAL_TIM_PeriodElapsedCallback"))
-    return ok, (f"TIM6 PSC {w.get(0x28)} ARR {w.get(0x2c)}, {len(ent)} update interrupts, "
-                f"{gaps[0] if gaps else None}-{gaps[-1] if gaps else None} instructions apart")
+def tim_tick(base, psc, arr, exc, period, handlers):
+    """A HAL_TimeBase_TIM's timer from --mmio-log: the HAL's HAL_InitTick
+    programs it for 1 MHz (PSC: the timer clock it reads back from the
+    RCC's tree, less one) and a 1 ms period (ARR 999); its update
+    interrupt (exception `exc`) then comes every `period` instructions (one
+    a cycle) and HAL_Delay waits on the ticks. What the check reads: (ok,
+    the line)."""
+    def check(log, stop):
+        lines = [json.loads(x) for x in open(log)][1:] if os.path.exists(log) else []
+        w = {(x["addr"] - base): x["value"] for x in lines if x.get("op") == "w"}
+        ent = [x["t"] for x in lines if x.get("exc") == exc and x.get("event") != "return"]
+        gaps = sorted({b - a for a, b in zip(ent[1:], ent[2:])})
+        ok = (w.get(0x28) == psc and w.get(0x2c) == arr and len(ent) >= 10 and gaps
+              and gaps[0] >= period - 10 and gaps[-1] <= period + 10 and (stop.get("symbol") or "").split("+")[0] in
+              ("HAL_GetTick", "HAL_Delay", "main", "HAL_IncTick", "HAL_TIM_IRQHandler",
+               "HAL_TIM_PeriodElapsedCallback") + handlers)
+        return ok, (f"TIM PSC {w.get(0x28)} ARR {w.get(0x2c)}, {len(ent)} update interrupts, "
+                    f"{gaps[0] if gaps else None}-{gaps[-1] if gaps else None} instructions apart")
+    return check
+
+
+# STM32CubeH7's HAL_TimeBase_TIM: TIM6 at the 200 MHz timer clock (PCLK1
+# 100 MHz, APB1 divided, so doubled), exception 70 (TIM6_DAC).
+timebase_tim = tim_tick(0x40001000, 199, 999, 70, 200_000, ("TIM6_DAC_IRQHandler",))
+
+
+def leds(base, on, never):
+    """An EVAL board's verdict LEDs (active low) from --mmio-log of their
+    GPIO port: the pins switched on (a BRR write, or BSRR's reset half)
+    must include `on` and none of `never`."""
+    def check(log, stop):
+        lines = [json.loads(x) for x in open(log)][1:] if os.path.exists(log) else []
+        lit = set()
+        for x in lines:
+            if x.get("op") != "w":
+                continue
+            r, v = x["addr"] - base, x["value"]
+            bits = v if r == 0x28 else (v >> 16) if r == 0x18 else 0
+            lit |= {p for p in range(16) if bits >> p & 1}
+        ok = set(on) <= lit and not (set(never) & lit)
+        return ok, f"LEDs on: pins {sorted(lit)} (want {sorted(on)}, never {sorted(never)})"
+    return check
 
 
 # The examples' runs beyond the console: an --end-output marker (the
@@ -175,7 +236,26 @@ EXAMPLE_RUNS = {
     "h7-uart-dma": {"end": "Example Finished", "console_in": "0123456789",
                     "shipped": os.path.join(ROOT, "machines", "nucleo-h743zi.json")},
     "h7-timebase": {"mmio_log": "0x40001000+0x400", "check": timebase_tim},
+    # The example ends in an idle loop after its LEDs say how it went.
+    "f0-uart-dma": {"console_in": "0123456789", "mmio_log": "0x48000c00+0x400", "check": leds(0x48000c00, (8, 9), (10,)),
+                    "shipped": os.path.join(ROOT, "machines", "nucleo-f072rb.json")},
+    "f0-timebase": {"mmio_log": "0x40001000+0x400",
+                    "check": tim_tick(0x40001000, 47, 999, 33, 48_000, ("TIM6_DAC_IRQHandler",))},
+    "l0-printf": {"end": "Test finished successfully. **"},
+    "l0-lpuart-dma": {"console_in": "0123456789", "mmio_log": "0x50000c00+0x800",
+                      "check": lambda log, stop: leds_l0(log, stop),
+                      "shipped": os.path.join(ROOT, "machines", "nucleo-l073rz.json")},
+    "l0-timebase": {"mmio_log": "0x40001000+0x400",
+                    "check": tim_tick(0x40001000, 1, 999, 33, 2_000, ("TIM6_DAC_IRQHandler",))},
 }
+
+
+def leds_l0(log, stop):
+    """STM32L073Z-EVAL's LEDs are on two ports: LED1/LED2 on GPIOE (PE4,
+    PE5), LED3 on GPIOD (PD1), both in the one --mmio-log window."""
+    ok_e, e = leds(0x50001000, (4, 5), ())(log, stop)
+    ok_d, d = leds(0x50000c00, (), (1,))(log, stop)
+    return ok_e and ok_d, f"GPIOE {e}; GPIOD {d}"
 
 
 def usb_lowlevel(c):
@@ -387,14 +467,24 @@ def example(lb, name, tmp):
         line += f"; memory {', '.join(sorted(mem))}"
     res = [(ok, line)]
     if extra.get("shipped"):
-        # The same run on the board's machine file in machines/.
-        rc2, j2, err2 = jrun(lb, ["emu", "-M", extra["shipped"], "--max-insns", str(budget)] + args + [image])
+        # The same run on the board's machine file in machines/ (its own
+        # --mmio-log, the same check).
+        log2 = os.path.join(out, "mmio-shipped.jsonl")
+        args2 = [log2 if x == log else x for x in args]
+        rc2, j2, err2 = jrun(lb, ["emu", "-M", extra["shipped"], "--max-insns", str(budget)] + args2 + [image])
         con2 = j2.get("console", "")
         miss2 = [w for w in want if w not in con2]
-        res.append((rc2 == 0 and not miss2 and j2.get("stop", {}).get("kind") == "end_output",
-                    f"{name}: on {os.path.relpath(extra['shipped'], ROOT)}: {len(con2)} B of console, stop "
-                    f"{j2.get('stop', {}).get('kind')}" + (f"; missing {miss2!r}" if miss2 else "")
-                    + (f"; {err2.strip()[-200:]}" if rc2 != 0 else "")))
+        st2 = j2.get("stop", {})
+        ok2 = (rc2 == 0 and not miss2 and not st2.get("fault")
+               and st2.get("kind") == ("end_output" if extra.get("end") else "budget"))
+        line2 = (f"{name}: on {os.path.relpath(extra['shipped'], ROOT)}: {len(con2)} B of console, stop "
+                 f"{st2.get('kind')}" + (f"; missing {miss2!r}" if miss2 else "")
+                 + (f"; {err2.strip()[-200:]}" if rc2 != 0 else ""))
+        if extra.get("check"):
+            cok2, cline2 = extra["check"](log2, st2)
+            ok2 = ok2 and cok2
+            line2 += "; " + cline2
+        res.append((ok2, line2))
     if sess:
         ok = ok and sess[1](r)
         line += (f"; USB/IP: {r.get('devlist')}, {len(r.get('steps', []))} control transfers "

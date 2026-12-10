@@ -921,6 +921,13 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         plan.cpu = c;
         try plan.note("cpu {s}: the SVD's <cpu> ({s})", .{ c, dv.cpu.?.name });
     };
+    // An SVD with no <cpu> (cmsis-svd-data's STM32F0 ones): the part its
+    // device names, as a machine file's `cpu` would (PLAN.md M33 FT-7).
+    if (plan.cpu.len == 0) if (device) |*dv| if (machine_file.cpuAlias(dv.name)) |al| {
+        plan.cpu = al.core;
+        plan.fpu_none = al.fpu_none;
+        try plan.note("cpu {s}: the SVD's device {s} (it has no <cpu>)", .{ al.core, dv.name });
+    };
     if (o.arch.len > 0) plan.arch = o.arch;
     if (plan.arch.len == 0) {
         if (mArchOf(plan.cpu)) |m| {
@@ -1774,6 +1781,41 @@ test "a new machine gets every library model of its family, or with --triage the
     var p4 = try std.json.parseFromSlice(Value, a, out.written(), .{});
     defer p4.deinit();
     try testing.expectEqual(0, p4.value.object.get("plugins").?.array.items.len);
+}
+
+test "an SVD with no <cpu> names the core by its device (cmsis-svd-data's STM32F072x: the M0; M33 FT-7)" {
+    const build_options = @import("build_options");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+    const base = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(base);
+    const svd_path = try std.fs.path.join(a, &.{ base, "f072.svd" });
+    defer a.free(svd_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = svd_path, .data =
+        \\<?xml version="1.0" encoding="utf-8"?>
+        \\<device schemaVersion="1.1"><name>STM32F072x</name><addressUnitBits>8</addressUnitBits><width>32</width>
+        \\<peripherals><peripheral><name>RCC</name><baseAddress>0x40021000</baseAddress>
+        \\<registers><register><name>CR</name><addressOffset>0x0</addressOffset></register></registers></peripheral></peripherals></device>
+    });
+    const lib_dir = try std.fs.path.join(a, &.{ build_options.src_root, "plugins", "lib" });
+    defer a.free(lib_dir);
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(a);
+    defer err.deinit();
+    const d = try std.fs.path.join(a, &.{ base, "m" });
+    defer a.free(d);
+    try testing.expectEqual(0, try run(a, io, &.{ build_options.hello_elf, "--out", d, "--svd", svd_path, "--library", lib_dir, "--reached-only", "--json" }, &out.writer, &err.writer));
+    const mpath = try std.fs.path.join(a, &.{ d, "machine.json" });
+    defer a.free(mpath);
+    const mtext = try Io.Dir.cwd().readFileAlloc(io, mpath, a, .limited(1 << 20));
+    defer a.free(mtext);
+    var p = try std.json.parseFromSlice(Value, a, mtext, .{});
+    defer p.deinit();
+    try testing.expectEqualStrings("cortex-m0", p.value.object.get("cpu").?.string);
+    try testing.expectEqualStrings("armv6m", p.value.object.get("arch").?.string);
 }
 
 test "a vector table's stack pointer has its low bits cleared, as the core does" {

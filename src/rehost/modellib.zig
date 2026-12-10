@@ -541,6 +541,66 @@ test "the shipped manifest knows the STM32H7: its SVD's device, its D3 page, its
     try testing.expect(g[0].args.?.object.get("dma_rx") == null);
 }
 
+test "the shipped manifest knows the STM32F0: its SVD's device, its RCC page, its channel DMA and USARTs (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    // cmsis-svd-data's STM32F072x.svd; a HAL build's stm32f0xx_hal_rcc.c.
+    try testing.expectEqualStrings("stm32f0", lib.familyOfDevice("STM32F072x").?);
+    try testing.expectEqualStrings("stm32f0", lib.familyOfImage("..stm32f0xx_hal_rcc.c..").?.id);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    // No SVD: the RCC's page has the F0's RCC (the F1's and G4's address too).
+    const page = try lib.match(aa, "stm32f0", null, 0x4002_1000, 0x1000, &amb);
+    try testing.expectEqual(1, page.len);
+    try testing.expectEqualStrings("stm32f0.rcc", page[0].model.id);
+    try testing.expectEqualStrings("f0", page[0].args.?.object.get("family").?.string);
+    // The SVD's "DMA": the channel DMA with the NVIC's three lines.
+    const d = try lib.match(aa, "stm32f0", "DMA", 0x4002_0000, 0x400, &amb);
+    try testing.expectEqualStrings("stm32f0.dma", d[0].model.id);
+    try testing.expectEqualStrings("dma_ch", d[0].model.model.?);
+    try testing.expectEqual(3, d[0].irqs.?.array.items.len);
+    // USART2 at the F0's interrupt with its request names; TIM6 at 17.
+    const u = try lib.match(aa, "stm32f0", "USART2", 0x4000_4400, 0x400, &amb);
+    try testing.expectEqual(28, u[0].irq.?);
+    try testing.expectEqualStrings("usart2_tx", u[0].args.?.object.get("dma_tx").?.string);
+    try testing.expectEqual(17, (try lib.match(aa, "stm32f0", "TIM6", 0x4000_1000, 0x400, &amb))[0].irq.?);
+    // The G4's USART2 is as it was.
+    try testing.expectEqual(38, (try lib.match(aa, "stm32g4", "USART2", 0x4000_4400, 0x400, &amb))[0].irq.?);
+}
+
+test "the shipped manifest knows the STM32L0: its SVD's LPUSART1, the IOPORT's GPIO, CSELR's requests (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    try testing.expectEqualStrings("stm32l0", lib.familyOfDevice("STM32L0x3").?);
+    try testing.expectEqualStrings("stm32l0", lib.familyOfImage("..stm32l0xx_hal_rcc.c..").?.id);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    // cmsis-svd-data names the LPUART "LPUSART1": the USART model at the
+    // L07x's interrupt (the SVD's own interrupt numbers are not the part's).
+    const u = try lib.match(aa, "stm32l0", "LPUSART1", 0x4000_4800, 0x400, &amb);
+    try testing.expectEqualStrings("stm32l0.usart", u[0].model.id);
+    try testing.expectEqual(29, u[0].irq.?);
+    try testing.expectEqualStrings("lpuart1_tx", u[0].args.?.object.get("dma_tx").?.string);
+    // No SVD: GPIOA on the IOPORT bus, its reset MODER.
+    const g = try lib.match(aa, "stm32l0", null, 0x5000_0000, 0x1000, &amb);
+    try testing.expectEqualStrings("stm32l0.gpio", g[0].model.id);
+    try testing.expectEqualStrings("0xebfffcff", g[0].args.?.object.get("moder").?.string);
+    const d = try lib.match(aa, "stm32l0", "DMA1", 0x4002_0000, 0x400, &amb);
+    try testing.expectEqualStrings("dma_ch", d[0].model.model.?);
+    try testing.expect(d[0].args.?.object.get("csel") != null);
+    try testing.expectEqualStrings("l0", (try lib.match(aa, "stm32l0", "Flash", 0x4002_2000, 0x400, &amb))[0].args.?.object.get("family").?.string);
+}
+
 test "an instance's several interrupt lines, a family's note and machine keys (M31 RE-3, M32 RE-6)" {
     var diag: []const u8 = "";
     var lib = try parse(testing.allocator, "/lib",

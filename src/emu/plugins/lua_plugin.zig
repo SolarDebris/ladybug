@@ -3159,6 +3159,136 @@ test "busdev typed fuzz streams: a sensor's replies, its interrupt's gaps, an EE
     try testing.expectEqual(@as(usize, 1), ts.sys.space.input.remaining());
 }
 
+test "stm32 F0/L0 RCC, PWR and FLASH: the ready bits, MSI range, VOSF and PECR's keys the HAL waits on (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv6m", "cpu": "cortex-m0", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "rcc0", "plugin": "lib-stm32", "model": "rcc", "base": "0x40021000", "size": "0x400", "args": { "family": "f0" } },
+        \\    { "name": "rccl", "plugin": "lib-stm32", "model": "rcc", "base": "0x40031000", "size": "0x400", "args": { "family": "l0" } },
+        \\    { "name": "pwrl", "plugin": "lib-stm32", "model": "pwr", "base": "0x40007000", "size": "0x400", "args": { "family": "l0" } },
+        \\    { "name": "fll", "plugin": "lib-stm32", "model": "flash", "base": "0x40022000", "size": "0x400", "args": { "family": "l0" } },
+        \\    { "name": "fl0", "plugin": "lib-stm32", "model": "flash", "base": "0x40032000", "size": "0x400", "args": { "family": "f1", "acr": "0x30" } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    // F0 (RM0091 6.4): HSI on and ready at reset; HSE, HSI48 (CR2) and
+    // the PLL ready once enabled; SWS = SW, HSI48's 0b11 too.
+    try testing.expectEqual(0x83, try ts.load(0x4002_1000));
+    try ts.store(0x4002_1000, 0x83 | (1 << 16) | (1 << 24));
+    try testing.expectEqual(0x83 | (3 << 16) | (3 << 24), try ts.load(0x4002_1000));
+    try ts.store(0x4002_1034, 1 << 16);
+    try testing.expectEqual((1 << 16) | (1 << 17), try ts.load(0x4002_1034));
+    try ts.store(0x4002_1004, 3);
+    try testing.expectEqual(0xf, try ts.load(0x4002_1004));
+    try testing.expectEqual(0x14, try ts.load(0x4002_1014)); // AHBENR
+    // L0 (RM0377 7.3): MSI on and ready, MSIRANGE 5; HSI16RDYF, HSI48RDY
+    // (CRRCR), SWS at CFGR 0x0c, LSIRDY/LSERDY in CSR.
+    try testing.expectEqual(0x300, try ts.load(0x4003_1000));
+    try testing.expectEqual(5, (try ts.load(0x4003_1004)) >> 13 & 7);
+    try ts.store(0x4003_1000, 0x300 | 1 | (1 << 24));
+    try testing.expectEqual(0x300 | 5 | (3 << 24), try ts.load(0x4003_1000));
+    try ts.store(0x4003_1008, 1);
+    try testing.expectEqual(3, try ts.load(0x4003_1008));
+    try ts.store(0x4003_100c, 1);
+    try testing.expectEqual(5, try ts.load(0x4003_100c));
+    try ts.store(0x4003_1050, 0x101);
+    try testing.expectEqual(0x303, (try ts.load(0x4003_1050)) & 0xffff);
+    // L0 PWR: range 2 at reset; VOSF never set, VREFINTRDYF set, REGLPF
+    // following LPRUN.
+    try testing.expectEqual(0x1000, try ts.load(0x4000_7000));
+    try testing.expectEqual(0x8, try ts.load(0x4000_7004));
+    try ts.store(0x4000_7000, 0x0800 | (1 << 14));
+    try testing.expectEqual(0x28, try ts.load(0x4000_7004));
+    // L0 FLASH: PECR locked; PRGKEYR's keys do nothing while PELOCK is
+    // set, PEKEYR's clear it, then PRGKEYR's PRGLOCK; SR READY|ENDHV.
+    try testing.expectEqual(7, try ts.load(0x4002_2004));
+    try ts.store(0x4002_2010, 0x8c9daebf);
+    try ts.store(0x4002_2010, 0x13141516);
+    try testing.expectEqual(7, try ts.load(0x4002_2004));
+    try ts.store(0x4002_200c, 0x89abcdef);
+    try ts.store(0x4002_200c, 0x02030405);
+    try testing.expectEqual(6, try ts.load(0x4002_2004));
+    try ts.store(0x4002_2010, 0x8c9daebf);
+    try ts.store(0x4002_2010, 0x13141516);
+    try testing.expectEqual(4, try ts.load(0x4002_2004));
+    try testing.expectEqual(0x0c, try ts.load(0x4002_2018));
+    try ts.store(0x4002_2000, 1); // LATENCY kept
+    try testing.expectEqual(1, try ts.load(0x4002_2000));
+    // The F0's FLASH: the F1's layout with RM0091's ACR reset.
+    try testing.expectEqual(0x30, try ts.load(0x4003_2000));
+    try testing.expectEqual(0x80, try ts.load(0x4003_2010));
+}
+
+test "stm32 channel DMA (F0/L0): a USART's TX on its channel, memory-to-memory, CSELR's choice, shared lines (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv6m", "cpu": "cortex-m0",
+        \\  "memory": [ { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "4K" } ],
+        \\  "peripherals": [
+        \\    { "name": "usart2", "plugin": "lib-stm32", "model": "usart", "base": "0x40004400", "size": "0x400", "irq": 28,
+        \\      "args": { "layout": "v2", "rx": "none", "dma_tx": "usart2_tx", "dma_rx": "usart2_rx" } },
+        \\    { "name": "dma1", "plugin": "lib-stm32", "model": "dma_ch", "base": "0x40020000", "size": "0x400", "irqs": [9, 10, 11],
+        \\      "args": { "lines": [0, 1, 1, 2, 2, 2, 2], "map": [[], ["usart1_tx"], [], ["usart2_tx"], ["usart2_rx"], [], []] } },
+        \\    { "name": "dmal", "plugin": "lib-stm32", "model": "dma_ch", "base": "0x40030000", "size": "0x400", "irqs": [20, 21, 22],
+        \\      "args": { "lines": [0, 1, 1, 2, 2, 2, 2], "csel": [{}, { "4": "usart2_tx", "5": "lpuart1_tx" }, {}, {}, {}, {}, {}] } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    try ts.store(0x2000_0000, 0x0021_6968); // "hi!"
+    try ts.store(0x4000_4400, 1 | 8); // USART2 CR1: UE, TE
+    // Channel 4: memory to TDR, MINC, TCIE; no data until DMAT.
+    try ts.store(0x4002_0000 + 0x08 + 20 * 3 + 0x8, 0x4000_4428);
+    try ts.store(0x4002_0000 + 0x08 + 20 * 3 + 0xc, 0x2000_0000);
+    try ts.store(0x4002_0000 + 0x08 + 20 * 3 + 0x4, 3);
+    try ts.store(0x4002_0000 + 0x08 + 20 * 3, 0x10 | 0x80 | 2 | 1);
+    try testing.expectEqualStrings("", ts.out.buffered());
+    try ts.store(0x4000_4408, 0x80); // CR3.DMAT
+    try testing.expectEqualStrings("hi!", ts.out.buffered());
+    try testing.expectEqual(0, try ts.load(0x4002_0000 + 0x08 + 20 * 3 + 0x4)); // CNDTR
+    try testing.expectEqual(1, (try ts.load(0x4002_0000 + 0x08 + 20 * 3)) & 1); // EN stays
+    try testing.expectEqual(0x7 << 12, try ts.load(0x4002_0000)); // GIF4, TCIF4, HTIF4
+    try testing.expect(IrqLevels.level[11] and !IrqLevels.level[10]);
+    try ts.store(0x4002_0004, 1 << 12); // CGIF4
+    try testing.expectEqual(0, try ts.load(0x4002_0000));
+    try testing.expect(!IrqLevels.level[11]);
+    // Channel 2 memory-to-memory, a word: at once, on the channel 2-3 line.
+    try ts.store(0x4002_0000 + 0x08 + 20 * 1 + 0x8, 0x2000_0000);
+    try ts.store(0x4002_0000 + 0x08 + 20 * 1 + 0xc, 0x2000_0100);
+    try ts.store(0x4002_0000 + 0x08 + 20 * 1 + 0x4, 1);
+    try ts.store(0x4002_0000 + 0x08 + 20 * 1, 0x4000 | (2 << 10) | (2 << 8) | 2 | 1);
+    try testing.expectEqual(0x0021_6968, try ts.load(0x2000_0100));
+    try testing.expect(IrqLevels.level[10]);
+    // CSELR: channel 2 serves USART2's TX only once its field selects 4.
+    try ts.store(0x2000_0200, 0x4b4f); // "OK"
+    try ts.store(0x4003_0000 + 0x08 + 20 * 1 + 0x8, 0x4000_4428);
+    try ts.store(0x4003_0000 + 0x08 + 20 * 1 + 0xc, 0x2000_0200);
+    try ts.store(0x4003_0000 + 0x08 + 20 * 1 + 0x4, 2);
+    try ts.store(0x4003_0000 + 0x08 + 20 * 1, 0x10 | 0x80 | 1);
+    try testing.expectEqualStrings("hi!", ts.out.buffered());
+    try ts.store(0x4003_00a8, 4 << 4);
+    try testing.expectEqualStrings("hi!OK", ts.out.buffered());
+    try testing.expectEqual(4 << 4, try ts.load(0x4003_00a8));
+}
+
+test "stm32 EXTI: SWIER pends an unmasked line, PR clears it, a line per group (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv6m", "cpu": "cortex-m0", "memory": [],
+        \\  "peripherals": [ { "name": "exti", "plugin": "lib-stm32", "model": "exti", "base": "0x40010400", "size": "0x400",
+        \\    "irqs": [5, 6, 7], "args": { "imr": "0x0f940000", "lines": [[0, 1], [2, 3], [4, 15]] } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    try testing.expectEqual(0x0f94_0000, try ts.load(0x4001_0400));
+    try ts.store(0x4001_0410, 1 << 2); // masked: nothing pends
+    try testing.expectEqual(0, try ts.load(0x4001_0414));
+    try ts.store(0x4001_0400, 0x0f94_0000 | (1 << 13));
+    try ts.store(0x4001_0410, 1 << 13);
+    try testing.expectEqual(1 << 13, try ts.load(0x4001_0414));
+    try testing.expect(IrqLevels.level[7] and !IrqLevels.level[6]);
+    try ts.store(0x4001_0414, 1 << 13);
+    try testing.expectEqual(0, try ts.load(0x4001_0414));
+    try testing.expectEqual(0, (try ts.load(0x4001_0410)) & (1 << 13));
+    try testing.expect(!IrqLevels.level[7]);
+}
+
 test "nrf UART: console input wakes a core waiting in WFI for RXDRDY" {
     const ts = try TestSys.init(
         \\{ "arch": "armv7m", "memory": [],
