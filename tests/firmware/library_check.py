@@ -55,6 +55,23 @@ note says, to its console:
                      programs, side-set clock, autopush/autopull at 8
                      bits, MOSI read back as MISO
 
+And the STM32H7's (PLAN.md M33 FT-7), STM32CubeH7 v1.13.1's examples as
+their STM32CubeIDE projects build them (build_library.sh); QEMU has no H7
+board either, so again the reference is what the source prints:
+
+  h7-printf          STM32H743I-EVAL UART_Printf: PWR's voltage scaling,
+                     PLL1 from HSE to 400 MHz, FLASH latency, USART1's baud
+                     rate from the clock tree, printf
+  h7-uart-dma        UART_HyperTerminal_DMA: USART1 through DMA1 streams 7
+                     and 5 chosen by DMAMUX1, ten characters of console
+                     input received by DMA and sent back
+  h7-timebase        NUCLEO-H743ZI HAL_TimeBase_TIM: no console; TIM6 as the
+                     HAL tick, read from --mmio-log -- its PSC and ARR from
+                     the clock tree the HAL reads back, its update interrupt
+                     every 200000 instructions (1 ms)
+
+Each H7 machine is the family's map (ITCM at 0, no boot alias of flash).
+
 Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
 images in firmware/images/agent-trial/; firmware/build_library.sh's).
 """
@@ -121,6 +138,43 @@ EXAMPLES = {
                    os.path.join(LIB, "rp2040/bootrom.bin"), 4_000_000_000,
                    ["BUS RESET", "Set address 2", "Device Enumerated", "RX 19 bytes from host",
                     "Sent 19 bytes to host", "RX 64 bytes from host"]),
+    "h7-printf": (os.path.join(LIB, "stm32h7/uart_printf.elf"), os.path.join(LIB, "stm32h7/STM32H743x.svd"), None,
+                  20_000_000, ["\n\r UART Printf Example: retarget the C library printf function to the UART\n\r",
+                               "** Test finished successfully. **"]),
+    "h7-uart-dma": (os.path.join(LIB, "stm32h7/uart_dma.elf"), os.path.join(LIB, "stm32h7/STM32H743x.svd"), None,
+                    20_000_000, ["\n\r ****UART-Hyperterminal communication based on DMA****\n\r Enter 10 characters "
+                                 "using keyboard :\n\r0123456789\n\r Example Finished\n\r"]),
+    "h7-timebase": (os.path.join(LIB, "stm32h7/timebase_tim.elf"), os.path.join(LIB, "stm32h7/STM32H743x.svd"), None,
+                    3_000_000, []),
+}
+
+
+def timebase_tim(log, stop):
+    """HAL_TimeBase_TIM's TIM6 from --mmio-log: the HAL's HAL_InitTick
+    programs it for 1 MHz (PSC 199: the 200 MHz timer clock it reads back
+    from the RCC's tree -- PCLK1 100 MHz, APB1 divided, so doubled) and a
+    1 ms period (ARR 999); its update interrupt (exception 70, TIM6_DAC)
+    then comes every 200000 instructions (one a cycle) and HAL_Delay waits
+    on the ticks. What the check reads: (ok, the line)."""
+    lines = [json.loads(x) for x in open(log)][1:] if os.path.exists(log) else []
+    w = {(x["addr"] - 0x40001000): x["value"] for x in lines if x.get("op") == "w"}
+    ent = [x["t"] for x in lines if x.get("exc") == 70 and x.get("event") != "return"]
+    gaps = sorted({b - a for a, b in zip(ent[1:], ent[2:])})
+    ok = (w.get(0x28) == 199 and w.get(0x2c) == 999 and len(ent) >= 10 and gaps
+          and gaps[0] >= 199_990 and gaps[-1] <= 200_010 and (stop.get("symbol") or "").split("+")[0] in
+          ("HAL_GetTick", "HAL_Delay", "main", "HAL_IncTick", "TIM6_DAC_IRQHandler", "HAL_TIM_IRQHandler",
+           "HAL_TIM_PeriodElapsedCallback"))
+    return ok, (f"TIM6 PSC {w.get(0x28)} ARR {w.get(0x2c)}, {len(ent)} update interrupts, "
+                f"{gaps[0] if gaps else None}-{gaps[-1] if gaps else None} instructions apart")
+
+
+# The examples' runs beyond the console: an --end-output marker (the
+# example then idles), console input, an --mmio-log window and its check.
+EXAMPLE_RUNS = {
+    "h7-printf": {"end": "Test finished successfully. **"},
+    "h7-uart-dma": {"end": "Example Finished", "console_in": "0123456789",
+                    "shipped": os.path.join(ROOT, "machines", "nucleo-h743zi.json")},
+    "h7-timebase": {"mmio_log": "0x40001000+0x400", "check": timebase_tim},
 }
 
 
@@ -296,23 +350,58 @@ def example(lb, name, tmp):
             if p.get("model") == "usbctrl":
                 p["usb"] = {"usbip": sock, "exit_on_detach": True}
     json.dump(m, open(mpath, "w"), indent=1)
+    extra = EXAMPLE_RUNS.get(name, {})
+    args = []
+    if extra.get("end"):
+        args += ["--end-output", extra["end"]]
+    if extra.get("console_in"):
+        cin = os.path.join(out, "console-in.txt")
+        open(cin, "w").write(extra["console_in"])
+        args += ["--console-in", cin]
+    log = os.path.join(out, "mmio.jsonl")
+    if extra.get("mmio_log"):
+        args += ["--mmio-log", log, "--mmio-log-range", extra["mmio_log"]]
     if sess:
         r, rc, j, err = usb_run(lb, mpath, image, budget, sock, sess[0])
     else:
-        rc, j, err = jrun(lb, ["emu", "-M", mpath, "--max-insns", str(budget), image])
+        rc, j, err = jrun(lb, ["emu", "-M", mpath, "--max-insns", str(budget)] + args + [image])
     con = j.get("console", "")
     st = j.get("stop", {})
     missing = [w for w in want if w not in con]
     ok = rc == 0 and not missing and not st.get("fault")
+    if extra.get("end"):
+        ok = ok and st.get("kind") == "end_output"
     line = (f"{name}: {sj.get('family')} first round ({len(sj.get('plugins', []))} library models, cpus "
             f"{m.get('cpus', 1)}): {len(con)} B of console, stop {st.get('kind')} at {st.get('symbol')}"
             + (f"; missing {missing!r}" if missing else "") + (f"; {err.strip()[-200:]}" if rc != 0 else ""))
+    if extra.get("check"):
+        cok, cline = extra["check"](log, st)
+        ok = ok and cok
+        line += "; " + cline
+    if sj.get("family") == "stm32h7":
+        # The family's map: ITCM at 0, where scaffold would otherwise put
+        # an STM32's boot alias of flash (PLAN.md M33 FT-7).
+        mem = {r.get("name"): r for r in m.get("memory", [])}
+        mok = "flash_alias" not in mem and mem.get("itcm", {}).get("base") in ("0x0", "0x00000000")
+        ok = ok and mok
+        line += f"; memory {', '.join(sorted(mem))}"
+    res = [(ok, line)]
+    if extra.get("shipped"):
+        # The same run on the board's machine file in machines/.
+        rc2, j2, err2 = jrun(lb, ["emu", "-M", extra["shipped"], "--max-insns", str(budget)] + args + [image])
+        con2 = j2.get("console", "")
+        miss2 = [w for w in want if w not in con2]
+        res.append((rc2 == 0 and not miss2 and j2.get("stop", {}).get("kind") == "end_output",
+                    f"{name}: on {os.path.relpath(extra['shipped'], ROOT)}: {len(con2)} B of console, stop "
+                    f"{j2.get('stop', {}).get('kind')}" + (f"; missing {miss2!r}" if miss2 else "")
+                    + (f"; {err2.strip()[-200:]}" if rc2 != 0 else "")))
     if sess:
         ok = ok and sess[1](r)
         line += (f"; USB/IP: {r.get('devlist')}, {len(r.get('steps', []))} control transfers "
                  f"{[s[1] for s in r.get('steps', [])]}, product {r.get('product')!r}, echoes {r.get('echo')}"
                  + (f" -- {r['error']}" if r.get("error") else ""))
-    return name, [(ok, line)], time.time() - t0
+        res = [(ok, line)]
+    return name, res, time.time() - t0
 
 
 def main():

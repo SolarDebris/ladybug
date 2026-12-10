@@ -76,6 +76,34 @@ fn regsFor(gpa: Allocator, arch: []const u8, schema_regs: []const @import("../em
         .thumb = false,
         .ret = "x10",
         .args = &.{ "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17" },
+    } else if (std.mem.eql(u8, arch, "arm-a")) .{
+        // A32 (PLAN.md M33 FT-7): BL writes lr, AAPCS.
+        .names = &.{ "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15" },
+        .pc = "r15",
+        .link = "r14",
+        .saved = &.{ "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r13" },
+        .thumb = false,
+        .ret = "r0",
+        .args = &.{ "r0", "r1", "r2", "r3" },
+    } else if (std.mem.eql(u8, arch, "arm-a64")) .{
+        // AArch64: BL writes x30, AAPCS64.
+        .names = &.{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30", "sp", "pc" },
+        .pc = "pc",
+        .link = "x30",
+        .saved = &.{ "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "sp" },
+        .thumb = false,
+        .ret = "x0",
+        .args = &.{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7" },
+    } else if (std.mem.eql(u8, arch, "mips32")) .{
+        // MIPS32 o32: JAL/JALR write ra the address past the delay slot,
+        // which ends the block.
+        .names = &.{ "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27", "r28", "r29", "r30", "r31", "pc" },
+        .pc = "pc",
+        .link = "r31",
+        .saved = &.{ "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r28", "r29", "r30" },
+        .thumb = false,
+        .ret = "r2",
+        .args = &.{ "r4", "r5", "r6", "r7" },
     } else return null;
     var offs = try gpa.alloc(u32, w.names.len);
     var r = Regs{ .offsets = offs, .pc = 0, .link = 0, .saved = &.{}, .thumb = w.thumb, .ret = 0 };
@@ -151,6 +179,10 @@ pub const Layout = enum {
     cortex_m,
     /// The ESP32-C3's peripheral space.
     esp32c3,
+    /// MIPS32: KSEG1 (uncached, 0xa0000000-0xbfffffff) outside the
+    /// image's own memory, which is where a bare-metal or boot-loader MIPS
+    /// image reaches its devices (a Malta's UART at 0xb80003f8).
+    mips,
     /// Anything outside the image's own segments.
     outside_image,
 
@@ -160,6 +192,10 @@ pub const Layout = enum {
             .cortex_m => (addr >= 0x4000_0000 and addr < 0x6000_0000) or (addr >= 0xa000_0000 and addr < 0xa000_1000) or
                 (addr >= 0xe000_0000 and addr < 0x1_0000_0000),
             .esp32c3 => addr >= 0x6000_0000 and addr < 0x600d_1000,
+            .mips => addr >= 0xa000_0000 and addr < 0xc000_0000 and for (segs_end) |s| {
+                const lo = s[0] & 0x1fff_ffff;
+                if ((addr & 0x1fff_ffff) >= lo and (addr & 0x1fff_ffff) < lo + (s[1] - s[0])) break false;
+            } else true,
             .outside_image => for (segs_end) |s| {
                 if (addr >= s[0] and addr < s[1]) break false;
             } else true,
@@ -599,12 +635,18 @@ pub fn machineText(a: Allocator, t: *const identify.Target, alias: ?u64) !?[]u8 
         .thumb => .{ "armv7m", "cortex-m4" },
         .riscv32 => .{ "rv32imac", "rv32" },
         .riscv64 => .{ "rv64imac", "rv64" },
+        .arm => .{ "armv7a", "cortex-a15" },
+        .aarch64 => .{ "armv8a", "cortex-a57" },
+        .mips => .{ "mips32r2", "24kc" },
+        .mipsel => .{ "mips32r2el", "24kc" },
         else => return null,
     };
+    // MIPS runs from KSEG0/KSEG1: the memory is at the physical address.
+    const phys: u64 = if (t.isas[0] == .mips or t.isas[0] == .mipsel) 0x1fff_ffff else std.math.maxInt(u64);
     var spans: std.ArrayList([2]u64) = .empty;
     for (t.image.segments) |sg| {
-        const lo = sg.addr & ~@as(u64, 0xfffff);
-        const hi = std.mem.alignForward(u64, sg.addr + sg.data.len + sg.zero_len, 0x100000);
+        const lo = (sg.addr & phys) & ~@as(u64, 0xfffff);
+        const hi = std.mem.alignForward(u64, (sg.addr & phys) + sg.data.len + sg.zero_len, 0x100000);
         try spans.append(a, .{ lo, hi });
     }
     std.mem.sort([2]u64, spans.items, {}, struct {
@@ -623,7 +665,7 @@ pub fn machineText(a: Allocator, t: *const identify.Target, alias: ?u64) !?[]u8 
     try w.writer.print("{{\"name\": \"triage\", \"arch\": \"{s}\", \"cpu\": \"{s}\", \"unmapped\": \"log\", \"memory\": [", .{ arch_cpu[0], arch_cpu[1] });
     // The flash: the span holding the entry (a flat image's base).
     var flash: usize = 0;
-    for (merged.items, 0..) |sp, i| if (t.image.entry >= sp[0] and t.image.entry < sp[1]) {
+    for (merged.items, 0..) |sp, i| if ((t.image.entry & phys) >= sp[0] and (t.image.entry & phys) < sp[1]) {
         flash = i;
     };
     for (merged.items, 0..) |sp, i| {
@@ -783,7 +825,7 @@ const usage =
     \\  compiler, interesting strings, the library functions `identify`
     \\  names, and the static device map -- which functions touch which
     \\  device registers, by constant propagation over the lifted code
-    \\  (Cortex-M and RISC-V). --svd names the registers.
+    \\  (Cortex-M, RISC-V, MIPS32, the A profile). --svd names the registers.
     \\
     \\  --max-blocks N   blocks the device map lifts at most (default 200000)
     \\  --strings N      interesting strings to list at most (default 60)
@@ -975,8 +1017,8 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             regs = try regsFor(ar, ta.arch, ta.schema);
             if (regs == null) map_note = try std.fmt.allocPrint(ar, "no device map for {s} yet", .{ta.arch});
         }
-    } else map_note = try std.fmt.allocPrint(ar, "no device map for {t} yet (Cortex-M and RISC-V)", .{target.isas[0]});
-    const layout: Layout = if (target.isas[0] == .thumb) .cortex_m else if (isEsp32c3(&target)) .esp32c3 else .outside_image;
+    } else map_note = try std.fmt.allocPrint(ar, "no device map for {t} yet (Cortex-M, RISC-V, the A profile and MIPS)", .{target.isas[0]});
+    const layout: Layout = if (target.isas[0] == .thumb) .cortex_m else if (isEsp32c3(&target)) .esp32c3 else if (target.isas[0] == .mips or target.isas[0] == .mipsel) .mips else .outside_image;
     if (sess != null and regs != null) {
         var ro: std.ArrayList(loader.Segment) = .empty;
         var spans: std.ArrayList([2]u64) = .empty;
@@ -1480,6 +1522,61 @@ test "the meet keeps what both states agree on" {
     try testing.expectEqual(@as(?u64, 1), a[0]);
     try testing.expectEqual(@as(?u64, null), a[1]);
     try testing.expect(!meet(&a, &b));
+}
+
+test "the device map of a lifted MIPS function: KSEG1 device addresses, a JAL past its delay slot (M33 FT-7)" {
+    const gpa = testing.allocator;
+    // At 0x80000100 (KSEG0, little-endian):
+    //   lui t0, 0xb800; ori t0, t0, 0x3f8   ; t0 = a Malta's UART THR
+    //   addiu t1, zero, 0x41; sb t1, 0(t0)  ; THR = 'A'
+    //   lbu t2, 5(t0)                       ; read LSR
+    //   jal 0x80000120; nop                 ; a call
+    //   jr ra; nop
+    // at 0x80000120: lw v0, 0(s0); jr ra; nop  (s0 unknown: no access)
+    var ram: [0x200]u8 = @splat(0);
+    const code = [_]u32{ 0x3c08b800, 0x350803f8, 0x24090041, 0xa1090000, 0x910a0005, 0x0c000048, 0, 0x03e00008, 0 };
+    for (code, 0..) |w, i| std.mem.writeInt(u32, ram[0x100 + 4 * i ..][0..4], w, .little);
+    for ([_]u32{ 0x8e020000, 0x03e00008, 0 }, 0..) |w, i| std.mem.writeInt(u32, ram[0x120 + 4 * i ..][0..4], w, .little);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "fw.bin", .data = &ram });
+    const img_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/fw.bin", .{tmp.sub_path});
+    defer gpa.free(img_path);
+    var d = session_mod.Diagnostic{};
+    const s = session_mod.Session.create(gpa, io, .{
+        .machine_path = "triage.json",
+        .machine_text = "{\"name\": \"t\", \"arch\": \"mips32r2el\", \"cpu\": \"24kc\", \"memory\": [{\"name\": \"ram\", \"kind\": \"ram\", \"base\": \"0x0\", \"size\": \"0x100000\"}], \"flash\": \"ram\"}",
+        .image_path = img_path,
+        .image_base = 0,
+        .image_format = .flat,
+    }, &d) catch |e| {
+        std.debug.print("session: {s}\n", .{d.message()});
+        return e;
+    };
+    defer s.destroy();
+    const ta = s.traceArch();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const regs = (try regsFor(arena.allocator(), ta.arch, ta.schema)).?;
+    const segs = [_]loader.Segment{.{ .addr = 0x8000_0000, .data = &ram, .writable = false }};
+    const img = Image{ .mem = .{ .segs = &segs }, .ro = &segs, .spans = &.{.{ 0x8000_0000, 0x8000_0200 }} };
+    var m = try deviceMap(gpa, s, regs, img, .mips, &.{.{ .addr = 0x8000_0100, .name = "f", .source = .symbol }}, .{});
+    defer m.deinit();
+    try testing.expectEqual(@as(usize, 2), m.accesses.items.len);
+    const w = m.accesses.items[0];
+    try testing.expect(w.write);
+    try testing.expectEqual(@as(u64, 0xb800_03f8), w.addr);
+    try testing.expectEqual(@as(?u64, 0x41), w.value);
+    try testing.expectEqual(@as(u64, 0x8000_010c), w.pc);
+    try testing.expectEqual(@as(u64, 0xb800_03fd), m.accesses.items[1].addr);
+    try testing.expectEqual(@as(usize, 2), m.funcs.items.len);
+    try testing.expectEqual(@as(u64, 0x8000_0120), m.funcs.items[1].addr);
+    try testing.expectEqual(Func.Source.call, m.funcs.items[1].source);
+    // KSEG1 over the image's own memory is not a device.
+    try testing.expect(!Layout.mips.isDevice(img.mem, img.spans, 0xa000_0104));
+    try testing.expect(!Layout.mips.isDevice(img.mem, img.spans, 0x9000_0000));
 }
 
 test "the device map of a lifted Cortex-M function: a literal-pool base, a store, a poll, a call" {

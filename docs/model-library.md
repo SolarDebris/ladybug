@@ -42,6 +42,7 @@ says).
 | STM32F1 | RCC, PWR, FLASH, GPIO (CRL/CRH), USART v1, TIM |
 | STM32F2/F4/F7 | RCC, PWR (over-drive), FLASH, GPIO, USART v1 (F7: v2), TIM |
 | STM32L4/G4 | RCC (L4 with MSI; G4), PWR, FLASH, GPIO, USART/LPUART v2, TIM |
+| STM32H7 (M33 FT-7) | RCC (PLL1-3, CSI, HSI48; the clock tree as the HAL reads it back), PWR (the LDO supply, D3CR/CSR1 voltage-scaling ready), FLASH (two banks, ACR's mirror, OPTCR's key), GPIOA-K, USART/UART/LPUART v2, TIM2-7, I2C v2 (I2C1-4), the stream DMA (DMA1/DMA2: a USART's DMAT/DMAR requests through DMAMUX1, memory to memory) and DMAMUX1, EXTI/SYSCFG as storage, DBGMCU's IDCODE (an H743, revision V); the memory map (ITCM at 0, DTCM, AXI SRAM, SRAM1-4, backup SRAM, 2 MiB flash). machines/nucleo-h743zi.json is the family's first round. Not the H7's SPI: a block of its own (CFG1/CFG2, TXDR/RXDR), which spi_v2 is not |
 | nRF51/nRF52 | CLOCK/POWER, UART/UARTE, RTC, TIMER, RNG, TWI, GPIOTE/TEMP/ECB/ADC (events at once), NVMC (with the flash's stores routed to it), the PPI (an `nrf.lua` model's event triggers the tasks its channels name: Zephyr's UARTE driver waits for TXSTOPPED through ENDTX -> STOPTX; M31 RE-3), GPIO/WDT as storage, nRF51 FICR, an nRF52 UICR with PSELRESET programmed (M31 RE-3) |
 | ESP32-C3 | UART, TIMG, SYSTIMER, AES, SHA, RSA, HMAC, DS, GDMA (`plugins/esp32c3.lua`'s) |
 | ESP32-S3 (M29 CV-2) | AES, SHA (with the SHA-512 family), RSA and DS (4096 bits), HMAC, GDMA (the S3's map): `plugins/esp32c3.lua`'s with the S3's args |
@@ -137,3 +138,14 @@ part has a QEMU board. The RP2040's `multicore_runner` (both cores from
 the boot ROM, boot2 through XIP_SSI, core 1 launched and fed functions
 over the FIFOs) and `multicore_fifo_irqs` (each core's FIFO interrupt,
 `sleep_ms` on the TIMER).
+
+The STM32H7's are STM32CubeH7 v1.13.1's (PLAN.md M33 FT-7), built as
+their STM32CubeIDE projects list them; QEMU has no H7 board, nor does ST's
+fork. STM32H743I-EVAL's `UART_Printf` (PWR's voltage scaling, PLL1 from
+HSE to 400 MHz, FLASH latency, USART1's baud rate from the clock tree,
+printf) and `UART_HyperTerminal_DMA` (USART1 through DMA1 and DMAMUX1, ten
+characters of console input received by DMA and sent back, also on
+machines/nucleo-h743zi.json); NUCLEO-H743ZI's `HAL_TimeBase_TIM`, which
+prints nothing: the check reads TIM6 from `--mmio-log` -- the prescaler
+and period the HAL computes from the clock tree it reads back, its update
+interrupt every 200000 instructions (1 ms at 200 MHz).

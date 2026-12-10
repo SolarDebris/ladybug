@@ -504,6 +504,43 @@ test "the shipped manifest parses, and every plugin it names exists" {
     }
 }
 
+test "the shipped manifest knows the STM32H7: its SVD's device, its D3 page, its DMA and USARTs (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    // cmsis-svd-data's STM32H743x.svd names its device so; a HAL build's
+    // asserts name stm32h7xx_hal_rcc.c.
+    try testing.expectEqualStrings("stm32h7", lib.familyOfDevice("STM32H743x").?);
+    try testing.expectEqualStrings("stm32h7", lib.familyOfImage("..stm32h7xx_hal_rcc.c..").?.id);
+    try testing.expect(lib.family("stm32h7").?.memory != null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    // No SVD: RCC and PWR share a 4 KiB page of D3's AHB4, at their own bases.
+    const page = try lib.match(aa, "stm32h7", null, 0x5802_4000, 0x1000, &amb);
+    try testing.expectEqual(2, page.len);
+    try testing.expectEqualStrings("stm32h7.rcc", page[0].model.id);
+    try testing.expectEqual(0x5802_4400, page[0].base);
+    try testing.expectEqualStrings("stm32h7.pwr", page[1].model.id);
+    // The F4's RCC address is nothing on the H7 (its D2 AHB1 has the DMAs at 0x40020000).
+    for (try lib.match(aa, "stm32h7", null, 0x4002_3000, 0x1000, &amb)) |m| try testing.expect(!std.mem.eql(u8, m.model.id, "stm32f4.rcc"));
+    // By SVD name: the H7's FLASH is "Flash"; DMA1 has a line per stream.
+    try testing.expectEqualStrings("stm32h7.flash", (try lib.match(aa, "stm32h7", "Flash", 0x5200_2000, 0x1000, &amb))[0].model.id);
+    const d = try lib.match(aa, "stm32h7", "DMA1", 0x4002_0000, 0x400, &amb);
+    try testing.expectEqualStrings("stm32h7.dma", d[0].model.id);
+    try testing.expectEqual(8, d[0].irqs.?.array.items.len);
+    // USART1 at the H7's base with its DMAMUX1 request ids; the G4's
+    // USART2 keeps no DMA arguments.
+    const u = try lib.match(aa, "stm32h7", "USART1", 0x4001_1000, 0x400, &amb);
+    try testing.expectEqualStrings("stm32.usart_v2", u[0].model.id);
+    try testing.expectEqual(@as(i64, 41), u[0].args.?.object.get("dma_rx").?.integer);
+    const g = try lib.match(aa, "stm32g4", "USART2", 0x4000_4400, 0x400, &amb);
+    try testing.expect(g[0].args.?.object.get("dma_rx") == null);
+}
+
 test "an instance's several interrupt lines, a family's note and machine keys (M31 RE-3, M32 RE-6)" {
     var diag: []const u8 = "";
     var lib = try parse(testing.allocator, "/lib",
