@@ -445,7 +445,7 @@ local i2c = {}
 function i2c.create(dev, args)
   local s = { v2 = (args.layout or "v1") == "v2", devices = {}, log = args.log and true or false,
               transactions = 0, nacks = 0 }
-  for i, spec in ipairs(args.devices or {}) do s.devices[i] = busdev.new(spec, dev) end
+  s.devices = busdev.devices(args.devices, dev, { ticks = true })
   i2c.reset(s, dev)
   busdev.start(s.devices, dev)
   return s
@@ -753,9 +753,8 @@ local SPI_DEV = {} -- spi self -> its dev, for the chip-select watcher
 function spi.create(dev, args)
   local s = { v2 = (args.layout or "v1") == "v2", devices = {}, log = args.log and true or false,
               frames = 0 }
+  s.devices = busdev.devices(args.devices, dev)
   for i, spec in ipairs(args.devices or {}) do
-    local d = busdev.new(spec, dev)
-    s.devices[i] = d
     local letter = pin_ref(spec.cs)
     if letter then
       CS_WATCH[letter] = CS_WATCH[letter] or {}

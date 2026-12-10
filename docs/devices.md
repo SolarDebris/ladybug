@@ -96,7 +96,8 @@ counters say 2: the files were written back.
 
 A device spec's `"fuzz": true` gives the device a stream of the fuzz input
 of its own, named `<controller>.<spec "name", or the type>` (`"fuzz":
-"NAME"` names it). The input is then *typed*: the magic `LBS1`, then
+"NAME"` names it); two devices of one controller on the same stream (two
+unnamed sensors) are refused -- give each a `"name"`. The input is then *typed*: the magic `LBS1`, then
 records `u8 name length, name, u8 kind, u16le data length, data` to the
 end. The record with the empty name is the default stream -- what
 `"unmapped": "fuzz"`, the MMIO models, `"net"`/`"usb"` with `"fuzz": true`,
@@ -108,7 +109,7 @@ default stream, as it always was. `src/fuzz/streams.zig` has the format.
 |---|---|---|
 | `sensor` | replies (1): entries `u8 register, u8 n, n bytes` | a read starting at register R takes R's next unused entry, its n bytes first, then the model |
 | `at24c`, `spinor` | patches (3): entries `u32le offset, u16le n, n bytes` | laid over the contents at the exec's first access (a run-local overlay: never written to the host file); a write or erase there replaces them |
-| a sensor's `"int": {"line": L, "every": N}` | deltas (2), the stream `<name>.int`: `u32le` gaps | its data-ready pin: a pulse on the controller's irq line L (an index into its `irqs`) every N instructions, each next gap from the stream while it lasts (STM32 I2C only: the controller forwards its timer) |
+| a sensor's `"int": {"line": L, "every": N}` | deltas (2), the stream `<name>.int`: `u32le` gaps | its data-ready pin: a pulse on the controller's irq line L (an index into its `irqs`) every N instructions, each next gap from the stream while it lasts (STM32 I2C only: the controller forwards its timer; on any other controller -- a sensor on SPI, the nRF and ESP controllers -- `"int"` is refused) |
 
 With no record for it, or once its stream is used up, a device answers as
 its model does, so a typed seed with empty records is the modelled run.
@@ -117,7 +118,12 @@ bytes at boundary values, entries duplicated, dropped or re-addressed; gaps
 halved, doubled, made small, bursts inserted; a patch's 1/2/4-byte windows
 at boundary values, its offset nudged, patches grown or added -- each one
 time in three left to the byte-level havoc instead. A crash file is the
-whole input: `ladybug emu --machine M --input CRASH --start ...` replays it.
+whole input: `ladybug emu --machine M --input CRASH --start ...` replays it,
+and a `--console-input` campaign's with `--console-in CRASH` (the console
+gets the default record, the devices their named ones, as in the campaign).
+The mutator mutates the record a device reads (of two with one name, the
+first) and copies through what it cannot reach -- records past the 32nd,
+entries past the 256th, a partial entry or header at the end.
 `tests/firmware/fuzz_bus_check.py` (the gate's `fuzz-bus`) finds the planted
 bugs of firmware/io/stm32g474-busfuzz this way.
 

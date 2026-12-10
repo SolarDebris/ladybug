@@ -4,7 +4,8 @@
 --
 -- A device is a plain table -- its state, which the controller keeps in its
 -- own `self.devices`, so it is snapshotted with the controller -- made by
--- busdev.new(spec) from one entry of the controller's args.devices:
+-- busdev.devices(args.devices, dev, opts), busdev.new(spec, dev, opts) for
+-- each entry of the controller's args.devices:
 --
 --   { "type": "at24c",   "addr": "0x50", "size": 4096, "file": "eeprom" }
 --   { "type": "spinor",  "cs": "PA4", "size": "4M", "jedec": "0xef4016", "file": "flash" }
@@ -128,8 +129,11 @@ local function st_read(d, dev, off)
   end
   return d.mem[off] or d.blank
 end
+-- A write or erase replaces patched bytes: the overlay is built first (a
+-- write before the exec's first read would else be hidden by it later).
 local function st_write(d, dev, off, byte)
-  if d.fzmem then d.fzmem[off] = nil end -- written: the overlay's byte is gone
+  local fm = fz_overlay(d, dev)
+  if fm then fm[off] = nil end -- written: the overlay's byte is gone
   if d.file then
     if d.file_rw then dev:file_write(d.file, off, string.char(byte))
     else d.mem[off] = byte end -- a read-only image: the run's own copy
@@ -151,8 +155,9 @@ local function st_get(d, dev, off)
   return st_read(d, dev, off)
 end
 local function st_fill(d, dev, off, len, byte)
-  if d.fzmem then
-    for a in pairs(d.fzmem) do if a >= off and a < off + len then d.fzmem[a] = nil end end
+  local fm = fz_overlay(d, dev)
+  if fm then
+    for a in pairs(fm) do if a >= off and a < off + len then fm[a] = nil end end
   end
   if d.file and d.file_rw then
     dev:file_write(d.file, off, string.rep(string.char(byte), len))
@@ -179,7 +184,10 @@ local SSD_ARGS = { [0x81] = 1, [0x20] = 1, [0x21] = 2, [0x22] = 2, [0xa8] = 1, [
   [0xd5] = 1, [0xd9] = 1, [0xda] = 1, [0xdb] = 1, [0x8d] = 1, [0x26] = 6, [0x27] = 6,
   [0x29] = 5, [0x2a] = 5, [0xa3] = 2, [0xd6] = 1 }
 
-function M.new(spec, dev)
+-- opts.ticks: the controller forwards its timer ticks to busdev.tick (and
+-- calls busdev.start), so a sensor's "int" can pulse; without it "int" is
+-- refused rather than never pulsing.
+function M.new(spec, dev, opts)
   local t = spec.type
   local d = { type = t, name = spec.name or t, file = spec.file, mem = {}, blank = 0xff,
               log = spec.log and true or false, count = 0 }
@@ -248,10 +256,33 @@ function M.new(spec, dev)
   end
   if spec.int then
     if d.type ~= "sensor" then error("busdev: \"int\" is a sensor's (its data-ready pin)") end
+    if not (opts and opts.ticks) then
+      error("busdev: " .. dev.name .. ": a sensor's \"int\" needs a controller that forwards its timer "
+        .. "ticks to busdev.tick (the STM32 I2C); this one would never pulse it")
+    end
     d.int = { line = num(spec.int.line) or 0, every = num(spec.int.every) or 100000 }
     if d.int.every < 1 then error("busdev: a sensor's int.every must be at least 1") end
   end
   return d
+end
+
+-- A controller's devices from its args.devices (opts as for new). Two
+-- devices on one fuzz stream (two unnamed sensors with "fuzz": true would
+-- both read <controller>.sensor) are refused: give each a "name".
+function M.devices(specs, dev, opts)
+  local list, by = {}, {}
+  for i, spec in ipairs(specs or {}) do
+    local d = M.new(spec, dev, opts)
+    if d.fz then
+      if by[d.fz] then
+        error("busdev: " .. dev.name .. ": devices " .. by[d.fz] .. " and " .. i .. " both read the fuzz stream '"
+          .. d.fz .. "'; give each a \"name\"")
+      end
+      by[d.fz] = i
+    end
+    list[i] = d
+  end
+  return list
 end
 
 -- ---------------- interrupts ----------------

@@ -235,6 +235,17 @@ pub const Run = struct {
     budget: ?u64 = null,
     snap_now: bool = false,
 
+    /// The fuzz input, fed after any start point as the fuzzer feeds it:
+    /// `--input`'s bytes, or with none a typed `--console-in`'s named
+    /// records (the console already holds its default record).
+    fn feedInput(self: *const Run, s: *Session) void {
+        if (self.input.len > 0) {
+            s.sys.space.input.setFuzz(self.input);
+        } else if (ladybug.emu.streams.isTyped(self.console_data)) {
+            s.sys.space.input.typed = self.console_data;
+        }
+    }
+
     fn sess(self: *Run) *Session {
         return self.s_.?;
     }
@@ -404,7 +415,11 @@ pub const Run = struct {
                 try err.print("ladybug: cannot read console input '{s}': {t}\n", .{ opts.console_in, e });
                 return EXIT_SETUP;
             };
-            s.sys.space.console_in.reset(self.console_data);
+            // A console-mode fuzz input that is typed (a `fuzz --console-input`
+            // crash): the console gets its default record, as the fuzzer gave
+            // it, and the devices their named records once the input is fed
+            // (`feedInput`; PLAN.md M33 FT-5).
+            s.sys.space.console_in.reset(ladybug.emu.streams.defaultOf(self.console_data));
         }
         // Console input with a timeline (src/emu/io/input_log.zig): replayed from
         // a log, recorded to one, or live -- which keeps it in memory, so the
@@ -487,7 +502,7 @@ pub const Run = struct {
             // Build the machine as a boot does, then put the snapshot's state
             // over it: memory, core, devices, clock and input positions.
             _ = s.boot();
-            if (input.len > 0) s.sys.space.input.setFuzz(input);
+            self.feedInput(s);
             s.apply(snap, opts.force) catch |e| {
                 switch (e) {
                     error.Refused => try err.print("ladybug: cannot restore '{s}': {s}{s}\n", .{ restore_path, s.snap_diag.message(), if (opts.force) "" else " (--force to restore anyway)" }),
@@ -533,7 +548,7 @@ pub const Run = struct {
                 return EXIT_SETUP;
             };
         }
-        if (!restored and input.len > 0) s.sys.space.input.setFuzz(input);
+        if (!restored) self.feedInput(s);
 
         // Instrumentation (M12.SI I1): coverage, the profile and the analysis
         // scripts all attach through one core, and nothing is installed for a
