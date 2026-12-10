@@ -764,12 +764,21 @@ test "a link file: members in order, ends, the quantum no longer than a link's l
 
     // Refusals that say what is wrong, not how the parser failed.
     const said = [_]struct { []const u8, []const u8 }{
-        .{ \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}, "a": {"machine": "m", "image": "j"}}}
-        , "twice" },
-        .{ \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "uart", "ends": ["a:u0", "a:u0"]}]}
-        , "itself" },
-        .{ \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "uart", "ends": ["a:u0", "a:u1"], "baud": 0}]}
-        , "baud" },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}, "a": {"machine": "m", "image": "j"}}}
+            ,
+            "twice",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "uart", "ends": ["a:u0", "a:u0"]}]}
+            ,
+            "itself",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "uart", "ends": ["a:u0", "a:u1"], "baud": 0}]}
+            ,
+            "baud",
+        },
     };
     for (said) |c| {
         try testing.expectError(error.BadLinkFile, LinkFile.parse(gpa, c[0], "", &d));
