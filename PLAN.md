@@ -8667,6 +8667,14 @@ and are kept, so they have gaps.
   mode; (13) a split access reaches a device as single bytes, where
   QEMU's two parts keep their sizes (now at 1 KiB on the M profile with
   the Security Extension or an MPU on, before at 4 KiB).
+  *The fixes' merge gate (2026-12-10, Debug of 0855509 against 15f0d62's
+  ReleaseFast):* two failures, neither the change's: render ran out of
+  disk (the root btrfs at 99%, 32 GB of it the main checkout's
+  .zig-cache, cleared), and a64 t_el2c differed from QEMU once at #51125
+  (x11 and pc) while the disk was full and the host loaded -- six reruns
+  on the new and the previous build all match QEMU. render and arch
+  rerun on the same build: render 127 identical, every arch suite full,
+  0 failed, 0 skipped. t_el2c kept as a possible flake under load.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
