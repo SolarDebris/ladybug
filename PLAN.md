@@ -9338,6 +9338,84 @@ and are kept, so they have gaps.
   Fuzzware's own targets, and angr (which needs Python 3.11/3.12, not
   this host's 3.14) is revisited before the coverage stage. The other
   open questions take the design's recommendations.
+
+  *Details decided in S1-S2 (2026-12-10).* `occurrence` counts every
+  run of the `brcond` at that pc, symbolic or not, so `ADDR#N` names
+  the same execution in the run and in its replay. A shadow is kept
+  with the value it computes under the run's own input (`cur`); a
+  shadow whose `cur` disagrees with the concrete value (a register or
+  memory written behind the IR's back: a helper, an exception's
+  stacking) is dropped and counted (`stale`), so the expressions can
+  lag the machine but never contradict it. Memory the tracker shadows
+  is what the space resolves to anything but MMIO (an unresolved
+  address counts as memory); a non-RAM read is a source only if the
+  run asked for it. One solver process per query, through a file
+  (`DIR/query-N.smt2`, kept) and a kill at `--sym-timeout`; `push`/`pop`
+  in one process is S3's, where queries come many per run. The flipped
+  branch's query carries only the path constraints that share a
+  variable with it (KLEE's independence), and an answer is checked
+  under sym.zig's evaluator before it is used. The enumeration counts
+  the bits a query *demands* (a backwards pass: an extract, a constant
+  mask or shift narrows them, carries widen them only upward), not the
+  variables' widths: a 32-bit status register tested for one bit is one
+  bit, which is what makes the P2IM polls answerable in-tree. The
+  replay runs in-process from the run's start, captured in memory
+  (`Session.capture`), with the console muted; the checks replay again
+  in a fresh process. `--sym` refuses a typed input (FT-5's streams:
+  S5), live or logged console input, `--schedule threads` and the
+  taint options. Exit 5 is `emu --sym-flip`'s "not answered" (json.md).
+  The tracker's own tests sit in interp.zig beside taint's. The hooks
+  are compiled only into a `with_sym` instance of the interpreter that
+  `run` picks per block; `exec`, the compact form's fallback, is the
+  sym-free instance, so no other run executes a sym check.
+
+  *Done (2026-12-10): S1 and S2.* src/ir/sym.zig: the hash-consed
+  expressions, their evaluator (every scalar op against
+  `interp.evalScalar`, the double-width ones against
+  `interp.evalDouble`, edge and random operands at both widths), the
+  demanded-bits pass (a property test: no undemanded bit changes a
+  root), the enumeration, the SMT-LIB2 writer (a golden script) and
+  reply parser; the tracker (`Env.sym`, 19 hooks in the lifted
+  interpreter, tests in interp.zig: an input byte through memory and
+  arithmetic to a branch that flips; a register written behind the
+  IR's back drops its expression). src/analysis/solve.zig: sources
+  `fuzz`, `console`, `mem:ADDR+LEN`, `--sym-flip ADDR[#N]`, the solver
+  choice (`--solver CMD|none`, `$LADYBUG_SMT`, z3/bitwuzla/cvc5 on the
+  PATH, then the enumeration), the replay and `ladybug.solve/1`
+  (docs/json.md, docs/cli.md). Gate checks (gate/fuzz.py): `sym` (the
+  enumeration) and `sym-z3` on tests/firmware/fuzz/arch/sym.c's three
+  checks cmplog cannot pass on Cortex-M3, RV32 and MIPS (a*3+b and the
+  record's checksum answered by both, the CRC-8 over four bytes only by
+  z3, the enumeration saying `no-solver` and keeping the query); every
+  answer replays in the run and alone from the snapshot to its `win_*`.
+  `sym-p2im` and `sym-p2im-z3`: Fuzzware's groundtruth.csv targets on
+  its 46 P2IM unit-test images (sha256-pinned in
+  tests/firmware/sym_p2im.sha256), each searched by a coverage-guided
+  flip loop in the check (two seeds, all 0x00 and all 0xff; a branch's
+  untaken side flipped once; occurrences past 8 not offered; 150 runs
+  per image): 32 of the 66 cases reached, 17 by a solved input and 15
+  by a seed, every one confirmed by its input's own instruction trace
+  in order (`A -> B`); the same 32 with z3, about a minute each on
+  ReleaseFast. Speed, ReleaseFast, the P2IM CNC, median of 9 against
+  the reference build, new/old: JIT 0.986, `--no-jit` 0.968, `--no-jit
+  --no-opt` 0.983, the exact form (a taint run) 0.987 -- with the hooks
+  behind a runtime null check alone the exact form measured 1.04-1.06
+  (21 runs, twice), hence the comptime instance. Not done: `--sym-target` and the
+  generational search, the loop bound as a flag, MCP `solve`,
+  `--sym-max-queries` (S3); `--sym-mmio` (S4); `fuzz --solve-stalled`
+  (S5); `fuzz:STREAM` and `mmio:` sources (S3 with FT-5's streams);
+  push/pop in one solver process.
+  - Finding (S2's P2IM run): the 34 cases not reached are the 13
+    interrupt cases (these machines raise no interrupt, as `ladybug
+    fuzz` raises none), every K64F image (kinetis_mcg_init polls a
+    byte-wide clock register: 2031 polls eat a 2048-byte seed, and a
+    flip per poll is past the loop bound -- S4's MMIO models are the
+    answer, as Fuzzware's are), and the rest (USART-Read, Serial, the
+    ADC and I2C reads; not examined case by case: likely a receive
+    interrupt or a long poll chain).
+    Flipping the path's last branch whenever the input ran out (tried)
+    reached none of them and spent the budget on poll chains: S3's
+    search needs the loop bound per context, not per pc.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not

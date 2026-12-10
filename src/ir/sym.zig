@@ -859,12 +859,139 @@ pub fn parseReply(text: []const u8, values: []u128) ?Answer {
 /// of them together), the others at their run's values, until every
 /// `asserts` node is 1. True with `values` (by variable index) set; false
 /// if none is (unsat). Null if the variables are too wide to try.
+/// The bits of each node in `ids` (a `cone`, ascending) that can change a
+/// root's value (`roots`, each wholly demanded): a sound over-approximation,
+/// so the bits outside it may keep any value. A 32-bit status register
+/// tested for one bit demands that bit: what makes an MMIO poll's query
+/// small enough to enumerate.
+pub fn demanded(x: *const Exprs, gpa: Allocator, ids: []const Id, roots: []const Id) Allocator.Error![]u128 {
+    const d = try gpa.alloc(u128, ids.len);
+    @memset(d, 0);
+    for (roots) |r| if (r != 0) {
+        const i = Exprs.indexIn(ids, r);
+        d[i] = mask(x.nodes.items[r].w);
+    };
+    var i = ids.len;
+    while (i > 0) {
+        i -= 1;
+        const dn = d[i];
+        if (dn == 0) continue;
+        const n = x.nodes.items[ids[i]];
+        const w = n.w;
+        const add = struct {
+            fn f(xs: *const Exprs, is: []const Id, ds: []u128, child: Id, bits: u128) void {
+                if (child == 0 or bits == 0) return;
+                const k = Exprs.indexIn(is, child);
+                ds[k] |= bits & mask(xs.nodes.items[child].w);
+            }
+        }.f;
+        const full = struct {
+            fn f(xs: *const Exprs, c: Id) u128 {
+                return mask(xs.nodes.items[c].w);
+            }
+        }.f;
+        const konstB: ?u128 = if (n.b != 0 and x.nodes.items[n.b].kind == .konst) x.nodes.items[n.b].val else null;
+        const konstA: ?u128 = if (n.a != 0 and x.nodes.items[n.a].kind == .konst) x.nodes.items[n.a].val else null;
+        // Up to the highest demanded bit: carries only go up.
+        const low: u128 = mask(@intCast(128 - @clz(dn)));
+        switch (n.kind) {
+            .konst, .variable => {},
+            .add, .sub, .mul => {
+                add(x, ids, d, n.a, low);
+                add(x, ids, d, n.b, low);
+            },
+            .neg => add(x, ids, d, n.a, low),
+            .band => {
+                add(x, ids, d, n.a, dn & (konstB orelse full(x, n.a)));
+                add(x, ids, d, n.b, dn & (konstA orelse full(x, n.b)));
+            },
+            .bor => {
+                add(x, ids, d, n.a, dn & ~(konstB orelse 0));
+                add(x, ids, d, n.b, dn & ~(konstA orelse 0));
+            },
+            .bxor => {
+                add(x, ids, d, n.a, dn);
+                add(x, ids, d, n.b, dn);
+            },
+            .bnot => add(x, ids, d, n.a, dn),
+            .shl, .lshr, .ashr => if (konstB) |kb| {
+                if (kb < w) {
+                    const k: u7 = @intCast(kb);
+                    switch (n.kind) {
+                        .shl => add(x, ids, d, n.a, dn >> k),
+                        .lshr => add(x, ids, d, n.a, dn << k),
+                        else => {
+                            // The top k bits are copies of the sign.
+                            const sign_fill = if (k == 0) 0 else dn & ~mask(@intCast(w - k));
+                            add(x, ids, d, n.a, (dn << k) | (if (sign_fill != 0) @as(u128, 1) << @intCast(w - 1) else 0));
+                        },
+                    }
+                } else if (n.kind == .ashr) add(x, ids, d, n.a, @as(u128, 1) << @intCast(w - 1));
+            } else {
+                add(x, ids, d, n.a, full(x, n.a));
+                add(x, ids, d, n.b, full(x, n.b));
+            },
+            .extract => add(x, ids, d, n.a, dn << @intCast(n.lo)),
+            .concat => {
+                const wb = x.nodes.items[n.b].w;
+                add(x, ids, d, n.b, dn);
+                add(x, ids, d, n.a, dn >> @intCast(wb));
+            },
+            .zext => add(x, ids, d, n.a, dn),
+            .sext => {
+                const wa = x.nodes.items[n.a].w;
+                add(x, ids, d, n.a, dn | (if (dn >> @intCast(wa) != 0) @as(u128, 1) << @intCast(wa - 1) else 0));
+            },
+            .ite => {
+                add(x, ids, d, n.a, 1);
+                add(x, ids, d, n.b, dn);
+                add(x, ids, d, n.c, dn);
+            },
+            else => {
+                const ar = n.kind.arity();
+                if (ar >= 1) add(x, ids, d, n.a, full(x, n.a));
+                if (ar >= 2) add(x, ids, d, n.b, full(x, n.b));
+                if (ar >= 3) add(x, ids, d, n.c, full(x, n.c));
+            },
+        }
+    }
+    return d;
+}
+
+/// Scatter the low bits of `k` into the set bits of `m` (pdep).
+fn deposit(k: u64, m: u128) u128 {
+    var out: u128 = 0;
+    var rest = k;
+    var mm = m;
+    while (mm != 0) {
+        const low = mm & (~mm +% 1);
+        if (rest & 1 != 0) out |= low;
+        rest >>= 1;
+        mm &= mm - 1;
+    }
+    return out;
+}
+
 pub fn enumerate(x: *const Exprs, gpa: Allocator, asserts: []const Id, vars: []const u32, values: []u128, max_bits: u8) Allocator.Error!?bool {
-    var bits: u32 = 0;
-    for (vars) |vi| bits += x.vars.items[vi].w;
-    if (bits > max_bits) return null;
     const ids = try x.cone(gpa, asserts);
     defer gpa.free(ids);
+    // Only the bits the asserts can see are tried; the rest keep the run's.
+    const dem = try demanded(x, gpa, ids, asserts);
+    defer gpa.free(dem);
+    const masks = try gpa.alloc(u128, vars.len);
+    defer gpa.free(masks);
+    var bits: u32 = 0;
+    for (vars, 0..) |vi, j| {
+        const vid = x.vars.items[vi].id;
+        masks[j] = if (vid != 0 and std.sort.binarySearch(Id, ids, vid, struct {
+            fn f(a: Id, b: Id) std.math.Order {
+                return std.math.order(a, b);
+            }
+        }.f) != null) dem[Exprs.indexIn(ids, vid)] else 0;
+        bits += @popCount(masks[j]);
+    }
+    std.debug.assert(max_bits <= 32);
+    if (bits > max_bits) return null;
     const vals = try gpa.alloc(u128, ids.len);
     defer gpa.free(vals);
     const where = try gpa.alloc(usize, asserts.len);
@@ -877,10 +1004,10 @@ pub fn enumerate(x: *const Exprs, gpa: Allocator, asserts: []const Id, vars: []c
     var k: u64 = 0;
     while (k < total) : (k += 1) {
         var rest = k;
-        for (vars) |vi| {
-            const wv = x.vars.items[vi].w;
-            values[vi] = rest & @as(u64, @truncate(mask(wv)));
-            rest >>= @intCast(wv);
+        for (vars, 0..) |vi, j| {
+            const nb: u6 = @intCast(@popCount(masks[j]));
+            values[vi] = (x.vars.items[vi].cur & ~masks[j]) | deposit(rest, masks[j]);
+            rest >>= nb;
         }
         x.evalCone(ids, vals, values, struct {
             fn f(vs: []u128, i: u32) u128 {
@@ -1582,6 +1709,80 @@ test "a solver's reply is read back into the variables" {
     try testing.expectEqual(Answer.unsat, parseReply("unsat\n(error \"model is not available\")", &vals).?);
     try testing.expectEqual(Answer.unknown, parseReply("unknown\n", &vals).?);
     try testing.expect(parseReply("(error \"line 3\")", &vals) == null);
+}
+
+test "demanded bits: a bit outside them never changes the root" {
+    const gpa = testing.allocator;
+    var x = try Exprs.init(gpa);
+    defer x.deinit();
+    const v = try x.variable(.mem, 0, 32, 0);
+    const u = try x.variable(.mem, 4, 16, 0);
+    const k = struct {
+        fn f(xs: *Exprs, w: u8, c: u128) !Id {
+            return xs.konst(w, c);
+        }
+    }.f;
+    const roots = [_]Id{
+        // An MMIO poll: (v << 14) >> 31 == 0, one bit.
+        try x.cmp(.eq, try x.bin(.lshr, try x.bin(.shl, v, try k(&x, 32, 14)), try k(&x, 32, 31)), try k(&x, 32, 0)),
+        try x.cmp(.eq, try x.bin(.band, v, try k(&x, 32, 0x80)), try k(&x, 32, 0)),
+        try x.cmp(.eq, try x.bin(.bor, v, try k(&x, 32, 0xffff_ff00)), try k(&x, 32, 0xffff_ff12)),
+        try x.cmp(.ult, try x.extract(try x.bin(.add, v, try x.zext(u, 32)), 8, 8), try k(&x, 8, 0x40)),
+        try x.cmp(.slt, try x.sext(try x.extract(v, 0, 8), 32), try k(&x, 32, 3)),
+        try x.cmp(.eq, try x.bin(.ashr, v, try k(&x, 32, 28)), try k(&x, 32, 0xffff_ffff)),
+        try x.cmp(.eq, try x.extract(try x.concat(try x.extract(u, 0, 8), try x.extract(v, 24, 8)), 4, 8), try k(&x, 8, 0x5a)),
+        try x.cmp(.eq, try x.bin(.mul, try x.bin(.bxor, v, try k(&x, 32, 0x1234)), try k(&x, 32, 3)), try k(&x, 32, 9)),
+        try x.cmp(.ule, try x.bin(.udiv, v, try x.zext(u, 32)), try k(&x, 32, 2)),
+        try x.ite(try x.cmp(.eq, try x.extract(u, 15, 1), try k(&x, 1, 1)), try x.extract(v, 3, 1), try x.extract(v, 9, 1)),
+    };
+    var rng = std.Random.DefaultPrng.init(0x5eed);
+    const r = rng.random();
+    for (roots) |root| {
+        const ids = try x.cone(gpa, &.{root});
+        defer gpa.free(ids);
+        const dem = try demanded(&x, gpa, ids, &.{root});
+        defer gpa.free(dem);
+        const mv: u128 = if (x.nodes.items[v].kind == .variable and std.mem.indexOfScalar(Id, ids, v) != null) dem[Exprs.indexIn(ids, v)] else 0;
+        const mu: u128 = if (std.mem.indexOfScalar(Id, ids, u) != null) dem[Exprs.indexIn(ids, u)] else 0;
+        const vals = try gpa.alloc(u128, ids.len);
+        defer gpa.free(vals);
+        const at = Exprs.indexIn(ids, root);
+        for (0..2000) |_| {
+            var a = [2]u128{ r.int(u32), r.int(u16) };
+            x.evalCone(ids, vals, &a, struct {
+                fn f(c: *[2]u128, i: u32) u128 {
+                    return c[i];
+                }
+            }.f);
+            const want = vals[at];
+            a[0] ^= r.int(u32) & ~mv & 0xffff_ffff;
+            a[1] ^= r.int(u16) & ~mu & 0xffff;
+            x.evalCone(ids, vals, &a, struct {
+                fn f(c: *[2]u128, i: u32) u128 {
+                    return c[i];
+                }
+            }.f);
+            try testing.expectEqual(want, vals[at]);
+        }
+    }
+    // The poll demands one bit of the 32.
+    const ids = try x.cone(gpa, &.{roots[0]});
+    defer gpa.free(ids);
+    const dem = try demanded(&x, gpa, ids, &.{roots[0]});
+    defer gpa.free(dem);
+    try testing.expectEqual(@as(u128, 1 << 17), dem[Exprs.indexIn(ids, v)]);
+}
+
+test "enumeration tries only the demanded bits: a 32-bit register's one bit" {
+    var x = try Exprs.init(testing.allocator);
+    defer x.deinit();
+    const v = try x.variable(.mem, 0, 32, 0x1234_0000);
+    const bit = try x.cmp(.eq, try x.bin(.band, v, try x.konst(32, 1 << 17)), try x.konst(32, 0));
+    const c = try x.not1(bit);
+    var vals = [_]u128{0};
+    try testing.expect((try enumerate(&x, testing.allocator, &.{c}, &.{0}, &vals, 16)).?);
+    // The answer keeps every other bit of the run's value.
+    try testing.expectEqual(@as(u128, 0x1236_0000), vals[0]);
 }
 
 test "enumeration answers a two-byte check, and says when there is none" {

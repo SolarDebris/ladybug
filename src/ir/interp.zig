@@ -449,6 +449,14 @@ pub const Error = error{
 /// Run `block` to completion or until something stops it. `scratch` holds
 /// the block's temporaries and must have at least one slot per temp.
 pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
+    // The symbolic tracker's hooks are compiled only into the instance a
+    // concolic run uses (PLAN.md M33 FT-13): every other run's interpreter
+    // is the code it was without them.
+    if (env.sym != null) return runWith(true, block, env, scratch);
+    return runWith(false, block, env, scratch);
+}
+
+fn runWith(comptime with_sym: bool, block: *const Block, env: *Env, scratch: []u64) Error!Exit {
     const temps = block.temps.items;
     const insts = block.insts.items;
     if (scratch.len < temps.len) return Error.ScratchTooSmall;
@@ -458,7 +466,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
     // fuzzer comparing runs depends on. A verified block needs none of it.
     if (!block.verified) @memset(scratch[0..temps.len], 0);
     if (env.taint) |tk| tk.resetTemps(temps.len);
-    if (env.sym) |sy| sy.resetTemps(temps.len);
+    if (with_sym) if (env.sym) |sy| sy.resetTemps(temps.len);
     if (env.cmplog) |l| l.newBlock();
 
     var cur: Loc = .{ .pc = block.pc };
@@ -479,7 +487,9 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 env.retired += merged;
                 cur = .{ .pc = inst.imm, .extra = inst.extra, .op = @intCast(ip - 1) };
                 if (env.taint) |tk| tk.pc = cur.pc;
-                if (env.sym) |sy| sy.pc = cur.pc;
+                if (with_sym) {
+                    if (env.sym) |sy| sy.pc = cur.pc;
+                }
                 if (env.exit_request) |f| if (f.*) {
                     f.* = false;
                     if (in_insn) return .{ .interrupted = cur };
@@ -508,7 +518,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 if (env.cmplog) |l| logCompare(l, inst, a, b, cur.pc);
                 const taken = inst.cond.eval(a, b, inst.ty);
                 if (env.taint) |tk| tk.condition(block, inst, a, b, taken);
-                if (env.sym) |sy| sy.branch(block, inst, taken, env.state, scratch);
+                if (with_sym) if (env.sym) |sy| sy.branch(block, inst, taken, env.state, scratch);
                 if (taken) ip = try target(block, inst);
             },
             .exit_tb => {
@@ -527,7 +537,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
             else => {
                 var at = cur;
                 at.op = @intCast(ip - 1);
-                if (try exec(block, env, scratch, inst, at)) |x| return x;
+                if (try execWith(with_sym, block, env, scratch, inst, at)) |x| return x;
             },
         }
     }
@@ -543,9 +553,13 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
 /// stop). `cur` is the instruction it belongs to. The interpreter's loop
 /// and the compact form's fallback (`fast.zig`) both run this.
 pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst, cur: Loc) Error!?Exit {
+    return execWith(false, block, env, scratch, inst, cur);
+}
+
+inline fn execWith(comptime with_sym: bool, block: *const Block, env: *Env, scratch: []u64, inst: *const Inst, cur: Loc) Error!?Exit {
     switch (inst.op) {
         .ld => {
-            if (env.sym) |sy| sy.stateLoad(block, inst, env.state);
+            if (with_sym) if (env.sym) |sy| sy.stateLoad(block, inst, env.state);
             if (inst.mem.size == .o) {
                 const lo = try loadState(env, inst.imm, .{ .size = .q });
                 const hi = try loadState(env, inst.imm + 8, .{ .size = .q });
@@ -557,7 +571,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             if (env.taint) |tk| tk.stateLoad(block, inst, inst.imm, inst.mem.size.bytes());
         },
         .st => {
-            if (env.sym) |sy| sy.stateStore(block, inst, env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.stateStore(block, inst, env.state, scratch);
             if (inst.mem.size == .o) {
                 const v = try getV(block, env, scratch, inst.args[0]);
                 try storeState(env, inst.imm, .{ .size = .q }, @truncate(v));
@@ -578,7 +592,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             };
             try setV(block, env, scratch, inst.dst, v);
             if (env.taint) |tk| tk.guestLoad(block, inst, addr, 16);
-            if (env.sym) |sy| sy.guestLoad(block, inst, addr, 0);
+            if (with_sym) if (env.sym) |sy| sy.guestLoad(block, inst, addr, 0);
         } else {
             const addr = try get(block, env, scratch, inst.args[0]);
             const size = inst.mem.size.bytes();
@@ -593,7 +607,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
             try set(block, env, scratch, inst.dst, v, inst.ty);
             if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
-            if (env.sym) |sy| sy.guestLoad(block, inst, addr, raw);
+            if (with_sym) if (env.sym) |sy| sy.guestLoad(block, inst, addr, raw);
         },
         .guest_ld_excl => {
             const addr = try get(block, env, scratch, inst.args[0]);
@@ -610,7 +624,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
             try set(block, env, scratch, inst.dst, v, inst.ty);
             if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
-            if (env.sym) |sy| sy.guestLoad(block, inst, addr, raw);
+            if (with_sym) if (env.sym) |sy| sy.guestLoad(block, inst, addr, raw);
         },
         .guest_st_cond => {
             const addr = try get(block, env, scratch, inst.args[0]);
@@ -659,7 +673,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             }
             try set(block, env, scratch, inst.dst, @intFromBool(ok), inst.ty);
             if (env.taint) |tk| tk.writeRef(block, inst.dst, false);
-            if (env.sym) |sy| sy.storeCond(block, inst, addr, ok, env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.storeCond(block, inst, addr, ok, env.state, scratch);
         },
         .excl_clear => if (env.monitor) |mon| mon.clear(),
         .mb => {},
@@ -700,12 +714,12 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
                 if (old == expected & sizeMaskBytes(size)) tk.storeValue(block, inst.args[2], addr, size);
             }
             if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
-            if (env.sym) |sy| sy.atomic(block, inst, addr, old, expected, old == expected & sizeMaskBytes(size), env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.atomic(block, inst, addr, old, expected, old == expected & sizeMaskBytes(size), env.state, scratch);
         },
         .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => if (inst.ty == .v128) {
-            try fpLanes(block, env, scratch, inst);
+            try fpLanes(with_sym, block, env, scratch, inst);
         } else {
-            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             const n = op.shapeTable[@intFromEnum(inst.op)].args;
             var v: [op.MAX_ARGS]u64 = undefined;
             for (0..n) |i| v[i] = try get(block, env, scratch, inst.args[i]);
@@ -723,7 +737,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
                 return .{ .mem_fault = .{ .at = cur, .addr = at, .kind = .write, .err = e } };
             };
             if (env.taint) |tk| tk.guestStore(block, inst, addr, 16);
-            if (env.sym) |sy| sy.guestStore(block, inst, addr, env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.guestStore(block, inst, addr, env.state, scratch);
         } else {
             const addr = try get(block, env, scratch, inst.args[0]);
             const v = try get(block, env, scratch, inst.args[1]);
@@ -737,12 +751,12 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
                 return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
             };
             if (env.taint) |tk| tk.guestStore(block, inst, addr, size);
-            if (env.sym) |sy| sy.guestStore(block, inst, addr, env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.guestStore(block, inst, addr, env.state, scratch);
         },
 
         .call => {
             if (inst.imm >= env.helpers.len) return Error.NoSuchHelper;
-            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             var vals: [op.MAX_ARGS]u64 = undefined;
             const n = inst.argCount();
             for (inst.args[0..n], 0..) |a, i| vals[i] = try get(block, env, scratch, a);
@@ -752,11 +766,11 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             if (env.taint) |tk| tk.compute(block, inst);
         },
 
-        .fcmp_vec => try fpLanes(block, env, scratch, inst),
+        .fcmp_vec => try fpLanes(with_sym, block, env, scratch, inst),
         // The scalar-operand vector ops read their scalar as the low
         // bits; everything else is v128 in and out.
         .mov_vec, .dup_vec, .extract_vec, .insert_vec, .cat_vec, .and_vec, .or_vec, .xor_vec, .andc_vec, .orc_vec, .not_vec, .bitsel_vec, .add_vec, .sub_vec, .mul_vec, .neg_vec, .abs_vec, .ssadd_vec, .usadd_vec, .sssub_vec, .ussub_vec, .smin_vec, .umin_vec, .smax_vec, .umax_vec, .shli_vec, .shri_vec, .sari_vec, .sshl_vec, .ushl_vec, .cmp_vec, .cnt_vec, .clz_vec, .zip1_vec, .zip2_vec, .uzp1_vec, .uzp2_vec, .trn1_vec, .trn2_vec, .ext_vec, .tbl_vec, .rev_vec, .widenu_vec, .widens_vec, .narrow_vec, .qnarrows_vec, .qnarrowu_vec, .qnarrowsu_vec => {
-            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             const n = op.shapeTable[@intFromEnum(inst.op)].args;
             var v: [3]u128 = .{ 0, 0, 0 };
             for (0..n) |i| v[i] = try getV(block, env, scratch, inst.args[i]);
@@ -771,7 +785,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
         },
 
         .add2, .sub2, .mulu2, .muls2, .addsat_s, .subsat_s, .addsat_u, .subsat_u, .sat_s, .sat_u => {
-            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             const r = try compute2(block, env, scratch, inst);
             try set(block, env, scratch, inst.dst, r[0], inst.ty);
             try set(block, env, scratch, inst.dst2, r[1], inst.ty);
@@ -780,12 +794,12 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
 
         else => if (inst.ty == .v128) {
             // `mov` is the one generic op a v128 takes.
-            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             try setV(block, env, scratch, inst.dst, try getV(block, env, scratch, inst.args[0]));
             if (env.taint) |tk| tk.compute(block, inst);
         } else {
             if (env.cmplog) |l| try noteCmpLog(l, block, env, scratch, inst, cur.pc);
-            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
+            if (with_sym) if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             const v = try compute(block, env, scratch, inst);
             try set(block, env, scratch, inst.dst, v, inst.ty);
             if (env.taint) |tk| tk.compute(block, inst);
@@ -1285,8 +1299,8 @@ fn guestStore128(env: *Env, mem: op.MemOp, addr: *u64, pc: u64, v: u128) MemErro
 
 /// An FP op at type v128: the scalar op on each lane of `fp.fmt`'s width,
 /// the flags ORed; or `fcmp_vec`, a mask per lane.
-fn fpLanes(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Error!void {
-    if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
+fn fpLanes(comptime with_sym: bool, block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Error!void {
+    if (with_sym) if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
     const n = op.shapeTable[@intFromEnum(inst.op)].args;
     var v: [3]u128 = undefined;
     for (0..n - 1) |i| v[i] = try getV(block, env, scratch, inst.args[i]);

@@ -48,6 +48,14 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
   sym-z3         sym_check.py --z3: the same with z3 as the solver, all
                  three answered, CRC included (skipped without z3 on the
                  PATH or $LADYBUG_SMT)
+  sym-p2im       sym_check.py --p2im (ReleaseFast): Fuzzware's own
+                 targets (groundtruth.csv) on its 46 P2IM unit-test images,
+                 pinned by sym_p2im.sha256, each searched by --sym-flip
+                 from two seeds on an "unmapped": "fuzz" machine from its
+                 config.yml; every case reached is confirmed by its input's
+                 own instruction trace, and the 32 recorded must be
+                 (skipped without firmware/fetch.sh's Fuzzware tree)
+  sym-p2im-z3    the same with z3 answering the flips (skipped without z3)
 """
 
 from . import C, HERE
@@ -59,6 +67,8 @@ CHECKS = [
     C("fuzz-bus", [f"{HERE}/fuzz_bus_check.py", "--ladybug", "{lb}"], est=30),
     C("sym", [f"{HERE}/sym_check.py", "--ladybug", "{lb}"], est=20),
     C("sym-z3", [f"{HERE}/sym_check.py", "--ladybug", "{lb}", "--z3"], est=20),
+    C("sym-p2im", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im"], est=70),
+    C("sym-p2im-z3", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im", "--z3"], est=70),
 ]
 
 QUICK_TIER = ()

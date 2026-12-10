@@ -22,16 +22,36 @@ flipped with `--sym-flip`, and every answer is replayed: in the run
              a missing z3 exits 77 saying so), from a seed whose record is
              three bytes long: all three checks answered, CRC included
 
-Exit 77 (skipped) without the built images (make in tests/firmware/fuzz/arch).
+  --p2im     Fuzzware's own targets (groundtruth.csv) on its P2IM unit
+             tests, every file checked against sym_p2im.sha256: each
+             image booted on a machine from its config.yml ("unmapped":
+             "fuzz", no interrupts), from an all-0x00 and an all-0xff seed,
+             searched by flipping (`--sym-flip`) each symbolic branch whose
+             other side no run has taken yet (occurrences past 8 not
+             offered), every flipped answer that replays queued as an
+             input, at most P2IM_RUNS runs per image. A case is reached
+             when one input's instruction trace, run alone (`emu --input`,
+             no --sym), meets its requirement (`A -> B` in that order, `||`
+             either). The cases recorded below must be reached (more is
+             reported, to record); with --z3, z3 answers the flips
+
+Exit 77 (skipped) without the built images (make in tests/firmware/fuzz/arch),
+or with --p2im without firmware/fetch.sh's Fuzzware tree.
 """
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import json
 import os
+import re
 import shutil
+import struct
+import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -127,18 +147,291 @@ def run_arch(lb, tag, machine, image, tmp, z3, solver):
               f"{tag} {name}: the answer, run alone from the snapshot, reaches {win}")
 
 
+# -- the P2IM unit tests ------------------------------------------------------
+
+ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
+P2IM = os.path.join(ROOT, "firmware", "images", "fuzzware", "01-access-modeling-for-fuzzing", "p2im-unittests")
+P2IM_SUMS = os.path.join(HERE, "sym_p2im.sha256")
+P2IM_RUNS = 150
+P2IM_SEED = 2048
+P2IM_INSNS = "3000000"
+LOOP_BOUND = 8
+# The cases reached, as measured (PLAN.md M33 FT-13 S2): image, testcase.
+# 32 of the 66, 17 of them by a solved input; the same with z3, whose
+# answers these polls do not need (their queries demand a few bits). Not
+# reached: the 13 interrupt cases (these machines raise none), the K64F
+# images, and reads behind a receive interrupt (PLAN.md).
+P2IM_REACHED = {
+    ("ARDUINO-F103-GPIO", "Read"),
+    ("ARDUINO-F103-GPIO", "Set/Clear"),
+    ("ARDUINO-F103-PWM", "Write"),
+    ("ARDUINO-F103-SPI", "Read"),
+    ("ARDUINO-F103-SPI", "Write"),
+    ("ARDUINO-SAM3-ADC", "Read"),
+    ("ARDUINO-SAM3-DAC", "Write"),
+    ("ARDUINO-SAM3-GPIO", "Read"),
+    ("ARDUINO-SAM3-I2C", "Write"),
+    ("ARDUINO-SAM3-PWM", "Write"),
+    ("ARDUINO-SAM3-SPI", "Read"),
+    ("ARDUINO-SAM3-SPI", "Write"),
+    ("F103-RIOT-GPIO", "Read"),
+    ("F103-RIOT-GPIO", "Set/Clear"),
+    ("F103-RIOT-SPI", "Read"),
+    ("F103-RIOT-SPI", "Write"),
+    ("F103-RIOT-TIMER", "Read"),
+    ("F103-RIOT-USART", "Write"),
+    ("NUTTX-F103-GPIO", "Read"),
+    ("NUTTX-F103-GPIO", "Set/Clear"),
+    ("NUTTX-PWM", "Write"),
+    ("NUTTX-SPI", "Read"),
+    ("NUTTX-USART", "Write"),
+    ("SAM3-RIOT-ADC", "Read"),
+    ("SAM3-RIOT-DAC", "Write"),
+    ("SAM3-RIOT-GPIO", "Read"),
+    ("SAM3-RIOT-GPIO", "Set/Clear"),
+    ("SAM3-RIOT-PWM", "Write"),
+    ("SAM3-RIOT-SPI", "Read"),
+    ("SAM3-RIOT-SPI", "Write"),
+    ("SAM3-RIOT-TIMER", "Read"),
+    ("SAM3-RIOT-USART", "Write"),
+}
+P2IM_EXPECT = {"none": P2IM_REACHED, "z3": P2IM_REACHED}
+
+
+def sums_ok():
+    """None if every pinned file matches, else what does not."""
+    for l in open(P2IM_SUMS):
+        if l.startswith("#") or not l.strip():
+            continue
+        want, rel = l.split(None, 1)
+        path = os.path.join(P2IM, rel.strip())
+        if not os.path.exists(path):
+            return f"no {os.path.relpath(path, ROOT)}"
+        if hashlib.sha256(open(path, "rb").read()).hexdigest() != want:
+            return f"{rel.strip()}: its sha256 is not the pinned one"
+    return None
+
+
+def memory_map(cfg_path):
+    """config.yml's memory_map regions as (name, base, size, has_file): read
+    by hand (its shape is fixed), so the check needs no YAML library."""
+    out, cur, inmap = [], None, False
+    for l in open(cfg_path):
+        if not l.strip():
+            continue
+        ind = len(l) - len(l.lstrip())
+        if ind == 0:
+            inmap = l.startswith("memory_map:")
+            continue
+        if not inmap:
+            continue
+        k, _, v = l.strip().partition(":")
+        if ind == 2:
+            cur = {"name": k, "file": False}
+            out.append(cur)
+        elif k == "base_addr":
+            cur["base"] = int(v.strip(), 0)
+        elif k == "size":
+            cur["size"] = int(v.strip(), 0)
+        elif k == "file":
+            cur["file"] = True
+    return out
+
+
+def p2im_machine(cfg_path, out):
+    mem = [{"name": r["name"], "kind": "rom" if r["file"] else "ram", "base": hex(r["base"]), "size": hex(r["size"])}
+           for r in memory_map(cfg_path) if r["name"] not in ("irq_ret", "mmio", "nvic")]
+    flash = [m for m in mem if m["kind"] == "rom"][0]
+    json.dump({"name": "p2im-unittest", "arch": "armv7m", "cpu": "cortex-m3", "memory": mem,
+               "flash": flash["name"], "vector_table": flash["base"], "peripherals": [],
+               "nvic_irqs": 64, "unmapped": "fuzz"}, open(out, "w"), indent=1)
+
+
+def nm(elf):
+    d = {}
+    for l in proc.run(["llvm-nm", elf], 60, text=True).stdout.splitlines():
+        p = l.split()
+        if len(p) == 3:
+            d.setdefault(p[2], int(p[0], 16) & ~1)
+    return d
+
+
+def drcov_blocks(path):
+    data = open(path, "rb").read()
+    i = data.index(b"BB Table:")
+    bases = [int(m.group(1), 16) for m in re.finditer(r"^\s*\d+,\s*(0x[0-9a-f]+)", data[:i].decode(), re.M)]
+    n = int(re.match(rb"BB Table: (\d+)", data[i:]).group(1))
+    body = data[data.index(b"\n", i) + 1:]
+    return [(bases[mid] + s, sz) for s, sz, mid in (struct.unpack_from("<IHH", body, 8 * k) for k in range(n))]
+
+
+def meets(alts, hit):
+    """Does a run meet a requirement? `hit(addr)` gives the first index at
+    or after a position where addr ran (None: never)."""
+    for seq in alts:
+        pos = 0
+        for a in seq:
+            at = hit(a, pos)
+            if at is None:
+                break
+            pos = at + 1
+        else:
+            return True
+    return False
+
+
+def trace_meets(lb, machine, elf, inp, alts):
+    """The answer alone, no --sym: its instruction trace meets the case."""
+    want = {a for s in alts for a in s}
+    seen = []
+    p = proc.popen([lb, "emu", "-M", machine, "--trace", "--input", inp, "--max-insns", P2IM_INSNS, elf], 600,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    for l in p.stderr:
+        if l.startswith(b"pc="):
+            pc = int(l[3:].split()[0], 16)
+            if pc in want:
+                seen.append(pc)
+    p.wait()
+
+    def hit(a, pos):
+        for i in range(pos, len(seen)):
+            if seen[i] == a:
+                return i
+        return None
+    return meets(alts, hit)
+
+
+def groundtruth():
+    rows, cur = [], None
+    for r in csv.reader(open(os.path.join(P2IM, "groundtruth.csv")), delimiter="\t"):
+        if not r or r[0] == "File":
+            continue
+        cur = r[0] or cur
+        rows.append((cur, r[1].strip(), r[2].strip()))
+    return rows
+
+
+def search(lb, machine, elf, cases, tmp, solver):
+    """Flip-search an image; returns ({testcase: input} reached, runs,
+    inputs): a candidate by the --sym run's block coverage, confirmed by
+    the input's own instruction trace."""
+    tag = os.path.basename(elf)[:-4]
+    queue = []
+    for name, byte in (("00", 0), ("ff", 0xff)):
+        s = os.path.join(tmp, f"{tag}-seed{name}.bin")
+        with open(s, "wb") as f:
+            f.write(bytes([byte]) * P2IM_SEED)
+        queue.append(s)
+    cov, tried, found = set(), set(), {}
+    runs = qi = 0
+    while qi < len(queue) and runs < P2IM_RUNS and len(found) < len(cases):
+        inp = queue[qi]
+        qi += 1
+        out = os.path.join(tmp, f"{tag}-r{qi}")
+        proc.run([lb, "emu", "-M", machine, elf, "--input", inp, "--max-insns", P2IM_INSNS, "--sym", "fuzz",
+                  "--solve", out, "--coverage", out + ".cov"], 300)
+        runs += 1
+        try:
+            listed = json.load(open(os.path.join(out, "solve.json")))["path"]["listed"]
+            blocks = drcov_blocks(out + ".cov")
+        except (OSError, ValueError):
+            continue
+
+        def hit(a, pos, blocks=blocks):
+            return 0 if any(s <= a < s + z for s, z in blocks) else None
+        for tc, alts in cases.items():
+            # Block coverage is unordered: a candidate counts once the
+            # input alone, traced, meets the case in order.
+            if tc not in found and meets(alts, hit) and trace_meets(lb, machine, elf, inp, alts):
+                found[tc] = inp
+        brs = [x for x in listed if x["kind"] == "branch"]
+        for x in brs:
+            cov.add((x["pc"], x["taken"]))
+        for x in reversed(brs):
+            if runs >= P2IM_RUNS or len(found) == len(cases):
+                break
+            key = (x["pc"], not x["taken"])
+            if x["occurrence"] > LOOP_BOUND or key in cov or key in tried:
+                continue
+            tried.add(key)
+            fo = os.path.join(tmp, f"{tag}-f{len(tried)}")
+            proc.run([lb, "emu", "-M", machine, elf, "--input", inp, "--max-insns", P2IM_INSNS, "--sym", "fuzz",
+                      "--solve", fo, "--sym-flip", f"{x['pc']}#{x['occurrence']}", "--solver", solver], 300)
+            runs += 1
+            try:
+                q = json.load(open(os.path.join(fo, "solve.json")))["queries"][0]
+            except (OSError, ValueError, IndexError):
+                continue
+            if q["result"] == "sat" and (q["replay"] or {}).get("verdict") == "reached":
+                queue.append(q["input"])
+                cov.add(key)
+    return found, runs, len(queue)
+
+
+def run_p2im(lb, tmp, z3, solver):
+    which = "z3" if z3 else "none"
+    by = {}
+    for f, tc, req in groundtruth():
+        by.setdefault(f, []).append((tc, req))
+    reached, solved = set(), set()
+    t0 = time.time()
+    for f, cases in by.items():
+        d = os.path.join(P2IM, f[:-4])
+        elf = os.path.join(d, os.path.basename(f))
+        tag = os.path.basename(f)[:-4]
+        machine = os.path.join(tmp, f"{tag}.json")
+        p2im_machine(os.path.join(d, "config.yml"), machine)
+        sy = nm(elf)
+        alts = {}
+        for tc, req in cases:
+            alts[tc] = [[int(e.strip(), 16) if e.strip().startswith("0x") else sy[e.strip()] for e in alt.split("->")]
+                        for alt in req.split("||")]
+        found, runs, inputs = search(lb, machine, elf, alts, tmp, solver if z3 else "none")
+        got = []
+        for tc, inp in sorted(found.items()):
+            # Again from the file the report names: what a user would run.
+            ok = trace_meets(lb, machine, elf, inp, alts[tc])
+            check(ok, f"p2im {tag} {tc}: reached; its input alone ({os.path.relpath(inp, tmp)}) meets "
+                      f"{dict(cases)[tc]}")
+            if ok:
+                reached.add((tag, tc))
+                got.append(tc if "-seed" not in os.path.basename(inp) else f"{tc} (seed)")
+                if "-seed" not in os.path.basename(inp):
+                    solved.add((tag, tc))
+        print(f"  {tag}: {runs} runs, {inputs} inputs, reached {got or '-'} of {[tc for tc, _ in cases]}", flush=True)
+    want = P2IM_EXPECT[which]
+    total = sum(len(c) for c in by.values())
+    check(want <= reached, f"p2im ({which}): the {len(want)} recorded case(s) reached; "
+                           f"missing {sorted(want - reached) or 'none'}")
+    more = sorted(reached - want)
+    check(True, f"p2im ({which}): {len(reached)} of {total} cases reached, {len(solved)} by a solved input "
+                f"(the rest by a seed), {time.time() - t0:.0f} s"
+                + (f"; beyond the record (to record): {more}" if more else ""))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ladybug", required=True)
     ap.add_argument("--z3", action="store_true")
+    ap.add_argument("--p2im", action="store_true")
     ap.add_argument("--solver")
     ap.add_argument("--keep")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
-    name = "sym-z3" if a.z3 else "sym"
-    missing = [img for _, _, img in ARCHES if not os.path.exists(img)]
-    if missing:
-        return proc.skip(f"{name}: skipped (no {os.path.relpath(missing[0], HERE)}: make in tests/firmware/fuzz/arch)")
+    name = ("sym-p2im" if a.p2im else "sym") + ("-z3" if a.z3 else "")
+    if a.p2im:
+        why = sums_ok() if os.path.isdir(P2IM) else f"no {os.path.relpath(P2IM, ROOT)}"
+        if why and why.startswith("no "):
+            return proc.skip(f"{name}: skipped ({why}: firmware/fetch.sh)")
+        if why:
+            print(f"FAIL  {why}")
+            return 1
+        if not shutil.which("llvm-nm"):
+            return proc.skip(f"{name}: skipped (no llvm-nm on the PATH, for the images' symbols)")
+    else:
+        missing = [img for _, _, img in ARCHES if not os.path.exists(img)]
+        if missing:
+            return proc.skip(f"{name}: skipped (no {os.path.relpath(missing[0], HERE)}: make in tests/firmware/fuzz/arch)")
     solver = a.solver
     if a.z3 and not solver:
         solver = os.environ.get("LADYBUG_SMT") or shutil.which("z3")
@@ -148,8 +441,11 @@ def main():
     tmp = a.keep or tempfile.mkdtemp(prefix=f"lb-{name}-")
     os.makedirs(tmp, exist_ok=True)
     try:
-        for tag, machine, image in ARCHES:
-            run_arch(lb, tag, machine, image, tmp, a.z3, solver)
+        if a.p2im:
+            run_p2im(lb, tmp, a.z3, solver)
+        else:
+            for tag, machine, image in ARCHES:
+                run_arch(lb, tag, machine, image, tmp, a.z3, solver)
     finally:
         if not a.keep:
             shutil.rmtree(tmp, ignore_errors=True)

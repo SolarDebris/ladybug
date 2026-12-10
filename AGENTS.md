@@ -116,6 +116,9 @@ worktree needs, before its first run:
   every trace run);
 - `LADYBUG_PYTHON` set to a Python with the bindings' requirements (the
   repository's `.venv`) for the python check.
+- z3 (4.13.0 is the reference) on the PATH, or `LADYBUG_SMT` naming an
+  SMT-LIB2 solver, for the `sym-z3` and `sym-p2im-z3` checks (the build
+  never links it).
 - for the `unpack` check: the reference extractors' venv, `python3 -m
   venv .tmp/unpack-venv && .tmp/unpack-venv/bin/pip install
   --require-hashes -r tests/firmware/unpack/requirements.txt` (or
