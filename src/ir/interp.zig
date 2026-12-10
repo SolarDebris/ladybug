@@ -818,12 +818,21 @@ fn logCompare(l: *cmplog_mod.Log, inst: *const Inst, a: u64, b: u64, pc: u64) vo
 
 /// The double-width ops: `.{ low, high }`.
 fn compute2(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Error![2]u64 {
+    var raw: [op.MAX_ARGS]u64 = .{ 0, 0, 0, 0 };
+    const n = op.shapeTable[@intFromEnum(inst.op)].args;
+    for (0..n) |i| raw[i] = try get(block, env, scratch, inst.args[i]);
+    return evalDouble(inst, raw);
+}
+
+/// A double-width or saturating op on its operand values, as read:
+/// `.{ low, high }` (or `.{ value, flag }`). What `compute2` runs, and
+/// what the symbolic expressions are checked against (`sym.zig`).
+pub fn evalDouble(inst: *const Inst, raw: [op.MAX_ARGS]u64) [2]u64 {
     const ty = inst.ty;
     const m = ty.mask();
     const bits: u7 = @intCast(ty.bits());
     var v: [op.MAX_ARGS]u64 = undefined;
-    const n = op.shapeTable[@intFromEnum(inst.op)].args;
-    for (0..n) |i| v[i] = (try get(block, env, scratch, inst.args[i])) & m;
+    for (0..op.MAX_ARGS) |i| v[i] = raw[i] & m;
 
     switch (inst.op) {
         .addsat_s, .subsat_s => {
