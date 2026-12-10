@@ -8192,6 +8192,56 @@ and are kept, so they have gaps.
   triage's static device map on Xtensa, MIPS and the A profile (today
   "the facts and a note"), which is what RE-4's `scaffold --triage`
   reads; triage_check.py's measure as it stands.
+
+  *Design (2026-12-10), the STM32H7 first.* What is built: a family
+  `stm32h7` in plugins/lib/manifest.json (match `stm32h7`, so an SVD's
+  `STM32H743x` or a HAL image's `stm32h7xx_hal_*.c` names it; the
+  memory map of the H742/H743/H750/H753 -- ITCM, DTCM, AXI SRAM, SRAM1-4,
+  backup SRAM, 2 MiB flash -- for a new machine, a superset of the
+  smaller parts'), and in plugins/lib/stm32.lua: `rcc` family `h7`
+  (RM0433 8.7's reset values, HSI/CSI/HSI48/HSE/PLL1-3/LSE/LSI ready
+  bits following their enables, D1CKRDY/D2CKRDY set, CFGR.SWS following
+  the 3-bit SW, every divider and PLL register storage so the HAL's
+  HAL_RCC_GetSysClockFreq reads back the tree it wrote); `pwr` family
+  `h7` (CR3's supply configuration kept, CSR1.ACTVOSRDY set and ACTVOS
+  following D3CR.VOS, D3CR.VOSRDY set: what HAL_PWREx_ConfigSupply and
+  __HAL_PWR_VOLTAGESCALING_CONFIG wait on); `flash` family `h7` (ACR
+  with its 0x100 mirror, two banks each with KEYR/CR (LOCK bit 0)/SR/
+  CCR, OPTCR/OPTSR as storage); a `dma` model of the F2/F4/F7/H7 stream
+  DMA (eight streams, LISR/HISR/LIFCR/HIFCR, NDTR, normal and circular,
+  memory-to-memory, TC/HT and the stream's interrupt line) with the
+  H7's DMAMUX1 choosing each stream's request (`dmamux`), serving the
+  USART's DMAT/DMAR requests (the USART's request ids in its instance
+  args) at once, as the RP2040's DMA does; EXTI and SYSCFG as storage;
+  the existing GPIO v2, USART v2, TIM and I2C v2 at the H7's bases and
+  interrupts. A machine file machines/nucleo-h743zi.json (the family's
+  models, USART3 the ST-LINK console). Scaffold needs no code: the
+  family comes from the manifest; a unit test (modellib.zig) checks the
+  shipped manifest names the H7 from its SVD device and matches its RCC
+  by address. The reference, the library's rule: STM32CubeH7 v1.13.1
+  (4a358b8a) examples built unchanged as their STM32CubeIDE projects
+  list them (the HAL, CMSIS and BSP submodules at that commit's pins,
+  each download by SHA-256) by firmware/build_library.sh with the Arm
+  GNU Toolchain 14.2.rel1 the RP2040's use; QEMU has no H7 machine and
+  ST's fork none either, so as for the RP2040 the reference is the
+  console the example's source says it prints (no recording: there is
+  no board here). The examples: STM32H743I-EVAL UART_Printf (RCC PLL1
+  to 400 MHz from HSE, PWR VOS1, FLASH latency, GPIO, USART1, printf),
+  UART_HyperTerminal_DMA (USART1 TX and RX through DMA1 streams 7 and 5
+  and DMAMUX1; ten characters from --console-in echoed back) and
+  NUCLEO-H743ZI HAL_TimeBase_TIM (the HAL tick from TIM6's update
+  interrupt, HAL_Delay pacing an LED: no console, so the check reads the
+  LED's GPIO writes from `--mmio-log` and their spacing in instructions).
+  tests/firmware/library_check.py runs each on scaffold's first round
+  with the SVD (cmsis-svd-data's STM32H743x.svd at the G4's pin), as its
+  RP2040 examples run. Out of scope: the H7's SPI (a new block, SPI v3 --
+  CFG1/CFG2, TXDR/RXDR at 0x20/0x30 -- which the old comment in
+  stm32.lua wrongly gave to spi_v2: the manifest never claimed it; a
+  finding, fixed in the comment), MDMA and BDMA, the dual-core H745/H747
+  (HSEM, the second core), flash programming, the SMPS supply. Staging:
+  this design; the models with their unit-level checks and the machine
+  file; the build script and the examples in the library check; then,
+  if it fits, triage's device map for Xtensa, MIPS and the A profile.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several
