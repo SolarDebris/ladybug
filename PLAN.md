@@ -9052,6 +9052,138 @@ and are kept, so they have gaps.
   every solved input replayed concretely reaches its target; angr on
   the P2IM and Fuzzware corpus for coverage.
 
+  *Design (2026-12-10, for review).* No code until it is reviewed.
+  **The questions.** (1) Which input takes this branch the other way,
+  or reaches this address -- where cmplog's input-to-state cannot (a
+  checksum, arithmetic on the input): `ladybug emu IMG --restore SNAP
+  --sym SRC... (--sym-flip ADDR[#N] | --sym-target ADDR) --solve OUT`,
+  SRC in `--taint`'s words (`console`, `fuzz`, `fuzz:STREAM` for FT-5's
+  records, `mmio:ADDR[+LEN]`, `mem:ADDR+LEN`); OUT gets an input file
+  per answer and `ladybug.solve/1`: per query its pc and occurrence,
+  `sat`/`unsat`/`unknown`/`timeout`/`no-solver`, the bytes changed, the
+  pins (below) and the replay's verdict. MCP `solve {sources,
+  flip|target, max_insns, timeout_ms}`, moving the machine as
+  `dataflow` does. (2) The multi-block MMIO waits: for a site
+  mmio_infer leaves at `fuzz`, a window from the read to its function's
+  return (or N blocks), the read a variable; the bits the window's
+  conditions depend on give `bitextract`/`masked`, equalities with
+  constants `set` (Fuzzware's rule): `emu --sym-mmio --mmio-models-out
+  F`, models marked `"by": "sym"`. (3) The fuzzer: an entry stalled for
+  N executions run concolically, its unflipped branches solved into
+  seeds (`fuzz --solve-stalled N`), each variable naming its FT-5
+  stream and offset so an answer rewrites only its own record.
+
+  **Concolic, from a snapshot, along the concrete path** -- recommended
+  over full symbolic. The concrete run is today's exact interpreter
+  (taint's form), so what the expressions do not cover -- devices,
+  models, interrupts, the MMU, helpers, FP -- runs with its real
+  values, and the expressions are a shadow whose errors the replay
+  catches. One path per run: no forked machine state, no second
+  executor of the devices (what M10f declined to build). A snapshot
+  (its file holds the fuzz and console input positions) starts past
+  the boot, where the fuzzer starts. The search is SAGE's
+  generational one: each branch of a run negated under its prefix,
+  each answer a new concrete run. Full symbolic (angr's way, every
+  path over symbolic devices) is not planned.
+
+  **The symbolic state.** src/ir/sym.zig, beside taint.zig and shaped
+  like it: `Env.sym: ?*sym.Tracker`, called by the lifted interpreter
+  where it calls `env.taint`. Expressions: a hash-consed DAG in one
+  arena per run (op, width, children or a constant); id 0 is
+  "concrete". Variables: a source byte (`fuzz[17]`, `fuzz:i2c0[3]`,
+  `console[2]`) or an MMIO read (its width; pc, address, occurrence).
+  Shadows per temp, per CPU-state byte (as `stateLoad`/`stateStore`)
+  and per guest-memory byte in a sparse page map (a 32-bit store puts
+  four extracts, a load concatenates, consecutive extracts of one node
+  fold back). Addresses stay concrete: a symbolic address or computed
+  jump target is *pinned* (`expr == value` added, so answers keep it,
+  and reported). Symbolic addresses (arrays, or `ite` over a ROM
+  table): later or never (question 3).
+
+  **Expressions from the IR** (op.zig's list; i32/i64 are 32/64-bit
+  vectors, QF_BV). Direct: `mov`, `add`, `sub`, `mul`, `neg`, the six
+  bitwise ops, `deposit`, `extract`, `sextract`, every extension and
+  `extrl`/`extrh`, `add2`/`sub2`/`mulu2`/`muls2` at double width,
+  `bswap*` and `rbit` as concatenated extracts, `setcond`/`movcond` as
+  `ite`. With the IR's defined edges spelled out, since SMT's differ:
+  shifts and rotates by the count modulo the width, `divs`/`divu`/
+  `rems`/`remu` by zero and INT_MIN/-1 as `ite`s, the saturating ops
+  and their flag as `ite`s, `clz`/`ctz`/`ctpop` as `ite` chains. NZCV
+  are globals the lifters compute with these ops. Pinned, result
+  concrete: FP (softfloat's ARM rules are not SMT's FP theory), `v128`,
+  and `call` -- a helper (special registers, CP15, CSRs, Xtensa
+  windows, much of x86) pins its symbolic arguments; one flagged
+  `reads_globals` while globals hold expressions is reported, not
+  pinned (replay is the check). Path constraints: each `brcond` whose
+  condition has an expression, as (pc, occurrence, expr, taken). Past
+  a node cap an expression is pinned.
+
+  **SMT-LIB2 and the solver.** A query is a QF_BV script: a
+  `declare-const` per variable, shared nodes as `define-fun`s, the
+  prefix's constraints and pins, the negated branch, `check-sat`,
+  `get-value`. The solver is an external process, never linked:
+  `--solver CMD` or `$LADYBUG_SMT`, else the first of `z3 -in`,
+  `bitwuzla`, `cvc5 --lang smt2 --incremental` on the PATH; one process
+  per run, `push`/`pop` per query, a timeout per query enforced by a
+  kill. Without one, a query over at most 16 variable bits is answered
+  in-tree by enumeration over the evaluator below (most byte and
+  half-word checks); the rest are written as `.smt2` files, `no-solver`.
+  Here: z3 4.13.0 at ~/.local/bin/z3; no bitwuzla, no cvc5; no z3
+  binding in .venv (none needed).
+
+  **Limits.** Path explosion: one path per run, `--sym-max-queries`
+  per command. Loops: a branch's occurrences past K (default 8) are
+  recorded but not offered for flipping (KLEE's loop bound); an
+  input-sized loop is the known weak spot. Timeouts per query and per
+  command. **The cost when off: none.** `Env.sym` is null on a normal
+  run; its tests sit only in the lifted interpreter beside `env.taint`'s,
+  and the engine's exact-form condition (engine.zig's `.insns =`) gains
+  `env.sym != null`. opt.zig, fast.zig and both JITs are not touched;
+  the gate's benchmark, optcheck and jitcheck show it.
+
+  **References and checks.** Unit tests, no solver: every op's
+  expression, under sym.zig's own evaluator with random and edge
+  operands at both widths, equals `interp.evalScalar`; the SMT printer
+  against golden scripts. The replay, for every answer: re-run
+  concretely from the same snapshot (`emu --input`), it must reach the
+  target or take the flipped side; a miss names the first branch whose
+  outcome differs from the prediction, and is a bug (the concrete run
+  is the truth, as QEMU is for traces). Images: a test program per
+  architecture with checks cmplog cannot pass (a CRC-8 over four bytes,
+  `a*3+b == K`, a length-prefixed record); Fuzzware's p2im-unittests
+  (46 images, 66 test cases whose targets groundtruth.csv names, in
+  firmware/images/fuzzware): solved and replayed per case; the P2IM and
+  uEmu apps: coverage in a fixed budget, fuzzing with and without
+  `--solve-stalled`. For S4, Fuzzware's angr-based models of the same
+  sites (its Docker image from a pinned release; not built here): kind
+  and mask per site. angr 9.2.111 is in ~/.local's python3.11/3.12
+  site-packages, but the host has only Python 3.14: it does not run; a
+  hash-pinned `uv venv -p 3.12` would.
+
+  **Stages**, each committed and gated on its own. S1: sym.zig's
+  expressions, evaluator, SMT printer and their unit tests; no engine
+  change. S2, the smallest useful thing: the tracker, sources `fuzz`,
+  `console` and `mem`, `--sym-flip` from a snapshot, the solver
+  process and the enumeration fallback, the replay, the test
+  programs, a gate check `sym`. S3: `--sym-target` by generational
+  search, the loop bound, MCP `solve`, the p2im-unittests run. S4:
+  `--sym-mmio` and the Fuzzware model comparison. S5: `fuzz
+  --solve-stalled` with FT-5's streams. Not planned: symbolic
+  addresses, FP and vector terms.
+
+  **Risks and open questions for the user.** (1) The solver, above
+  all: S2's gate check needs one or skips, and a skip fails the gate.
+  Proposed: z3 4.13.0 as a listed prerequisite (as unpack's venv is),
+  the build never needing it; or the gate checks only what enumeration
+  answers. (2) "angr for coverage": Fuzzware's models plus a pinned
+  angr venv, or also angr exploring p2im-unittests as a second
+  reference (slow, its own tier)? (3) Symbolic addresses: never, or
+  bounded ROM tables later? (4) One `Env.analysis` pointer for taint,
+  cmplog and sym (one test in the interpreter) or three? (5) S2's
+  architectures: proposed M profile, RISC-V and MIPS checked, the rest
+  best-effort (x86 and Xtensa lean on helpers, so on pins). (6) Is S5
+  in FT-13 or later?
+
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
