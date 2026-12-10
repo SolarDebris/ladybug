@@ -1,0 +1,43 @@
+{
+  "name": "virt-a15-smp2-link",
+  "description": "machines/virt-a15-smp2.json with UART0 receiving from its console input -- in a linked set (PLAN.md M33 FT-12), from the link: the two-core member of the link-uart check (tests/firmware/link_check.py), arch/v7a t_smp on it.",
+  "arch": "armv7a",
+  "cpu": "cortex-a15",
+  "cpus": 2,
+  "schedule": "qemu-rr-icount",
+  "memory": [
+    {
+      "name": "dram",
+      "kind": "ram",
+      "base": "0x40000000",
+      "size": "256M"
+    }
+  ],
+  "flash": "dram",
+  "interrupt_controller": {
+    "kind": "gicv2",
+    "base": "0x08000000",
+    "cpu_base": "0x08010000",
+    "msi_base": "0x08020000"
+  },
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "uart.lua",
+      "model": "pl011",
+      "base": "0x09000000",
+      "size": "0x1000",
+      "irq": 1,
+      "args": {
+        "id": "arm",
+        "rx": "console"
+      }
+    }
+  ],
+  "unmapped": "log",
+  "psci": true,
+  "timebase": {
+    "tick_ns": 8,
+    "count_hz": 62500000
+  }
+}

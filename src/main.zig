@@ -75,6 +75,9 @@ const usage =
     \\                  align them by function, and report where control
     \\                  flow, device accesses or output diverge as JSON
     \\                  (`ladybug bdiff --help`)
+    \\  link FILE [--json] [--max-time T]
+    \\                  run the machines a link file names on one clock,
+    \\                  joined by UARTs (`ladybug link --help`, docs/link.md)
     \\  ci [--config ladybug-ci.json] [--base OLD | --base-ref REF]
     \\                  a firmware project's checks, and bdiff against a
     \\                  pull request's base, as Markdown (a GitHub step
@@ -207,6 +210,8 @@ fn dispatch(
         .identify => ladybug.identify.run(gpa, io, rest, out, err),
         .triage => ladybug.triage.run(gpa, io, rest, out, err),
         .unpack => ladybug.unpack.run(gpa, io, rest, out, err),
+        // A linked set of machines on one clock (PLAN.md M33 FT-12).
+        .link => ladybug.link_cli.run(gpa, io, rest, out, err),
         .kvmcheck => if (ladybug.host.is_linux) ladybug.kvm_cli.cmdKvmcheck(gpa, io, rest, out, err) else ladybug.kvm_cli.kvmOnly(err),
         // Python over the C API (src/frontend/pylaunch.zig): an MCP server on stdio,
         // and the first divergence from a reference.

@@ -1,0 +1,21 @@
+{
+  "name": "lm3s6965evb-link",
+  "description": "machines/lm3s6965evb.json with UART1 receiving from its console input -- in a linked set (PLAN.md M33 FT-12), from the link -- and semihosting on, so link_uart.c's members end with SYS_EXIT as they do on qemu-system-arm -M lm3s6965evb -semihosting.",
+  "arch": "armv7m",
+  "cpu": "cortex-m3",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x00000000", "size": "256K" },
+    { "name": "sram",  "kind": "ram", "base": "0x20000000", "size": "64K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "peripherals": [
+    { "name": "uart0", "plugin": "uart.lua", "model": "pl011", "base": "0x4000c000", "size": "0x1000", "irq": 5 },
+    { "name": "uart1", "plugin": "uart.lua", "model": "pl011", "base": "0x4000d000", "size": "0x1000", "irq": 6, "args": { "rx": "console" } },
+    { "name": "uart2", "plugin": "uart.lua", "model": "pl011", "base": "0x4000e000", "size": "0x1000", "irq": 33 }
+  ],
+  "nvic_irqs": 64,
+  "nvic_prio_bits": 3,
+  "semihosting": true,
+  "unmapped": "log"
+}
