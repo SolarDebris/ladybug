@@ -16,6 +16,7 @@ const Stop = emu.engine.Stop;
 const TranslateError = emu.engine.TranslateError;
 
 const nvic_mod = @import("nvic.zig");
+const mpu_mod = @import("mpu.zig");
 const Nvic = nvic_mod.Nvic;
 const lift = @import("../common/lift.zig");
 const decode = @import("../common/decode.zig");
@@ -122,6 +123,10 @@ pub const Model = struct {
     security: bool = false,
     /// MVFR0-2, where they differ from what the FPU implies.
     mvfr: ?[3]u32 = null,
+    /// MPU regions (MPU_TYPE.DREGION), as QEMU's boards give each core: 8
+    /// on the M3, M4 and M33, 16 on the M7 and M55, none on ARMv6-M
+    /// (PLAN.md M33 FT-2).
+    mpu_regions: u8 = 8,
 
     /// The model for a machine file's `"cpu"` string; an empty name is the
     /// Cortex-M3, the long-standing default. Null for a name ladybug does not
@@ -130,17 +135,20 @@ pub const Model = struct {
         const eql = std.ascii.eqlIgnoreCase;
         // Keep in step with emu.machine_file.v6m_cpus.
         if (cpu_name.len == 0 or eql(cpu_name, "cortex-m3")) return .{};
-        if (eql(cpu_name, "cortex-m0")) return .{ .profile = .v6m, .cpuid = 0x410c_c200, .vtor = false, .npriv = false };
+        if (eql(cpu_name, "cortex-m0")) return .{ .profile = .v6m, .cpuid = 0x410c_c200, .vtor = false, .npriv = false, .mpu_regions = 0 };
         if (eql(cpu_name, "cortex-m0+") or eql(cpu_name, "cortex-m0plus"))
-            return .{ .profile = .v6m, .cpuid = 0x410c_c601, .vtor = true };
-        if (eql(cpu_name, "cortex-m1")) return .{ .profile = .v6m, .cpuid = 0x411c_c210, .vtor = false, .npriv = false };
+            return .{ .profile = .v6m, .cpuid = 0x410c_c601, .vtor = true, .mpu_regions = 0 };
+        if (eql(cpu_name, "cortex-m1")) return .{ .profile = .v6m, .cpuid = 0x411c_c210, .vtor = false, .npriv = false, .mpu_regions = 0 };
         if (eql(cpu_name, "cortex-m4")) return .{ .profile = .v7em, .cpuid = 0x410f_c241, .fpu = fpv4_sp };
-        if (eql(cpu_name, "cortex-m7")) return .{ .profile = .v7em, .cpuid = 0x411f_c272, .fpu = fpv5_dp };
+        if (eql(cpu_name, "cortex-m7")) return .{ .profile = .v7em, .cpuid = 0x411f_c272, .fpu = fpv5_dp, .mpu_regions = 16 };
         // ARMv8-M, with the Security Extension as QEMU's MPS2/MPS3 boards
         // configure them. (QEMU has no Cortex-M23; its CPUID is Arm's r1p0.)
         if (eql(cpu_name, "cortex-m23")) return .{ .profile = .v8m_base, .cpuid = 0x411c_d200, .security = true };
         // ARMv8.1-M without MVE: the scalar core of QEMU's mps3-an547.
-        if (eql(cpu_name, "cortex-m55")) return .{ .profile = .v81m_main, .cpuid = 0x410f_d221, .fpu = fpv5_dp, .security = true, .mvfr = .{ 0x1011_0221, 0x1210_0211, 0x0000_0040 } };
+        if (eql(cpu_name, "cortex-m55")) return .{ .profile = .v81m_main, .cpuid = 0x410f_d221, .fpu = fpv5_dp, .security = true, .mvfr = .{ 0x1011_0221, 0x1210_0211, 0x0000_0040 }, .mpu_regions = 16 };
+        // QEMU's M33 has 16 regions, but every board it has one on (the
+        // IoTKit and SSE-200 of mps2-an505/an521, mps3-an524) builds it
+        // with 8, as Arm's SSE-200 does.
         if (eql(cpu_name, "cortex-m33")) return .{ .profile = .v8m_main, .cpuid = 0x410f_d213, .fpu = fpv5_sp, .security = true, .mvfr = .{ 0x1011_0021, 0x1100_0011, 0x0000_0040 } };
         return null;
     }
@@ -322,6 +330,16 @@ pub const Cpu = struct {
     as_secure: bool = false,
     /// The exception a fault during ARMv8-M stacking derived, if any.
     derived: ?u32 = null,
+    /// The MPU (not the SAU) refused the access the access hook last
+    /// refused: a MemManage fault rather than a SecureFault.
+    mpu_refused: bool = false,
+    /// The core's own reads that skip the MPU: the vector table (QEMU's
+    /// arm_v7m_load_vector reads it directly).
+    mpu_bypass: bool = false,
+    /// The privilege the MPU checks the core's own accesses at when it is
+    /// not the current one: unstacking checks at the privilege returned
+    /// to (QEMU's do_v7m_exception_exit).
+    mpu_priv: ?bool = null,
     /// Set when an interrupt may have become takeable mid-block (an SCS
     /// write, an IRQ line going high): the interpreter ends the block
     /// before the next instruction so it is taken there, where QEMU takes
@@ -364,6 +382,14 @@ pub const Cpu = struct {
         self.nvic.security = cfg.model.security and cfg.model.profile.isV8m();
         self.nvic.has_vtor = cfg.model.vtor;
         self.nvic.has_systick = cfg.systick;
+        // ARMv6-M has no MPU here (QEMU's Cortex-M0 has none).
+        self.nvic.mpu = .{
+            // Several cores share the one access hook: no MPU there (the
+            // RP2040's Cortex-M0+ have none).
+            .regions = if (is_v6m or cfg.cpus > 1) 0 else @min(cfg.model.mpu_regions, mpu_mod.MAX_REGIONS),
+            .v8 = cfg.model.profile.isV8m(),
+            .v81 = cfg.model.profile == .v81m_main,
+        };
         if (cfg.model.fpu) |f| {
             self.nvic.has_fpu = true;
             // MVFR0-2 as QEMU reports them for the Cortex-M4 / M7.
@@ -376,9 +402,10 @@ pub const Cpu = struct {
         if (self.nvic.security) {
             // The Non-secure alias of the SCS, for Secure code.
             try space.addMmio("scs_ns", SCS_NS_BASE, nvic_mod.SCS_SIZE, .{ .ctx = self, .read = scsNsRead, .write = scsNsWrite });
-            // Non-secure data accesses are checked against the SAU/IDAU.
-            space.mmu = .{ .ctx = self, .translate = secTranslate, .identity = true, .probe = secProbe };
         }
+        // Non-secure data accesses are checked against the SAU/IDAU; and
+        // every access against an enabled MPU.
+        self.syncMmu();
         self.trigger = cfg.irq_trigger;
         if (cfg.cpus > 1) {
             // The SCS alias and the SAU's view of the space are one core's.
@@ -467,6 +494,10 @@ pub const Cpu = struct {
             // entry's stacking (`derived`).
             "as_secure",
             "derived",
+            // Set only inside one access or one exception entry or return.
+            "mpu_refused",
+            "mpu_bypass",
+            "mpu_priv",
             // An interrupt may have become takeable mid-block: cleared, the
             // restored core looks at its next boundary anyway.
             "exit_request",
@@ -509,9 +540,10 @@ pub const Cpu = struct {
         // The NVIC was just replaced wholesale, so any state cached out of it
         // must be re-derived, or a restored run diverges from a fresh one.
         self.syncUnalign();
-        // The SAU may differ from the one the cached blocks were checked
-        // against.
-        self.tb_flush = self.nvic.security;
+        // The SAU (and the MPU) may differ from the one the cached blocks
+        // were checked against.
+        self.tb_flush = self.nvic.security or self.nvic.mpu.regions != 0;
+        self.syncMmu();
     }
 
     /// Power-on reset: SP and PC from the vector table, as the hardware does.
@@ -521,7 +553,8 @@ pub const Cpu = struct {
         self.nvic.reset(self.cfg.vector_table);
         self.nvic.vtor_ns = self.cfg.vector_table_ns & 0xffff_ff80;
         self.v8 = .{};
-        self.tb_flush = self.nvic.security;
+        self.tb_flush = self.nvic.security or self.nvic.mpu.regions != 0;
+        self.syncMmu();
         self.exit_request = false;
         self.stop = null;
         self.deferred_stop = null;
@@ -555,6 +588,14 @@ pub const Cpu = struct {
         return @truncate(v);
     }
 
+    /// A vector table entry: read with no MPU check, as QEMU's
+    /// arm_v7m_load_vector reads it.
+    fn vectorRead(self: *Cpu, addr: u32) ?u32 {
+        self.mpu_bypass = true;
+        defer self.mpu_bypass = false;
+        return self.read32(addr);
+    }
+
     fn write32(self: *Cpu, addr: u32, value: u32) bool {
         self.space.store(addr, 4, .little, value) catch return false;
         return true;
@@ -573,6 +614,9 @@ pub const Cpu = struct {
         .{ @offsetOf(State, "itstate"), 4 },
         .{ @offsetOf(State, "control"), 4 },
         .{ @offsetOf(State, "secure"), 4 },
+        // The privilege and the execution priority's sign, under an MPU.
+        .{ @offsetOf(State, "ipsr"), 4 },
+        .{ @offsetOf(State, "faultmask"), 4 },
     };
 
     pub fn restoreState(self: *Cpu, at: u64, extra: u64) void {
@@ -585,6 +629,12 @@ pub const Cpu = struct {
         var m: u64 = self.state.itstate;
         if (self.fpReady()) m |= lift.MODE_FP_READY;
         if (self.state.secure == 0) m |= lift.MODE_NS;
+        // Under an MPU a fetch's permission depends on who fetches, and
+        // was decided when the block was lifted (PLAN.md M33 FT-2).
+        if (self.mpuActive()) {
+            m |= lift.MODE_MPU;
+            if (!self.privileged()) m |= lift.MODE_UNPRIV;
+        }
         return m;
     }
 
@@ -707,33 +757,107 @@ pub const Cpu = struct {
         return .secure;
     }
 
-    /// The Mmu hook: a Non-secure data access to Secure memory is a
-    /// SecureFault (AUVIOL). Fetches are the lifter's to check.
-    /// The fast path's question (`Mmu.probe`): may every byte of this
-    /// page be accessed from the current Security state? Secure state may
-    /// touch anything; Non-secure needs the whole page attributed
-    /// Non-secure. The SAU's granule is 32 bytes and the IDAU's and the
-    /// exempt ranges' are coarser, so checking each 32-byte granule is
-    /// exact. Asked once per page per flush, so 128 lookups is nothing.
-    fn secProbe(ctx: *anyopaque, page: u64, kind: interp.AccessKind) ?u64 {
-        const self: *Cpu = @ptrCast(@alignCast(ctx));
-        if (kind == .fetch) return null;
-        if (self.isSecure()) return page;
-        var a: u64 = page;
-        while (a < page + 4096) : (a += 32) {
-            const at = self.nvic.attribution(@truncate(a), self.cfg.idau, false, false);
-            if (!at.ns) return null;
-        }
-        return page;
+    /// Install the access hook the core needs now, or none: the Security
+    /// Extension's attribution check is always there; the MPU's only while
+    /// a bank of it is enabled, so a core whose MPU is off has no hook at
+    /// all and runs exactly as without one (PLAN.md M33 FT-2).
+    fn syncMmu(self: *Cpu) void {
+        const want = self.nvic.security or self.nvic.mpu.anyEnabled();
+        if (want) {
+            self.space.mmu = .{ .ctx = self, .translate = accessCheck, .identity = true, .probe = accessProbe };
+        } else self.space.mmu = null;
+        self.space.tlb.flush();
     }
 
-    fn secTranslate(ctx: *anyopaque, va: u64, kind: interp.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
-        _ = unpriv;
+    /// Something the MPU's answer depends on may have changed -- the
+    /// privilege, the execution priority's sign, the Security state --
+    /// so the fast path's cached permissions go (`Mmu.probe`'s contract).
+    fn mpuRegimeChanged(self: *Cpu) void {
+        if (self.nvic.mpu.anyEnabled()) self.space.tlb.flush();
+    }
+
+    /// The requested execution priority is negative for Security state
+    /// `secure`: its FAULTMASK, or HardFault or NMI active and targeting
+    /// it (QEMU's armv7m_nvic_neg_prio_requested).
+    fn negPri(self: *const Cpu, secure: bool) bool {
+        const fm = if (!self.nvic.security or secure == self.isSecure()) self.state.faultmask else self.v8.other.faultmask;
+        if (fm & 1 != 0) return true;
+        for ([_]u32{ nvic_mod.HARDFAULT, nvic_mod.NMI }) |id| {
+            if (self.nvic.active.isSet(id) and self.nvic.targetsSecure(id) == secure) return true;
+        }
+        return false;
+    }
+
+    /// Who the MPU sees making an access now: the current Security state
+    /// (Secure for the core's own accesses on its behalf) at the current
+    /// privilege, unless the instruction is unprivileged (LDRT) or the
+    /// core says otherwise (`mpu_priv`).
+    fn mpuRegime(self: *Cpu, unpriv: bool) mpu_mod.Regime {
+        const secure = self.isSecure() or self.as_secure;
+        const priv = if (unpriv) false else self.mpu_priv orelse self.privileged();
+        return .{ .secure = secure, .priv = priv, .negpri = self.negPri(secure) };
+    }
+
+    /// The MPU checks accesses in the current regime (the block key's
+    /// question).
+    fn mpuActive(self: *Cpu) bool {
+        if (!self.nvic.mpu.anyEnabled()) return false;
+        return self.nvic.mpu.active(self.mpuRegime(false));
+    }
+
+    /// The access hook (`Mmu.translate`). The Security Extension first: a
+    /// Non-secure data access to Secure memory is a SecureFault (AUVIOL);
+    /// fetches are the lifter's to check. Then the MPU: an access its
+    /// regions do not allow is a MemManage fault. Both refuse with
+    /// `error.Translation`, `mpu_refused` telling which.
+    fn accessCheck(ctx: *anyopaque, va: u64, kind: interp.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
-        if (self.isSecure() or self.as_secure or kind == .fetch) return va;
-        const a = self.nvic.attribution(@truncate(va), self.cfg.idau, false, false);
-        if (a.ns) return va;
+        if (self.nvic.security and !(self.isSecure() or self.as_secure or kind == .fetch)) {
+            const a = self.nvic.attribution(@truncate(va), self.cfg.idau, false, false);
+            if (!a.ns) {
+                self.mpu_refused = false;
+                return error.Translation;
+            }
+        }
+        if (self.mpu_bypass or !self.nvic.mpu.anyEnabled()) return va;
+        const g = self.mpuRegime(unpriv);
+        if (!self.nvic.mpu.active(g)) return va;
+        const need: u3 = switch (kind) {
+            .fetch => mpu_mod.X,
+            .read => mpu_mod.R,
+            .write => mpu_mod.W,
+        };
+        if (self.nvic.mpu.lookup(@truncate(va), g).prot & need != 0) return va;
+        self.mpu_refused = true;
         return error.Translation;
+    }
+
+    /// The fast path's question (`Mmu.probe`): may every byte of this
+    /// page be accessed now? Secure state may touch anything; Non-secure
+    /// needs the whole page attributed Non-secure. The SAU's granule is 32
+    /// bytes and the IDAU's and the exempt ranges' are coarser, so
+    /// checking each 32-byte granule is exact. An enabled MPU must give
+    /// the whole page the same answer, and allow it. Asked once per page
+    /// per flush.
+    fn accessProbe(ctx: *anyopaque, page: u64, kind: interp.AccessKind) ?u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (kind == .fetch) return null;
+        if (self.nvic.security and !self.isSecure()) {
+            var a: u64 = page;
+            while (a < page + 4096) : (a += 32) {
+                const at = self.nvic.attribution(@truncate(a), self.cfg.idau, false, false);
+                if (!at.ns) return null;
+            }
+        }
+        if (self.nvic.mpu.anyEnabled()) {
+            const g = self.mpuRegime(false);
+            if (self.nvic.mpu.active(g)) {
+                if (!self.nvic.mpu.uniform(@truncate(page), g)) return null;
+                const need: u3 = if (kind == .write) mpu_mod.W else mpu_mod.R;
+                if (self.nvic.mpu.lookup(@truncate(page), g).prot & need == 0) return null;
+            }
+        }
+        return page;
     }
 
     // -- the FPU's system side (ARMv7-M B1.5.x, ExecuteFPCheck) ---------------
@@ -1015,11 +1139,24 @@ pub const Cpu = struct {
     /// A fetch, load or store fault from the engine. The CPU is already at
     /// the faulting instruction (for a fetch, at the unfetchable address).
     pub fn onMemFault(self: *Cpu, f: emu.engine.MemFault) ?Stop {
+        if (f.kind == .fetch and f.err == error.Translation) return self.onMpuFetchFault(f.pc);
         if (f.kind == .fetch) return self.onFetchFault(f.pc);
         return self.onDataFault(f.kind, f.va, f.pc, f.err);
     }
 
     fn onDataFault(self: *Cpu, kind: interp.AccessKind, addr: u64, at: u64, err: interp.MemError) ?Stop {
+        // An access the MPU refused: MemManage, DACCVIOL with MMFAR.
+        if (err == error.Translation and self.mpu_refused) {
+            return self.deliverFault(.{
+                .exception = nvic_mod.MEMMANAGE,
+                .cfsr = Fault.DACCVIOL,
+                .pc = @truncate(at),
+                .addr = @truncate(addr),
+                .name = "memmanage (data access violation)",
+                .mem_kind = kind,
+                .mem_err = err,
+            });
+        }
         // A Non-secure access to Secure memory (the Mmu hook's refusal) is a
         // SecureFault.
         if (err == error.Translation) {
@@ -1065,6 +1202,20 @@ pub const Cpu = struct {
             .cfsr = Fault.IBUSERR,
             .pc = @truncate(at),
             .name = "busfault (instruction fetch)",
+        });
+    }
+
+    /// A fetch the MPU refused (the SAU's are the lifter's): MemManage,
+    /// IACCVIOL, no MMFAR. The CPU is at that address.
+    fn onMpuFetchFault(self: *Cpu, at: u64) ?Stop {
+        self.state.r[15] = @truncate(at);
+        return self.deliverFault(.{
+            .exception = nvic_mod.MEMMANAGE,
+            .cfsr = Fault.IACCVIOL,
+            .pc = @truncate(at),
+            .name = "memmanage (instruction access violation)",
+            .mem_kind = .fetch,
+            .mem_err = error.Translation,
         });
     }
 
@@ -1324,6 +1475,7 @@ pub const Cpu = struct {
     pub fn exceptionEntry(self: *Cpu, n: u32) ?Stop {
         const ret = self.state.r[15];
         const r = self.exceptionEntryArch(n);
+        self.mpuRegimeChanged();
         // An exception entered is a WFE wake-up event (ARMv7-M B1.5.18;
         // QEMU's v7m_exception_taken sets event_register, R_BPBR): a
         // `while (!flag) __wfe();` whose IRQ comes between the test and
@@ -1407,7 +1559,7 @@ pub const Cpu = struct {
         self.nvic.active.set(n);
         self.nvic.pending.unset(n);
 
-        const vector = self.read32(self.nvic.vtor +% n *% 4) orelse {
+        const vector = self.vectorRead(self.nvic.vtor +% n *% 4) orelse {
             self.nvic.hfsr |= 1 << 1; // VECTTBL
             return .{ .lockup = ret };
         };
@@ -1535,7 +1687,7 @@ pub const Cpu = struct {
         const vtor = if (target_s) self.nvic.vtor else self.nvic.vtor_ns;
         // The vector is fetched as the exception's Security state.
         self.as_secure = target_s;
-        const vector_or_null = self.read32(vtor +% n *% 4);
+        const vector_or_null = self.vectorRead(vtor +% n *% 4);
         self.as_secure = false;
         const vector = vector_or_null orelse {
             self.nvic.hfsr |= 1 << 1; // VECTTBL
@@ -1573,7 +1725,13 @@ pub const Cpu = struct {
         if (self.derived != null) return;
         self.space.store(addr, 4, .little, value) catch |e| {
             var d: u32 = undefined;
-            if (e == error.Translation) {
+            if (e == error.Translation and self.mpu_refused) {
+                // The MPU refused the frame: MemManage, MSTKERR, banked
+                // by the frame's Security state.
+                const sec = self.isSecure();
+                if (self.nvic.security and !sec) self.nvic.cfsr_ns |= Fault.MSTKERR else self.nvic.cfsr |= Fault.MSTKERR;
+                d = self.nvic.idFor(nvic_mod.MEMMANAGE, sec);
+            } else if (e == error.Translation) {
                 self.nvic.sfsr |= Fault.AUVIOL | Fault.SFARVALID;
                 self.nvic.sfar = addr;
                 d = nvic_mod.SECUREFAULT;
@@ -1655,12 +1813,25 @@ pub const Cpu = struct {
             self.v8.other.control = (self.v8.other.control & ~@as(u32, 2)) | (if (return_to_psp) @as(u32, 2) else 0);
         }
 
+        // Tail-chaining (QEMU's do_v7m_exception_exit): an exception
+        // pending that may preempt what is being returned to is taken on
+        // the frame already stacked, without unstacking it. Within one
+        // Security state only; across them the frame is unstacked and the
+        // exception taken at the next boundary, as before.
+        if (self.nvic.preemptingM(self.masks())) |next| {
+            if (!security or (return_to_secure == self.isSecure() and self.nvic.targetsSecure(next) == self.isSecure()))
+                return self.tailChain(next, excret);
+        }
+
         self.switchSecurity(return_to_secure);
         // Still in handler mode: r13 is MSP, other_sp PSP.
         var main = s.r[13];
         var process = s.other_sp;
         const frame_psp = !return_to_handler and s.control & 2 != 0;
         var frame = if (frame_psp) process else main;
+        // The frame is read at the privilege being returned to.
+        self.mpu_priv = return_to_handler or s.control & 1 == 0;
+        defer self.mpu_priv = null;
 
         if (return_to_secure and (excret & 0x01 == 0 or excret & 0x20 == 0)) {
             // The callee registers a Non-secure handler did not see.
@@ -1710,6 +1881,55 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// Take exception `id` on the frame an exception return left stacked
+    /// (QEMU's v7m_exception_taken with dotailchain): nothing is unstacked
+    /// or stacked again, the handler's caller-saved registers stay as they
+    /// are (ARMv8.1-M clears them, as on any entry), and the new handler
+    /// returns with the same EXC_RETURN. Still in handler mode, on MSP.
+    fn tailChain(self: *Cpu, id: u32, excret: u32) ?Stop {
+        const s = &self.state;
+        const ret = s.r[15];
+        const n = nvic_mod.excNumber(id);
+        var lr = excret | 0xff00_0000;
+        if (!self.nvic.has_fpu) lr |= 0x10;
+        if (self.isV8()) {
+            const target_s = self.nvic.targetsSecure(id);
+            lr &= ~@as(u32, 0x05);
+            if (target_s or !self.nvic.security) lr |= 0x01; // ES
+            if (s.control & 2 != 0) lr |= 0x04; // SPSEL, as just set
+            if (self.nvic.security and (!target_s or self.cfg.model.profile == .v81m_main)) {
+                for ([_]usize{ 0, 1, 2, 3, 12 }) |r| s.r[r] = 0;
+                s.nf = 0;
+                s.zf = 0;
+                s.cf = 0;
+                s.vf = 0;
+                s.qf = 0;
+                s.ge = 0;
+            }
+        }
+        const vtor = if (self.isV8() and !self.isSecure()) self.nvic.vtor_ns else self.nvic.vtor;
+        const vector = self.vectorRead(vtor +% n *% 4) orelse {
+            self.nvic.hfsr |= 1 << 1; // VECTTBL
+            return .{ .lockup = ret };
+        };
+        self.nvic.active.set(id);
+        self.nvic.pending.unset(id);
+        s.control &= ~@as(u32, 2 | CONTROL_FPCA | CONTROL_SFPA);
+        s.ipsr = n;
+        s.itstate = 0;
+        self.monitor.clear();
+        s.r[14] = lr;
+        self.syncSplim();
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = n, .from = ret, .to = vector & ~@as(u32, 1) });
+        if (vector & 1 == 0) {
+            self.nvic.cfsr |= Fault.INVSTATE;
+            self.nvic.hfsr |= 1 << 30; // FORCED
+            return .{ .lockup = ret };
+        }
+        s.r[15] = vector & ~@as(u32, 1);
+        return null;
+    }
+
     /// A fault raised by a helper at instruction `at`: deliver it (the
     /// stacked return address is `at`), or stop.
     fn faultAt(self: *Cpu, at: u32, f: Fault) ?Stop {
@@ -1735,9 +1955,15 @@ pub const Cpu = struct {
         self.monitor.clear(); // returning from an exception clears it
         // A level-sensitive line still asserted pends again.
         if (n >= nvic_mod.IRQ0 and self.nvic.level.isSet(n)) self.nvic.pending.set(n);
+        // Tail-chaining: a pending exception that may preempt what is being
+        // returned to is taken on the frame already stacked.
+        if (self.nvic.preemptingM(self.masks())) |next| return self.tailChain(next, exc_return);
 
         // In handler mode r13 is MSP and other_sp is PSP.
         const frame = if (kind == 0xd) s.other_sp else s.r[13];
+        // The frame is read at the privilege being returned to.
+        self.mpu_priv = kind == 0x1 or s.control & 1 == 0;
+        defer self.mpu_priv = null;
         var w: [8]u32 = undefined;
         for (&w, 0..) |*v, i| v.* = self.read32(frame +% @as(u32, @intCast(i)) *% 4) orelse {
             self.nvic.cfsr |= Fault.UNSTKERR;
@@ -1804,6 +2030,7 @@ pub const Cpu = struct {
         if (self.isV8()) {
             if (self.state.ipsr != 0 and target >= EXC_RETURN_MIN) {
                 const r = self.exceptionReturnV8(target, at);
+                self.mpuRegimeChanged();
                 // A return is a WFE wake-up event (below).
                 if (self.peers != null) self.event_reg = true;
                 if (r) |s| return self.stopWith(s);
@@ -1834,6 +2061,7 @@ pub const Cpu = struct {
             }
             const number = self.state.ipsr;
             const r = self.exceptionReturn(target, at);
+            self.mpuRegimeChanged();
             // ... and so is a return (QEMU's do_v7m_exception_exit).
             if (self.peers != null) self.event_reg = true;
             if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = number, .from = at, .to = self.state.r[15] });
@@ -2009,6 +2237,8 @@ pub const Cpu = struct {
 
     fn hMsr(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
+        // CONTROL.nPRIV or FAULTMASK may change what the MPU allows.
+        defer self.mpuRegimeChanged();
         const s = &self.state;
         const mask: u32 = @truncate(args[1]);
         const v: u32 = @truncate(args[2]);
@@ -2110,6 +2340,7 @@ pub const Cpu = struct {
 
     fn hCps(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
+        defer self.mpuRegimeChanged();
         const bits = args[0];
         const on: u32 = @intFromBool(args[1] != 0);
         if (bits & 2 != 0) self.state.primask = on;
@@ -2136,27 +2367,47 @@ pub const Cpu = struct {
     // -- ARMv8-M ---------------------------------------------------------------
 
     /// TT, TTT, TTA, TTAT (QEMU's v7m_tt): the security attribution of an
-    /// address, and its access permissions for the current or the other
-    /// Security state. Without an MPU, the permissions are the default
-    /// map's: read-write for privileged code (or any A form), none reported
-    /// to unprivileged code, and no MPU region.
+    /// address, and its MPU region and permissions for the current or the
+    /// other Security state, at the current privilege or (TTT)
+    /// unprivileged. The MPU is reported to privileged code, or for the
+    /// other state (A); an MPU that is off gives the default map and no
+    /// region.
     fn hTt(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const addr: u32 = @truncate(args[0]);
+        const force_unpriv = args[1] & 1 != 0;
         const alt = args[1] & 2 != 0;
-        const secure = self.nvic.security and self.isSecure();
-        const perm = self.privileged() or alt;
-        const r: u32 = @intFromBool(perm);
+        const cur_secure = self.isSecure();
+        const target_sec = if (alt) !cur_secure else cur_secure;
+        const target_control = if (!self.nvic.security or target_sec == cur_secure) self.state.control else self.v8.other.control;
+        const target_priv = !force_unpriv and (self.state.ipsr != 0 or target_control & 1 == 0);
+        var r: u32 = 0;
+        var rw: u32 = 0;
+        var mregion: u32 = 0;
+        var mrvalid: u32 = 0;
+        if (self.privileged() or alt) {
+            const g = mpu_mod.Regime{ .secure = target_sec, .priv = target_priv, .negpri = self.negPri(target_sec) };
+            const res: mpu_mod.Result = if (self.nvic.mpu.active(g)) self.nvic.mpu.lookup(addr, g) else .{ .prot = mpu_mod.defaultMap(addr) };
+            r = @intFromBool(res.prot & mpu_mod.R != 0);
+            rw = @intFromBool(res.prot & mpu_mod.W != 0);
+            if (res.region) |n| {
+                mregion = n;
+                mrvalid = 1;
+            }
+        }
         var a = nvic_mod.Attribution{ .ns = true };
         var nsr: u32 = 0;
-        if (secure) {
-            const target_secure = !alt;
-            a = self.nvic.attribution(addr, self.cfg.idau, false, target_secure);
-            if (a.ns) nsr = r;
+        var nsrw: u32 = 0;
+        if (self.nvic.security and cur_secure) {
+            a = self.nvic.attribution(addr, self.cfg.idau, false, target_sec);
+            if (a.ns) {
+                nsr = r;
+                nsrw = rw;
+            }
         }
         return (@as(u32, a.iregion) << 24) | (@as(u32, @intFromBool(a.irvalid)) << 23) |
-            (@as(u32, @intFromBool(!a.ns)) << 22) | (nsr << 21) | (nsr << 20) | (r << 19) | (r << 18) |
-            (@as(u32, @intFromBool(a.srvalid)) << 17) | (@as(u32, a.sregion) << 8);
+            (@as(u32, @intFromBool(!a.ns)) << 22) | (nsrw << 21) | (nsr << 20) | (rw << 19) | (r << 18) |
+            (@as(u32, @intFromBool(a.srvalid)) << 17) | (mrvalid << 16) | (@as(u32, a.sregion) << 8) | mregion;
     }
 
     /// SG from Non-secure state at a Non-secure-callable entry: into Secure
@@ -2386,6 +2637,11 @@ pub const Cpu = struct {
             .sau_changed => {
                 self.tb_flush = true;
                 self.space.tlb.flush();
+            },
+            // Fetch permissions were decided as blocks were lifted.
+            .mpu_changed => {
+                self.tb_flush = true;
+                self.syncMmu();
             },
         }
     }
