@@ -1,9 +1,9 @@
 """The ctypes declarations of include/ladybug.h, and finding the library.
 
 Nothing here is part of the public interface: `ladybug/__init__.py` is.
-Everything is declared against LB_API_VERSION 3, and every struct carries
+Everything is declared against LB_API_VERSION 4, and every struct carries
 its own `struct_size`, so this module keeps working against a newer
-library that only appends. Version 2's and 3's functions are declared
+library that only appends. Version 2-4's functions are declared
 only where the library has them: against an older library they are
 missing, and the methods that need them raise `Unsupported`.
 
@@ -18,7 +18,7 @@ import ctypes.util
 import os
 import sys
 
-LB_API_VERSION = 3
+LB_API_VERSION = 4
 
 # -- the enums, as plain ints (ladybug/__init__.py wraps them) --------------
 
@@ -260,6 +260,8 @@ def _declare(L: ctypes.CDLL) -> None:
         "lb_dataflow_begin": (i, [p, cp]),
         "lb_dataflow_json": (i, [p, ccp]),
         "lb_dataflow_end": (i, [p]),
+        # API version 4: concolic queries (M33 FT-13).
+        "lb_solve": (i, [p, cp, ccp]),
     })
     for name, (ret, args) in sig2.items():
         try:

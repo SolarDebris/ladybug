@@ -278,6 +278,20 @@ m.dataflow_end()
 Registers, memory or console input written by hand drop the timeline's
 future; `goto`, `load` and `reset` start it again.
 
+C API version 4 (PLAN.md M33 FT-13; MCP's `solve`): which input takes a
+branch the other way, or reaches an address.
+
+```python
+m = Machine("fz-heap-cm.json", "fz-sym-cm.elf", input=bytes(16))
+m.run_to(m.symbol("main") & ~1, 100_000)
+r = m.solve("/tmp/q", target=m.symbol("win_lin") & ~1, solver="none")   # ladybug.solve/1
+r["search"]["reached"], r["search"]["input"]
+```
+
+| | |
+|---|---|
+| `solve(dir, flip=None, target=None, sources=(), max_insns=1_000_000, timeout_ms=None, max_queries=None, loop_bound=None, solver=None)` | a concolic query from here: `flip` (`"ADDR[#N]"`) or `target` (an address: the generational search), the `sources` (`fuzz`, `console`, `mem:ADDR+LEN`; none: fuzz) symbolic; the queries and answers go to `dir`. The runs are quiet; the machine is left where the last one stopped (at the target, if reached, the answer its fuzz input). Refused while a timeline or a data-flow query is on |
+
 ## Errors
 
 Every failure raises a subclass of `LadybugError`, which carries the C

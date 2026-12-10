@@ -1222,10 +1222,15 @@ pub const Tracker = struct {
     }
 
     /// An instruction boundary at `pc` (the lifted interpreter's): the
-    /// watched one is told.
-    pub inline fn boundary(self: *Tracker, pc: u64) void {
+    /// watched one is told, and the interpreter stops there (true) if it
+    /// can -- inside a block; one that starts a block is the engine's
+    /// `stop_at`'s to stop before.
+    pub inline fn boundary(self: *Tracker, pc: u64) bool {
         self.pc = pc;
-        if (pc == self.watch_pc) if (self.on_watch) |h| h.func(h.ctx, pc);
+        if (pc != self.watch_pc) return false;
+        const h = self.on_watch orelse return false;
+        h.func(h.ctx, pc);
+        return true;
     }
 
     /// Before a guest load's access (`MemIface.before`).

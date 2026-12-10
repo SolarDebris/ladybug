@@ -36,7 +36,7 @@ const emu_run = @import("emu_run.zig");
 const svd = @import("../analysis/svd.zig");
 const timeline_mod = @import("../core/timeline.zig");
 
-pub const API_VERSION: u32 = 3;
+pub const API_VERSION: u32 = 4;
 
 /// A watchpoint (`lb_watchpoint_add`).
 const WatchPoint = struct { id: u32, addr: u64, len: u64, reads: bool, writes: bool };
@@ -1769,7 +1769,7 @@ test {
     // library.
     std.testing.refAllDecls(@This());
     try std.testing.expect(@sizeOf(OpenOptions) > 0);
-    try std.testing.expectEqual(3, API_VERSION);
+    try std.testing.expectEqual(4, API_VERSION);
 }
 
 // -- reverse execution (API version 3, PLAN.md M28 AN-2) -----------------------
@@ -2101,4 +2101,174 @@ export fn lb_dataflow_end(m_in: ?*Machine) Status {
     if (m.in_hook) return .reentrant;
     dataflowOff(m);
     return .ok;
+}
+
+// -- concolic queries (API version 4, PLAN.md M33 FT-13) ------------------------
+
+const solve_mod = @import("../analysis/solve.zig");
+
+/// A concolic query from where the machine is (docs/json.md,
+/// `ladybug.solve/1`). `spec_json`:
+///   {"dir": "/tmp/q", "sources": ["fuzz"], "flip": "0x800#2" | "target": "0x900",
+///    "max_insns": 1000000, "timeout_ms": 10000, "max_queries": 1000,
+///    "loop_bound": 8, "solver": "none" | "z3"}
+/// `dir` (required) gets the queries, the answers and `solve.json`; one of
+/// `flip` and `target`. The runs are quiet (no console, log, report or
+/// breakpoints). The machine is left where the last run stopped: at the
+/// target when one is reached, its input the fuzz input.
+export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]const u8) Status {
+    const m = m_in orelse return .arg;
+    if (refuseThreads(m, "a concolic query")) return .unsupported;
+    if (m.in_hook) return .reentrant;
+    if (m.dataflow != null or m.timeline != null) {
+        m.setError("lb_solve: a data-flow query or a timeline is on: end it first", .{});
+        return .unsupported;
+    }
+    const gpa = m.gpa;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parsed = std.json.parseFromSlice(std.json.Value, a, span(spec_json), .{}) catch {
+        m.setError("lb_solve: the spec is not JSON", .{});
+        return .arg;
+    };
+    if (parsed.value != .object) {
+        m.setError("lb_solve: the spec is a JSON object: {{\"dir\": ..., \"flip\": ... | \"target\": ...}}", .{});
+        return .arg;
+    }
+    const o = parsed.value.object;
+    const str = struct {
+        fn f(v: ?std.json.Value) ?[]const u8 {
+            const x = v orelse return null;
+            return if (x == .string) x.string else null;
+        }
+    }.f;
+    const num = struct {
+        fn f(v: ?std.json.Value) error{Bad}!?u64 {
+            const x = v orelse return null;
+            return switch (x) {
+                .integer => |i| if (i >= 0) @intCast(i) else error.Bad,
+                .string => |s| std.fmt.parseInt(u64, s, 0) catch error.Bad,
+                .null => null,
+                else => error.Bad,
+            };
+        }
+    }.f;
+    const dir = str(o.get("dir")) orelse {
+        m.setError("lb_solve: \"dir\" (a directory for the queries and answers) is required", .{});
+        return .arg;
+    };
+    const max_insns = (num(o.get("max_insns")) catch null) orelse 1_000_000;
+    const timeout_ms = (num(o.get("timeout_ms")) catch 0) orelse 10_000;
+    if (timeout_ms == 0 or timeout_ms > solve_mod.max_timeout_ms) {
+        m.setError("lb_solve: timeout_ms: 1 to {d}", .{solve_mod.max_timeout_ms});
+        return .arg;
+    }
+    const max_queries = (num(o.get("max_queries")) catch 0) orelse solve_mod.default_max_queries;
+    const loop_bound = (num(o.get("loop_bound")) catch 0) orelse solve_mod.default_loop_bound;
+    if (max_queries == 0 or max_queries > std.math.maxInt(u32) or loop_bound == 0 or loop_bound > std.math.maxInt(u32)) {
+        m.setError("lb_solve: max_queries and loop_bound: 1 to {d}", .{std.math.maxInt(u32)});
+        return .arg;
+    }
+    const flip_text = str(o.get("flip"));
+    const target = num(o.get("target")) catch {
+        m.setError("lb_solve: target is an address (a number or \"0x...\")", .{});
+        return .arg;
+    };
+    if ((flip_text == null) == (target == null)) {
+        m.setError("lb_solve: one of \"flip\" (\"ADDR[#N]\") and \"target\" (an address)", .{});
+        return .arg;
+    }
+    const choice: solve_mod.SolverChoice = if (str(o.get("solver"))) |sv|
+        (if (std.mem.eql(u8, sv, "none")) .none else .{ .cmd = sv })
+    else
+        .{ .auto = if (std.c.getenv("LADYBUG_SMT")) |v| std.mem.span(v) else null };
+
+    const c = gpa.create(solve_mod.Concolic) catch return .nomem;
+    defer gpa.destroy(c);
+    c.* = solve_mod.Concolic.init(gpa, m.s) catch return .nomem;
+    defer c.deinit();
+    // The runs' inputs are the query's: what the last one left in the
+    // machine is copied to the machine's own before they go.
+    const sp0 = &m.s.sys.space;
+    const fuzz_was = sp0.input.data.ptr;
+    const console_was = sp0.console_in.data.ptr;
+    defer {
+        if (sp0.input.data.ptr != fuzz_was) {
+            if (m.arena.allocator().dupe(u8, sp0.input.data)) |d| {
+                sp0.input.data = d;
+            } else |_| sp0.input.data = &.{};
+        }
+        if (sp0.console_in.data.ptr != console_was) {
+            if (gpa.dupe(u8, sp0.console_in.data)) |d| {
+                if (m.console_in_buf.len > 0) gpa.free(m.console_in_buf);
+                m.console_in_buf = d;
+                sp0.console_in.data = d;
+            } else |_| sp0.console_in.data = &.{};
+        }
+    }
+    if (o.get("sources")) |src| if (src == .array) for (src.array.items) |x| {
+        const t = if (x == .string) x.string else "";
+        const spec = solve_mod.Spec.parse(t) catch {
+            m.setError("lb_solve: source '{s}': expected fuzz, console or mem:ADDR+LEN", .{t});
+            return .arg;
+        };
+        c.addSource(spec) catch return .nomem;
+    };
+    if (flip_text) |ft| {
+        c.flip = solve_mod.Branch.parse(ft, {}, struct {
+            fn f(_: void, t: []const u8) ?u64 {
+                return std.fmt.parseInt(u64, t, 0) catch null;
+            }
+        }.f) orelse {
+            m.setError("lb_solve: flip '{s}': expected ADDR[#N], N from 1", .{ft});
+            return .arg;
+        };
+    }
+    c.target = target;
+    c.max_queries = @intCast(max_queries);
+    c.loop_bound = @intCast(loop_bound);
+    const sp = &m.s.sys.space;
+    if (sp.input.typed.len > 0) {
+        m.setError("lb_solve: a typed input's named streams are not symbolic yet (PLAN.md M33 FT-13 S5)", .{});
+        return .unsupported;
+    }
+    c.input = a.dupe(u8, sp.input.data) catch return .nomem;
+    c.console = a.dupe(u8, sp.console_in.data) catch return .nomem;
+    Io.Dir.cwd().createDirPath(m.io, dir) catch |e| {
+        m.setError("lb_solve: {s}: {t}", .{ dir, e });
+        return .setup;
+    };
+    quietFn(m, true);
+    defer quietFn(m, false);
+    c.prepare() catch |e| {
+        m.setError("lb_solve: cannot keep the start of the run: {t}", .{e});
+        return .setup;
+    };
+    c.attach() catch |e| {
+        m.setError("lb_solve: {t}", .{e});
+        return .setup;
+    };
+    var ebuf: [1024]u8 = undefined;
+    var ew = Io.Writer.fixed(&ebuf);
+    const failed: ?anyerror = blk: {
+        _ = m.s.run(max_insns) catch |e| break :blk e;
+        c.ranFirst() catch |e| break :blk e;
+        if (c.target != null) {
+            _ = c.searchTarget(m.io, dir, choice, timeout_ms, max_insns, &ew) catch |e| break :blk e;
+        } else {
+            _ = c.solveFlip(m.io, dir, choice, timeout_ms, max_insns, &ew) catch |e| break :blk e;
+        }
+        break :blk null;
+    };
+    if (failed) |e| {
+        m.setError("lb_solve: {t} {s}", .{ e, ew.buffered() });
+        return if (e == error.OutOfMemory) .nomem else .setup;
+    }
+    var bytes: Io.Writer.Allocating = .init(gpa);
+    defer bytes.deinit();
+    c.writeJson(&bytes.writer, symbolsOf(m), m.image_path) catch return .nomem;
+    const path = std.fmt.allocPrint(a, "{s}/solve.json", .{dir}) catch return .nomem;
+    Io.Dir.cwd().writeFile(m.io, .{ .sub_path = path, .data = bytes.written() }) catch {};
+    return giveJson(m, bytes.written(), out);
 }

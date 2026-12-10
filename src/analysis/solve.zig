@@ -95,6 +95,9 @@ pub const Outcome = enum {
     /// The branch was run, but its condition has no expression: the
     /// sources do not decide it.
     not_symbolic,
+    /// A search's query word for word as one asked before (internal: not
+    /// asked, not kept).
+    duplicate,
     /// The solver's answer does not satisfy the query under ladybug's own
     /// evaluator, or it could not be read: a bug, said as one.
     failed,
@@ -225,6 +228,10 @@ pub const Concolic = struct {
     solver: ?Resolved = null,
     inc: ?*Incremental = null,
     io: ?Io = null,
+    /// A search's queries by their script's hash: one asked before is not
+    /// asked again.
+    dedupe: bool = false,
+    asked: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// The variables of each path item's condition, as far as a query of
     /// this run has needed them.
     ivars: std.ArrayList([]u32) = .empty,
@@ -246,6 +253,7 @@ pub const Concolic = struct {
         self.detach();
         if (self.inc) |p| p.stop(self.io.?);
         self.cov.deinit(self.gpa);
+        self.asked.deinit(self.gpa);
         self.clearIVars();
         self.ivars.deinit(self.gpa);
         if (self.state_ids.len > 0) {
@@ -301,6 +309,9 @@ pub const Concolic = struct {
         if (self.target) |t| {
             self.tk.watch_pc = t;
             self.tk.on_watch = .{ .ctx = self, .func = onWatch };
+            // A target that starts a block is stopped before by the
+            // engine (the tracker sees the ones inside a block).
+            self.s.setStopAt(t);
         }
         for (self.specs.items) |spec| switch (spec) {
             .mem => |m| {
@@ -325,6 +336,10 @@ pub const Concolic = struct {
     pub fn detach(self: *Concolic) void {
         if (!self.attached) return;
         self.s.setSym(null);
+        if (self.target != null) {
+            self.s.setStopAt(null);
+            if (self.s.programCounter() == self.target.?) self.hit = true;
+        }
         const sp = &self.s.sys.space;
         sp.input.watch = null;
         sp.removeHook(self, onWrite);
@@ -662,11 +677,15 @@ pub const Concolic = struct {
         q.vars = try a.dupe(u32, try self.x.varsOf(a, cone));
 
         // The script, kept whoever answers.
-        q.script = try std.fmt.allocPrint(a, "{s}/query-{d}.smt2", .{ dir, nq });
         {
             var buf: Io.Writer.Allocating = .init(self.gpa);
             defer buf.deinit();
             try sym.writeScript(&self.x, self.gpa, &buf.writer, asserts.items, q.vars);
+            if (self.dedupe and (try self.asked.getOrPut(self.gpa, std.hash.Wyhash.hash(0, buf.written()))).found_existing) {
+                q.outcome = .duplicate;
+                return null;
+            }
+            q.script = try std.fmt.allocPrint(a, "{s}/query-{d}.smt2", .{ dir, nq });
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = q.script, .data = buf.written() });
         }
         const values = try a.alloc(u128, self.x.vars.items.len);
@@ -818,8 +837,8 @@ pub const Concolic = struct {
         defer entries.deinit(self.gpa);
         var open: std.ArrayList(usize) = .empty;
         defer open.deinit(self.gpa);
-        var tried: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        defer tried.deinit(self.gpa);
+        self.dedupe = true;
+        defer self.dedupe = false;
         try entries.append(self.gpa, .{ .in = .{ .input = self.input, .console = self.console }, .score = self.new_cov });
         // The entry whose run the tracker holds.
         var live: ?usize = 0;
@@ -847,20 +866,45 @@ pub const Concolic = struct {
             defer children.deinit(self.gpa);
             var prefix: []const sym.Item = &.{};
             const n_path = self.tk.path.items.len;
+            // Each branch's iteration: its runs at that pc since it last
+            // went the other way (a loop's visit, counted afresh at each
+            // visit: KLEE's loop bound, per context rather than per pc).
+            const iters = try self.gpa.alloc(u32, n_path);
+            defer self.gpa.free(iters);
+            {
+                var last: std.AutoHashMapUnmanaged(u64, struct { taken: bool, n: u32 }) = .empty;
+                defer last.deinit(self.gpa);
+                for (self.tk.path.items, iters) |it, *n| {
+                    n.* = 0;
+                    if (it.kind != .branch) continue;
+                    const g = try last.getOrPut(self.gpa, it.pc);
+                    if (!g.found_existing or g.value_ptr.taken != it.taken) g.value_ptr.* = .{ .taken = it.taken, .n = 0 };
+                    g.value_ptr.n += 1;
+                    n.* = g.value_ptr.n;
+                }
+            }
+            // A branch side is asked once per expansion: its first run past
+            // the bound.
+            var here: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer here.deinit(self.gpa);
             var k = e.bound;
             while (k < n_path) : (k += 1) {
                 const it = self.tk.path.items[k];
-                if (it.kind != .branch or it.occ > self.loop_bound) continue;
+                if (it.kind != .branch or iters[k] > self.loop_bound) continue;
                 const key = it.pc << 1 | @intFromBool(!it.taken);
-                if (self.cov.contains(key) or tried.contains(key)) continue;
+                if ((try here.getOrPut(self.gpa, key)).found_existing) continue;
                 if (self.queries.items.len >= self.max_queries) {
                     res.stopped = .max_queries;
                     break;
                 }
-                try tried.put(self.gpa, key, {});
                 try self.queries.append(self.gpa, .{ .branch = .{ .pc = it.pc, .occ = it.occ }, .generation = e.gen + 1 });
                 const nq = self.queries.items.len - 1;
-                _ = try self.ask(io, dir, nq, k, choice, timeout_ms, err) orelse continue;
+                _ = try self.ask(io, dir, nq, k, choice, timeout_ms, err) orelse {
+                    // Asked before, word for word (SAGE's dedupe): not
+                    // asked again, not counted.
+                    if (self.queries.items[nq].outcome == .duplicate) _ = self.queries.pop();
+                    continue;
+                };
                 if (prefix.len == 0) prefix = try a.dupe(sym.Item, self.tk.path.items);
                 try children.append(self.gpa, .{ .q = nq, .in = try self.answerFiles(io, dir, nq, e.in) });
             }
@@ -1271,7 +1315,7 @@ pub const Concolic = struct {
             .timeout => t.timeout += 1,
             .no_solver => t.no_solver += 1,
             .failed => t.failed += 1,
-            .not_reached, .not_symbolic => {},
+            .not_reached, .not_symbolic, .duplicate => {},
         };
         return t;
     }
@@ -1779,7 +1823,7 @@ test "a write the IR did not make drops a memory shadow, an equal value included
 const two_checks = thumb(&.{ 0x4B05, 0x7818, 0x2841, 0xD104, 0x7819, 0x2942, 0xD101, 0xE001, 0xBF00, 0xE7FE, 0xE7FE, 0xBF00, 0x0000, 0x4000 });
 
 /// A target search over `two_checks` from an all-zero input.
-fn searchTwoChecks(tmp: *std.testing.TmpDir, max_queries: u32) !struct { s: *Session, c: *Concolic } {
+fn searchTwoChecks(tmp: *std.testing.TmpDir, target: u64, max_queries: u32) !struct { s: *Session, c: *Concolic } {
     const input = [_]u8{0} ** 4;
     const s = try testSession(tmp, &two_checks, &input);
     errdefer s.destroy();
@@ -1788,7 +1832,7 @@ fn searchTwoChecks(tmp: *std.testing.TmpDir, max_queries: u32) !struct { s: *Ses
     c.* = try Concolic.init(testing.allocator, s);
     errdefer c.deinit();
     try c.addSource(.fuzz);
-    c.target = 0x114;
+    c.target = target;
     c.max_queries = max_queries;
     c.input = &input;
     try c.prepare();
@@ -1806,7 +1850,7 @@ fn searchTwoChecks(tmp: *std.testing.TmpDir, max_queries: u32) !struct { s: *Ses
 test "the target search reaches a target two generations away, every answer replayed" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const r = try searchTwoChecks(&tmp, default_max_queries);
+    const r = try searchTwoChecks(&tmp, 0x114, default_max_queries);
     defer {
         r.c.deinit();
         testing.allocator.destroy(r.c);
@@ -1828,10 +1872,25 @@ test "the target search reaches a target two generations away, every answer repl
     try testing.expectEqual(@as(u64, 0x114), r.s.programCounter());
 }
 
+test "a target inside a block stops the run on it" {
+    // 0x10a, the second compare: inside the block that starts at 0x108.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r = try searchTwoChecks(&tmp, 0x10a, default_max_queries);
+    defer {
+        r.c.deinit();
+        testing.allocator.destroy(r.c);
+        r.s.destroy();
+    }
+    try testing.expect(r.c.result.?.reached());
+    try testing.expectEqual(@as(u32, 1), r.c.result.?.generation);
+    try testing.expectEqual(@as(u64, 0x10a), r.s.programCounter());
+}
+
 test "the target search stops at --sym-max-queries" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const r = try searchTwoChecks(&tmp, 1);
+    const r = try searchTwoChecks(&tmp, 0x114, 1);
     defer {
         r.c.deinit();
         testing.allocator.destroy(r.c);
