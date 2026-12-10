@@ -246,7 +246,7 @@ test "schedule threads: an AMO on something not RAM reads it once and writes it 
     // threads lift an AMO to read the word again inside its compare-and-
     // swap, twice in all (a device whose register changes on a read, more);
     // and each core's view counted its unmapped accesses in a copy nobody
-    // read, so `--json` said 0.
+    // read, so the machine's counters said 0.
     const code = [_]u32{
         0xf14022f3, // csrr  t0, mhartid
         0x02029063, // bnez  t0, spin

@@ -12,7 +12,7 @@ import os
 import struct
 
 import pytest
-from conftest import IMAGE, MACHINE, PLUGINS, new_machine
+from conftest import IMAGE, MACHINE, PLUGINS, REPO, new_machine
 
 UART = 0x4000C000
 UART_END = 0x4000D000
@@ -690,3 +690,55 @@ def test_machine_json_leaves_no_file_behind(lb, tmp_path):
             m.run(1_000_000)
             assert bytes(m.console_output) == b"hello\n"
     assert set(glob.glob(pattern)) == before
+
+
+# -- "schedule": "threads" (PLAN.md M32 SP-6 item 3) ------------------------
+
+
+def _threads_machine(lb, tmp_path, code):
+    """Two RV32 harts, each on its own host thread, running `code` (32-bit
+    words) from the start of RAM, as tests/emu.zig's."""
+    import json
+
+    bios = tmp_path / "bios.bin"
+    bios.write_bytes(b"".join(struct.pack("<I", w) for w in code) + bytes(0x100))
+    desc = {
+        "name": "t", "arch": "rv32imac", "cpu": "rv32", "cpus": 2, "schedule": "threads",
+        "memory": [{"name": "ram", "kind": "ram", "base": "0x80000000", "size": "256M"},
+                   {"name": "mrom", "kind": "rom", "base": "0x1000", "size": "0xf000", "fill": "0x00"}],
+        "flash": "ram", "boot": "linux", "bios": str(bios),
+        "dtb": os.path.join(REPO, "machines", "riscv-virt-linux-smp2.dtb"),
+        "interrupt_controller": {"kind": "plic", "base": "0xc000000", "clint_base": "0x2000000"},
+        "test_device": "0x100000", "unmapped": "fault",
+        "timebase": {"tick_ns": 8, "count_hz": 10000000, "boot_ticks": 0},
+    }
+    return lb.Machine(machine_json=json.dumps(desc), image=str(bios))
+
+
+def test_threads_runs_and_refuses_what_is_not_exact(lb, tmp_path):
+    """A threads machine runs, and every call that needs one order of
+    events (a trace, a step, a snapshot, a hook, a breakpoint, coverage,
+    the report) is refused with Unsupported, saying why -- not a trace two
+    threads write at once, or a Lua state two threads enter."""
+    with _threads_machine(lb, tmp_path, [0x0000006F]) as m:  # j .
+        m.run(200_000)
+        assert m.retired > 0
+        refused = {
+            "trace_text": lambda: m.trace_text(tmp_path / "t.txt"),
+            "trace_binary": lambda: m.trace_binary(tmp_path / "t.bin"),
+            "step": lambda: m.step(1),
+            "snapshot": lambda: m.snapshot("a"),
+            "save": lambda: m.save(tmp_path / "s.snap"),
+            "on_block": lambda: m.on_block(lambda e: None),
+            "on_insn": lambda: m.on_insn(0x80000000, lambda e: None),
+            "add_breakpoint": lambda: m.add_breakpoint(0x80000000),
+            "coverage": lambda: m.coverage(tmp_path / "c.out"),
+            "report_enable": lambda: m.report_enable(None),
+        }
+        for name, call in refused.items():
+            with pytest.raises(lb.Unsupported, match='not available with "schedule": "threads"'):
+                call()
+        # Still usable after every refusal.
+        before = m.retired
+        m.run(200_000)
+        assert m.retired > before

@@ -39,7 +39,7 @@ them in their own `--help` and documents.
 | `--no-opt`, `--opt-promote`, `--opt-after N` | the optimiser off; keeping globals in locals; the run on which a block is optimised (docs/ir.md) |
 | `--no-chain`, `--no-compact` | no block chaining; optimised blocks in the IR interpreter |
 | `--jit`, `--no-jit`, `--jit-after N`, `--no-jit-chain`, `--jit-cache MIB` | machine code for hot blocks: on (the default) or off, after how many runs, without chaining, the cache's size (at most 2047 MiB) (docs/ir.md) |
-| `--schedule NAME` | the machine file's `"schedule"` overridden (docs/machine-file.md): `threads` runs each core on its own host thread, faster and not exact |
+| `--schedule NAME` | the machine file's `"schedule"` overridden (docs/machine-file.md): `threads` runs each core on its own host thread, faster and not exact. It takes only the options listed there (docs/machine-file.md, `threads`); any other ends the run before it starts, exit 3: `ladybug: OPTION is not available with "schedule": "threads" (not exact)` |
 | `--no-trace-opt`, `--trace-warmup N` | no superblock traces; block runs before the first is built |
 | `--engine-stats` | blocks, translations, traces and the JIT at the stop |
 | `--no-fast-mem` | every guest access through the address space |

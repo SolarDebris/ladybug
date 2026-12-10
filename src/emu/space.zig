@@ -525,7 +525,7 @@ pub const AddressSpace = struct {
     /// policy and its log, the MMIO models, the input streams and the
     /// counters live there only, so a hook added after the views were
     /// made is seen by them, and an unmapped access by any core is counted
-    /// once, where `--json` reads it.
+    /// once, on the machine's space.
     pub inline fn hubOf(self: *AddressSpace) *AddressSpace {
         return if (self.mt) |m| m.hub else self;
     }
@@ -2412,8 +2412,8 @@ test "threads: the views share the hub's hooks and counters, a hook added after 
     try testing.expect(sh.takeRequests(1) & mt.Req.tlb_flush != 0);
     _ = try v1.load(0x100, 4, .little);
     for (calls) |c| try testing.expectEqual(1, c);
-    // An unmapped access by either core counts on the hub, where --json
-    // reads it.
+    // An unmapped access by either core counts on the hub, the
+    // machine's counters.
     _ = try v0.load(0x9000, 4, .little);
     try v1.store(0x9000, 4, .little, 1);
     try testing.expectEqual(1, s.stats.unmapped_reads);

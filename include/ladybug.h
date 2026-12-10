@@ -83,6 +83,13 @@ typedef enum {
     LB_ERR_STOPPED = 8,
     /* A peripheral script failed; the run cannot go on. */
     LB_ERR_PLUGIN = 9,
+    /* Not available here: a library older than the call, or a machine
+     * running "schedule": "threads" (each core on its own host thread, not
+     * exact), which takes only lb_open, lb_close, lb_run, the registers and
+     * memory, the console, lb_stop_on_output, lb_history_enable, the
+     * symbols, the stop's JSON and the calls that take something off;
+     * lb_error says "... is not available with "schedule": "threads" (not
+     * exact)" (docs/machine-file.md). */
     LB_ERR_UNSUPPORTED = 10,
 } lb_status;
 

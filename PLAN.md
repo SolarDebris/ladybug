@@ -7770,6 +7770,117 @@ unchanged.
 - `--max-insns` ends within one 64K claim per other core.
 - Speed past two cores is unmeasured: no machine here has more.
 
+*SP-6 item 3 proofreading (2026-12-09):* the refusal was incomplete.
+(1) `--script`/`--hle` and C API instruction hooks ran on every core's
+thread with the lock dropped: two cores in one lua_State, "unprotected
+Lua error" and a core dump, 3 of 3. (2) C API traces were not refused.
+(3) The views copied the hub's hooks, policy, log, input and counters
+at setup, before `emu` attached its tools: `--mmio-stats`, `--mmio-log`,
+`--mmio-report`, `--stop-on unmodelled`, the sanitizer and C API
+watchpoints were silently dead, the unmapped counters stayed 0, and the
+copied hook list dangled once `addHook` grew the hub's. (4) Other
+features not exact were not refused (`--state-hash`, `--coverage`,
+`--record-input`, `--taint`, `--dataflow`, `--triage`, `--sanitize`,
+`--profile`, `lb_step`, breakpoints). (5) The snapshot refusal read "a
+peripheral cannot save its state". (6) The stop named the first core to
+notice it, not the one that caused it. (7) Plausible: an AMO on a device
+read it twice or more.
+
+*SP-6 item 3 follow-up, Done (2026-12-09).* What a threads run takes is
+now an allowlist, in three places that refuse by default.
+- *The CLI* (`cli.threads_options`, `threadsRefusedOption`): every
+  `EmuOptions` field not listed, if given, ends `emu` before the run,
+  exit 3 (EXIT_SETUP, as any setup error), with `ladybug: OPTION is not
+  available with "schedule": "threads" (not exact)`. An option added
+  later is refused until listed; a unit test checks each refused field
+  maps to a real option's spelling. Allowed: image and machine,
+  `--max-insns`, `--plugin`, `--console-in`, the console markers,
+  `--semihosting`, `--stop-on-fault`, `--deliver-faults`,
+  `--stop-on-reset`, `--vector-table`, `--base`, `--entry`, `--format`,
+  `--json`, `--names`, `--schedule` and the engine's tuning.
+- *The C API* (`capi.threads_allowed`): open, close, `lb_run`, the
+  registers and memory, the console and `lb_stop_on_output`, the
+  history, the symbols, the stop's JSON, and the calls that only take
+  something off. Every other export starts with `refuseThreads` and
+  returns `LB_ERR_UNSUPPORTED` (Python `Unsupported`) with the same
+  words. A unit test reads capi.zig and fails on an export that is
+  neither listed nor refusing. So Python, MCP (whose `open` needs
+  `report: false` on such a machine) and `ladybug diff` (a trace) are
+  covered.
+- *The run* (`Session.threadsRefusal`, called by `runThreads`, and by
+  `emu` and `lb_open` after setup): an instruction or translation hook,
+  a trace or retire observer, taint, cmplog, breakpoints, coverage, a
+  stop or injection at a pc, an exception-event sink, or any
+  address-space hook, and the run does not start (a `plugin_error`
+  stop, a setup error to both front ends). This is what a machine
+  file's `"hle"` or `"injections"` meets.
+- Decided: refusal, not locking around the hooks. Locking an
+  instruction hook would serialise every hooked instruction across the
+  cores and still leave a script's view of the run one no rerun repeats;
+  the mode's contract is that the exact features are refused.
+- *The views* (item 3): what every core shares is the hub's, reached by
+  `AddressSpace.hubOf` -- the hook list, unmapped policy and its log,
+  MMIO models, input streams and counters -- not copied by `makeView`.
+  `addHook` puts a hook on the hub and asks every view to flush its TLB;
+  a view takes the lock around the hooks. (The unmapped counters are
+  read by nothing in `--json` today; they are now the machine's.)
+- *Snapshots* (item 5): `captureWith` returns `error.NotExact`, and
+  `emu`, the C API and the docs say `a snapshot is not available with
+  "schedule": "threads" (not exact)`.
+- *The stop* (item 6): it was not the race in `threadStop`. sifive_test
+  is hart 0's device, so a power-off written by another hart set hart
+  0's `deferred_stop` with hart 0's pc, and hart 0's thread reported it.
+  Under threads the writing hart (`running()`) now stops, at its own pc,
+  on its own thread (`focus` = it). The 4-hart repro reports the writer's
+  block, the same pc 3 of 3.
+- *AMOs on a device* (item 7): confirmed. The threads lifting reads,
+  then its compare-and-swap's fallback read again (2 reads for 1 AMO on
+  an unmapped word under "log"; a register that changes on each read,
+  a FIFO's, was read twice a turn and never stored while it kept
+  changing). The AMO's read and its
+  compare-and-swap are marked (`imm` = `ir.rmw_imm`, carried to
+  `AccessInfo.rmw`; not a `MemOp` field, which would push `Inst` past 64
+  bytes). On something not RAM the read takes the machine lock and keeps
+  it (`rmw_hold`) to the store, which does not read again: one read, one
+  write, no core between, as the exact schedule and QEMU's MTTCG
+  (exclusive step) do. RAM keeps the host compare-and-swap loop. LR/SC
+  and LDREX/STREX were already the exact schedule's read count.
+- *Tests:* tests/emu.zig: an AMO on an unmapped word reads once and
+  writes once under both qemu-rr-icount and threads, counted on the hub;
+  the hart that powers off is the stop's (3 runs); an instruction hook
+  and an address-space hook are named by `threadsRefusal` and the run
+  refuses to start; capture says `NotExact`. space.zig: the views see a
+  hook added after them (nine, so the list moves) and count unmapped
+  accesses on the hub; a device AMO is one read and one write under one
+  hold, RAM none. cli.zig: the proofreader's options are each refused by
+  name; every refused field names a real option. capi.zig: every export
+  is allowed or refuses. python/tests: a threads machine runs, and
+  `trace_text`, `trace_binary`, `step`, `snapshot`, `save`, `on_block`,
+  `on_insn`, `add_breakpoint`, `coverage`, `report_enable` raise
+  `Unsupported`. The four behaviour tests (views, device AMO twice, the
+  stopping hart) fail with the fixes taken out.
+- *Gate* (ReleaseFast of this tree against the base's reference):
+  unit, corpus 126/126, trace, trace-opt1, trace-defer 126 identical,
+  determinism, snapshot 126, jit 252, python 160, mcp 28, the arch
+  group, the two-core consoles (rv32, a32, a64, a64-gicv3) and
+  fingerprints (rv32, rv64, a32, a64, a64-gicv3): 0 failed, 0 skipped.
+  The four two-core boots under `--schedule threads` (armv7, armv8,
+  rv32, rv64) reach the shell and pass every milestone (`--check`,
+  `SHELL-OK 6`). The two-hart AMO repro takes the time it took (8.4 s
+  against 8.3-8.6 s).
+- *Exact schedules unchanged:* `hubOf` is the space itself without
+  `mt`; the hart-0 test device path, the AMO lifting and the engine's
+  lock release are taken only under threads.
+- *Finding, exact schedules (not fixed, not this item's):* sifive_test
+  written by hart N > 0 under qemu-rr(-icount) sets hart 0's
+  `deferred_stop` and `exit_request`, not the writer's: the stop names
+  hart 0's pc, and the writer's turn may run on past the power-off until
+  hart 0 next reaches a boundary. QEMU exits at the write. No two-core check
+  powers off from hart 1 today.
+- *Finding:* `ladybug fuzz` on a threads machine fails at its first
+  snapshot (`NotExact`, said as the error's name); the fuzzer itself is
+  not refused up front.
+
 **Exactness (EX-7), what EX-6 left.**
 - *The ESP32's second boot.* The fork's post-reset rounds have budgets
   of 2,173,476, halving (a deadline 34.8 ms on, the length of the warp

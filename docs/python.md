@@ -287,6 +287,17 @@ status in `.status`: `SetupError` (the machine or image), `ArgumentError`,
 `PluginError`, `Unsupported`. `LibraryNotFound` means the shared library
 itself was not found, and says where it looked.
 
+A machine whose file says `"schedule": "threads"` (each core on its own
+host thread, not exact: docs/machine-file.md) runs, reads and writes
+registers and memory, takes console input, `stop_on_output` and the
+history, and answers the symbols and the stop; everything else --
+`step`, `run_to`, `reset`, the hooks, traces, coverage, scripts,
+snapshots, breakpoints, watchpoints, the report, the timeline, data
+flow -- raises `Unsupported` saying `... is not available with
+"schedule": "threads" (not exact)`. A machine file whose `"hle"` or
+`"injections"` a threads run cannot honour fails to open
+(`SetupError`).
+
 ## Tests
 
 `python/tests` is a pytest suite over all of the above, against the

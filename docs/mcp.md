@@ -88,6 +88,13 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `compare` | run every machine in `targets` (default all) with `run`'s arguments to `goal` (`{output}` or `{pc}`), in parallel, and rank them | `ladybug.compare/1` |
 | `keep` | make `target` the current machine (a fork comes into the server's process) and, unless `close_others: false`, close the rest | `ladybug.session/1` + `kept`, `closed` |
 
+A machine file with `"schedule": "threads"` (each core on its own host
+thread, not exact: docs/machine-file.md) opens only with `report: false`
+and runs with `run`'s `max_insns`, `until_output` and `console_in`;
+the report, breakpoints, watchpoints, `until_pc`, snapshots (and so
+`fork`), `reverse` and `dataflow` are refused with `... is not available
+with "schedule": "threads" (not exact)`.
+
 A typical round:
 
 ```

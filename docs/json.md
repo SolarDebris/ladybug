@@ -106,7 +106,7 @@ else stderr's last line; `null` when the run reached its stop.
 | `image`, `machine` | As given (the image as a snapshot recorded it, for `--restore`). |
 | `arch`, `cpu` | The frontend (`arm-m`, `arm-a`, `arm-a64`, `mips32`, `riscv32`, `riscv64`, `xtensa_*`, `x86`) and the machine file's `cpu`, by the core's own name (`"cortex-m4f"` and `"nRF52840"` are `"cortex-m4"`: docs/machine-file.md, CPU models). |
 | `retired` | Instructions retired at the stop (all cores). |
-| `exact`, `schedule` | Only on a run that is not exact: `false` and `"threads"`, each core on its own host thread (docs/machine-file.md). Absent: the run is QEMU's schedule. |
+| `exact`, `schedule` | Only on a run that is not exact: `false` and `"threads"`, each core on its own host thread (docs/machine-file.md). Absent: the run is QEMU's schedule. Such a run takes few options; one it refuses is exit 3, before the run, with no object (docs/machine-file.md, `threads`). |
 | `stop` | Why it stopped (below). |
 | `console` | What the guest printed (UART, semihosting), the first 1 MiB. |
 | `console_dropped` | Bytes printed beyond that, if any. |

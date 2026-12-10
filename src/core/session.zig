@@ -2308,7 +2308,7 @@ pub const Session = struct {
     pub const threads_refused = " is not available with \"schedule\": \"threads\" (not exact)";
 
     /// What a threads run takes is an allowlist, decided in two places
-    /// that refuse by default: the CLI's options (`emu_run.threadsRefusal`)
+    /// that refuse by default: the CLI's options (`cli.threadsRefusedOption`)
     /// and the C API's calls (`capi.threads_allowed`). This is the third,
     /// the run's own: whatever is attached to the cores or the address
     /// space beyond what a threads run is built for -- the cores' engines
@@ -2321,7 +2321,7 @@ pub const Session = struct {
     pub fn threadsRefusal(self: *Session) ?[]const u8 {
         if (self.threads == null) return null;
         if (self.sys.space.hooks.items.len != 0)
-            return "an address-space hook (a watchpoint, --mmio-stats, --mmio-log, --mmio-report, --stop-on-unmodelled, --sanitize, a memory hook)" ++ threads_refused;
+            return "an address-space hook (a watchpoint, --mmio-stats, --mmio-log, --mmio-report, --stop-on unmodelled, --sanitize, a memory hook)" ++ threads_refused;
         for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| {
                 const e = &c.engine;
