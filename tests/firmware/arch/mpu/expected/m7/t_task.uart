@@ -1,0 +1,10 @@
+task: count0 00000004
+task: count1 00000008
+task: peeked0 deaddead
+task: peeked1 deaddead
+task: done 00000002
+task: switches 00000008
+task: faults 00000002
+task: mmfsr 00000082
+task: mmfar 20000b80
+DONE 78666b28

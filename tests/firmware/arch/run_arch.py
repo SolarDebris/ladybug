@@ -274,6 +274,19 @@ ARCHES = {
         trace="pc r0-r12 sp lr xpsr  (as v7-M; secure state only)",
         oracle="oracle_qemu.py", omachine="mps3-an547", unicorn=False,
         lmachine="../machines/mps3-an547.json"),
+    # The M-profile MPU (PLAN.md M33 FT-2): one source tree, built for each
+    # core QEMU has an MPU on, on the board that has it -- PMSAv7 on the
+    # M3/M4/M7, PMSAv8 on the M33 and M55 (Secure state).
+    **{f"mpu-{c}": dict(
+        dir="mpu", make=["make", "-s", f"CPU={c}"],
+        board=board, qemu="qemu-system-arm", cpu=f"cortex-{c}", mem=mem,
+        elfs=f"build/{c}/*.elf", expected=f"expected/{c}",
+        trace="pc r0-r12 sp lr xpsr  (as v7-M)",
+        oracle="oracle_qemu.py", omachine=board, oflags=["--cpu", f"cortex-{c}"], unicorn=False,
+        lmachine=f"../machines/{board}.json")
+       for c, board, mem in (("m3", "mps2-an385", "16"), ("m4", "mps2-an386", "16"),
+                             ("m7", "mps2-an500", "16"), ("m33", "mps2-an505", "16"),
+                             ("m55", "mps3-an547", "2G"))},
 }
 
 

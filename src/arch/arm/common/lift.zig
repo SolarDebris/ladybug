@@ -134,6 +134,12 @@ pub const MODE_NS: u64 = 1 << 9;
 /// order swapped per access; instruction fetches stay little-endian).
 pub const MODE_BE: u64 = 1 << 12;
 
+/// M profile: an MPU checks fetches (PLAN.md M33 FT-2), so a block lifted
+/// under it was fetched with its permissions -- privileged, or with
+/// `MODE_UNPRIV` not -- and is not one lifted without. Only the block key
+/// reads it.
+pub const MODE_MPU: u64 = 1 << 13;
+
 /// Bits of the block key's mode word the lifter reads. Bits 7:0 are
 /// ITSTATE.
 pub const MODE_FP_READY: u64 = 1 << 8;

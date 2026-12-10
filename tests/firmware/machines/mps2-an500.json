@@ -1,0 +1,20 @@
+{
+  "name": "mps2-an500",
+  "description": "ARM MPS2 with the AN500 FPGA image (Cortex-M7), laid out as qemu-system-arm -M mps2-an500 models it: the AN385's map, SSRAM1 RAM as QEMU has it. For tests/firmware/arch/mpu (PLAN.md M33 FT-2); no \"fpu\", so trace lines are the core registers'. UART0-2 are CMSDK APB UARTs from tests/firmware/plugins.",
+  "arch": "armv7m",
+  "cpu": "cortex-m7",
+  "memory": [
+    { "name": "ssram1", "kind": "ram", "base": "0x00000000", "size": "4M" },
+    { "name": "ssram23", "kind": "ram", "base": "0x20000000", "size": "4M" }
+  ],
+  "flash": "ssram1",
+  "vector_table": "0x00000000",
+  "peripherals": [
+    { "name": "uart0", "plugin": "../plugins/build/liblbt_cmsdk_uart.so", "model": "cmsdk-uart", "base": "0x40004000", "size": "0x1000", "irqs": [0, 1, 12] },
+    { "name": "uart1", "plugin": "../plugins/build/liblbt_cmsdk_uart.so", "model": "cmsdk-uart", "base": "0x40005000", "size": "0x1000", "irqs": [2, 3, 12] },
+    { "name": "uart2", "plugin": "../plugins/build/liblbt_cmsdk_uart.so", "model": "cmsdk-uart", "base": "0x40006000", "size": "0x1000", "irqs": [4, 5, 12] }
+  ],
+  "nvic_irqs": 32,
+  "nvic_prio_bits": 3,
+  "unmapped": "log"
+}

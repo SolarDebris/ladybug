@@ -10,6 +10,7 @@
 //! the fixed negative priorities -3, -2 and -1.
 
 const std = @import("std");
+const Mpu = @import("mpu.zig").Mpu;
 
 /// Exceptions ladybug tracks: the 16 system exceptions and up to 240 IRQs.
 pub const NUM_EXCEPTIONS = 256;
@@ -185,7 +186,7 @@ pub const SysTick = struct {
 
 /// Something a register write asks the core to do that the NVIC cannot do
 /// itself.
-pub const Effect = enum { none, reset_request, sau_changed };
+pub const Effect = enum { none, reset_request, sau_changed, mpu_changed };
 
 pub const Nvic = struct {
     /// External interrupts implemented. Reads of ICTR and the enable bits
@@ -272,6 +273,9 @@ pub const Nvic = struct {
     sau_rlar: [8]u32 = @splat(0),
     sfsr: u32 = 0,
     sfar: u32 = 0,
+    /// The MPU (PLAN.md M33 FT-2): none (zero regions) unless the core
+    /// has one.
+    mpu: Mpu = .{},
 
     /// Back to power-on, keeping the configuration (IRQ count, priority
     /// bits) and the vector table base the machine was built with.
@@ -290,6 +294,7 @@ pub const Nvic = struct {
         }
         if (self.num_irq > NUM_EXCEPTIONS - IRQ0) self.num_irq = NUM_EXCEPTIONS - IRQ0;
         if (self.sau_regions > self.sau_rbar.len) self.sau_regions = @intCast(self.sau_rbar.len);
+        self.mpu.sanitize();
     }
 
     pub fn reset(self: *Nvic, vtor: u32) void {
@@ -306,6 +311,11 @@ pub const Nvic = struct {
             .has_systick = self.has_systick,
             .has_fpu = self.has_fpu,
             .mvfr = self.mvfr,
+            .mpu = blk: {
+                var m = self.mpu;
+                m.reset();
+                break :blk m;
+            },
             // ARMv8-M: STKALIGN and NONBASETHRDENA are RES1.
             .ccr = if (self.v6m) V6M_CCR | @intFromBool(self.v8m) else if (self.v8m) (1 << 9) | 1 else 1 << 9,
             .ccr_ns = if (self.v6m) V6M_CCR | @intFromBool(self.v8m) else if (self.v8m) (1 << 9) | 1 else 1 << 9,
@@ -676,6 +686,7 @@ pub const Nvic = struct {
     }
 
     fn readWord(self: *Nvic, off: u32, ipsr: u32, secure: bool) u32 {
+        if (self.mpu.owns(off)) return self.mpu.read(off, secure);
         if (self.absent(off)) return 0;
         const ns = !secure;
         return switch (off) {
@@ -747,6 +758,8 @@ pub const Nvic = struct {
 
     fn writeWord(self: *Nvic, off: u32, value: u32, mask: u32, secure: bool) Effect {
         const v = value & mask;
+        // The MPU's registers are word-sized (QEMU refuses narrower).
+        if (self.mpu.owns(off)) return if (mask == 0xffff_ffff and self.mpu.write(off, v, secure)) .mpu_changed else .none;
         if (self.absent(off)) return .none;
         const ns = !secure;
         switch (off) {

@@ -6,6 +6,7 @@ pub const decode = @import("common/decode.zig");
 pub const disas = @import("common/disas.zig");
 pub const lift = @import("common/lift.zig");
 pub const nvic = @import("m/nvic.zig");
+pub const mpu = @import("m/mpu.zig");
 pub const cpu = @import("m/cpu.zig");
 
 pub const Cpu = cpu.Cpu;
@@ -15,6 +16,7 @@ pub const Frontend = @import("m/frontend.zig");
 
 test {
     _ = nvic;
+    _ = mpu;
     _ = cpu;
     _ = @import("m/gen/tests.zig");
     _ = @import("m/system_tests.zig");
