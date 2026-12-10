@@ -9325,7 +9325,10 @@ and are kept, so they have gaps.
   Guest-visible only in linked sets (arrival times and the receiver's
   view of them); the pingpong's traces, states and consoles are as with
   the base build, its link logs' arrival clocks later (each byte leaves at
-  its store, not its block's start) and an `S` record longer.
+  its store, not its block's start) and an `S` record longer -- which the
+  pingpong part now leaves out when it compares logs across slices (the
+  set's end is the boundary after the last stop, which the slice moves),
+  and checks against the JSON's `time_ns`.
   (3) A link log ends with an `S` record (input_log.zig: the set time of
   the last boundary and why -- stop rule or `--max-time`); a member
   replayed alone stops on its own or there, the stop rule otherwise not

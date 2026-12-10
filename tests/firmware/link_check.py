@@ -124,6 +124,26 @@ def arrivals(path: str) -> list[tuple[int, int, bytes]]:
     return out
 
 
+def log_body(path: str) -> bytes:
+    """A link log up to its 'S' record (the header and the arrivals)."""
+    with open(path, "rb") as f:
+        b = f.read()
+    at = 84
+    while at < len(b) and b[at] == ord("A"):
+        at += 17 + int.from_bytes(b[at + 13:at + 17], "little") + 4
+    return b[:at]
+
+
+def set_end(path: str) -> tuple[int, int] | None:
+    """A link log's 'S' record: the set time it ended at and why (0: the stop rule)."""
+    with open(path, "rb") as f:
+        b = f.read()
+    at = len(log_body(path))
+    if at + 17 != len(b) or b[at] != ord("S"):
+        return None
+    return int.from_bytes(b[at + 1:at + 9], "little"), int.from_bytes(b[at + 9:at + 13], "little")
+
+
 def link_file(path: str, members: dict, links: list, **kw) -> str:
     d = {"link": 1, "members": members, "links": links, **kw}
     with open(path, "w") as f:
@@ -219,7 +239,9 @@ def part_pingpong(lb, work, imgs) -> str:
     check(all(m["stopped"] and m["emu"]["stop"]["kind"] == "halt" for m in js["members"]), "both end with SYS_EXIT")
     check(js["links"][0]["bytes"] == [28, 28], f"28 bytes each way: {js['links'][0]['bytes']}")
     want = {m: digest(os.path.join(td, f"{m}.trace")) for m in "ab"}
-    logs = {m: digest(os.path.join(ld, f"{m}.uart1.lbinput")) for m in "ab"}
+    logs = {m: log_body(os.path.join(ld, f"{m}.uart1.lbinput")) for m in "ab"}
+    check(all(set_end(os.path.join(ld, f"{m}.uart1.lbinput")) == (js["time_ns"], 0) for m in "ab"),
+          f"each link log ends with the set's end, {js['time_ns']} ns, by its stop rule")
     q = js["quantum_ns"]
     check(q == 86805, f"the quantum is the character time at 115200 baud: {q} ns")
     for tag, f, extra in (("pp2", lf, ()), ("pp-swap", swap, ()), ("pp-half", lf, ("--quantum", str(q // 2))),
@@ -228,11 +250,13 @@ def part_pingpong(lb, work, imgs) -> str:
         if not check(r2.returncode == 0 and js2 is not None, f"{tag}: runs"):
             continue
         same = all(digest(os.path.join(td2, f"{m}.trace")) == want[m] for m in "ab") and \
-            all(digest(os.path.join(ld2, f"{m}.uart1.lbinput")) == logs[m] for m in "ab")
+            all(log_body(os.path.join(ld2, f"{m}.uart1.lbinput")) == logs[m] for m in "ab")
         mem2 = {m["name"]: m for m in js2["members"]}
         same = same and all(mem2[m]["state_hash"] == mem[m]["state_hash"] and mem2[m]["emu"]["console"] == mem[m]["emu"]["console"]
                             and mem2[m]["clock"] == mem[m]["clock"] for m in "ab")
-        check(same, f"{tag}: every member's trace, link log, console, clock and state as the first run's")
+        # The link logs' arrivals; their last record, the set's end, is
+        # the boundary after the last stop, which the slice moves.
+        check(same, f"{tag}: every member's trace, link log arrivals, console, clock and state as the first run's")
     return lf
 
 
