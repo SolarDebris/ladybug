@@ -8514,6 +8514,13 @@ and are kept, so they have gaps.
   flushes are cheap; the candidates are the larger NVIC copied per
   restore, `mode()`'s MPU test per block and ipsr/faultmask now in
   `engine_state`). The trace corpus gains arch/v6m/t_tail (127 runs).
+  *Merge gate (2026-12-10, Debug of 8a59f72 against 96d8115's
+  ReleaseFast):* 0 failed, 0 skipped; the corpus 127, every trace
+  identical. *The ~17% re-measured by the orchestrator on the merged
+  ReleaseFast, an idle host, three rounds interleaved:* `ladybug fuzz`
+  parser.json (M3, seed 1, 20000 iters) 28,062-28,601 exec/s against
+  pre-FT-2's (4abc113) 28,295-28,596 -- no gap; the coder's figure was
+  its own build on a loaded host. Nothing left of the regression.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
