@@ -26,6 +26,7 @@ const gic_mod = @import("gic.zig");
 const timer_mod = @import("timer.zig");
 const mmu_mod = @import("mmu.zig");
 const pmsa_mod = @import("pmsa.zig");
+const pmsa8_mod = @import("pmsa8.zig");
 
 pub const HelperId = lift.HelperId;
 
@@ -75,6 +76,8 @@ pub const MODE_SVC: u5 = 0x13;
 pub const MODE_ABT: u5 = 0x17;
 pub const MODE_UND: u5 = 0x1b;
 pub const MODE_SYS: u5 = 0x1f;
+/// Hyp mode (EL2), on a core with `Model.el2` alone.
+pub const MODE_HYP: u5 = 0x1a;
 
 /// ARMv7-A SCTLR bits that read as one whatever is written (DDI 0406,
 /// B4.1.130), which is what QEMU's Cortex-A15 resets to (0x00c50078) and
@@ -127,6 +130,15 @@ pub const Model = struct {
     pmsa: u8 = 0,
     /// MPIDR.U: the core is a uniprocessor (QEMU's mp_is_up).
     mp_is_up: bool = false,
+    /// ARMv8-R AArch32 (the Cortex-R52; PLAN.md M33 FT-2 stage 3): the
+    /// EL1 MPU is PMSAv8-32 (`pmsa` its regions), EL2 has an MPU of its own
+    /// (`hregions`), and there is Hyp mode (`el2`). False and zero for every
+    /// other core, which takes none of their paths.
+    pmsa8: bool = false,
+    hregions: u8 = 0,
+    el2: bool = false,
+    /// ID_MMFR4 (c0, c2, 6), where QEMU's core has one.
+    mmfr4: u32 = 0,
 
     pub const Ids = struct {
         revidr: u32,
@@ -219,10 +231,25 @@ pub const Model = struct {
             }
             return m;
         }
+        // The Cortex-R52 (ARMv8-R AArch32) as QEMU's cortex_r52_initfn has
+        // it on mps3-an536 (PLAN.md M33 FT-2 stage 3): ARMv8's A32/T32 with
+        // CRC32 and no Cryptographic Extension, VFPv5 and NEON with 32
+        // double registers, Hyp mode, 16-region PMSAv8-32 MPUs at EL1 and
+        // EL2, the generic timer.
+        if (eql(name, "cortex-r52")) return .{ .arch = .v8a, .midr = 0x411f_d133, .ctr = 0x8144_c004, .idiv = true, .fpu = .{ .double = true, .d32 = true, .neon = true, .v8 = true }, .fpsid = 0x4103_4023, .mvfr0 = 0x1011_0222, .mvfr1 = 0x1211_1111, .mvfr2 = 0x0000_0043, .isar5 = 0x0001_0001, .pmsa = 16, .pmsa8 = true, .hregions = 16, .el2 = true, .mmfr4 = 0x0000_0010, .ids = .{
+            .revidr = 0,
+            .pfr0 = 0x0000_0131,
+            .pfr1 = 0x1011_1001,
+            .dfr0 = 0x0301_0006,
+            .mmfr = .{ 0x0021_1040, 0x4000_0000, 0x0120_0000, 0xf010_2211 },
+            .isar = .{ 0x0210_1110, 0x1311_2111, 0x2123_2142, 0x0111_2131, 0x0001_0142 },
+            .ccsidr = .{ 0x700f_e01a, 0x201f_e00a, 0 },
+            .clidr = 0x0900_0003,
+        } };
         return null;
     }
 
-    pub const known = "arm7tdmi, arm926, arm946, cortex-a9, cortex-a15, max, cortex-r5, cortex-r5f";
+    pub const known = "arm7tdmi, arm926, arm946, cortex-a9, cortex-a15, max, cortex-r5, cortex-r5f, cortex-r52";
 };
 
 /// The CP15 system registers an ARMv7-A core keeps. Not part of `State`:
@@ -275,7 +302,57 @@ pub const Cp15 = extern struct {
     teehbr: u32 = 0,
     /// A PMSA core's MPU (c6: DRBAR, DRSR, DRACR, RGNR).
     mpu: pmsa_mod.Mpu = .{},
+    /// ARMv8-R: the PMSAv8-32 MPUs of EL1 and EL2, and EL2's registers.
+    mpu8: pmsa8_mod.Mpu = .{},
+    hyp: Hyp = .{},
 };
+
+/// EL2's AArch32 registers on a core with Hyp mode (the Cortex-R52), as
+/// QEMU keeps them: what an access traps or routes by is read from them,
+/// the rest is stored as written.
+pub const Hyp = extern struct {
+    hsctlr: u32 = 0,
+    hcr: u32 = 0,
+    hcr2: u32 = 0,
+    hdcr: u32 = 0,
+    hcptr: u32 = 0,
+    hstr: u32 = 0,
+    hacr: u32 = 0,
+    hvbar: u32 = 0,
+    /// The syndrome, and the fault addresses (HPFAR the IPA's page << 4).
+    hsr: u32 = 0,
+    hdfar: u32 = 0,
+    hifar: u32 = 0,
+    hpfar: u32 = 0,
+    hmair0: u32 = 0,
+    hmair1: u32 = 0,
+    hamair0: u32 = 0,
+    hamair1: u32 = 0,
+    amair0: u32 = 0,
+    amair1: u32 = 0,
+    htpidr: u32 = 0,
+    vpidr: u32 = 0,
+    vmpidr: u32 = 0,
+    /// ELR_hyp: where ERET returns to from Hyp mode.
+    elr: u32 = 0,
+    cnthctl: u32 = 0,
+    cntvoff: u64 = 0,
+    /// HTCR, VTCR and the word at opc1 4, c2, c0, 0: stored as written
+    /// (no translation tables to control); FCSEIDR, which ARMv8 keeps.
+    htcr: u32 = 0,
+    vtcr: u32 = 0,
+    hc2: u32 = 0,
+    fcseidr: u32 = 0,
+};
+
+/// HCR's bits the core acts on.
+pub const HCR_VM: u32 = 1 << 0;
+pub const HCR_FMO: u32 = 1 << 3;
+pub const HCR_IMO: u32 = 1 << 4;
+pub const HCR_DC: u32 = 1 << 12;
+pub const HCR_TWI: u32 = 1 << 13;
+pub const HCR_TWE: u32 = 1 << 14;
+pub const HCR_HCD: u32 = 1 << 29;
 
 pub const Config = struct {
     model: Model,
@@ -316,14 +393,31 @@ fn bankOf(mode: u5) usize {
         MODE_SVC => 3,
         MODE_ABT => 4,
         MODE_UND => 5,
+        MODE_HYP => 6,
         else => 0,
     };
+}
+
+/// The bank of mode's r14: Hyp mode's LR is User mode's (QEMU's
+/// r14_bank_number).
+fn lrBankOf(mode: u5) usize {
+    return if (mode == MODE_HYP) 0 else bankOf(mode);
 }
 
 fn validMode(mode: u5) bool {
     return switch (mode) {
         MODE_USR, MODE_FIQ, MODE_IRQ, MODE_SVC, MODE_ABT, MODE_UND, MODE_SYS => true,
         else => false,
+    };
+}
+
+/// The fast path's set of entries for a mode (`Tlb.select`): User mode's,
+/// Hyp mode's (its own MPU) and the rest's.
+fn tlbSet(mode: u5) u8 {
+    return switch (mode) {
+        MODE_USR => 1,
+        MODE_HYP => 2,
+        else => 0,
     };
 }
 
@@ -353,6 +447,8 @@ pub const Cpu = struct {
     mmu_tlb: mmu_mod.Tlb = .{},
     /// What the last failed translation was, for DFSR/IFSR.
     mmu_fault: mmu_mod.Fault = .{ .fs = 0 },
+    /// ARMv8-R: the last refusal was EL2's MPU as stage 2 (taken to Hyp).
+    s2_fault: bool = false,
     vic: ?*vic_mod.Vic = null,
     gic: ?*gic_mod.Gic = null,
     stop: ?Stop = null,
@@ -442,6 +538,7 @@ pub const Cpu = struct {
             // `Core`): the fault a translation failed with, the stop, the
             // redirect, an exception's timing.
             "mmu_fault",
+            "s2_fault",
             "stop",
             "redirect",
             "exc_timed",
@@ -532,9 +629,10 @@ pub const Cpu = struct {
     }
 
     pub const Banks = struct {
-        sp: [6]u32 = @splat(0),
-        lr: [6]u32 = @splat(0),
-        spsr: [6]u32 = @splat(0),
+        /// By `bankOf`; slot 6 Hyp mode's (its LR is slot 0's).
+        sp: [7]u32 = @splat(0),
+        lr: [7]u32 = @splat(0),
+        spsr: [7]u32 = @splat(0),
         r8_usr: [5]u32 = @splat(0),
         r8_fiq: [5]u32 = @splat(0),
     };
@@ -641,6 +739,7 @@ pub const Cpu = struct {
             self.event_reg = false;
             return 0;
         }
+        if (self.wfxTrap(at, true)) |r| return r;
         if (self.cfg.model.arch == .v8a and self.curMode() == MODE_USR and self.sctlr & (1 << 18) == 0) {
             self.state.r[15] = at;
             return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
@@ -737,7 +836,13 @@ pub const Cpu = struct {
         self.sctlr = if (self.cfg.high_vectors) 1 << 13 else 0;
         self.cp15 = .{};
         self.mmu_tlb.flush();
-        if (self.cfg.model.pmsa != 0) {
+        if (self.cfg.model.pmsa8) {
+            // QEMU's R52: SCTLR its reset_sctlr, HSCTLR zero; VPIDR and
+            // VMPIDR the MIDR and MPIDR.
+            self.sctlr = 0x30c5_0838;
+            self.cp15.hyp.vpidr = self.cfg.model.midr;
+            self.cp15.hyp.vmpidr = 0x8000_0000 | (@as(u32, self.cfg.index) +% self.cfg.affinity);
+        } else if (self.cfg.model.pmsa != 0) {
             // QEMU's R5 resets SCTLR to zero but for V (reset_sctlr 0,
             // reset-hivecs), and CPACR as cpacr_write(0) leaves it: ASEDIS
             // and D32DIS read as one on an FPU without NEON or D16-D31.
@@ -754,7 +859,10 @@ pub const Cpu = struct {
         self.monitor.clear();
         self.exit_request = false;
         self.last_retired = 0;
-        self.state.ctl = MODE_SVC | CTL_A | CTL_I | CTL_F;
+        // A core with EL2 and no EL3 resets in Hyp mode (QEMU's
+        // arm_cpu_reset_hold).
+        self.state.ctl = (if (self.cfg.model.el2) MODE_HYP else MODE_SVC) | CTL_A | CTL_I | CTL_F;
+        if (self.cfg.model.el2) self.space.tlb.select(tlbSet(MODE_HYP));
         // QEMU's reset leaves Z set (its internal ZF is zero).
         self.state.zf = 1;
         self.state.r[15] = entry & ~@as(u32, 1);
@@ -800,6 +908,7 @@ pub const Cpu = struct {
         // fetch aborts. Keyed rather than flushed, so switching mode does
         // not throw away the blocks of the mode being left.
         if (self.cfg.model.arch.atLeast(.v7a) and self.curMode() == MODE_USR) m |= lift.MODE_UNPRIV;
+        if (self.curMode() == MODE_HYP) m |= lift.MODE_HYP;
         if (self.fpReady()) m |= lift.MODE_FP_READY;
         if (self.state.ctl & CTL_E != 0) m |= lift.MODE_BE;
         return m;
@@ -818,6 +927,9 @@ pub const Cpu = struct {
         if (self.cfg.model.fpu == null) return false;
         const cp10 = (self.cp15.cpacr >> 20) & 3;
         const cp11 = (self.cp15.cpacr >> 22) & 3;
+        // Hyp mode: CPACR is EL1's, and HCPTR is not modelled (PLAN.md M33
+        // FT-2 stage 3).
+        if (self.curMode() == MODE_HYP) return true;
         const need: u32 = if (self.curMode() == MODE_USR) 3 else 1;
         return cp10 & need == need and cp11 & need == need and cp10 != 2 and cp11 != 2;
     }
@@ -832,7 +944,7 @@ pub const Cpu = struct {
     }
 
     pub fn translate(self: *Cpu, space: *AddressSpace, at: u64, m: u64, max_insns: u32, b: *ir.Block) TranslateError!void {
-        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu, .smp = self.space.schedule.takesTurns() }, @truncate(at), m, max_insns, b);
+        return lift.translate(space, .{ .profile = self.thumbProfile(), .layout = layout, .a_arch = self.cfg.model.arch, .idiv = self.cfg.model.idiv, .fpu = self.cfg.model.fpu, .smp = self.space.schedule.takesTurns(), .el2 = self.cfg.model.el2 }, @truncate(at), m, max_insns, b);
     }
 
     /// Unaligned word and halfword accesses fault with SCTLR.A -- and, on
@@ -843,7 +955,9 @@ pub const Cpu = struct {
         // PMSA: the default map is Normal memory, so only SCTLR.A
         // (QEMU's aprofile_require_alignment).
         const mmu_off = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 == 0 and self.cfg.model.pmsa == 0;
-        self.unalign_trap = self.sctlr & 2 != 0 or mmu_off;
+        // In Hyp mode, HSCTLR.A (the regime's SCTLR).
+        const a = if (self.cfg.model.el2 and self.curMode() == MODE_HYP) self.cp15.hyp.hsctlr else self.sctlr;
+        self.unalign_trap = a & 2 != 0 or mmu_off;
     }
 
     /// The generic timer's next rising output, the only thing the core
@@ -962,7 +1076,7 @@ pub const Cpu = struct {
         const nb = bankOf(new);
         if (ob != nb) {
             self.bank.sp[ob] = s.r[13];
-            self.bank.lr[ob] = s.r[14];
+            self.bank.lr[lrBankOf(old)] = s.r[14];
             self.bank.spsr[ob] = s.spsr;
             if (old == MODE_FIQ) {
                 @memcpy(&self.bank.r8_fiq, s.r[8..13]);
@@ -972,14 +1086,38 @@ pub const Cpu = struct {
                 @memcpy(s.r[8..13], &self.bank.r8_fiq);
             }
             s.r[13] = self.bank.sp[nb];
-            s.r[14] = self.bank.lr[nb];
+            s.r[14] = self.bank.lr[lrBankOf(new)];
             s.spsr = if (nb == 0) 0 else self.bank.spsr[nb];
         }
         s.ctl = (s.ctl & ~@as(u32, 0x1f)) | new;
         // Privilege decides what the fast path may cache under the MMU:
         // User mode and the rest have a set of entries each (QEMU's
-        // mmu_idx), so crossing between them switches sets.
-        if ((old == MODE_USR) != (new == MODE_USR)) self.space.tlb.select(@intFromBool(new == MODE_USR));
+        // mmu_idx), and Hyp mode one of its own (EL2's MPU), so crossing
+        // between them switches sets.
+        if (tlbSet(old) != tlbSet(new)) self.space.tlb.select(tlbSet(new));
+        // Hyp mode's alignment check is HSCTLR's.
+        if (self.cfg.model.el2 and (old == MODE_HYP) != (new == MODE_HYP)) self.syncUnalign();
+    }
+
+    /// The exception level of the current mode (a core with Hyp mode).
+    fn curEl(self: *const Cpu) u2 {
+        return switch (self.curMode()) {
+            MODE_USR => 0,
+            MODE_HYP => 2,
+            else => 1,
+        };
+    }
+
+    /// May a CPSR write change the mode to `m`? A mode that exists, and on
+    /// a core with Hyp mode, not into or out of Hyp by MSR or CPS (QEMU's
+    /// bad_mode_switch; it also sets PSTATE.IL, which ladybug does not
+    /// model) nor into Hyp by an exception return from below EL2.
+    fn modeSwitchOk(self: *const Cpu, m: u5, by_instr: bool) bool {
+        if (!self.cfg.model.el2) return validMode(m);
+        const cur = self.curMode();
+        if (by_instr and (cur == MODE_HYP or m == MODE_HYP)) return false;
+        if (m == MODE_HYP) return cur == MODE_HYP;
+        return validMode(m);
     }
 
     /// Write the CPSR (an exception return, or MSR with `mask` per byte:
@@ -1008,7 +1146,7 @@ pub const Cpu = struct {
             const t_bit = if (allow_t) v & CTL_T else s.ctl & CTL_T;
             s.ctl = (s.ctl & ~@as(u32, 0xe0)) | (v & 0xc0) | t_bit;
             const m: u5 = @truncate(v);
-            if (validMode(m)) self.setMode(m);
+            if (self.modeSwitchOk(m, !allow_t)) self.setMode(m);
         }
     }
 
@@ -1054,9 +1192,70 @@ pub const Cpu = struct {
         if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = @intFromEnum(e), .from = lr, .to = s.r[15] });
     }
 
+    /// An exception taken to Hyp mode, by its vector offset (QEMU's
+    /// arm_cpu_do_interrupt_aarch32_hyp).
+    pub const HypVector = enum(u5) { undef = 0x04, svc = 0x08, pabt = 0x0c, dabt = 0x10, trap = 0x14, irq = 0x18, fiq = 0x1c };
+
+    /// Syndrome classes (HSR.EC) and IL.
+    const EC_UNCATEGORIZED: u32 = 0x00;
+    const EC_WFX: u32 = 0x01;
+    const EC_SVC: u32 = 0x11;
+    const EC_HVC: u32 = 0x12;
+    const EC_IABORT: u32 = 0x20;
+    const EC_DABORT: u32 = 0x24;
+    const HSR_IL: u32 = 1 << 25;
+
+    /// Take an exception to Hyp mode (arm_cpu_do_interrupt_aarch32_hyp and
+    /// take_aarch32_exception): the vector at HVBAR -- 0x14 for any
+    /// synchronous one from below EL2 -- with ELR_hyp `ret` (the preferred
+    /// return address: no offset), the old CPSR in SPSR_hyp, HSR `hsr` for
+    /// all but IRQ and FIQ, A, I and F masked, T from HSCTLR.TE and E from
+    /// HSCTLR.EE.
+    fn takeHyp(self: *Cpu, v: HypVector, hsr: u32, ret: u32) void {
+        const s = &self.state;
+        const h = &self.cp15.hyp;
+        const old = self.cpsr();
+        var off: u32 = @intFromEnum(v);
+        if (v != .irq and v != .fiq) h.hsr = hsr;
+        if (self.curMode() != MODE_HYP and off < 0x14) off = 0x14;
+        self.setMode(MODE_HYP);
+        s.spsr = old;
+        h.elr = ret;
+        s.ctl &= ~(CTL_T | CTL_E);
+        if (h.hsctlr & (1 << 30) != 0) s.ctl |= CTL_T;
+        if (h.hsctlr & (1 << 25) != 0) s.ctl |= CTL_E;
+        s.ctl |= CTL_A | CTL_I | CTL_F;
+        s.itstate = 0;
+        self.monitor.clear();
+        s.r[15] = (h.hvbar & ~@as(u32, 0x1f)) + off;
+        self.sleeping = .awake;
+        if (self.trace_events) |t| t.emit(.{ .kind = .exception_entry, .number = @intFromEnum(v), .from = ret, .to = s.r[15] });
+    }
+
+    /// Is an exception raised now taken to Hyp mode? Anything raised in
+    /// Hyp mode (exception_target_el: EL2 stays at EL2).
+    fn atHyp(self: *const Cpu) bool {
+        return self.cfg.model.el2 and self.curMode() == MODE_HYP;
+    }
+
     /// An exception raised inside a helper at the instruction `at`: taken,
     /// or a stop.
     fn raise(self: *Cpu, e: Exception, lr: u32, at: u32, why: Stop) interp.HelperError!u64 {
+        if (e == .undef and self.atHyp()) {
+            // UNDEFINED in Hyp mode: HVBAR + 4, the syndrome uncategorized
+            // (IL set on ARMv8), ELR_hyp the instruction itself.
+            if (why == .undefined_instruction and why.undefined_instruction.insn != 0) {
+                if (self.cfg.fault_log) |w| {
+                    w.print("fault: undef at pc=0x{x:0>8} (insn 0x{x:0>8})\n", .{ at, why.undefined_instruction.insn }) catch {};
+                    w.flush() catch {};
+                }
+            } else self.logFault(e, at);
+            if (self.cfg.stop_on_fault) return self.stopWith(why);
+            self.takeHyp(.undef, (EC_UNCATEGORIZED << 26) | HSR_IL, at);
+            self.redirect = true;
+            self.exc_timed = true;
+            return interp.HelperError.Stop;
+        }
         if (why == .undefined_instruction and why.undefined_instruction.insn != 0) {
             if (self.cfg.fault_log) |w| {
                 w.print("fault: undef at pc=0x{x:0>8} (insn 0x{x:0>8})\n", .{ at, why.undefined_instruction.insn }) catch {};
@@ -1082,6 +1281,10 @@ pub const Cpu = struct {
             return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
         }
         self.state.r[15] = at;
+        if (self.cfg.model.el2 and (self.s2_fault or self.curMode() == MODE_HYP)) {
+            self.hypAbort(f);
+            return null;
+        }
         if (self.cfg.model.arch.atLeast(.v7a)) self.setFaultRegs(f);
         if (f.kind == .fetch) {
             self.logFault(.pabt, at);
@@ -1100,8 +1303,9 @@ pub const Cpu = struct {
     /// address, a device refusing the access -- is a synchronous external
     /// abort, which is what it is.
     fn setFaultRegs(self: *Cpu, f: emu.engine.MemFault) void {
-        // With TTBCR.EAE every abort reports in the long format (bit 9).
-        var v: u32 = if (self.lpae()) @as(u32, switch (f.err) {
+        // With TTBCR.EAE every abort reports in the long format (bit 9),
+        // as a PMSAv8 core's always does (regime_using_lpae_format).
+        var v: u32 = if (self.lpae() or self.cfg.model.pmsa8) @as(u32, switch (f.err) {
             error.Translation => self.mmu_fault.fs,
             error.Unaligned => mmu_mod.LongFs.alignment,
             else => mmu_mod.LongFs.external,
@@ -1124,6 +1328,64 @@ pub const Cpu = struct {
         self.cp15.dfar = @truncate(f.va);
     }
 
+    /// An abort taken to Hyp mode (arm_deliver_fault with target EL2): one
+    /// of Hyp mode's own (EC 0x21/0x25, "same EL"), or a stage-2 refusal of
+    /// an EL1/EL0 access (EC 0x20/0x24, HPFAR the address's page << 4 --
+    /// the IPA is the address: stage 1 is an MPU). The status is the long
+    /// format's; a stage-2 data abort of a single load or store without
+    /// writeback carries its instruction syndrome (`dataIss`).
+    fn hypAbort(self: *Cpu, f: emu.engine.MemFault) void {
+        const h = &self.cp15.hyp;
+        const at: u32 = @truncate(f.pc);
+        const va: u32 = @truncate(f.va);
+        const s2 = self.s2_fault;
+        self.s2_fault = false;
+        const same: u32 = @intFromBool(!s2);
+        const fsc: u32 = switch (f.err) {
+            error.Translation => self.mmu_fault.fs,
+            error.Unaligned => mmu_mod.LongFs.alignment,
+            else => mmu_mod.LongFs.external,
+        };
+        if (s2) h.hpfar = (va >> 12) << 4;
+        if (f.kind == .fetch) {
+            self.logFault(.pabt, at);
+            h.hifar = va;
+            self.takeHyp(.pabt, ((EC_IABORT + same) << 26) | HSR_IL | fsc, at);
+            return;
+        }
+        self.logFault(.dabt, at);
+        h.hdfar = va;
+        const wnr: u32 = if (f.kind == .write) 1 << 6 else 0;
+        const iss: u32 = if (s2) self.dataIss(at) orelse HSR_IL else HSR_IL;
+        self.takeHyp(.dabt, ((EC_DABORT + same) << 26) | iss | wnr | fsc, at);
+    }
+
+    /// The instruction syndrome QEMU records for a single load or store
+    /// (disas_set_da_iss through make_issinfo): ISV, SAS, SSE, SRT and IL,
+    /// for the immediate and register forms without writeback whose
+    /// register is not PC. Null for every other instruction (no ISS).
+    fn dataIss(self: *Cpu, at: u32) ?u32 {
+        // The image is identity-mapped (an MPU): read it where it is.
+        var b: [4]u8 = undefined;
+        self.space.readBytes(at, &b) catch return null;
+        const w = std.mem.readInt(u32, &b, .little);
+        const i: decode.Insn = if (self.thumb())
+            decode.decodeWith(self.thumbProfile(), self.cfg.model.fpu, @truncate(w), @truncate(w >> 16), false)
+        else
+            decode_a32.decodeA32(self.cfg.model.arch, w);
+        const sas: u32, const sse: u32 = switch (i.op) {
+            .ldr, .str => .{ 2, 0 },
+            .ldrb, .strb => .{ 0, 0 },
+            .ldrh, .strh => .{ 1, 0 },
+            .ldrsb => .{ 0, 1 },
+            .ldrsh => .{ 1, 1 },
+            else => return null,
+        };
+        if (!i.mem.index or i.mem.wback or i.mem.unpriv or i.ra == 15) return null;
+        const il: u32 = if (i.len == 2) 0 else HSR_IL;
+        return il | (1 << 24) | (sas << 22) | (sse << 21) | (@as(u32, i.ra) << 16);
+    }
+
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
         _ = space;
         self.last_retired = now;
@@ -1135,7 +1397,9 @@ pub const Cpu = struct {
         const s = &self.state;
         const irq = if (self.vic) |v| v.irqOut() else if (self.gic) |g| g.irqOut() else false;
         const fiq = if (self.vic) |v| v.fiqOut() else if (self.gic) |g| g.fiqOut() else false;
-        if (fiq and s.ctl & CTL_F == 0) {
+        if (self.cfg.model.el2) {
+            self.hypInterrupts(irq, fiq, settle);
+        } else if (fiq and s.ctl & CTL_F == 0) {
             settle.run(); // the entry reads the CPSR and banks registers
             self.takeException(.fiq, s.r[15] +% 4);
         } else if (irq and s.ctl & CTL_I == 0) {
@@ -1146,6 +1410,36 @@ pub const Cpu = struct {
         }
         if (self.sleeping == .wfe and self.event_reg) self.sleeping = .awake;
         return null;
+    }
+
+    /// IRQ and FIQ on a core with Hyp mode (QEMU's arm_excp_unmasked for
+    /// AArch32 with EL2 and no EL3): HCR.IMO/FMO route them to Hyp mode,
+    /// where from EL1 or EL0 CPSR's mask does not apply and in Hyp mode it
+    /// does; without, they go to EL1 and are never taken in Hyp mode. WFI
+    /// wakes for either, masked or not.
+    fn hypInterrupts(self: *Cpu, irq: bool, fiq: bool, settle: emu.engine.Settle) void {
+        const s = &self.state;
+        const el = self.curEl();
+        const hcr = self.cp15.hyp.hcr;
+        const Line = struct { pending: bool, route: u32, mask: u32, hyp: HypVector, el1: Exception };
+        const lines = [_]Line{
+            .{ .pending = fiq, .route = HCR_FMO, .mask = CTL_F, .hyp = .fiq, .el1 = .fiq },
+            .{ .pending = irq, .route = HCR_IMO, .mask = CTL_I, .hyp = .irq, .el1 = .irq },
+        };
+        for (lines) |l| {
+            if (!l.pending) continue;
+            const target: u2 = if (hcr & l.route != 0) 2 else 1;
+            if (target < el) continue;
+            if (target == el or target == 1) {
+                if (s.ctl & l.mask != 0) continue;
+            }
+            settle.run();
+            if (target == 2) self.takeHyp(l.hyp, 0, s.r[15]) else self.takeException(l.el1, s.r[15] +% 4);
+            return;
+        }
+        if ((self.sleeping == .wfi or self.sleeping == .idle or self.sleeping == .wfe) and (irq or fiq)) {
+            self.sleeping = .awake;
+        }
     }
 
     /// Would `beforeBlock` at `now` do anything but note the time? Not if
@@ -1265,11 +1559,23 @@ pub const Cpu = struct {
             self.state.r[15] = target & ~@as(u32, if (self.thumb()) 1 else 3);
             return 0;
         }
+        // Hyp mode (alu 2: ERET, or T32's SUBS PC, LR, #0): to ELR_hyp.
+        // The other data-processing forms are UNDEFINED there (QEMU's
+        // ALUExceptionReturn note).
+        var to = target;
+        if (self.atHyp() and args.len > 2) {
+            if (args[2] == 1) {
+                const at: u32 = @truncate(args[1]);
+                self.state.r[15] = at;
+                return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            }
+            if (args[2] == 2) to = self.cp15.hyp.elr;
+        }
         // System mode too, as QEMU: CPSR from the SPSR it reads there (0
         // here: no mode in it, so the mode stays).
         const old_mode = self.curMode();
         self.writeCpsr(self.state.spsr, 0xf, true);
-        self.state.r[15] = target & ~@as(u32, if (self.thumb()) 1 else 3);
+        self.state.r[15] = to & ~@as(u32, if (self.thumb()) 1 else 3);
         if (self.trace_events) |t| t.emit(.{ .kind = .exception_return, .number = old_mode, .from = target, .to = self.state.r[15] });
         return 0;
     }
@@ -1338,6 +1644,19 @@ pub const Cpu = struct {
         const DENIED: u32 = @bitCast(@as(i32, -3));
         const ALREADY_ON: u32 = @bitCast(@as(i32, -4));
         const known = [_]u32{ 0x8400_0000, 0x8400_0001, 0x8400_0002, 0x8400_0003, 0x8400_0004, 0x8400_0005, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a, 0xc400_0001, 0xc400_0003, 0xc400_0004, 0xc400_0005 };
+        if (self.cfg.model.el2 and !self.cfg.psci) {
+            // Hyp mode's HVC (trans_HVC, pre_hvc): UNDEFINED in User mode
+            // and with HCR.HCD; else the hypervisor call, after the
+            // instruction -- HVBAR + 8 from Hyp mode, the Hyp trap from
+            // below -- with ELR_hyp the next instruction.
+            if (self.curMode() == MODE_USR or self.cp15.hyp.hcr & HCR_HCD != 0) {
+                self.state.r[15] = at;
+                return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            }
+            const imm: u32 = @truncate(args[1]);
+            self.takeHyp(.svc, (EC_HVC << 26) | HSR_IL | (imm & 0xffff), self.state.r[15]);
+            return 0;
+        }
         if (!self.cfg.psci) {
             return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
         }
@@ -1429,14 +1748,49 @@ pub const Cpu = struct {
 
     fn hSvc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
-        _ = args;
+        if (self.atHyp()) {
+            // Hyp mode's SVC stays in Hyp mode: HVBAR + 8, syn_aa32_svc
+            // (IL clear for a 16-bit Thumb SVC; every T32 SVC is one).
+            const imm: u32 = @truncate(args[1]);
+            const il: u32 = if (self.thumb()) 0 else HSR_IL;
+            self.takeHyp(.svc, (EC_SVC << 26) | il | (imm & 0xffff), self.state.r[15]);
+            return 0;
+        }
         // r15 already holds the next instruction: the return address.
         self.takeException(.svc, self.state.r[15]);
         return 0;
     }
 
+    /// WFI or WFE (`wfe`) at `at` trapped by a core with Hyp mode
+    /// (check_wfx_trap): from User mode SCTLR.nTWI/nTWE clear makes it
+    /// UNDEFINED at EL1; from EL1 or User mode HCR.TWI/TWE takes it to Hyp
+    /// mode (EC 0x01, CV and COND AL, TI for WFE; IL clear for a 16-bit
+    /// Thumb one, which every one ladybug's Thumb lifts is taken to be).
+    /// Null: not trapped.
+    fn wfxTrap(self: *Cpu, at: u32, is_wfe: bool) ?interp.HelperError!u64 {
+        if (!self.cfg.model.el2) return null;
+        // helper_wfi: an interrupt already there (cpu_has_work) ends it
+        // before any trap.
+        if (!is_wfe) if (self.gic) |g| if (g.irqOut() or g.fiqOut()) return null;
+        const el = self.curEl();
+        if (el == 0 and self.sctlr & (@as(u32, 1) << if (is_wfe) 18 else 16) == 0) {
+            self.state.r[15] = at;
+            return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        }
+        if (el < 2 and self.cp15.hyp.hcr & (if (is_wfe) HCR_TWE else HCR_TWI) != 0) {
+            self.state.r[15] = at;
+            const il: u32 = if (self.thumb()) 0 else HSR_IL;
+            self.takeHyp(.trap, (EC_WFX << 26) | il | (1 << 24) | (0xe << 20) | @intFromBool(is_wfe), at);
+            self.redirect = true;
+            self.exc_timed = true;
+            return interp.HelperError.Stop;
+        }
+        return null;
+    }
+
     fn hWfi(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
+        if (self.wfxTrap(@truncate(args[0]), false)) |r| return r;
         self.sleeping = .wfi;
         self.sleep_pc = @truncate(args[0]);
         return 0;
@@ -1470,7 +1824,7 @@ pub const Cpu = struct {
             if (m == MODE_FIQ and r >= 8) return self.bank.r8_usr[r - 8];
             return self.state.r[r];
         }
-        if (bankOf(m) == 0) return self.state.r[r];
+        if (bankOf(m) == 0 or (r == 14 and lrBankOf(m) == 0)) return self.state.r[r];
         return if (r == 13) self.bank.sp[0] else self.bank.lr[0];
     }
 
@@ -1481,14 +1835,92 @@ pub const Cpu = struct {
         const m = self.curMode();
         if (r <= 12) {
             if (m == MODE_FIQ and r >= 8) self.bank.r8_usr[r - 8] = v else self.state.r[r] = v;
-        } else if (bankOf(m) == 0) {
+        } else if (bankOf(m) == 0 or (r == 14 and lrBankOf(m) == 0)) {
             self.state.r[r] = v;
         } else if (r == 13) self.bank.sp[0] = v else self.bank.lr[0] = v;
         return 0;
     }
 
+    /// The register a banked MRS/MSR names (R and SYSm), or null: an access
+    /// QEMU UNDEFs (msr_banked_access_decode, msr_mrs_banked_exc_checks) --
+    /// from User mode, to a register of the current mode, to Monitor mode's
+    /// (no EL3), to SP_hyp, and to ELR_hyp or SPSR_hyp from below Hyp mode;
+    /// r8-r12 of User mode only from FIQ mode, SP_usr not from System
+    /// mode, LR_usr from neither System nor Hyp mode.
+    fn bankedReg(self: *Cpu, r: bool, sysm: u5) ?*u32 {
+        const cur = self.curMode();
+        if (cur == MODE_USR) return null;
+        var tgt: u5 = undefined;
+        var regno: u5 = undefined;
+        if (r) {
+            tgt = switch (sysm) {
+                0xe => MODE_FIQ,
+                0x10 => MODE_IRQ,
+                0x12 => MODE_SVC,
+                0x14 => MODE_ABT,
+                0x16 => MODE_UND,
+                0x1e => MODE_HYP,
+                else => return null,
+            };
+            regno = 16;
+        } else switch (sysm) {
+            0x0...0x6 => {
+                tgt = MODE_USR;
+                regno = sysm + 8;
+            },
+            0x8...0xe => {
+                tgt = MODE_FIQ;
+                regno = sysm;
+            },
+            0x10...0x17 => {
+                tgt = switch (sysm >> 1) {
+                    0x8 => MODE_IRQ,
+                    0x9 => MODE_SVC,
+                    0xa => MODE_ABT,
+                    else => MODE_UND,
+                };
+                regno = if (sysm & 1 != 0) 13 else 14;
+            },
+            0x1e, 0x1f => {
+                tgt = MODE_HYP;
+                regno = if (sysm & 1 != 0) 13 else 17;
+            },
+            else => return null,
+        }
+        if (tgt == MODE_HYP) {
+            if (cur != MODE_HYP or regno == 13) return null;
+        } else {
+            if (cur == tgt) return null;
+            if (tgt == MODE_USR) switch (regno) {
+                8...12 => if (cur != MODE_FIQ) return null,
+                13 => if (cur == MODE_SYS) return null,
+                14 => if (cur == MODE_HYP or cur == MODE_SYS) return null,
+                else => {},
+            };
+        }
+        return switch (regno) {
+            16 => if (tgt == cur) &self.state.spsr else &self.bank.spsr[bankOf(tgt)],
+            17 => &self.cp15.hyp.elr,
+            13 => &self.bank.sp[bankOf(tgt)],
+            14 => &self.bank.lr[lrBankOf(tgt)],
+            else => if (tgt == MODE_USR) &self.bank.r8_usr[regno - 8] else &self.bank.r8_fiq[regno - 8],
+        };
+    }
+
+    /// A banked MRS/MSR's selector (`psr_read`/`psr_write`'s first argument
+    /// above 1): bit 1 set, R in bit 2, SYSm from bit 3.
+    fn bankedSel(sel: u64) struct { bool, u5 } {
+        return .{ sel & 4 != 0, @truncate(sel >> 3) };
+    }
+
     fn hPsrRead(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
+        if (args[0] >= 2) {
+            const r, const sysm = bankedSel(args[0]);
+            const at: u32 = @truncate(args[1]);
+            const p = self.bankedReg(r, sysm) orelse return self.undefAt(at);
+            return p.*;
+        }
         if (args[0] == 1) return self.state.spsr;
         // MRS reads CPSR without the execution state bits (T, IT).
         return self.cpsr() & ~@as(u32, 0x0600_fc20);
@@ -1498,6 +1930,13 @@ pub const Cpu = struct {
         const self = from(ctx);
         const mask: u4 = @truncate(args[1]);
         const v: u32 = @truncate(args[2]);
+        if (args[0] >= 2) {
+            const r, const sysm = bankedSel(args[0]);
+            const at: u32 = @truncate(args[3]);
+            const p = self.bankedReg(r, sysm) orelse return self.undefAt(at);
+            p.* = v;
+            return 0;
+        }
         if (args[0] == 1) {
             if (bankOf(self.curMode()) == 0) return 0;
             var m: u32 = 0;
@@ -1528,6 +1967,10 @@ pub const Cpu = struct {
             // User mode may read the two thread-ID registers meant for it
             // and nothing else; everything else is UNDEFINED there.
             const priv = self.curMode() != MODE_USR;
+            if (self.cfg.model.pmsa8) {
+                if (!self.r52Access(op1, crn, crm, op2, false)) return self.undefAt(at);
+                return self.r52CpRead(op1, crn, crm, op2) orelse self.undefAt(at);
+            }
             if (self.cfg.model.pmsa != 0) {
                 // TPIDRURO and TPIDRURW are User mode's; the rest PL1's.
                 if (!priv and !(op1 == 0 and crn == 13 and crm == 0 and (op2 == 2 or op2 == 3))) return self.undefAt(at);
@@ -1856,6 +2299,11 @@ pub const Cpu = struct {
         const crn = (enc >> 8) & 0xf;
         const crm = (enc >> 4) & 0xf;
         const op2 = enc & 7;
+        if (self.cfg.model.pmsa8) {
+            if (!self.r52Access(op1, crn, crm, op2, true)) return self.undefAt(at);
+            if (!self.r52CpWrite(op1, crn, crm, op2, v)) return self.undefAt(at);
+            return 0;
+        }
         if (self.cfg.model.pmsa != 0) {
             // User mode may write TPIDRURW, and the barriers (ISB, DSB,
             // DMB) as v6 had them, alone.
@@ -2119,6 +2567,7 @@ pub const Cpu = struct {
     fn pmsaHook(self: *Cpu) emu.space.Mmu {
         // QEMU's PMSA cores have 1 KiB pages: an access across one is two
         // lookups (target/arm/cpu.c's pagebits).
+        if (self.cfg.model.pmsa8) return .{ .ctx = self, .translate = pmsa8Translate, .probe = pmsa8Probe, .identity = true, .granule = 0x400 };
         return .{ .ctx = self, .translate = pmsaTranslate, .probe = pmsaProbe, .identity = true, .granule = 0x400 };
     }
 
@@ -2152,6 +2601,65 @@ pub const Cpu = struct {
         if (!self.cp15.mpu.uniform(regions, @truncate(page), self.sctlr)) return null;
         const r = self.cp15.mpu.lookup(regions, @truncate(page), self.sctlr, self.curMode() != MODE_USR);
         return if (r.prot & pmsaNeed(kind) != 0) page else null;
+    }
+
+    // -- ARMv8-R's MPUs (PMSAv8-32; PLAN.md M33 FT-2 stage 3) ----------------
+
+    /// The permissions an access gets from the MPUs of its regime (QEMU's
+    /// get_phys_addr_pmsav8, and get_phys_addr_twostage under HCR.VM or
+    /// DC), or null with `s2_fault` saying which stage refused. Hyp mode
+    /// is EL2's MPU under HSCTLR; EL1 and User mode the EL1 MPU under
+    /// SCTLR (off with SCTLR.M clear or HCR.DC), then EL2's as stage 2. An
+    /// unprivileged access (LDRT) is User mode's, from Hyp mode too
+    /// (get_a32_user_mem_index).
+    fn pmsa8Lookup(self: *Cpu, addr: u32, need: u3, unpriv: bool) bool {
+        const m = &self.cp15.mpu8;
+        const h = &self.cp15.hyp;
+        const regions = self.cfg.model.pmsa;
+        const hregions = self.cfg.model.hregions;
+        self.s2_fault = false;
+        const cur = self.curMode();
+        if (cur == MODE_HYP and !unpriv) {
+            const p = m.lookup(hregions, .el2, addr, h.hsctlr, h.hsctlr & pmsa8_mod.SCTLR_M == 0, false) orelse 0;
+            return p & need != 0;
+        }
+        const user = cur == MODE_USR or unpriv;
+        const s1off = self.sctlr & pmsa8_mod.SCTLR_M == 0 or h.hcr & HCR_DC != 0;
+        const p1 = m.lookup(regions, .el10, addr, self.sctlr, s1off, user) orelse 0;
+        if (p1 & need == 0) return false;
+        if (h.hcr & (HCR_VM | HCR_DC) == 0) return true;
+        const p2 = m.lookup(hregions, .stage2, addr, h.hsctlr, false, false) orelse 0;
+        if (p2 & need != 0) return true;
+        self.s2_fault = true;
+        return false;
+    }
+
+    /// `Mmu.translate`: allowed, or a level-0 permission fault (the only
+    /// fault QEMU's PMSAv8 reports).
+    fn pmsa8Translate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (self.pmsa8Lookup(@truncate(va), pmsaNeed(kind), unpriv)) return va;
+        self.mmu_fault = .{ .fs = @intCast(pmsa8_mod.FS_PERMISSION) };
+        return error.Translation;
+    }
+
+    /// `Mmu.probe`: a data page no region edge of the regime's MPUs cuts,
+    /// whose answer allows `kind` (a set of fast-path entries per
+    /// privilege and one for Hyp mode: `tlbSet`).
+    fn pmsa8Probe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (kind == .fetch) return null;
+        const m = &self.cp15.mpu8;
+        const a: u32 = @truncate(page);
+        if (self.curMode() == MODE_HYP) {
+            if (!m.uniform(self.cfg.model.hregions, .el2, a)) return null;
+        } else {
+            if (!m.uniform(self.cfg.model.pmsa, .el10, a)) return null;
+            if (self.cp15.hyp.hcr & (HCR_VM | HCR_DC) != 0 and !m.uniform(self.cfg.model.hregions, .stage2, a)) return null;
+        }
+        const ok = self.pmsa8Lookup(a, pmsaNeed(kind), false);
+        self.s2_fault = false;
+        return if (ok) page else null;
     }
 
     /// What the MPU answers may have changed (QEMU's tlb_flush): the fast
@@ -2266,6 +2774,289 @@ pub const Cpu = struct {
             else => null,
         };
     }
+
+    /// A Cortex-R52's CP15 register by opc1, CRn, CRm and opc2 as hex
+    /// digits.
+    fn r52Key(op1: u32, crn: u32, crm: u32, op2: u32) u16 {
+        return @intCast((op1 << 12) | (crn << 8) | (crm << 4) | op2);
+    }
+
+    /// May the current mode reach this R52 register at all? EL2's (opc1 4,
+    /// but the IMPLEMENTATION DEFINED c15 one; c12, c0, 1; ATS12NSO*) from
+    /// Hyp mode alone; from User mode TPIDRURW, TPIDRURO to read, the CP15
+    /// barriers, and the timer registers CNTKCTL opens.
+    fn r52Access(self: *const Cpu, op1: u32, crn: u32, crm: u32, op2: u32, write: bool) bool {
+        const k = r52Key(op1, crn, crm, op2);
+        const el = self.curEl();
+        if ((op1 == 4 and k != 0x4f00) or k == 0x0c01 or (k >= 0x0784 and k <= 0x0787)) return el == 2;
+        if (el != 0) return true;
+        return switch (k) {
+            0x0d02 => true,
+            0x0d03 => !write,
+            0x0754, 0x07a4, 0x07a5 => write,
+            else => crn == 14 and op1 == 0 and self.pl0Timer(crm, op2, write),
+        };
+    }
+
+    /// Is this a generic timer register of EL1's (c14: CNTFRQ, CNTKCTL,
+    /// the physical and virtual TVAL and CTL)?
+    fn r52Timer(op1: u32, crn: u32, crm: u32, op2: u32) bool {
+        return crn == 14 and op1 == 0 and crm <= 3 and op2 <= 1 and !(crm <= 1 and op2 == 1);
+    }
+
+    /// A Cortex-R52's CP15 read (null: UNDEFINED), as QEMU 11's tables
+    /// have it -- every encoding tests/firmware/arch/r52's t_cp15 scans.
+    /// The generic timer is the A profile's; the performance monitors read
+    /// as zero (QEMU's PMU has no event counters here, and its cycle
+    /// counter is off until PMCR.E: PLAN.md M33 FT-2's notes).
+    fn r52CpRead(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32) ?u32 {
+        const c = &self.cp15;
+        const h = &c.hyp;
+        const m = &self.cfg.model;
+        const ids = m.ids.?;
+        const k = r52Key(op1, crn, crm, op2);
+        if (op1 == 0 and crn == 0 and crm >= 3) return 0; // the unallocated ID space
+        if (op1 & 3 == 0 and crn == 6 and crm >= 8) {
+            // PRBARn/PRLARn (opc2 bit 1 clear), HPRBARn/HPRLARn.
+            if (op2 & 2 != 0) return null;
+            const p = c.mpu8.numbered(m.pmsa, m.hregions, op1, crm, op2) orelse return 0;
+            return p.*;
+        }
+        if (r52Timer(op1, crn, crm, op2)) return self.timerRead(op1, crm, op2);
+        return switch (k) {
+            0x0000, 0x0007 => m.midr,
+            0x0001 => m.ctr,
+            0x0002, 0x0006 => 0, // TCMTR, REVIDR
+            0x0004 => @as(u32, m.pmsa) << 8, // MPUIR
+            0x0005 => 0x8000_0000 | (@as(u32, self.cfg.index) +% self.cfg.affinity),
+            0x0010 => ids.pfr0,
+            0x0011 => ids.pfr1,
+            0x0012 => ids.dfr0 & ~@as(u32, 0xf << 24 | 0xf << 16), // PerfMon, MMapTrc: QEMU has no PMU or trace here
+            0x0013 => 0, // ID_AFR0
+            0x0014...0x0017 => ids.mmfr[op2 - 4],
+            0x0020...0x0024 => ids.isar[op2],
+            0x0025 => m.isar5,
+            0x0026 => m.mmfr4,
+            0x0027 => 0, // ID_ISAR6
+            0x0100 => self.sctlr,
+            0x0101, 0x0103 => 0, // ACTLR, ACTLR2
+            0x0102 => c.cpacr,
+            0x0112 => 0xc00, // NSACR
+            0x0300 => c.dacr,
+            0x0500 => c.dfsr,
+            0x0501 => c.ifsr,
+            0x0510, 0x0511 => 0, // ADFSR, AIFSR
+            0x0600 => c.dfar,
+            0x0601 => 0,
+            0x0602 => c.ifar,
+            0x0610, 0x0612, 0x0614, 0x0620 => 0,
+            0x0621 => c.mpu8.prselr,
+            0x0630 => c.mpu8.selected(false, false).*,
+            0x0631 => c.mpu8.selected(false, true).*,
+            0x0740 => @truncate(c.par),
+            0x0910, 0x0911, 0x0912 => 0, // the TCM region registers
+            0x09c0...0x09c3, 0x09c5...0x09c7, 0x09d0...0x09d2, 0x09e0...0x09e3, 0x0ef7 => 0, // the PMU
+            0x0a20 => c.mair0,
+            0x0a21 => c.mair1,
+            0x0a30, 0x0a31 => 0, // AMAIR0, AMAIR1
+            0x0b00 => 0,
+            0x0c00 => c.vbar,
+            0x0c01 => 0,
+            0x0c10 => 0, // ISR: no interrupt lines yet (PLAN.md M33 FT-2 stage 3)
+            0x0d00 => h.fcseidr,
+            0x0d01 => c.contextidr,
+            0x0d02 => c.tpidrurw,
+            0x0d03 => c.tpidruro,
+            0x0d04 => c.tpidrprw,
+            0x0f00, 0x0f01, 0x0f20, 0x0f27 => 0,
+            0x1000 => if (c.csselr < 2) ids.ccsidr[c.csselr] else 0, // CCSIDR
+            0x1001 => ids.clidr,
+            0x1007 => 0, // AIDR
+            0x1910, 0x1911, 0x1912 => 0,
+            0x1f30 => 0xf000_0000, // CBAR: the GIC's base
+            0x1f31, 0x1f32, 0x1f34 => 0,
+            0x2000 => c.csselr,
+            0x2f00, 0x2f01, 0x2f10, 0x2f11, 0x2f20...0x2f23, 0x2f30, 0x2f31, 0x3f00, 0x3f01 => 0,
+            0x4000 => h.vpidr,
+            0x4004 => m.hregions, // HMPUIR
+            0x4005 => h.vmpidr,
+            0x4100 => h.hsctlr,
+            0x4101, 0x4103, 0x4117 => 0, // HACTLR, HACTLR2, HACR
+            0x4110 => h.hcr,
+            0x4111 => h.hdcr,
+            0x4112 => h.hcptr,
+            0x4113 => h.hstr,
+            0x4114 => h.hcr2,
+            0x4200 => h.hc2,
+            0x4202 => h.htcr,
+            0x4212 => h.vtcr,
+            0x4510, 0x4511 => 0, // HADFSR, HAIFSR
+            0x4520 => h.hsr,
+            0x4600 => h.hdfar,
+            0x4602 => h.hifar,
+            0x4604 => h.hpfar,
+            0x4611 => c.mpu8.hprenr(m.hregions),
+            0x4621 => c.mpu8.hprselr,
+            0x4630 => c.mpu8.selected(true, false).*,
+            0x4631 => c.mpu8.selected(true, true).*,
+            0x4a20 => h.hmair0,
+            0x4a21 => h.hmair1,
+            0x4a30, 0x4a31 => 0, // HAMAIR0, HAMAIR1
+            0x4c00 => h.hvbar,
+            0x4d02 => h.htpidr,
+            0x4f00 => 0,
+            else => null,
+        };
+    }
+
+    /// ATS1CPR/CPW/CUR/CUW, ATS12NSOPR/PW/UR/UW and ATS1HR/HW on the R52
+    /// (QEMU's do_ats_write): the lookup of the regime and stage(s) the
+    /// operation names, into PAR's long format, which a PMSAv8 core always
+    /// uses -- the page, NS, the region's attributes and shareability, or
+    /// the permission fault with S for stage 2. Stage 2's own attributes
+    /// are not combined in (PLAN.md M33 FT-2's notes).
+    fn r52Ats(self: *Cpu, k: u16, va: u32) void {
+        const m = &self.cp15.mpu8;
+        const h = &self.cp15.hyp;
+        const regions = self.cfg.model.pmsa;
+        const hregions = self.cfg.model.hregions;
+        const need: u3 = if (k & 1 != 0) pmsa8_mod.W else pmsa8_mod.R;
+        var ok: bool = undefined;
+        var s2 = false;
+        var attr: u8 = undefined;
+        var sh: u2 = undefined;
+        if (k >= 0x4780) {
+            const off = h.hsctlr & pmsa8_mod.SCTLR_M == 0;
+            ok = (m.lookup(hregions, .el2, va, h.hsctlr, off, false) orelse 0) & need != 0;
+            attr, sh = m.attrs(hregions, .el2, va, off, (@as(u64, h.hmair1) << 32) | h.hmair0);
+        } else {
+            const off = self.sctlr & pmsa8_mod.SCTLR_M == 0 or h.hcr & HCR_DC != 0;
+            ok = (m.lookup(regions, .el10, va, self.sctlr, off, k & 2 != 0) orelse 0) & need != 0;
+            attr, sh = m.attrs(regions, .el10, va, off, (@as(u64, self.cp15.mair1) << 32) | self.cp15.mair0);
+            if (ok and k >= 0x0784 and h.hcr & (HCR_VM | HCR_DC) != 0) {
+                ok = (m.lookup(hregions, .stage2, va, h.hsctlr, false, false) orelse 0) & need != 0;
+                s2 = !ok;
+            }
+        }
+        var par: u64 = 1 << 11;
+        if (ok) {
+            // par_el1_shareability: Device and Normal Non-cacheable are 0b10.
+            const share: u64 = if (attr & 0xf0 == 0 or attr == 0x44 or attr == 0x40) 2 else sh;
+            par |= (va & 0xffff_f000) | (1 << 9) | (share << 7) | (@as(u64, attr) << 56);
+        } else {
+            par |= 1 | (pmsa8_mod.FS_PERMISSION << 1);
+            if (s2) par |= 1 << 9;
+        }
+        self.cp15.par = par;
+    }
+
+    /// The write side (false: UNDEFINED). What changes an MPU's answer --
+    /// a region, SCTLR, HSCTLR, HCR's VM or DC -- flushes what was decided
+    /// with it.
+    fn r52CpWrite(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32, v: u32) bool {
+        const c = &self.cp15;
+        const h = &c.hyp;
+        const m = &self.cfg.model;
+        const k = r52Key(op1, crn, crm, op2);
+        if (op1 & 3 == 0 and crn == 6 and crm >= 8) {
+            if (op2 & 2 != 0) return false;
+            if (c.mpu8.numbered(m.pmsa, m.hregions, op1, crm, op2)) |p| {
+                p.* = v;
+                self.pmsaChanged();
+            }
+            return true;
+        }
+        if (r52Timer(op1, crn, crm, op2)) {
+            // CNTFRQ is Hyp mode's to write.
+            if (crm == 0 and self.curEl() != 2) return false;
+            self.timerWrite(op1, crm, op2, v);
+            return true;
+        }
+        switch (k) {
+            0x0100 => {
+                self.sctlr = v;
+                self.syncUnalign();
+                self.pmsaChanged();
+            },
+            0x0102 => c.cpacr = v,
+            0x0300 => c.dacr = v,
+            0x0500 => c.dfsr = v,
+            0x0501 => c.ifsr = v,
+            0x0600 => c.dfar = v,
+            0x0602 => c.ifar = v,
+            0x0621 => if (v < m.pmsa) {
+                c.mpu8.prselr = v;
+            },
+            0x0630, 0x0631 => {
+                c.mpu8.selected(false, k == 0x0631).* = v;
+                self.pmsaChanged();
+            },
+            0x0740 => c.par = v,
+            0x0a20 => c.mair0 = v,
+            0x0a21 => c.mair1 = v,
+            0x0c00 => c.vbar = v & ~@as(u32, 0x1f),
+            0x0d00 => h.fcseidr = v,
+            0x0d01 => c.contextidr = v,
+            0x0d02 => c.tpidrurw = v,
+            0x0d03 => c.tpidruro = v,
+            0x0d04 => c.tpidrprw = v,
+            0x2000 => c.csselr = v & 0xf,
+            0x4000 => h.vpidr = v,
+            0x4005 => h.vmpidr = v,
+            0x4100 => {
+                h.hsctlr = v;
+                self.syncUnalign();
+                self.pmsaChanged();
+            },
+            0x4110 => {
+                if ((h.hcr ^ v) & (HCR_VM | HCR_DC) != 0) self.pmsaChanged();
+                h.hcr = v & 0xfff7_ffff;
+            },
+            0x4111 => h.hdcr = v,
+            0x4112 => h.hcptr = v,
+            0x4113 => h.hstr = v,
+            0x4114 => h.hcr2 = v & 3,
+            0x4200 => h.hc2 = v,
+            0x4202 => h.htcr = v,
+            0x4212 => h.vtcr = v,
+            0x4520 => h.hsr = v,
+            0x4600 => h.hdfar = v,
+            0x4602 => h.hifar = v,
+            0x4604 => h.hpfar = v,
+            0x4611 => {
+                c.mpu8.setHprenr(m.hregions, v);
+                self.pmsaChanged();
+            },
+            0x4621 => if (v < m.hregions) {
+                c.mpu8.hprselr = v;
+            },
+            0x4630, 0x4631 => {
+                c.mpu8.selected(true, k == 0x4631).* = v;
+                self.pmsaChanged();
+            },
+            0x4a20 => h.hmair0 = v,
+            0x4a21 => h.hmair1 = v,
+            0x4c00 => h.hvbar = v & ~@as(u32, 0x1f),
+            0x4d02 => h.htpidr = v,
+            // RAZ/WI: auxiliary control and fault status, the TCM regions,
+            // the PMU, the IMPLEMENTATION DEFINED ones; and the operations
+            // -- caches, branch predictors, barriers, TLBs (nothing to
+            // keep), address translation (PLAN.md M33 FT-2's notes).
+            0x0101, 0x0103, 0x0510, 0x0511, 0x0601, 0x0610, 0x0612, 0x0614, 0x0620 => {},
+            0x0910...0x0912, 0x09c0...0x09c5, 0x09d0...0x09d2, 0x09e0...0x09e3, 0x0ef7 => {},
+            0x0a30, 0x0a31, 0x0b00, 0x0f00, 0x0f01, 0x1910...0x1912, 0x1f31, 0x1f32, 0x1f34 => {},
+            0x2f00, 0x2f01, 0x2f10, 0x2f11, 0x2f20, 0x2f21, 0x2f30, 0x2f31 => {},
+            0x4101, 0x4103, 0x4117, 0x4510, 0x4511, 0x4a30, 0x4a31 => {},
+            0x0704, 0x0710, 0x0716, 0x0750, 0x0751, 0x0754, 0x0756, 0x0757, 0x0761, 0x0762 => {},
+            0x0780...0x0787, 0x4780, 0x4781 => self.r52Ats(k, v),
+            0x07a1, 0x07a2, 0x07a4, 0x07a5, 0x07b1, 0x07d1, 0x07e1, 0x07e2 => {},
+            0x0835, 0x0837, 0x0850...0x0852, 0x0860...0x0862, 0x0870...0x0873, 0x0875, 0x0877 => {},
+            0x4801, 0x4805, 0x4830, 0x4831, 0x4834, 0x4835, 0x4841, 0x4845, 0x4870, 0x4871, 0x4874, 0x4875 => {},
+            else => return false,
+        }
+        return true;
+    }
+
 
     /// The write side (false: UNDEFINED).
     fn pmsaCpWrite(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32, v: u32) bool {
@@ -2531,7 +3322,7 @@ pub const Cpu = struct {
         const m: u32 = @truncate(args[2]);
         if (m & 0x100 != 0) {
             const want: u5 = @truncate(m & 0x1f);
-            if (validMode(want)) self.setMode(want);
+            if (self.modeSwitchOk(want, true)) self.setMode(want);
         }
         return 0;
     }

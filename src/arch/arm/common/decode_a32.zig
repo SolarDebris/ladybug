@@ -620,18 +620,20 @@ fn misc(arch: Arch, x: u32) Insn {
     switch (op2) {
         0b000 => {
             if (bit(x, 21) == 0) {
-                // MRS Rd, CPSR/SPSR
-                i.op = .mrs_psr;
+                // MRS Rd, CPSR/SPSR (or, with bit 9, a banked register)
+                i.op = if (bit(x, 9) == 1) .mrs_bank else .mrs_psr;
                 i.rd = reg(x, 12);
                 i.imm2 = bit(x, 22);
                 if (i.rd == PC) return undef(x);
             } else {
-                // MSR <psr>_<fields>, Rm
-                i.op = .msr_psr;
+                // MSR <psr>_<fields>, Rm (or, with bit 9, a banked register)
+                i.op = if (bit(x, 9) == 1) .msr_bank else .msr_psr;
                 i.imm2 = bit(x, 22);
                 i.imm = bits(x, 19, 16);
                 i.op2 = .{ .reg = .{ .rm = reg(x, 0) } };
             }
+            // SYSm: bit 8 above bits 19:16 (QEMU's %sysm).
+            i.list = @intCast((@as(u32, bit(x, 8)) << 4) | bits(x, 19, 16));
         },
         0b001 => {
             if (op == 0b01) {
@@ -675,6 +677,10 @@ fn misc(arch: Arch, x: u32) Insn {
             i.rm = reg(x, 0);
             i.rn = reg(x, 16);
             if (i.rd == PC or i.rm == PC or i.rn == PC) return undef(x);
+        },
+        0b110 => {
+            // ERET: cond 0001 0110 0000 0000 0000 0110 1110.
+            if (op == 0b11 and arch.atLeast(.v7a) and x & 0x0fff_ffff == 0x0160_006e) i.op = .eret;
         },
         0b111 => {
             if (op == 0b10 and arch.atLeast(.v7a) and bits(x, 31, 28) == 0xe) {

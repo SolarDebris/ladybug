@@ -117,6 +117,9 @@ pub const Target = struct {
     /// One of several cores (PLAN.md M25 MC-2): WFE and YIELD end its turn
     /// (`HelperId.yield`), as QEMU's EXCP_YIELD in a round-robin TB.
     smp: bool = false,
+    /// The A profile with Hyp mode (the Cortex-R52, PLAN.md M33 FT-2
+    /// stage 3): ERET, banked MRS/MSR and T32's HVC are its instructions.
+    el2: bool = false,
 };
 
 /// A profile: set in the block key when the core is in Thumb state.
@@ -139,6 +142,11 @@ pub const MODE_BE: u64 = 1 << 12;
 /// `MODE_UNPRIV` not -- and is not one lifted without. Only the block key
 /// reads it.
 pub const MODE_MPU: u64 = 1 << 13;
+
+/// A profile with Hyp mode (the Cortex-R52, PLAN.md M33 FT-2 stage 3): the
+/// core is in Hyp mode, whose fetches EL2's MPU checks. Only the block key
+/// reads it.
+pub const MODE_HYP: u64 = 1 << 14;
 
 /// Bits of the block key's mode word the lifter reads. Bits 7:0 are
 /// ITSTATE.
@@ -368,7 +376,7 @@ fn translateT32(space: *AddressSpace, target: Target, start: u32, mode: u64, max
         if (it_next != it) try b.movi(.i32, g.itstate, it_next);
         n += 1;
 
-        var l = L{ .a_arch = target.a_arch, .idiv = target.idiv, .smp = target.smp, .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate, .be = mode & MODE_BE != 0 };
+        var l = L{ .a_arch = target.a_arch, .idiv = target.idiv, .smp = target.smp, .el2 = target.el2, .e = .{ .b = b, .f = .{ .nf = g.nf, .zf = g.zf, .cf = g.cf, .vf = g.vf } }, .b = b, .g = &g, .pc = pc, .next = next, .i = insn, .in_it = in_it, .layout = &target.layout, .fp_ready = fp_ready, .sec_ext = target.security != null, .ns = ns, .sg_gate = sg_gate, .be = mode & MODE_BE != 0 };
 
         // An IT block's condition wraps the whole body. (A base condition of
         // `al` is legal and means "always"; `nv` is decoded as undefined.)
@@ -446,6 +454,7 @@ fn translateA32(space: *AddressSpace, target: Target, arch: decode_a32.Arch, sta
             .a_arch = arch,
             .idiv = target.idiv,
             .smp = target.smp,
+            .el2 = target.el2,
         };
         var skip: ?LabelRef = null;
         if (cond != .al and insn.op != .undefined) {
@@ -535,6 +544,7 @@ const L = struct {
     sg_gate: bool = false,
     idiv: bool = true,
     smp: bool = false,
+    el2: bool = false,
     /// The A profile: the ARM version, and whether this instruction is A32
     /// (PC reads 8 ahead, and no Thumb bit in link values).
     a_arch: ?decode_a32.Arch = null,
@@ -664,7 +674,12 @@ const L = struct {
     /// An S-flagged write to PC: the exception return. `alu`: a
     /// data-processing form (SUBS PC, LR and friends), not LDM ^.
     fn excReturn(self: *L, v: TempRef, alu: bool) !Flow {
-        try self.call(.exc_return, null, &.{ v, try self.c(self.pc), try self.c(@intFromBool(alu)) }, .{});
+        return self.excReturnKind(v, @intFromBool(alu));
+    }
+
+    /// ...with `kind` 0 LDM ^, 1 a data-processing form, 2 ERET.
+    fn excReturnKind(self: *L, v: TempRef, kind: u32) !Flow {
+        try self.call(.exc_return, null, &.{ v, try self.c(self.pc), try self.c(kind) }, .{});
         try self.b.exitTb(0);
         return .jumped;
     }
@@ -949,6 +964,12 @@ const L = struct {
         }
     }
 
+    /// A banked MRS/MSR's selector for `psr_read`/`psr_write` (the core's
+    /// `bankedSel`).
+    fn bankedSel(i: Insn) u32 {
+        return 2 | (i.imm2 << 2) | (@as(u32, i.list) << 3);
+    }
+
     fn undefined_(self: *L) !Flow {
         try self.call(.undefined_insn, null, &.{ try self.c(self.pc), try self.c(self.i.raw) }, .{});
         return self.exitTo(self.next);
@@ -1200,6 +1221,36 @@ const L = struct {
                 try self.call(.psr_write, null, &.{ try self.c(i.imm2), try self.c(i.imm), o.v, try self.c(self.pc) }, .{});
                 break :blk .end;
             },
+            // Banked MRS/MSR: a core with Hyp mode's. Elsewhere A32 lifts
+            // them as the plain forms (what ladybug always did) and T32
+            // leaves them UNDEFINED.
+            .mrs_bank => blk: {
+                if (!self.el2) {
+                    if (!self.arm) break :blk self.undefined_();
+                    const v = try self.tmp();
+                    try self.call(.psr_read, v, &.{try self.c(i.imm2)}, .{ .writes_globals = false });
+                    break :blk self.writeReg(i.rd, v);
+                }
+                const v = try self.tmp();
+                try self.call(.psr_read, v, &.{ try self.c(bankedSel(i)), try self.c(self.pc) }, .{});
+                _ = try self.writeReg(i.rd, v);
+                break :blk .end;
+            },
+            .msr_bank => blk: {
+                const o = try self.operand2(false);
+                if (!self.el2) {
+                    if (!self.arm) break :blk self.undefined_();
+                    try self.call(.psr_write, null, &.{ try self.c(i.imm2), try self.c(i.imm), o.v, try self.c(self.pc) }, .{});
+                    break :blk .end;
+                }
+                if (i.op2.reg.rm == 15) break :blk self.undefined_();
+                try self.call(.psr_write, null, &.{ try self.c(bankedSel(i)), try self.c(0), o.v, try self.c(self.pc) }, .{});
+                break :blk .end;
+            },
+            .eret => blk: {
+                if (!self.el2) break :blk self.undefined_();
+                break :blk self.excReturnKind(try self.reg(14), 2);
+            },
             .clrex => blk: {
                 try self.b.emit(.{ .op = .excl_clear });
                 break :blk .next;
@@ -1245,6 +1296,8 @@ const L = struct {
                 break :blk .jumped;
             },
             .hvc => blk: {
+                // T32's HVC (`imm2` 1) only on a core with Hyp mode.
+                if (i.imm2 == 1 and !self.el2) break :blk self.undefined_();
                 // Firmware (PSCI) answers in r0, or it is UNDEFINED; either
                 // way the block ends here.
                 try self.b.movi(.i32, self.g.r[15], self.next);
@@ -1338,9 +1391,11 @@ const L = struct {
         // A-profile form; every other T32 encoding with Rd = PC and S is a
         // compare).
         if (i.s and i.rd == 15 and i.op != .cmp and i.op != .cmn and (self.arm or (self.a_arch != null and i.op == .sub))) {
-            // SUBS pc, lr, #4 and friends: CPSR = SPSR, no flags.
+            // SUBS pc, lr, #4 and friends: CPSR = SPSR, no flags. T32's
+            // SUBS PC, LR, #0 is ERET on a core with Hyp mode.
             const o0 = try self.operand2(false);
-            return self.excReturn(try self.arithResult(try self.reg(i.rn), o0.v, false), true);
+            const eret = self.el2 and !self.arm and i.op == .sub and i.rn == 14 and i.op2 == .imm and i.op2.imm.value == 0;
+            return self.excReturnKind(try self.arithResult(try self.reg(i.rn), o0.v, false), if (eret) 2 else 1);
         }
         const o = try self.operand2(false);
         const rn = try self.reg(i.rn);

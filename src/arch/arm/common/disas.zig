@@ -35,6 +35,27 @@ fn ldmSuffix(pu: u32) []const u8 {
     };
 }
 
+/// A banked MRS/MSR's register by R and SYSm (the Arm ARM's F5.2.3).
+fn bankedName(r: bool, sysm: u32) []const u8 {
+    if (r) return switch (sysm) {
+        0xe => "spsr_fiq",
+        0x10 => "spsr_irq",
+        0x12 => "spsr_svc",
+        0x14 => "spsr_abt",
+        0x16 => "spsr_und",
+        0x1c => "spsr_mon",
+        0x1e => "spsr_hyp",
+        else => "?",
+    };
+    const names = [32][]const u8{
+        "r8_usr", "r9_usr", "r10_usr", "r11_usr", "r12_usr", "sp_usr", "lr_usr", "?",
+        "r8_fiq", "r9_fiq", "r10_fiq", "r11_fiq", "r12_fiq", "sp_fiq", "lr_fiq", "?",
+        "lr_irq", "sp_irq", "lr_svc", "sp_svc", "lr_abt", "sp_abt", "lr_und", "sp_und",
+        "?",      "?",      "?",       "?",       "lr_mon",  "sp_mon", "elr_hyp", "sp_hyp",
+    };
+    return names[sysm & 31];
+}
+
 pub fn mnemonic(i: Insn, buf: []u8) []const u8 {
     const base: []const u8 = switch (i.op) {
         .@"and" => "and",
@@ -52,6 +73,8 @@ pub fn mnemonic(i: Insn, buf: []u8) []const u8 {
             2 => "tta",
             else => "ttat",
         },
+        .mrs_bank => "mrs",
+        .msr_bank => "msr",
         else => @tagName(i.op),
     };
     const s = if (i.s and switch (i.op) {
@@ -234,6 +257,12 @@ pub fn format(w: *std.Io.Writer, i: Insn, pc: u32) !void {
             try w.print(" {s}_{s}{s}{s}{s}, ", .{ if (i.imm2 == 1) "spsr" else "cpsr", if (i.imm & 8 != 0) "f" else "", if (i.imm & 4 != 0) "s" else "", if (i.imm & 2 != 0) "x" else "", if (i.imm & 1 != 0) "c" else "" });
             try writeOp2(w, i.op2);
         },
+        .mrs_bank => try w.print(" {s}, {s}", .{ reg_names[i.rd], bankedName(i.imm2 == 1, i.list) }),
+        .msr_bank => {
+            try w.print(" {s}, ", .{bankedName(i.imm2 == 1, i.list)});
+            try writeOp2(w, i.op2);
+        },
+        .eret => {},
         .blx_i => try w.print(" 0x{x}", .{target}),
         .push, .pop => {
             try w.writeByte(' ');
