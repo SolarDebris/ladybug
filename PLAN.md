@@ -8635,6 +8635,38 @@ and are kept, so they have gaps.
   lands in a read-only region; Thumb `SUBS PC, LR, #imm8` (f3de 8fxx) is
   UNDEFINED in the T32 decoder, so a Thumb handler under SCTLR.TE cannot
   return (a gap on every A-profile Thumb-2 kernel too).
+  *Done, the proofreading's fixes (2026-12-10).* (1) The access split:
+  `Mmu.granule` says where an access crossing a page is split (4 KiB by
+  default: the A profile's VMSA and every other frontend unchanged); the
+  R5's PMSA hook and the M profile's access hook (MPU or Security
+  Extension) set 1 KiB, QEMU's pagebits for both, and the engine's
+  second-part fault matching follows it, so DFAR/MMFAR name the second
+  part's first byte. The M profile had the same gap (QEMU's mps2 boards
+  split there too, an unaligned store into a read-only region landing in
+  it); fixed with it. Tests: space.zig and engine.zig units; the r5
+  suite's t_mpux (the proofreader's probes) and the mpu suite's t_unal
+  (1 KiB, 4 KiB and a 32-byte region inside one page, all five cores),
+  equal to QEMU's traces. (2) T32 SUBS PC, LR, #imm8 decodes (A-profile
+  T32 only; the M profile still UNDEFs it) as A32's and lifts to the same
+  exception return. User mode, UNPREDICTABLE, is now QEMU's UNDEF for the
+  data-processing forms in A32 and T32 (it was a branch); System mode
+  takes CPSR from its SPSR as QEMU's cpsr_write_eret (0 there: the mode
+  stays, flags and masks cleared). The AArch64 core's AArch32 EL0 helper
+  takes the extra argument. Tests: decode_a32.zig's pair; v7a's t_eret
+  (Thumb handlers reached from ARM vectors: SVC from ARM and from Thumb,
+  a data abort returned from with #4, User and System mode in ARM and
+  Thumb), built for the r5 suite as t_eret and, with Thumb vectors under
+  SCTLR.TE, as t_te; each equal to QEMU's trace and failing on 5766cdb.
+  (3) `"cpu_index"` is refused for any architecture but armv4t, armv5te
+  and armv7a (machine_file.zig's test; docs/machine-file.md).
+  Findings, not fixed: (10) LDM with PC and ^ in User mode is a plain
+  branch here, QEMU UNDEFs it (do_ldm) before any load; (11) MSR SPSR in
+  System mode is ignored here, QEMU writes its banked_spsr[0] (an
+  exception return there then differs); (12) on ARMv8 cores QEMU's
+  exception return to an invalid mode sets PSTATE.IL, ladybug keeps the
+  mode; (13) a split access reaches a device as single bytes, where
+  QEMU's two parts keep their sizes (now at 1 KiB on the M profile with
+  the Security Extension or an MPU on, before at 4 KiB).
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
