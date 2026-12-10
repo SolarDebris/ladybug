@@ -17,7 +17,11 @@ flipped with `--sym-flip`, and every answer is replayed: in the run
   (default)  the in-tree enumeration (`--solver none`), from an all-zero
              seed: check_lin's two bytes and check_rec's checksum byte
              (its length 0) are answered; check_crc's 32 bits are not
-             (`no-solver`, exit 5, its query kept as a .smt2 file)
+             (`no-solver`, exit 5, its query kept as a .smt2 file).
+             On the Cortex-M3 also with a `bitextract` MMIO model on the
+             data register, from an all-0x00 and an all-0xff seed: the
+             loads' expressions are the model's transform of their own
+             bytes, so 4 bits is unsat and 7 bits shifted by 1 answered
   --z3       an external solver (z3: `--solver CMD`, else z3 on the PATH;
              a missing z3 exits 77 saying so), from a seed whose record is
              three bytes long: all three checks answered, CRC included
@@ -33,10 +37,17 @@ flipped with `--sym-flip`, and every answer is replayed: in the run
              when one input's instruction trace, run alone (`emu --input`,
              no --sym), meets its requirement (`A -> B` in that order, `||`
              either). The cases recorded below must be reached (more is
-             reported, to record); with --z3, z3 answers the flips
+             reported, to record); with --z3, z3 answers the flips. Every
+             flip is counted (sat+reached, sat+missed, unsat, no-solver,
+             failed): a sat answer that does not replay, or a failed
+             query, fails the check. First, K64F-RIOT-GPIO_INT's bit-band
+             windows: their input said unattributed from both seeds, and
+             0x10c2#5 flipped over its load's own bytes
 
 Exit 77 (skipped) without the built images (make in tests/firmware/fuzz/arch),
-or with --p2im without firmware/fetch.sh's Fuzzware tree.
+or with --p2im without firmware/fetch.sh's Fuzzware tree or llvm-nm; a tree
+that is there but not as sym_p2im.sha256 pins it (a file missing or
+changed) fails, naming the files.
 """
 from __future__ import annotations
 
@@ -81,9 +92,9 @@ def emu(lb, machine, image, args, timeout=120):
     return proc.run([lb, "emu", "-M", machine, *args, image], timeout, text=True, errors="replace")
 
 
-def reaches(lb, machine, image, snap, inp, fn, tmp):
+def reaches(lb, machine, image, snap, inp, fn, tmp, extra=()):
     """Does a plain run from `snap` with `inp` reach `fn`?"""
-    p = emu(lb, machine, image, ["--restore", snap, "--input", inp, "--max-insns", "200000",
+    p = emu(lb, machine, image, ["--restore", snap, "--input", inp, "--max-insns", "200000", *extra,
                                  "--snapshot-at", f"pc={fn}", "--snapshot-out", os.path.join(tmp, "reach.snap")])
     return p.returncode == 0
 
@@ -113,6 +124,11 @@ def run_arch(lb, tag, machine, image, tmp, z3, solver):
     check(path["stale"] == 0 and path["lost"] == 0 and path["inconsistent"] == 0 and path["unexplained_reads"] == 0,
           f"{tag}: the tracker followed the whole path (stale {path['stale']}, lost {path['lost']}, "
           f"inconsistent {path['inconsistent']}, unexplained reads {path['unexplained_reads']})")
+    if tag == "cm":
+        lin = [x for x in path["listed"] if x["kind"] == "branch" and (x["symbol"] or "").startswith("check_lin+")]
+        if check(lin, "cm: a symbolic branch in check_lin, for the models"):
+            model_cases(lb, machine, image, snap, tmp, solver if z3 else "none",
+                        f"{lin[-1]['pc']}#{lin[-1]['occurrence']}")
     for name, fn, win in CHECKS:
         br = [x for x in path["listed"] if x["kind"] == "branch" and (x["symbol"] or "").startswith(fn + "+")]
         if not check(br, f"{tag} {name}: a symbolic branch in {fn}"):
@@ -145,6 +161,54 @@ def run_arch(lb, tag, machine, image, tmp, z3, solver):
             continue
         check(reaches(lb, machine, image, snap, q["input"], win, tmp),
               f"{tag} {name}: the answer, run alone from the snapshot, reaches {win}")
+
+
+# An MMIO model on the packet's data register: what a load reads is the
+# model's transform of the bytes it takes, so its expression must be that
+# transform (PLAN.md M33 FT-13's fixes). check_lin's a*3+b == 0x1fe with
+# a and b each `bits` bits shifted by `shift`: 4 bits cannot (at most
+# 15*3+15), 7 bits shifted by 1 can (a = 170, b = 0).
+MODELS = [(4, 0, "unsat"), (7, 1, "sat+reached")]
+
+
+def model_cases(lb, machine, image, snap, tmp, solver, flip):
+    out = os.path.join(tmp, "cm-models-out.json")
+    seed0 = os.path.join(tmp, "cm-model-seed-zero.bin")
+    open(seed0, "wb").write(ZERO)
+    p = emu(lb, machine, image, ["--restore", snap, "--input", seed0, "--max-insns", "200000",
+                                 "--mmio-models-out", out])
+    try:
+        site = [s for s in json.load(open(out))["sites"] if int(s["addr"], 16) == 0x40004000][0]
+    except (OSError, ValueError, IndexError):
+        check(False, f"cm: the data register's read site, by --mmio-models-out ({p.returncode})")
+        return
+    for bits, shift, want in MODELS:
+        models = os.path.join(tmp, f"cm-model-{bits}-{shift}.json")
+        json.dump({"sites": [{"pc": site["pc"], "addr": site["addr"], "model": "bitextract", "bits": bits,
+                              "shift": shift}]}, open(models, "w"))
+        for sname, byte in (("zero", 0), ("ff", 0xff)):
+            seed = os.path.join(tmp, f"cm-model-seed-{sname}.bin")
+            open(seed, "wb").write(bytes([byte]) * 16)
+            d = os.path.join(tmp, f"cm-model-{bits}-{shift}-{sname}")
+            args = ["--restore", snap, "--input", seed, "--max-insns", "200000", "--mmio-models", models,
+                    "--sym", "fuzz", "--sym-flip", flip, "--solve", d, "--solver", solver]
+            p = emu(lb, machine, image, args)
+            try:
+                rep = json.load(open(os.path.join(d, "solve.json")))
+                q = rep["queries"][0]
+                names = re.findall(r"; (fuzz\[\d+\])", open(q["query"]).read()) if q["query"] else []
+            except (OSError, ValueError, IndexError):
+                check(False, f"cm bitextract {bits}<<{shift} from {sname}: no report ({p.returncode}) {p.stderr[-300:]}")
+                continue
+            path = rep["path"]
+            got = outcome(q)
+            ok = check(got == want and sorted(names) == ["fuzz[0]", "fuzz[1]"] and path["stale"] == 0
+                       and path["unexplained_reads"] == 0,
+                       f"cm bitextract {bits}<<{shift} from the {sname} seed: check_lin flipped: {got} (want "
+                       f"{want}) over {names}, stale {path['stale']}, unexplained {path['unexplained_reads']}")
+            if ok and want == "sat+reached":
+                check(reaches(lb, machine, image, snap, q["input"], "win_lin", tmp, ["--mmio-models", models]),
+                      f"cm bitextract {bits}<<{shift} from the {sname} seed: the answer alone reaches win_lin")
 
 
 # -- the P2IM unit tests ------------------------------------------------------
@@ -198,18 +262,20 @@ P2IM_REACHED = {
 P2IM_EXPECT = {"none": P2IM_REACHED, "z3": P2IM_REACHED}
 
 
-def sums_ok():
-    """None if every pinned file matches, else what does not."""
+def sums_bad():
+    """The pinned files that are missing or not as pinned (a partial or
+    changed tree: a failure, not a skip)."""
+    missing, changed = [], []
     for l in open(P2IM_SUMS):
         if l.startswith("#") or not l.strip():
             continue
         want, rel = l.split(None, 1)
         path = os.path.join(P2IM, rel.strip())
         if not os.path.exists(path):
-            return f"no {os.path.relpath(path, ROOT)}"
-        if hashlib.sha256(open(path, "rb").read()).hexdigest() != want:
-            return f"{rel.strip()}: its sha256 is not the pinned one"
-    return None
+            missing.append(rel.strip())
+        elif hashlib.sha256(open(path, "rb").read()).hexdigest() != want:
+            changed.append(rel.strip())
+    return missing, changed
 
 
 def memory_map(cfg_path):
@@ -311,10 +377,23 @@ def groundtruth():
     return rows
 
 
-def search(lb, machine, elf, cases, tmp, solver):
+OUTCOMES = ("sat+reached", "sat+missed", "unsat", "no-solver", "failed", "other")
+
+
+def outcome(q):
+    """A flip's outcome, as the check counts it."""
+    r = q["result"]
+    if r == "sat":
+        return "sat+reached" if (q["replay"] or {}).get("verdict") == "reached" else "sat+missed"
+    return r if r in OUTCOMES else "other"
+
+
+def search(lb, machine, elf, cases, tmp, solver, counts, bad):
     """Flip-search an image; returns ({testcase: input} reached, runs,
     inputs): a candidate by the --sym run's block coverage, confirmed by
-    the input's own instruction trace."""
+    the input's own instruction trace. Each flip's outcome is counted in
+    `counts`; a sat answer whose replay misses, or a failed one, is a bug
+    and goes into `bad`."""
     tag = os.path.basename(elf)[:-4]
     queue = []
     for name, byte in (("00", 0), ("ff", 0xff)):
@@ -361,8 +440,17 @@ def search(lb, machine, elf, cases, tmp, solver):
             try:
                 q = json.load(open(os.path.join(fo, "solve.json")))["queries"][0]
             except (OSError, ValueError, IndexError):
+                counts["failed"] += 1
+                bad.append(f"{tag} {x['pc']}#{x['occurrence']} from {os.path.basename(inp)}: no report")
                 continue
-            if q["result"] == "sat" and (q["replay"] or {}).get("verdict") == "reached":
+            o = outcome(q)
+            counts[o] += 1
+            if o in ("sat+missed", "failed"):
+                d = (q["replay"] or {}).get("diverged") or {}
+                bad.append(f"{tag} {x['pc']}#{x['occurrence']} from {os.path.basename(inp)}: {o}"
+                           + (f" ({q['message']})" if q.get("message") else "")
+                           + (f", first branch otherwise {d.get('pc')}#{d.get('occurrence')}" if d else ""))
+            if o == "sat+reached":
                 queue.append(q["input"])
                 cov.add(key)
     return found, runs, len(queue)
@@ -374,7 +462,10 @@ def run_p2im(lb, tmp, z3, solver):
     for f, tc, req in groundtruth():
         by.setdefault(f, []).append((tc, req))
     reached, solved = set(), set()
+    counts = {o: 0 for o in OUTCOMES}
+    bad = []
     t0 = time.time()
+    k64f_attribution(lb, tmp, solver if z3 else "none")
     for f, cases in by.items():
         d = os.path.join(P2IM, f[:-4])
         elf = os.path.join(d, os.path.basename(f))
@@ -386,7 +477,7 @@ def run_p2im(lb, tmp, z3, solver):
         for tc, req in cases:
             alts[tc] = [[int(e.strip(), 16) if e.strip().startswith("0x") else sy[e.strip()] for e in alt.split("->")]
                         for alt in req.split("||")]
-        found, runs, inputs = search(lb, machine, elf, alts, tmp, solver if z3 else "none")
+        found, runs, inputs = search(lb, machine, elf, alts, tmp, solver if z3 else "none", counts, bad)
         got = []
         for tc, inp in sorted(found.items()):
             # Again from the file the report names: what a user would run.
@@ -407,6 +498,65 @@ def run_p2im(lb, tmp, z3, solver):
     check(True, f"p2im ({which}): {len(reached)} of {total} cases reached, {len(solved)} by a solved input "
                 f"(the rest by a seed), {time.time() - t0:.0f} s"
                 + (f"; beyond the record (to record): {more}" if more else ""))
+    # Every flip: an answer that does not replay is a bug (the concrete
+    # run is the truth), and so is a failed query.
+    for b in bad[:20]:
+        print(f"  flip: {b}")
+    check(not bad, f"p2im ({which}): the flips: " + ", ".join(f"{counts[o]} {o}" for o in OUTCOMES)
+          + "; every sat answer replays, none failed")
+
+
+# The search's input that reaches K64F-RIOT-GPIO_INT's 0x10c2#5 (found by
+# the S2 search): all zero but these bytes.
+K64F_INPUT = {24: 16, 55: 8, 66: 8, 75: 32, 83: 64, 92: 12}
+
+
+def k64f_attribution(lb, tmp, solver):
+    """Every input byte attributed to what took it (PLAN.md M33 FT-13's
+    fixes): K64F-RIOT-GPIO_INT's bit-band stores to peripherals read their
+    unmapped targets, which takes input. From the zero and the 0xff seed
+    the run says so (`unexplained_by`); and the flip of 0x10c2#5, whose
+    load reads fuzz[145..148] after a bit-band window took fuzz[141..144],
+    is over the load's own bytes, and its answer replays."""
+    tag = "K64F-RIOT-GPIO_INT"
+    d = os.path.join(P2IM, "K64F", tag)
+    elf = os.path.join(d, tag + ".elf")
+    machine = os.path.join(tmp, f"{tag}-attr.json")
+    p2im_machine(os.path.join(d, "config.yml"), machine)
+    seeds = []
+    for name, byte, over in (("zero", 0, {}), ("ff", 0xff, {}), ("search", 0, K64F_INPUT)):
+        b = bytearray([byte]) * P2IM_SEED
+        for k, v in over.items():
+            b[k] = v
+        s = os.path.join(tmp, f"{tag}-attr-{name}.bin")
+        open(s, "wb").write(b)
+        seeds.append((name, s))
+    for name, s in seeds[:2]:
+        out = os.path.join(tmp, f"{tag}-attr-{name}")
+        p = proc.run([lb, "emu", "-M", machine, elf, "--input", s, "--max-insns", P2IM_INSNS, "--sym", "fuzz",
+                      "--solve", out], 300, text=True, errors="replace")
+        try:
+            path = json.load(open(os.path.join(out, "solve.json")))["path"]
+        except (OSError, ValueError):
+            check(False, f"p2im {tag} from the {name} seed: no report ({p.returncode}) {p.stderr[-300:]}")
+            continue
+        by = path.get("unexplained_by", {})
+        check(by.get("bitband", 0) > 0 and path["unexplained_reads"] > 0
+              and path["unexplained_bytes"] == sum(by.values()),
+              f"p2im {tag} from the {name} seed: the bit-band windows' input is said unattributed "
+              f"({path['unexplained_reads']} take(s), {path['unexplained_bytes']} byte(s), {by})")
+    out = os.path.join(tmp, f"{tag}-attr-flip")
+    p = proc.run([lb, "emu", "-M", machine, elf, "--input", seeds[2][1], "--max-insns", P2IM_INSNS, "--sym", "fuzz",
+                  "--sym-flip", "0x10c2#5", "--solve", out, "--solver", solver], 300, text=True, errors="replace")
+    try:
+        q = json.load(open(os.path.join(out, "solve.json")))["queries"][0]
+        names = re.findall(r"; (fuzz\[\d+\])", open(q["query"]).read()) if q["query"] else []
+    except (OSError, ValueError, IndexError):
+        check(False, f"p2im {tag} 0x10c2#5: no report ({p.returncode}) {p.stderr[-300:]}")
+        return
+    check(outcome(q) == "sat+reached" and sorted(names) == [f"fuzz[{i}]" for i in range(145, 149)],
+          f"p2im {tag} 0x10c2#5 (from the search's input): {outcome(q)}, over {names} (the load's own: "
+          f"fuzz[145..148])")
 
 
 def main():
@@ -420,14 +570,21 @@ def main():
     lb = os.path.abspath(a.ladybug)
     name = ("sym-p2im" if a.p2im else "sym") + ("-z3" if a.z3 else "")
     if a.p2im:
-        why = sums_ok() if os.path.isdir(P2IM) else f"no {os.path.relpath(P2IM, ROOT)}"
-        if why and why.startswith("no "):
-            return proc.skip(f"{name}: skipped ({why}: firmware/fetch.sh)")
-        if why:
-            print(f"FAIL  {why}")
+        if not os.path.isdir(P2IM):
+            return proc.skip(f"{name}: skipped (no {os.path.relpath(P2IM, ROOT)}: firmware/fetch.sh)")
+        missing, changed = sums_bad()
+        if missing or changed:
+            # The tree is there but not as pinned: a broken fetch, not a
+            # missing prerequisite.
+            for what, files in (("missing", missing), ("not as pinned (sha256)", changed)):
+                if files:
+                    print(f"FAIL  {len(files)} of sym_p2im.sha256's files {what} under "
+                          f"{os.path.relpath(P2IM, ROOT)}: {', '.join(files[:8])}{' ...' if len(files) > 8 else ''}")
+            print("(firmware/fetch.sh fetches the tree again)")
             return 1
         if not shutil.which("llvm-nm"):
-            return proc.skip(f"{name}: skipped (no llvm-nm on the PATH, for the images' symbols)")
+            return proc.skip(f"{name}: skipped (no llvm-nm on the PATH, for the images' symbols: "
+                             "LLVM's binutils, an AGENTS.md prerequisite)")
     else:
         missing = [img for _, _, img in ARCHES if not os.path.exists(img)]
         if missing:

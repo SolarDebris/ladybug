@@ -700,6 +700,10 @@ pub const Run = struct {
                 try err.writeAll("ladybug: --sym is for a run, not a debugging session (-i, --break, --gdb)\n");
                 return 2;
             }
+            if (opts.sym_timeout) |ms| if (ms == 0 or ms > ladybug.solve.max_timeout_ms) {
+                try err.print("ladybug: --sym-timeout {d}: expected 1 to {d} (milliseconds, a week)\n", .{ ms, ladybug.solve.max_timeout_ms });
+                return 2;
+            };
             const c = try gpa.create(ladybug.solve.Concolic);
             c.* = try ladybug.solve.Concolic.init(gpa, s);
             self.conc = c;

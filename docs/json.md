@@ -828,7 +828,8 @@ of the conditional branch at ADDR the other way, and replays it.
   "schema": "ladybug.solve/1", "image": "fz-sym-cm.elf", "sources": ["fuzz"],
   "path": { "branches": 2, "pins": 0, "variables": 16, "nodes": 1468,
             "stale": 0, "lost": 0, "helper_reads": 2, "device_writes": 0,
-            "inconsistent": 0, "unexplained_reads": 0,
+            "inconsistent": 0, "unexplained_reads": 0, "unexplained_bytes": 0,
+            "unexplained_by": {},
             "listed": [ { "kind": "branch", "pc": "0x00000116", "symbol": "check_crc+0x36",
                           "occurrence": 1, "taken": false } ] },
   "queries": [ { "kind": "flip", "pc": "0x00000116", "symbol": "check_crc+0x36", "occurrence": 1,
@@ -849,10 +850,23 @@ of the conditional branch at ADDR the other way, and replays it.
   used concretely (`why`: an address, a jump target, a helper's or a
   floating-point operand, ...), each a constraint that keeps it. `stale`
   counts values the tracker dropped because something wrote them behind
-  the IR's back, `lost` expressions over the node cap; `listed` is the
-  first 4096 items.
+  the IR's back (a write through the address space that no IR store
+  made -- a device's DMA, an exception's stacking, a store through
+  another name of the bytes -- drops the memory it wrote whatever the
+  value), `lost` expressions over the node cap (each pinned: `why`
+  `cap`); `listed` is the first 4096 items.
+- Every byte of the fuzz input is attributed to what took it: a guest
+  load's own bytes (the `fuzz` policy's, or an MMIO model's, whose
+  `bitextract` or `masked` transform the expression says) become its
+  variables; any other take -- a bit-band window's read of its target, a
+  `set` model's index, a device's, the fuzzed interrupt trigger's, an
+  injection's -- stays concrete (no variable: an answer keeps it) and is
+  counted: `unexplained_reads` takes, `unexplained_bytes` their bytes,
+  `unexplained_by` the bytes by taker (`access`, `bitband`, `model`,
+  `device`, `irq`, `inject`; only those with any).
 - `queries[].result`: `sat`, `unsat`, `unknown`, `timeout` (`--sym-timeout`,
-  default 10000 ms), `no-solver` (more than 16 variable bits and no
+  1 ms to a week, default 10000 ms; the solver runs in a process group of
+  its own, killed whole), `no-solver` (more than 16 variable bits and no
   external solver: the query is in its `.smt2` file), `not-reached`,
   `not-symbolic` (the sources do not decide the branch), `failed`.
   `solver`: `enumeration` (the in-tree search, up to 16 bits), or the

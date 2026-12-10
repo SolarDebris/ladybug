@@ -116,6 +116,8 @@ worktree needs, before its first run:
   every trace run);
 - `LADYBUG_PYTHON` set to a Python with the bindings' requirements (the
   repository's `.venv`) for the python check.
+- `llvm-nm` (LLVM's binutils) on the PATH: several checks read the test
+  images' symbols with it (`sym-p2im` skips without it, saying so).
 - z3 (4.13.0 is the reference) on the PATH, or `LADYBUG_SMT` naming an
   SMT-LIB2 solver, for the `sym-z3` and `sym-p2im-z3` checks (the build
   never links it).

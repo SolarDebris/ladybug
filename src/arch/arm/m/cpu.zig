@@ -1489,7 +1489,7 @@ pub const Cpu = struct {
                 break :blk n;
             },
             .fuzzed => blk: {
-                const byte = self.space.input.nextByteSoft() orelse 0;
+                const byte = self.space.input.nextByteSoftAs(.irq) orelse 0;
                 break :blk pool[byte % pool.len];
             },
         };

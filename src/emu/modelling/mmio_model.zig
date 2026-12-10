@@ -143,7 +143,7 @@ pub const Registry = struct {
     pub fn read(self: *Registry, pc: u64, addr: u64, size: u8, input: *InputStream) u64 {
         const key = Key{ .pc = pc, .addr = addr };
         const gop = self.sites.getOrPut(self.gpa, key) catch {
-            return self.fuzzBytes(size, input);
+            return self.fuzzBytes(size, input, .bytes);
         };
         if (!gop.found_existing) {
             gop.value_ptr.* = .{ .model = .{ .fuzz = .{ .width = size } } };
@@ -157,19 +157,19 @@ pub const Registry = struct {
             .passthrough => self.last_write.get(addr) orelse 0,
             .set => |values| blk: {
                 if (values.len == 0) break :blk 0;
-                const idx = self.fuzzBytes(1, input);
+                const idx = self.fuzzBytes(1, input, .set);
                 break :blk values[@intCast(idx % values.len)];
             },
             .bitextract => |b| blk: {
-                const raw = self.fuzzBytes((b.bits + 7) / 8, input);
+                const raw = self.fuzzBytes((b.bits + 7) / 8, input, .{ .bitextract = .{ .bits = b.bits, .shift = b.shift } });
                 const mask: u64 = if (b.bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(b.bits)) - 1;
                 break :blk (raw & mask) << b.shift;
             },
             .masked => |mask| blk: {
-                const raw = self.fuzzBytes((@as(u8, @popCount(mask)) + 7) / 8, input);
+                const raw = self.fuzzBytes((@as(u8, @popCount(mask)) + 7) / 8, input, .{ .masked = mask });
                 break :blk pdep(raw, mask);
             },
-            .fuzz => |f| self.fuzzBytes(f.width, input),
+            .fuzz => |f| self.fuzzBytes(f.width, input, .bytes),
         };
     }
 
@@ -183,10 +183,12 @@ pub const Registry = struct {
         gop.value_ptr.writes += 1;
     }
 
-    fn fuzzBytes(self: *Registry, n: u8, input: *InputStream) u64 {
+    fn fuzzBytes(self: *Registry, n: u8, input: *InputStream, xform: InputStream.Transform) u64 {
         _ = self;
         // input.take latches input.exhausted itself; the engine polls that.
-        return input.take(n) catch 0;
+        // `xform` is what the model makes of the bytes, for a concolic
+        // run's attribution (`InputStream.watch`).
+        return input.takeAs(n, .model, xform) catch 0;
     }
 
     pub fn siteCount(self: *const Registry) usize {

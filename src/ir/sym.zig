@@ -510,7 +510,7 @@ pub const Exprs = struct {
         }
     }
 
-    fn indexIn(ids: []const Id, id: Id) usize {
+    pub fn indexIn(ids: []const Id, id: Id) usize {
         return std.sort.binarySearch(Id, ids, id, struct {
             fn f(k: Id, x: Id) std.math.Order {
                 return std.math.order(k, x);
@@ -677,6 +677,10 @@ pub fn lift2(x: *Exprs, inst: *const Inst, ops: []const Id) Error![2]Id {
         },
         .sat_s, .sat_u => {
             const bits: u8 = @intCast(inst.imm);
+            // `Inst.validate` keeps `sat_u`'s width below the type's (and
+            // `sat_s`'s within it): at `w` the bound would be all ones, a
+            // negative `hi` to the signed compares below.
+            std.debug.assert(if (inst.op == .sat_s) bits >= 1 and bits <= w else bits < w);
             const hi_v: u128 = if (inst.op == .sat_s) mask(bits - 1) else mask(bits);
             const lo_v: u128 = if (inst.op == .sat_s) negW(@as(u128, 1) << @intCast(bits - 1), w) else 0;
             const hi = try x.konst(w, hi_v);
@@ -1042,8 +1046,14 @@ pub const MemIface = struct {
     /// A load of `n` bytes at `addr` read `raw` (zero-extended): the
     /// expression of a source read (`n * 8` bits), or 0 if it is not one.
     source: *const fn (ctx: *anyopaque, x: *Exprs, addr: u64, n: u8, raw: u64) Id,
-    /// Is `addr` plain memory, whose bytes the shadow keeps?
-    isRam: *const fn (ctx: *anyopaque, addr: u64) bool,
+    /// Where the shadow keeps the byte at `addr` of the access just made,
+    /// if it is plain memory: its physical address, aliases followed, so
+    /// two names of one byte (an alias region, MIPS's KSEG0 and KSEG1)
+    /// share a shadow. Null: not memory (a device, a bit-band window).
+    ramKey: *const fn (ctx: *anyopaque, addr: u64) ?u64,
+    /// Before a guest load's access: what input it takes from here to
+    /// `source` is its own.
+    before: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 /// Why a value was pinned.
@@ -1096,7 +1106,8 @@ pub const Tracker = struct {
     temps: []Id,
     /// One 8-bit expression per byte of the CPU state.
     state: []Id,
-    /// One 8-bit expression per byte of guest memory that has one.
+    /// One 8-bit expression per byte of guest memory that has one, by
+    /// `MemIface.ramKey`.
     mem: std.AutoHashMapUnmanaged(u64, Id) = .empty,
     iface: MemIface,
     path: std.ArrayList(Item) = .empty,
@@ -1150,12 +1161,42 @@ pub const Tracker = struct {
     }
 
     /// Give the memory bytes `[addr, addr+len)` expressions (a `mem:`
-    /// source): one variable per byte, its value `bytes[i]`.
-    pub fn symbolicMemory(self: *Tracker, addr: u64, bytes: []const u8) Error!void {
+    /// source): one variable per byte, its value `bytes[i]`, kept at
+    /// `key + i` (`MemIface.ramKey`).
+    pub fn symbolicMemory(self: *Tracker, addr: u64, key: u64, bytes: []const u8) Error!void {
         for (bytes, 0..) |b, i| {
             const v = try self.x.variable(.mem, addr + i, 8, b);
-            try self.mem.put(self.gpa, addr + i, v);
+            try self.mem.put(self.gpa, key + i, v);
         }
+    }
+
+    /// Something other than the IR wrote `[key, key+len)` (a device's DMA,
+    /// an exception's stacking, an alias): its shadows go, whatever the
+    /// value written -- an equal one included, which the stale check
+    /// cannot see.
+    pub fn forget(self: *Tracker, key: u64, len: u64) void {
+        if (self.mem.count() == 0 or len == 0) return;
+        if (len > self.mem.count()) {
+            var it = self.mem.iterator();
+            var drop: std.ArrayList(u64) = .empty;
+            defer drop.deinit(self.gpa);
+            while (it.next()) |kv| if (kv.key_ptr.* -% key < len) {
+                drop.append(self.gpa, kv.key_ptr.*) catch return self.forgetAll();
+            };
+            for (drop.items) |k| _ = self.mem.remove(k);
+            return;
+        }
+        for (0..len) |i| _ = self.mem.remove(key +% i);
+    }
+
+    /// A write whose bytes cannot be placed: every memory shadow goes.
+    pub fn forgetAll(self: *Tracker) void {
+        self.mem.clearRetainingCapacity();
+    }
+
+    /// Before a guest load's access (`MemIface.before`).
+    pub fn beforeLoad(self: *Tracker) void {
+        if (self.iface.before) |f| f(self.iface.ctx);
     }
 
     pub fn resetTemps(self: *Tracker, n: usize) void {
@@ -1255,7 +1296,10 @@ pub const Tracker = struct {
         };
         if (!any) return 0;
         return self.assemble(ids, vals, order) catch {
+            // Past the node cap: the value is used concrete, so the bytes
+            // it was built from keep theirs.
             self.stats.lost += 1;
+            for (ids) |id| self.pin(id, .cap);
             return 0;
         };
     }
@@ -1293,12 +1337,15 @@ pub const Tracker = struct {
             e = 0;
         }
         if (e == 0 or n > 16) return @memset(ids, 0);
-        const fitted = self.x.fit(e, @intCast(n * 8)) catch return self.lose(ids);
-        for (ids, 0..) |*id, i| id.* = self.x.extract(fitted, @intCast(8 * i), 8) catch return self.lose(ids);
+        const fitted = self.x.fit(e, @intCast(n * 8)) catch return self.lose(ids, e);
+        for (ids, 0..) |*id, i| id.* = self.x.extract(fitted, @intCast(8 * i), 8) catch return self.lose(ids, e);
     }
 
-    fn lose(self: *Tracker, ids: []Id) void {
+    /// `e` could not be kept (the node cap): it is pinned, its bytes
+    /// concrete.
+    fn lose(self: *Tracker, ids: []Id, e: Id) void {
         self.stats.lost += 1;
+        self.pin(e, .cap);
         @memset(ids, 0);
     }
 
@@ -1311,6 +1358,7 @@ pub const Tracker = struct {
         if (v != 0 and (t.ty == .v128 or self.x.isConst(v))) v = 0;
         if (v != 0 and self.x.width(v) != bits) v = self.x.fit(v, bits) catch blk: {
             self.stats.lost += 1;
+            self.pin(v, .cap);
             break :blk 0;
         };
         switch (t.kind) {
@@ -1336,6 +1384,12 @@ pub const Tracker = struct {
 
     fn noteLost(self: *Tracker) void {
         self.stats.lost += 1;
+    }
+
+    fn lostPins(self: *Tracker, a: Id, b: Id) void {
+        self.stats.lost += 1;
+        self.pin(a, .cap);
+        self.pin(b, .cap);
     }
 
     fn stateHasExpr(self: *const Tracker) bool {
@@ -1395,9 +1449,11 @@ pub const Tracker = struct {
         const sb = self.symOf(block, inst.args[1], state, scratch);
         if (sa != 0 or sb != 0) blk: {
             const w = inst.ty.bits();
-            const a = self.x.fit(self.opnd(block, inst.args[0], sa, state, scratch) catch break :blk self.noteLost(), w) catch break :blk self.noteLost();
-            const b = self.x.fit(self.opnd(block, inst.args[1], sb, state, scratch) catch break :blk self.noteLost(), w) catch break :blk self.noteLost();
-            const c = self.x.cond(inst.cond, a, b) catch break :blk self.noteLost();
+            // Past the node cap the condition is not built: its operands
+            // are pinned, so an answer keeps this branch as it went.
+            const a = self.x.fit(self.opnd(block, inst.args[0], sa, state, scratch) catch break :blk self.lostPins(sa, sb), w) catch break :blk self.lostPins(sa, sb);
+            const b = self.x.fit(self.opnd(block, inst.args[1], sb, state, scratch) catch break :blk self.lostPins(sa, sb), w) catch break :blk self.lostPins(sa, sb);
+            const c = self.x.cond(inst.cond, a, b) catch break :blk self.lostPins(sa, sb);
             if (self.x.isConst(c)) break :blk;
             if ((self.x.cur(c) != 0) != taken) {
                 self.stats.inconsistent += 1;
@@ -1413,7 +1469,11 @@ pub const Tracker = struct {
     pub fn stateLoad(self: *Tracker, block: *const Block, inst: *const Inst, state: []const u8) void {
         const n = inst.mem.size.bytes();
         var e = if (n > 8) 0 else self.stateExpr(inst.imm, n, state);
-        if (e != 0 and inst.mem.signed) e = self.x.sext(e, @max(inst.ty.bits(), self.x.width(e))) catch 0;
+        if (e != 0 and inst.mem.signed) e = self.x.sext(e, @max(inst.ty.bits(), self.x.width(e))) catch blk: {
+            self.stats.lost += 1;
+            self.pin(e, .cap);
+            break :blk 0;
+        };
         self.writeDst(block, inst.dst, e);
     }
 
@@ -1431,11 +1491,12 @@ pub const Tracker = struct {
         self.pin(self.symOfExpect(block, inst.args[0], addr), .address);
         if (n > 8) return self.writeDst(block, inst.dst, 0);
         var e = self.iface.source(self.iface.ctx, self.x, addr, n, raw);
-        if (e == 0 and self.iface.isRam(self.iface.ctx, addr)) e = self.memExpr(addr, n, raw, inst.mem.endian);
+        if (e == 0) e = self.memExpr(addr, n, raw, inst.mem.endian);
         if (e != 0) {
             const w = @max(inst.ty.bits(), self.x.width(e));
             e = (if (inst.mem.signed) self.x.sext(e, w) else self.x.zext(e, w)) catch blk: {
                 self.stats.lost += 1;
+                self.pin(e, .cap);
                 break :blk 0;
             };
         }
@@ -1443,11 +1504,13 @@ pub const Tracker = struct {
     }
 
     fn memExpr(self: *Tracker, addr: u64, n: u8, raw: u64, order: std.builtin.Endian) Id {
+        if (self.mem.count() == 0) return 0;
+        const key = self.iface.ramKey(self.iface.ctx, addr) orelse return 0;
         var ids: [8]Id = undefined;
         var vals: [8]u8 = undefined;
         var any = false;
         for (0..n) |i| {
-            ids[i] = self.mem.get(addr + i) orelse 0;
+            ids[i] = self.mem.get(key + i) orelse 0;
             any = any or ids[i] != 0;
             const sh: u6 = @intCast(8 * (if (order == .little) i else n - 1 - i));
             vals[i] = @truncate(raw >> sh);
@@ -1456,7 +1519,7 @@ pub const Tracker = struct {
         const e = self.bytesExpr(ids[0..n], vals[0..n], order);
         // Put back what `bytesExpr` found stale.
         for (0..n) |i| if (ids[i] == 0) {
-            _ = self.mem.remove(addr + i);
+            _ = self.mem.remove(key + i);
         };
         return e;
     }
@@ -1470,19 +1533,34 @@ pub const Tracker = struct {
     }
 
     fn storeBytes(self: *Tracker, addr: u64, n: u8, v: Id, order: std.builtin.Endian) void {
-        if (!self.iface.isRam(self.iface.ctx, addr)) {
+        const key = self.iface.ramKey(self.iface.ctx, addr) orelse {
             if (v != 0) self.stats.device_writes += 1;
             return;
+        };
+        if (v == 0 and self.mem.count() == 0) return;
+        var bytes: [16]Id = @splat(0);
+        if (v != 0) built: {
+            // Past the node cap the value goes to memory concrete, pinned.
+            const e = self.x.fit(v, n * 8) catch {
+                self.lostPins(v, 0);
+                break :built;
+            };
+            for (0..n) |i| {
+                const sh: u8 = @intCast(8 * (if (order == .little) i else n - 1 - i));
+                bytes[i] = self.x.extract(e, sh, 8) catch {
+                    @memset(&bytes, 0);
+                    self.lostPins(v, 0);
+                    break :built;
+                };
+            }
         }
-        const e = if (v != 0) self.x.fit(v, n * 8) catch 0 else 0;
         for (0..n) |i| {
-            const sh: u8 = @intCast(8 * (if (order == .little) i else n - 1 - i));
-            const b = if (e == 0) 0 else self.x.extract(e, sh, 8) catch 0;
+            const b = bytes[i];
             if (b == 0) {
-                _ = self.mem.remove(addr + i);
-            } else self.mem.put(self.gpa, addr + i, b) catch {
+                _ = self.mem.remove(key + i);
+            } else self.mem.put(self.gpa, key + i, b) catch {
                 self.stats.lost += 1;
-                _ = self.mem.remove(addr + i);
+                _ = self.mem.remove(key + i);
             };
         }
     }
