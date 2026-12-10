@@ -1080,7 +1080,7 @@ test "the solver's timeout is range-checked, and a timed-out wrapper's children 
     defer testing.allocator.free(pidfile);
     const script = try std.fmt.allocPrint(testing.allocator, "sleep 60 & echo $! > {s}; wait", .{pidfile});
     defer testing.allocator.free(script);
-    try testing.expectError(error.Timeout, runSolver(testing.allocator, io, &.{ "sh", "-c", script }, 300));
+    try testing.expectError(error.Timeout, runSolver(testing.allocator, io, &.{ "sh", "-c", script }, 2000));
     const text = try tmp.dir.readFileAlloc(io, "pid", testing.allocator, .limited(64));
     defer testing.allocator.free(text);
     const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10);
