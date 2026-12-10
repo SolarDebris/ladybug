@@ -43,6 +43,7 @@ says).
 | STM32F2/F4/F7 | RCC, PWR (over-drive), FLASH, GPIO, USART v1 (F7: v2), TIM |
 | STM32L4/G4 | RCC (L4 with MSI; G4), PWR, FLASH, GPIO, USART/LPUART v2, TIM |
 | STM32H7 (M33 FT-7) | RCC (PLL1-3, CSI, HSI48; the clock tree as the HAL reads it back), PWR (the LDO supply, D3CR/CSR1 voltage-scaling ready), FLASH (two banks, ACR's mirror, OPTCR's key), GPIOA-K, USART/UART/LPUART v2, TIM2-7, I2C v2 (I2C1-4), the stream DMA (DMA1/DMA2: a USART's DMAT/DMAR requests through DMAMUX1, memory to memory) and DMAMUX1, EXTI/SYSCFG as storage, DBGMCU's IDCODE (an H743, revision V); the memory map (ITCM at 0, DTCM, AXI SRAM, SRAM1-4, backup SRAM, 2 MiB flash). machines/nucleo-h743zi.json is the family's first round. Not the H7's SPI: a block of its own (CFG1/CFG2, TXDR/RXDR), which spi_v2 is not |
+| STM32F0 (M33 FT-7) | RCC (HSI/HSE/HSI14/HSI48, the PLL; the clock tree as the HAL reads it back), PWR and FLASH (the F1's: storage; the key sequence, ACR at RM0091's reset), GPIOA-F, USART1-4 (v2), TIM1/2/3/6/7/14-17, the channel DMA (`dma_ch`: seven channels, USART1/2's DMAT/DMAR requests on their fixed channels, memory to memory, the NVIC's three shared lines), EXTI (`exti`: SWIER/PR and the EXTI0_1/2_3/4_15 lines), SYSCFG as storage, I2C v2, SPI v2. machines/nucleo-f072rb.json is the family's first round; cmsis-svd-data's STM32F0 SVDs have no `<cpu>`, so scaffold takes the core from the device's name |
 | nRF51/nRF52 | CLOCK/POWER, UART/UARTE, RTC, TIMER, RNG, TWI, GPIOTE/TEMP/ECB/ADC (events at once), NVMC (with the flash's stores routed to it), the PPI (an `nrf.lua` model's event triggers the tasks its channels name: Zephyr's UARTE driver waits for TXSTOPPED through ENDTX -> STOPTX; M31 RE-3), GPIO/WDT as storage, nRF51 FICR, an nRF52 UICR with PSELRESET programmed (M31 RE-3) |
 | ESP32-C3 | UART, TIMG, SYSTIMER, AES, SHA, RSA, HMAC, DS, GDMA (`plugins/esp32c3.lua`'s) |
 | ESP32-S3 (M29 CV-2) | AES, SHA (with the SHA-512 family), RSA and DS (4096 bits), HMAC, GDMA (the S3's map): `plugins/esp32c3.lua`'s with the S3's args |
@@ -149,3 +150,13 @@ machines/nucleo-h743zi.json); NUCLEO-H743ZI's `HAL_TimeBase_TIM`, which
 prints nothing: the check reads TIM6 from `--mmio-log` -- the prescaler
 and period the HAL computes from the clock tree it reads back, its update
 interrupt every 200000 instructions (1 ms at 200 MHz).
+
+The STM32F0's are STM32CubeF0 v1.12.0's, built as their SW4STM32 projects
+list them (the Cube has no STM32CubeIDE ones); QEMU has no F0 board.
+STM32072B_EVAL's `UART_HyperTerminal_DMA` (HSE and the PLL to 48 MHz,
+USART2 through DMA1 channels 4 and 5, its banner and ten characters of
+console input sent back; its LEDs, read from `--mmio-log`, say the
+transfers completed without an error; also on machines/nucleo-f072rb.json)
+and STM32F070RB-Nucleo's `HAL_TimeBase_TIM` (the same board and register
+map as the F072RB's; TIM6's prescaler 47 and period 999 from the 48 MHz
+the HAL reads back, its interrupt every 48000 instructions).

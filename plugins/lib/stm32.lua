@@ -4,18 +4,22 @@
 -- register file) and AG-7's STM32G4 trial model (the G4 RCC); PWR, FLASH,
 -- GPIO and TIM are new.
 --
---   rcc    args.family f1 | f4 (F2/F4/F7) | l4 (L4/L4+/WB) | g4 | h7: reset values
---          from the reference manuals, every ready bit following its enable
---          bit (HSI, HSE, PLL, PLLI2S/SAI1, PLLSAI/SAI2, LSE, LSI, HSI48,
---          MSI; the H7's CSI and PLL1-3), CFGR.SWS following SW
+--   rcc    args.family f1 | f4 (F2/F4/F7) | l4 (L4/L4+/WB) | g4 | h7 | f0 | l0:
+--          reset values from the reference manuals, every ready bit
+--          following its enable bit (HSI, HSE, PLL, PLLI2S/SAI1, PLLSAI/SAI2,
+--          LSE, LSI, HSI48, MSI; the H7's CSI and PLL1-3; the F0's HSI14,
+--          the L0's HSI16 and its divider), CFGR.SWS following SW
 --   pwr    args.family f4: CSR ODRDY/ODSWRDY follow CR ODEN/ODSWEN, VOSRDY
 --          and BRR set; l4 (L4/G4/WB): SR2.VOSF clear, REGLPF following
 --          CR1.LPR; h7: CR3's supply configuration kept, D3CR.VOSRDY and
---          CSR1.ACTVOSRDY set, CSR1.ACTVOS following D3CR.VOS; f1: storage
+--          CSR1.ACTVOSRDY set, CSR1.ACTVOS following D3CR.VOS; l0:
+--          CSR.VOSF clear, VREFINTRDYF set, REGLPF following CR.LPRUN; f1
+--          (and the F0): storage
 --   flash  args.family f1 | f4 | l4 (L4/G4) | h7: ACR kept (HAL reads
 --          LATENCY back), SR never busy, CR.LOCK cleared by the key
 --          sequence; h7: two banks (KEYR2/CR2/SR2 at 0x100 on), ACR's
---          mirror at 0x100, OPTCR unlocked by OPTKEYR
+--          mirror at 0x100, OPTCR unlocked by OPTKEYR; l0: PECR's three
+--          locks each cleared by its key register's pair, SR READY
 --   gpio   args.layout v1 (F1: CRL/CRH) | v2 (everything else: MODER...):
 --          BSRR/BRR into ODR; IDR reads ODR for output pins, else
 --          args.idr's bit, else the pull-up
@@ -36,6 +40,10 @@
 --          the H7's DMAMUX1 (dmamux) and this script's USARTs (args.dma_rx,
 --          args.dma_tx: the request ids), served at once
 --   dmamux the H7's DMAMUX1: each stream's request id
+--   dma_ch the channel DMA (F0/L0): seven channels, each serving a fixed
+--          request (args.map) or the one CSELR selects (args.csel), by name
+--   exti   IMR/EMR/RTSR/FTSR storage, SWIER setting PR, PR write-1-to-clear,
+--          the interrupt lines over groups of lines (args.lines)
 --   spi    args.layout v1 | v2 (the RX FIFO, FRXTH, DS): full-duplex master
 --          transfers with busdev.lua's devices, chip select from a GPIO pin
 --          of this script's gpio model (args.devices[].cs = "PA4")
@@ -147,6 +155,27 @@ local rcc = rule_model(function(s, args)
     cfgr, bdcr, csr = 0x08, 0x90, 0x94
     ini(s, 0x00, 0x500); ini(s, 0x04, 0x40000000); ini(s, 0x08, 0x5); ini(s, 0x0c, 0x1000); ini(s, 0x94, 0x0c000000)
     mir(s, 0x00, 8, 10); mir(s, 0x98, 0, 1)
+  elseif fam == "f0" then
+    -- RM0091 6.4: the F1's offsets; CR 0x83 (HSION, HSIRDY, HSITRIM 16),
+    -- AHBENR (0x14) 0x14 (SRAMEN, FLITFEN), CSR the power-on flags; CR2
+    -- (0x34) HSI14TRIM 16, HSI14RDY (1) <- HSI14ON (0), HSI48RDY (17) <-
+    -- HSI48ON (16); SWS follows SW's two bits (0b11 the HSI48 of the
+    -- F04x/F07x/F09x).
+    cfgr, bdcr, csr = 0x04, 0x20, 0x24
+    ini(s, 0x00, 0x83); ini(s, 0x14, 0x14); ini(s, 0x24, 0x0c000000); ini(s, 0x34, 0x80)
+    mir(s, 0x00, 0, 1); mir(s, 0x34, 0, 1); mir(s, 0x34, 16, 17)
+  elseif fam == "l0" then
+    -- RM0377 7.3: CR 0x300 (MSION, MSIRDY); HSI16RDYF (2) <- HSI16ON (0),
+    -- HSI16DIVF (4) <- HSI16DIVEN (3), MSIRDY (9) <- MSION (8), HSERDY 17
+    -- <- 16, PLLRDY 25 <- 24; ICSCR 0xb000 (MSIRANGE 5, 2.097 MHz -- what
+    -- SystemCoreClockUpdate and HAL_RCC_GetSysClockFreq read --, HSI16TRIM
+    -- 16); CRRCR (0x08) HSI48RDY (1) <- HSI48ON (0); CFGR at 0x0c, SWS
+    -- (2-3) <- SW (0-1); AHBENR (0x30) 0x100 (MIFEN); CSR (0x50) LSIRDY 1
+    -- <- LSION 0, LSERDY 9 <- LSEON 8, the power-on reset's flags.
+    ini(s, 0x00, 0x300); ini(s, 0x04, 0xb000); ini(s, 0x30, 0x100); ini(s, 0x50, 0x0c000000)
+    mir(s, 0x00, 0, 2); mir(s, 0x00, 3, 4); mir(s, 0x00, 8, 9); mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25)
+    mir(s, 0x08, 0, 1); fld(s, 0x0c, 0, 2); mir(s, 0x50, 0, 1); mir(s, 0x50, 8, 9)
+    return
   elseif fam == "h7" then
     -- RM0433 8.7: CR 0x25 (HSION, HSIRDY, HSIDIVF), D1CKRDY/D2CKRDY (14,
     -- 15) and HSIDIVF (5) always set; CSIRDY (8) <- CSION (7), HSI48RDY
@@ -167,7 +196,7 @@ local rcc = rule_model(function(s, args)
     fld(s, 0x10, 0, 3, 3); mir(s, 0x70, 0, 1); mir(s, 0x74, 0, 1)
     return
   else
-    return "rcc: args.family must be f1, f4, l4, g4 or h7, not " .. tostring(fam)
+    return "rcc: args.family must be f1, f4, l4, g4, h7, f0 or l0, not " .. tostring(fam)
   end
   mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27); mir(s, 0x00, 28, 29)
   fld(s, cfgr, 0, 2); mir(s, bdcr, 0, 1); mir(s, csr, 0, 1)
@@ -197,8 +226,14 @@ local pwr = rule_model(function(s, args)
     ini(s, 0x00, 0xf000c000); ini(s, 0x0c, 0x6); ini(s, 0x18, 0x4000)
     s.set[0x18] = 1 << 13
     mir(s, 0x08, 0, 16); mir(s, 0x0c, 24, 26)
+  elseif fam == "l0" then
+    -- RM0377 6.4: CR VOS range 2 (0x1000); CSR (0x04): VOSF (4) never set
+    -- (a range change is done at once: what __HAL_PWR_VOLTAGESCALING_CONFIG
+    -- callers wait on), VREFINTRDYF (3) set, REGLPF (5) following CR.LPRUN
+    -- (14); the rest of CSR (WUF, SBF, PVDO, EWUPn) as written.
+    ini(s, 0x00, 0x1000)
   elseif fam ~= "f1" then
-    return "pwr: args.family must be f1, f4, l4, g4 or h7, not " .. tostring(fam)
+    return "pwr: args.family must be f1, f4, l4, g4, h7 or l0, not " .. tostring(fam)
   end
   s.family = fam
   s.no_fast = true
@@ -221,6 +256,10 @@ function pwr.read(self, dev, offset, size)
     local v = ((self.regs[4] or 0) & ~0xe000) | (1 << 13) | ((self.regs[0x18] or 0) & 0xc000)
     return extract(v, offset, size)
   end
+  if self.family == "l0" and w == 0x4 then
+    local v = ((self.regs[4] or 0) & ~0x38) | 0x8 | ((((self.regs[0] or 0) >> 14) & 1) << 5)
+    return extract(v, offset, size)
+  end
   return pwr_read(self, dev, offset, size)
 end
 
@@ -236,12 +275,20 @@ local FLASH = {
   -- OPTCR (0x18, OPTLOCK bit 0); BOOT_CUR (0x40) boots from 0x08000000.
   h7 = { keyr = 0x04, sr = 0x10, cr = 0x0c, lock = 1, cr_reset = 0x31, banks = { 0, 0x100 }, acr_reset = 0x37,
          acr_mirror = 0x100, optkeyr = 0x08, optcr = 0x18, init = { [0x40] = 0x1ff00800 } },
+  -- RM0377 3.7: ACR 0x00; PECR 0x04 (reset 0x7: PELOCK 0, PRGLOCK 1,
+  -- OPTLOCK 2) -- the "cr"; PEKEYR 0x0c, PRGKEYR 0x10 and OPTKEYR 0x14
+  -- each clear their lock after their two keys (`keys`: the register, the
+  -- keys, the bit, the lock that must be clear first); SR 0x18 reads
+  -- READY (3) and ENDHV (2), never BSY (`sr_read`).
+  l0 = { sr = 0x18, cr = 0x04, cr_reset = 0x7, sr_read = 0x0c,
+         keys = { { 0x0c, 0x89abcdef, 0x02030405, 1 }, { 0x10, 0x8c9daebf, 0x13141516, 2, 1 },
+                  { 0x14, 0xfbead9c8, 0x24252627, 4, 1 } } },
 }
 FLASH.g4 = FLASH.l4
 local flash = {}
 function flash.create(dev, args)
   local lay = FLASH[args.family or "f4"]
-  if not lay then dev:log("flash: args.family must be f1, f4, l4, g4 or h7"); return nil end
+  if not lay then dev:log("flash: args.family must be f1, f4, l4, g4, h7 or l0"); return nil end
   local s = { lay = lay, banks = lay.banks or { 0 }, regs = {}, keys = {},
               acr_reset = num(args.acr) or lay.acr_reset or (args.family == "g4" and 0x600 or 0) }
   flash.reset(s, dev)
@@ -266,7 +313,7 @@ function flash.read(self, dev, offset, size)
   local w = offset & ~3
   if w == self.lay.acr_mirror then w = 0 end
   local _, r = flash_bank(self, w)
-  if r == self.lay.sr then return 0 end -- never busy, no errors
+  if r == self.lay.sr then return extract(self.lay.sr_read or 0, offset, size) end -- never busy, no errors
   return extract(self.regs[w] or 0, offset, size)
 end
 -- A key sequence: `first` then `second` clears `bit` of the register at
@@ -282,6 +329,12 @@ function flash.write(self, dev, offset, size, value)
   local lay = self.lay
   if w == lay.acr_mirror then w = 0 end
   local b, r = flash_bank(self, w)
+  for _, k in ipairs(lay.keys or {}) do
+    if w == k[1] then
+      if not k[5] or ((self.regs[lay.cr] or 0) & k[5]) == 0 then flash_key(self, w, value, k[2], k[3], lay.cr, k[4]) end
+      return
+    end
+  end
   if r == lay.keyr then flash_key(self, b, value, 0x45670123, 0xcdef89ab, b + lay.cr, lay.lock); return end
   if lay.optkeyr and w == lay.optkeyr then flash_key(self, "opt", value, 0x08192a3b, 0x4c5d6e7f, lay.optcr, 1); return end
   if r == lay.sr then return end -- write-1-to-clear flags: none are ever set
@@ -866,7 +919,7 @@ function usart.create(dev, args)
   local poll = math.tointeger(args.poll) or 10000
   local s = { v2 = (lay == "v2"), rx = args.rx or "console", poll = poll >= 1 and poll or 1,
               cr1 = 0, cr2 = 0, cr3 = 0, brr = 0, gtpr = 0, rtor = 0, presc = 0, rxdata = 0, rxne = false, crx_armed = false,
-              dma_rx = num(args.dma_rx), dma_tx = num(args.dma_tx) }
+              dma_rx = num(args.dma_rx) or args.dma_rx, dma_tx = num(args.dma_tx) or args.dma_tx }
   if s.dma_rx or s.dma_tx then usart_dma(s, dev) end
   return s
 end
@@ -902,7 +955,8 @@ local function rx_take(self, dev, b)
   if self.dma_rx then dma_kick() end
   usart_irq(self, dev)
 end
--- args.dma_rx/dma_tx: the request ids. TX is requested while DMAT (CR3
+-- args.dma_rx/dma_tx: the request ids (the H7's DMAMUX1 numbers) or
+-- names (the channel DMA's: "usart2_tx"). TX is requested while DMAT (CR3
 -- bit 7) is set and the transmitter on -- TXE is always set; RX while
 -- DMAR (bit 6) is set and a received byte waits in RDR.
 local DMAR, DMAT = 1 << 6, 1 << 7
@@ -1047,7 +1101,8 @@ local function dma_run(self, dev)
   self.running = false
   dma_irq(self, dev)
 end
-dma_kick = function() for _, d in ipairs(DMAS) do dma_run(d.self, d.dev) end end
+-- A channel DMA's entry carries its own run (dma_ch below).
+dma_kick = function() for _, d in ipairs(DMAS) do (d.run or dma_run)(d.self, d.dev) end end
 function dma.read(self, dev, offset, size)
   local w = offset & ~3
   local v = 0
@@ -1120,6 +1175,188 @@ function dmamux.write(self, dev, offset, size, value)
   end
 end
 
+-- ---------------- dma_ch ----------------
+-- The channel DMA of the F0/F1/F3/L0/L1/L4/G4 (RM0091 10.6, RM0377 11.4):
+-- ISR 0x00 (channel c's GIF, TCIF, HTIF, TEIF at bits 4(c-1) to 4(c-1)+3),
+-- IFCR 0x04 (the same bits, write 1 to clear; CGIF clears all four), and
+-- per channel (0x08 + 20(c-1)) CCR, CNDTR, CPAR, CMAR; CSELR at 0xa8 when
+-- the part has it (args.csel). A channel serves a request by name: the
+-- ones wired to it (args.map[c], a list: the F0's fixed mapping) or the one
+-- CSELR's 4-bit field selects (args.csel[c][sel]); REQ answers them (this
+-- script's USARTs' dma_tx/dma_rx). An enabled channel moves its items at
+-- once while its request is active, memory-to-memory (MEM2MEM) always;
+-- source read at its size, destination written at its, PINC/MINC, normal
+-- (EN stays set, CNDTR 0) and circular mode, TCIF/HTIF. Interrupt line
+-- args.lines[c] (default c-1): the NVIC's shared ones (channel 1, 2-3,
+-- 4-7) are one line here, the OR of their channels.
+local dmac = {}
+function dmac.reset(self, dev, kind)
+  self.cselr = 0
+  for c = 1, self.n do self.ch[c] = { ccr = 0, cndtr = 0, cpar = 0, cmar = 0, flags = 0, n0 = 0, pa = 0, ma = 0 } end
+end
+local function dmac_req(self, c)
+  local names
+  if self.csel then
+    local t = self.csel[c]
+    local n = t and t[tostring((self.cselr >> (4 * (c - 1))) & 0xf)]
+    names = n and { n } or {}
+  else
+    names = self.map[c] or {}
+  end
+  for _, n in ipairs(names) do
+    local f = REQ[n]
+    if f and f() then return true end
+  end
+  return false
+end
+local C_TC, C_HT, C_TE = 2, 4, 8 -- a channel's flags, GIF (1) their OR
+local function dmac_irq(self, dev)
+  local lv = {}
+  for c = 1, self.n do
+    local t = self.ch[c]
+    local on = (t.flags & t.ccr & (C_TC | C_HT | C_TE)) ~= 0 -- TCIE/HTIE/TEIE are CCR bits 1-3
+    local l = self.line[c]
+    lv[l] = lv[l] or on
+  end
+  for l = 0, self.nlines - 1 do dev:irq(l, lv[l] or false) end
+end
+local function dmac_channel(self, dev, c)
+  local t = self.ch[c]
+  if (t.ccr & 1) == 0 then return end
+  local m2m = (t.ccr & 0x4000) ~= 0
+  local psize, msize = 1 << ((t.ccr >> 8) & 3), 1 << ((t.ccr >> 10) & 3)
+  local from_mem = (t.ccr & 0x10) ~= 0
+  local cycles = 0
+  while t.cndtr > 0 and (m2m or dmac_req(self, c)) do
+    if from_mem then bus_write(dev, t.pa, psize, bus_read(dev, t.ma, msize))
+    else bus_write(dev, t.ma, msize, bus_read(dev, t.pa, psize)) end
+    if (t.ccr & 0x40) ~= 0 then t.pa = (t.pa + psize) & 0xffffffff end
+    if (t.ccr & 0x80) ~= 0 then t.ma = (t.ma + msize) & 0xffffffff end
+    t.cndtr = t.cndtr - 1
+    if t.cndtr <= t.n0 // 2 then t.flags = t.flags | C_HT end
+    if t.cndtr == 0 then
+      t.flags = t.flags | C_TC
+      if (t.ccr & 0x20) == 0 then break end
+      -- Circular: reload, and go round once more at most per kick.
+      t.cndtr, t.pa, t.ma = t.n0, t.cpar, t.cmar
+      if cycles == 1 then break end
+      cycles = 1
+    end
+  end
+end
+local function dmac_run(self, dev)
+  if self.running then return end
+  self.running = true
+  for c = 1, self.n do dmac_channel(self, dev, c) end
+  self.running = false
+  dmac_irq(self, dev)
+end
+function dmac.create(dev, args)
+  local s = { n = num(args.channels) or 7, map = {}, line = {}, nlines = 0, ch = {} }
+  for c = 1, s.n do
+    s.map[c] = args.map and args.map[c] or nil
+    local l = (args.lines and num(args.lines[c])) or (c - 1)
+    s.line[c] = l
+    if l + 1 > s.nlines then s.nlines = l + 1 end
+  end
+  if args.csel then
+    s.csel = {}
+    for c = 1, s.n do s.csel[c] = args.csel[c] end
+  end
+  dmac.reset(s, dev)
+  DMAS[#DMAS + 1] = { self = s, dev = dev, run = dmac_run }
+  return s
+end
+function dmac.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v = 0
+  if w == 0x00 then
+    for c = 1, self.n do
+      local f = self.ch[c].flags
+      if f ~= 0 then f = f | 1 end
+      v = v | (f << (4 * (c - 1)))
+    end
+  elseif w == 0xa8 and self.csel then v = self.cselr
+  elseif w >= 0x08 and w < 0x08 + 20 * self.n then
+    local t, r = self.ch[(w - 0x08) // 20 + 1], (w - 0x08) % 20
+    if r == 0 then v = t.ccr elseif r == 4 then v = t.cndtr elseif r == 8 then v = t.cpar elseif r == 12 then v = t.cmar end
+  end
+  return extract(v, offset, size)
+end
+function dmac.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  if w == 0x04 then
+    local v = merge(0, offset, size, value)
+    for c = 1, self.n do
+      local b = (v >> (4 * (c - 1))) & 0xf
+      if (b & 1) ~= 0 then b = 0xf end
+      self.ch[c].flags = self.ch[c].flags & ~b
+    end
+    -- Clearing flags moves no data (as the stream DMA's LIFCR/HIFCR).
+    dmac_irq(self, dev)
+    return
+  elseif w == 0xa8 and self.csel then
+    self.cselr = merge(self.cselr, offset, size, value)
+  elseif w >= 0x08 and w < 0x08 + 20 * self.n then
+    local t, r = self.ch[(w - 0x08) // 20 + 1], (w - 0x08) % 20
+    if r == 0 then
+      local was = (t.ccr & 1) ~= 0
+      t.ccr = merge(t.ccr, offset, size, value) & 0x7fff
+      if (t.ccr & 1) ~= 0 and not was then t.n0, t.pa, t.ma = t.cndtr, t.cpar, t.cmar end
+    elseif r == 4 then t.cndtr = merge(t.cndtr, offset, size, value) & 0xffff
+    elseif r == 8 then t.cpar = merge(t.cpar, offset, size, value)
+    elseif r == 12 then t.cmar = merge(t.cmar, offset, size, value) end
+  end
+  dmac_run(self, dev)
+end
+
+-- ---------------- exti ----------------
+-- The F0/L0/F1/F4 EXTI (RM0091 11.3, RM0377 13.5): IMR 0x00 (reset
+-- args.imr: the parts' internal lines unmasked), EMR 0x04, RTSR 0x08, FTSR
+-- 0x0c as storage; SWIER 0x10: a bit written 1 sets PR's when the line is
+-- unmasked; PR 0x14 write 1 to clear (and the SWIER bit). Interrupt line k
+-- is pending-and-unmasked over the line range args.lines[k+1] = {first,
+-- last} (the F0/L0's EXTI0_1, EXTI2_3, EXTI4_15). No GPIO edges: the GPIO
+-- model's inputs do not change.
+local exti = {}
+function exti.create(dev, args)
+  local s = { imr_reset = num(args.imr) or 0, groups = {} }
+  for i, g in ipairs(args.lines or { { 0, 31 } }) do s.groups[i] = { num(g[1]), num(g[2]) } end
+  exti.reset(s, dev)
+  return s
+end
+function exti.reset(self, dev, kind)
+  self.r = { [0] = self.imr_reset }
+  self.pr = 0
+end
+local function exti_irq(self, dev)
+  local p = self.pr & (self.r[0] or 0)
+  for i, g in ipairs(self.groups) do
+    local mask = ((1 << (g[2] - g[1] + 1)) - 1) << g[1]
+    dev:irq(i - 1, (p & mask) ~= 0)
+  end
+end
+function exti.read(self, dev, offset, size)
+  local w = offset & ~3
+  if w == 0x14 then return extract(self.pr, offset, size) end
+  return extract(self.r[w] or 0, offset, size)
+end
+function exti.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  local v = merge(0, offset, size, value)
+  if w == 0x10 then
+    local old = self.r[0x10] or 0
+    self.r[0x10] = old | v
+    self.pr = self.pr | (v & ~old & (self.r[0] or 0))
+  elseif w == 0x14 then
+    self.pr = self.pr & ~v
+    self.r[0x10] = (self.r[0x10] or 0) & ~v
+  else
+    self.r[w] = merge(self.r[w] or 0, offset, size, value)
+  end
+  exti_irq(self, dev)
+end
+
 -- ---------------- tim ----------------
 -- CR1 0x00 (CEN 0), DIER 0x0c (UIE 0), SR 0x10 (UIF 0, rc_w0), EGR 0x14
 -- (UG 0), CNT 0x24, PSC 0x28, ARR 0x2c; the rest storage.
@@ -1189,4 +1426,4 @@ function tim.write(self, dev, offset, size, value)
 end
 
 return { name = "lib-stm32", models = { rcc = rcc, pwr = pwr, flash = flash, gpio = gpio, usart = usart, tim = tim, regfile = regfile,
-  i2c = i2c, spi = spi, dma = dma, dmamux = dmamux } }
+  i2c = i2c, spi = spi, dma = dma, dmamux = dmamux, dma_ch = dmac, exti = exti } }

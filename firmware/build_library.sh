@@ -46,6 +46,20 @@
 # (firmware/library/stm32h7/SHA256SUMS pins each), the HAL, CMSIS device
 # and BSP submodules as the commit's tarballs.
 #
+# And the Cortex-M0/M0+ families' (PLAN.md M33 FT-7), each built unchanged
+# as its SW4STM32 project lists it (STM32CubeF0/L0 have no STM32CubeIDE
+# projects: -Os, the project's sources, defines, startup file and linker
+# script), from the Cube's commit file by file (firmware/library/FAM/
+# SHA256SUMS) and its submodules' tarballs, as the H7's:
+#
+#   stm32f0/uart_dma.elf         STM32CubeF0 v1.12.0 STM32072B_EVAL
+#                                UART/UART_HyperTerminal_DMA: USART2 through
+#                                DMA1 channels 4 and 5, ten characters
+#                                received and sent back
+#   stm32f0/timebase_tim.elf     STM32F070RB-Nucleo HAL/HAL_TimeBase_TIM: the
+#                                HAL tick from TIM6's interrupt
+#   stm32f0/STM32F072x.svd       cmsis-svd-data's
+#
 #   firmware/build_library.sh           build them
 #   firmware/build_library.sh --verify  only check what is present
 #
@@ -109,6 +123,20 @@ STM32H7_EXAMPLES=(
     "timebase_tim 40a87754c343f762db547eeedbf4807a001832f4673eb9fc3bd4ee8fa73682e4"
 )
 
+CUBEF0_COMMIT=693b250128d3505fe0ecf00c6271e2fa1d38f74f   # STM32CubeF0 v1.12.0
+CUBEF0_SUBS=(
+    "Drivers/STM32F0xx_HAL_Driver stm32f0xx_hal_driver 524eba1a193e76e16d5a7c250468c5e0ee719df5 19d3b3ace8ea207299a7deeafb1745cf4f8e53ac0db8e12b5db8d16466e500f1"
+    "Drivers/CMSIS/Device/ST/STM32F0xx cmsis_device_f0 f6fbbfcdc80797779a7a1eec87f1002516ef0483 cb8744632efce52c93b575af4dec46b135b47363c01be7ff325ae12e0b879dad"
+    "Drivers/BSP/STM32072B_EVAL stm32072b-eval-bsp d3a849c73328e52f454432f1b99e263a2d7ff10b d55ea03df854c642b17886eb66e54ebe701fb732372ef1a0849ac2dbbe9f380b"
+    "Drivers/BSP/STM32F0xx-Nucleo stm32f0xx-nucleo-bsp 9c947f2311227fab2c158350d541ad7ad29cce3d 55d1415047a436152308bd0f60ba79cdcb3cd151a5ed55c567aece2c37a09087"
+    "Drivers/BSP/Components/Common stm32-bsp-common 1e18c5afdf1f5971a35c8e2f88b6a21e5568ed92 2e28df69d846bdd9382740cb5fc3a85419375d5c50a95b3f4f0921cf4cb97ad5"
+)
+F072_SVD_SHA=bb0cad0349ecec817277dadbfb45697041dd8d01cef06e546bbdc9ee0d70c148
+STM32F0_EXAMPLES=(
+    "uart_dma 3584e22fd195c5bd84a666252ba41576993d5170aa065e5dfee3ecb1da815686"
+    "timebase_tim ca81fc8faba84eafc0f93afb6c55766e2b460b96c9927f934b9a6e46c09bb7ac"
+)
+
 say() { printf '==> %s\n' "$*" >&2; }
 
 fetch() {
@@ -156,6 +184,11 @@ verify() {
         check "${2:-}" "$DEST/stm32h7/$1.elf"
     done
     check "$H743_SVD_SHA" "$DEST/stm32h7/STM32H743x.svd"
+    for e in "${STM32F0_EXAMPLES[@]}"; do
+        set -- $e
+        check "${2:-}" "$DEST/stm32f0/$1.elf"
+    done
+    check "$F072_SVD_SHA" "$DEST/stm32f0/STM32F072x.svd"
 }
 
 arm_toolchain() {
@@ -291,10 +324,91 @@ build_stm32h7() {
     "$tc/bin/arm-none-eabi-size" "$DEST"/stm32h7/*.elf >&2
 }
 
+# A Cube tree for the Cortex-M0/M0+ families (PLAN.md M33 FT-7, the F0 and
+# L0): the repository, its commit, the family's directory (its
+# SHA256SUMS in firmware/library/FAM/ pins each file), then the
+# submodules ("path repository commit tarball-sha256").
+cube_tree() {
+    local repo="$1" commit="$2" fam="$3"; shift 3
+    local t="$WORK/src/$fam" e p sum
+    rm -rf "$t"; mkdir -p "$t"
+    while read -r sum p; do
+        fetch "https://raw.githubusercontent.com/STMicroelectronics/$repo/$commit/$p" "$sum" "$DL/$fam/cube/$p"
+        mkdir -p "$t/$(dirname "$p")"
+        cp "$DL/$fam/cube/$p" "$t/$p"
+    done < "$SRCDIR/$fam/SHA256SUMS"
+    for e in "$@"; do
+        set -- $e
+        fetch "https://codeload.github.com/STMicroelectronics/$2/tar.gz/$3" "$4" "$DL/$fam/$2-$3.tar.gz"
+        mkdir -p "$t/$1"
+        tar -xf "$DL/$fam/$2-$3.tar.gz" -C "$t/$1" --strip-components=1
+    done
+    echo "$t"
+}
+
+# One example as its SW4STM32 project builds it (the projects of
+# STM32CubeF0/L0 have no STM32CubeIDE ones): the toolchain, the tree, the
+# family's directory, the example's name, its project directory, the CPU,
+# the defines, the BSP's directory, the linker script (in SW4STM32/), the
+# startup file, then its sources (Src/ and SW4STM32/ ones in the project,
+# the rest in the tree). -Os, as the projects' optimisation setting.
+build_m0_example() {
+    local tc="$1" t="$2" fam="$3" name="$4" dir="$5" cpu="$6" defs="$7" bsp="$8" ld="$9" start="${10}"; shift 10
+    local pj="$t/Projects/$dir" b="$WORK/build/$fam/$name"
+    rm -rf "$b"; mkdir -p "$b"
+    local mcu=(-mcpu="$cpu" -mthumb -mfloat-abi=soft)
+    local up; up="$(echo "${fam:5:2}" | tr a-z A-Z)"
+    local cflags=("${mcu[@]}" -std=gnu11 -Os -ffunction-sections -fdata-sections -Wall --specs=nano.specs
+        -DUSE_HAL_DRIVER $defs
+        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=.
+        -I"$pj/Inc" -I"$t/Drivers/BSP/Components/Common" -I"$t/Drivers/BSP/$bsp"
+        -I"$t/Drivers/CMSIS/Device/ST/STM32${up}xx/Include" -I"$t/Drivers/CMSIS/Include"
+        -I"$t/Drivers/STM32${up}xx_HAL_Driver/Inc")
+    local objs=() f src o
+    for f in "$@"; do
+        case "$f" in
+            Src/*|SW4STM32/*) src="$pj/$f" ;;
+            *) src="$t/$f" ;;
+        esac
+        o="$b/$(basename "${f%.*}").o"
+        "$tc/bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$src" -o "$o"
+        objs+=("$o")
+    done
+    "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -x assembler-with-cpp -c "$pj/SW4STM32/$start" -o "$b/startup.o"
+    "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -T "$pj/SW4STM32/$ld" \
+        --specs=nosys.specs --specs=nano.specs -static -Wl,--gc-sections -Wl,--build-id=none \
+        -Wl,--no-warn-rwx-segments -Wl,-Map="$b/$name.map" "$b/startup.o" "${objs[@]}" \
+        -Wl,--start-group -lc -lm -Wl,--end-group -o "$b/$name.elf"
+    mkdir -p "$DEST/$fam"
+    cp "$b/$name.elf" "$DEST/$fam/$name.elf"
+}
+
+build_stm32f0() {
+    local tc; tc="$(arm_toolchain)" || exit 1
+    local t; t="$(cube_tree STM32CubeF0 "$CUBEF0_COMMIT" stm32f0 "${CUBEF0_SUBS[@]}")" || exit 1
+    local hal=Drivers/STM32F0xx_HAL_Driver/Src/stm32f0xx_hal
+    local pj=STM32072B_EVAL/Examples/UART/UART_HyperTerminal_DMA
+    build_m0_example "$tc" "$t" stm32f0 uart_dma "$pj" cortex-m0 "-DSTM32F072xB -DUSE_STM32072B_EVAL" STM32072B_EVAL \
+        STM32072B_EVAL/STM32F072VBTx_FLASH.ld startup_stm32f072xb.s \
+        Src/system_stm32f0xx.c "$hal.c" "${hal}_cortex.c" "${hal}_dma.c" "${hal}_gpio.c" "${hal}_rcc.c" "${hal}_rcc_ex.c" \
+        "${hal}_uart.c" "${hal}_uart_ex.c" SW4STM32/syscalls.c Src/main.c Src/stm32f0xx_hal_msp.c Src/stm32f0xx_it.c \
+        Drivers/BSP/STM32072B_EVAL/stm32072b_eval.c
+    pj=STM32F070RB-Nucleo/Examples/HAL/HAL_TimeBase_TIM
+    build_m0_example "$tc" "$t" stm32f0 timebase_tim "$pj" cortex-m0 "-DSTM32F070xB -DUSE_STM32F0XX_NUCLEO" STM32F0xx-Nucleo \
+        STM32F070RB-Nucleo/STM32F070RBTx_FLASH.ld startup_stm32f070xb.s \
+        Drivers/BSP/STM32F0xx-Nucleo/stm32f0xx_nucleo.c "${hal}_cortex.c" Src/stm32f0xx_hal_timebase_tim.c "${hal}_rcc.c" \
+        Src/stm32f0xx_it.c "$hal.c" "${hal}_pwr.c" "${hal}_tim.c" Src/main.c "${hal}_pwr_ex.c" Src/system_stm32f0xx.c \
+        "${hal}_tim_ex.c" "${hal}_gpio.c" "${hal}_dma.c"
+    fetch "https://raw.githubusercontent.com/cmsis-svd/cmsis-svd-data/$SVD_COMMIT/data/STMicro/STM32F072x.svd" "$F072_SVD_SHA" "$DL/stm32f0/STM32F072x.svd"
+    cp "$DL/stm32f0/STM32F072x.svd" "$DEST/stm32f0/STM32F072x.svd"
+    "$tc/bin/arm-none-eabi-size" "$DEST"/stm32f0/*.elf >&2
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_rp2040; build_stm32h7; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_rp2040; build_stm32h7; build_stm32f0; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     rp2040) build_rp2040 ;;
     stm32h7) build_stm32h7 ;;
-    *) echo "usage: $0 [--verify|rp2040|stm32h7]" >&2; exit 2 ;;
+    stm32f0) build_stm32f0 ;;
+    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0]" >&2; exit 2 ;;
 esac
