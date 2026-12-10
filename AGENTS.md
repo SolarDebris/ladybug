@@ -110,7 +110,8 @@ worktree needs, before its first run:
 - `make` in `tests/firmware` and in each of `tests/firmware/arch/*`,
   `mips` (and again with `ENDIAN=el`), `riscv`, `xtensa`, `x86` and
   `tests/firmware/fuzz/arch`, with `make CPU=m23` in
-  `tests/firmware/arch/v8m`, and `tests/firmware/fuzz/build.sh`
+  `tests/firmware/arch/v8m`, `make CPU=X` for each X of m3, m4, m7, m33
+  and m55 in `tests/firmware/arch/mpu`, and `tests/firmware/fuzz/build.sh`
   (the fuzz images; without them the `corpus` check counts fewer than
   every trace run);
 - `LADYBUG_PYTHON` set to a Python with the bindings' requirements (the
