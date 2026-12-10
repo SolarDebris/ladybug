@@ -255,6 +255,18 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         m.stop = b;
     };
 
+    // A member replayed alone gets its arrivals, and where the set ended,
+    // from its ends' link logs: one with no end has none.
+    if (only) |k| {
+        const has_end = for (set.ends) |e| {
+            if (e.member == &set.members[k]) break true;
+        } else false;
+        if (!has_end) {
+            try err.print("ladybug link: --replay-member {s}: it is the end of no link, so no link log holds its run (it ran as `emu` runs it)\n", .{o.replay_member});
+            return EXIT_SETUP;
+        }
+    }
+
     // The link logs: written, or (one member alone) replayed.
     var logs: std.ArrayList(*LogOut) = .empty;
     defer {
@@ -312,6 +324,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         return EXIT_SETUP;
     };
     set.releaseTraces();
+    set.endLogs(ended);
     for (parts) |*p| {
         if (p.console_on) p.console.interface.flush() catch {};
         if (p.trace_file != null) p.trace_fw.interface.flush() catch {};

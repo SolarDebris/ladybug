@@ -31,7 +31,14 @@
 //!            count when recording from one)
 //!   records  'A' u64 clock, u32 ord, u32 n, n bytes   -- bytes arrived
 //!            'E' u64 clock, u32 ord                    -- the recording ended
+//!            'S' u64 set time (ns), u32 why            -- a linked set ended
 //!            each followed by a CRC-32 of the record from its tag on
+//!
+//! 'S' is a link log's last record (PLAN.md M33 FT-12, src/core/linkset.zig):
+//! the set time of the boundary the set ended at, in ns, not a member's
+//! clock, and why -- 0 its stop rule held, 1 `--max-time` -- so a member
+//! replayed alone stops where the set stopped. Nothing else reads it (`emu
+//! --replay-input` replays the arrivals and ignores it).
 //!
 //! Records are in key order and written whole as they happen, so a log of a
 //! recording that was killed is complete up to its last record. 'E' is
@@ -62,6 +69,10 @@ pub const Key = struct {
 
 /// Bytes up to `end` (of the stream's data) were there from `key` on.
 pub const Arrival = struct { key: Key, end: usize };
+
+/// Where a linked set ended (a link log's 'S' record): the set time of its
+/// last boundary, in ns, and why (0: its stop rule, 1: a time limit).
+pub const SetEnd = struct { ns: u64, why: u32 };
 
 /// What a log was recorded on.
 pub const Identity = struct {
@@ -96,6 +107,8 @@ pub const Log = struct {
     arrivals: []Arrival,
     /// Where the recording ended, if it ended cleanly.
     end: ?Key,
+    /// A link log's: where and why the linked set ended ('S').
+    set_end: ?SetEnd = null,
 
     pub fn deinit(self: *Log, gpa: Allocator) void {
         gpa.free(self.data);
@@ -148,13 +161,13 @@ pub fn parse(gpa: Allocator, bytes: []const u8, diag: *Diagnostic) ParseError!Lo
         const tag = rest[0];
         const fixed: usize = switch (tag) {
             'A' => 1 + 8 + 4 + 4,
-            'E' => 1 + 8 + 4,
+            'E', 'S' => 1 + 8 + 4,
             else => {
                 diag.set("corrupt: record {d} at byte {d} has an unknown tag 0x{x:0>2}", .{ n, at, tag });
                 return error.Corrupt;
             },
         };
-        if (log.end != null) {
+        if (log.end != null or log.set_end != null) {
             diag.set("corrupt: record {d} at byte {d} follows the end record", .{ n, at });
             return error.Corrupt;
         }
@@ -172,6 +185,12 @@ pub fn parse(gpa: Allocator, bytes: []const u8, diag: *Diagnostic) ParseError!Lo
         if (std.hash.Crc32.hash(body) != std.mem.readInt(u32, rest[fixed + len ..][0..4], .little)) {
             diag.set("corrupt: record {d} at byte {d} fails its checksum", .{ n, at });
             return error.Corrupt;
+        }
+        // The set's end: in set time, not the clock the keys are in.
+        if (tag == 'S') {
+            log.set_end = .{ .ns = key.at, .why = key.ord };
+            at += fixed + 4;
+            continue;
         }
         if (last) |l| if (key.order(l) == .lt) {
             diag.set("corrupt: record {d} at byte {d} is out of order (clock {d} after {d})", .{ n, at, key.at, l.at });
@@ -199,6 +218,11 @@ pub fn writeHeader(w: *Io.Writer, id: Identity, start: u64) Io.Writer.Error!void
     try w.writeAll(&id.machine);
     try w.writeAll(&id.image);
     try w.writeInt(u64, start, .little);
+}
+
+/// A link log's last record: where and why the set ended ('S').
+pub fn writeSetEnd(w: *Io.Writer, e: SetEnd) Io.Writer.Error!void {
+    try writeRecord(w, 'S', .{ .at = e.ns, .ord = e.why }, null);
 }
 
 pub fn writeRecord(w: *Io.Writer, tag: u8, key: Key, bytes: ?[]const u8) Io.Writer.Error!void {
@@ -508,6 +532,26 @@ test "records out of order or after the end are corrupt" {
     try writeHeader(&buf.writer, test_id, 0);
     try writeRecord(&buf.writer, 'E', .{ .at = 5, .ord = 0 }, null);
     try writeRecord(&buf.writer, 'A', .{ .at = 6, .ord = 0 }, "b");
+    try testing.expectError(error.Corrupt, parse(gpa, buf.written(), &d));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "end record") != null);
+}
+
+test "a link log's set end: last, in set time, read back with why (PLAN.md M33 FT-12)" {
+    const gpa = testing.allocator;
+    var d: Diagnostic = .{};
+    var buf: Io.Writer.Allocating = .init(gpa);
+    defer buf.deinit();
+    try writeHeader(&buf.writer, test_id, 0);
+    try writeRecord(&buf.writer, 'A', .{ .at = 500, .ord = 0 }, "p");
+    // Set time in ns may be below the clock keys: no order with them.
+    try writeSetEnd(&buf.writer, .{ .ns = 400, .why = 1 });
+    var log = try parse(gpa, buf.written(), &d);
+    defer log.deinit(gpa);
+    try testing.expectEqual(SetEnd{ .ns = 400, .why = 1 }, log.set_end.?);
+    try testing.expectEqual(null, log.end);
+    try testing.expectEqualStrings("p", log.data);
+
+    try writeRecord(&buf.writer, 'A', .{ .at = 600, .ord = 0 }, "q");
     try testing.expectError(error.Corrupt, parse(gpa, buf.written(), &d));
     try testing.expect(std.mem.indexOf(u8, d.message(), "end record") != null);
 }

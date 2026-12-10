@@ -24,8 +24,20 @@ over UART1, consoles on UART0) with clang into the work directory, then:
              two-core machine's UART0: traces identical across runs, member
              order and the slice (a two-core member's turns may depend on
              the slice: PLAN.md FT-12; here they do not)
+  slices     a byte stored in a block that a boundary cuts, and one stored
+             at a boundary's first tick so that it arrives on a device's
+             deadline at the next: the receiver (one that polls its UART
+             every few ticks; the ponger, asleep until its UART's poll)
+             traces the same with the slice at its longest, halved, 1 us
+             and an odd length, and the byte arrives a character time after
+             the instruction that stored it
+  stops      the pair under each stop rule ("any", "all", a named member):
+             each member replayed alone from its link log stops where the
+             set did, with the trace and state it had there
   refused    a member with no timebase and no "hz", a quantum longer than
-             a link's latency, a device that is not there: exit 3, why
+             a link's latency, a device that is not there, a member with
+             "schedule": "threads", baud 0, a member named twice, a link
+             from a device to itself: exit 3, why
   qemu       the same pair on two qemu-system-arm -M lm3s6965evb joined by
              a -chardev socket: the same consoles (QEMU links in host time:
              a reference for content, not timing)
@@ -84,6 +96,52 @@ def build(work: str) -> dict:
             sys.exit(f"link_check: ld.lld failed:\n{r.stderr.decode()}")
         out[role] = elf
     return out
+
+
+def build_asm(work: str, name: str, src: str, **defs) -> str:
+    """One of link/'s assembly programs, with `defs` as -D's."""
+    o, elf = os.path.join(work, f"{name}.o"), os.path.join(work, f"{name}.elf")
+    r = run(["clang", "--target=thumbv7m-none-eabi", "-mcpu=cortex-m3", "-c", *[f"-D{k}={v}" for k, v in defs.items()],
+             os.path.join(LINK, src), "-o", o], 120)
+    if r.returncode != 0:
+        sys.exit(f"link_check: clang failed:\n{r.stderr.decode()}")
+    r = run(["ld.lld", "-T", os.path.join(LINK, "link_asm.ld"), "-o", elf, o], 120)
+    if r.returncode != 0:
+        sys.exit(f"link_check: ld.lld failed:\n{r.stderr.decode()}")
+    return elf
+
+
+def arrivals(path: str) -> list[tuple[int, int, bytes]]:
+    """A link log's arrival records: (clock, ord, bytes) (input_log.zig's format)."""
+    with open(path, "rb") as f:
+        b = f.read()
+    at, out = 84, []
+    while at < len(b) and b[at] == ord("A"):
+        clock, o, n = int.from_bytes(b[at + 1:at + 9], "little"), int.from_bytes(b[at + 9:at + 13], "little"), \
+            int.from_bytes(b[at + 13:at + 17], "little")
+        out.append((clock, o, b[at + 17:at + 17 + n]))
+        at += 17 + n + 4
+    return out
+
+
+def log_body(path: str) -> bytes:
+    """A link log up to its 'S' record (the header and the arrivals)."""
+    with open(path, "rb") as f:
+        b = f.read()
+    at = 84
+    while at < len(b) and b[at] == ord("A"):
+        at += 17 + int.from_bytes(b[at + 13:at + 17], "little") + 4
+    return b[:at]
+
+
+def set_end(path: str) -> tuple[int, int] | None:
+    """A link log's 'S' record: the set time it ended at and why (0: the stop rule)."""
+    with open(path, "rb") as f:
+        b = f.read()
+    at = len(log_body(path))
+    if at + 17 != len(b) or b[at] != ord("S"):
+        return None
+    return int.from_bytes(b[at + 1:at + 9], "little"), int.from_bytes(b[at + 9:at + 13], "little")
 
 
 def link_file(path: str, members: dict, links: list, **kw) -> str:
@@ -181,7 +239,9 @@ def part_pingpong(lb, work, imgs) -> str:
     check(all(m["stopped"] and m["emu"]["stop"]["kind"] == "halt" for m in js["members"]), "both end with SYS_EXIT")
     check(js["links"][0]["bytes"] == [28, 28], f"28 bytes each way: {js['links'][0]['bytes']}")
     want = {m: digest(os.path.join(td, f"{m}.trace")) for m in "ab"}
-    logs = {m: digest(os.path.join(ld, f"{m}.uart1.lbinput")) for m in "ab"}
+    logs = {m: log_body(os.path.join(ld, f"{m}.uart1.lbinput")) for m in "ab"}
+    check(all(set_end(os.path.join(ld, f"{m}.uart1.lbinput")) == (js["time_ns"], 0) for m in "ab"),
+          f"each link log ends with the set's end, {js['time_ns']} ns, by its stop rule")
     q = js["quantum_ns"]
     check(q == 86805, f"the quantum is the character time at 115200 baud: {q} ns")
     for tag, f, extra in (("pp2", lf, ()), ("pp-swap", swap, ()), ("pp-half", lf, ("--quantum", str(q // 2))),
@@ -190,11 +250,13 @@ def part_pingpong(lb, work, imgs) -> str:
         if not check(r2.returncode == 0 and js2 is not None, f"{tag}: runs"):
             continue
         same = all(digest(os.path.join(td2, f"{m}.trace")) == want[m] for m in "ab") and \
-            all(digest(os.path.join(ld2, f"{m}.uart1.lbinput")) == logs[m] for m in "ab")
+            all(log_body(os.path.join(ld2, f"{m}.uart1.lbinput")) == logs[m] for m in "ab")
         mem2 = {m["name"]: m for m in js2["members"]}
         same = same and all(mem2[m]["state_hash"] == mem[m]["state_hash"] and mem2[m]["emu"]["console"] == mem[m]["emu"]["console"]
                             and mem2[m]["clock"] == mem[m]["clock"] for m in "ab")
-        check(same, f"{tag}: every member's trace, link log, console, clock and state as the first run's")
+        # The link logs' arrivals; their last record, the set's end, is
+        # the boundary after the last stop, which the slice moves.
+        check(same, f"{tag}: every member's trace, link log arrivals, console, clock and state as the first run's")
     return lf
 
 
@@ -221,6 +283,55 @@ def part_replay(lb, work, imgs, lf):
         state = next((l.decode().split()[1] for l in lines if l.startswith(b"state:")), "")
         check(digest(out) == digest(os.path.join(td1, f"{m}.trace")) and state == full[m]["state_hash"],
               f"{m}: emu --replay-input of its link log traces as the set did (state {state})")
+
+
+# The slices part: 125000 baud, a character time of 80 us (4000 ticks at
+# 50 MHz), and each case's sender with its store placed by instruction
+# count -- 2 + 2*NLOOP + 1 + PAD retired before it (link_sender.S).
+SLICE_BAUD = 125000
+SLICE_QUANTA = ("auto", "40000", "1us", "7919")
+SLICE_CASES = [
+    # The store at 96005, in the block that began at 95990 (after the
+    # delay loop): the boundary at 96000 (80 us slices) cuts the block
+    # before it, and the byte arrives at 100005 -- after that boundary's
+    # slice, but the block's start would have it at 99990, before it.
+    ("cut", dict(NLOOP=47994, PAD=14), "poller", 100005),
+    # The store at 96000, a boundary's first tick (80 us and 40 us slices):
+    # the byte arrives at 100000, the next boundary (at 80 us) and the
+    # receiver's UART poll (every 100000 ticks from 0), due at that tick.
+    ("edge", dict(NLOOP=47998, PAD=1), "irqrx", 100000),
+]
+
+
+def part_slices(lb, work, imgs):
+    print("slices")
+    rxs = {"poller": build_asm(work, "poller", "link_poller.S"), "irqrx": build_asm(work, "irqrx", "link_irqrx.S")}
+    for case, defs, rx, at in SLICE_CASES:
+        sender = build_asm(work, f"sender-{case}", "link_sender.S", **defs)
+        recv = rxs[rx]
+        lf = link_file(os.path.join(work, f"sl-{case}.json"), {"a": member(LM3S, sender), "b": member(LM3S, recv)},
+                       [{"kind": "uart", "ends": ["a:uart1", "b:uart1"], "baud": SLICE_BAUD}], stop="b")
+        first = None
+        for q in SLICE_QUANTA:
+            tag = f"sl-{case}-{q}"
+            r, js, td, ld = link_run(lb, lf, work, tag, "--max-time", "5ms", *(("--quantum", q) if q != "auto" else ()))
+            if not check(r.returncode in (0, 1) and js is not None, f"{tag}: runs ({r.stderr.decode()[-200:]})"):
+                continue
+            got = arrivals(os.path.join(ld, "b.uart1.lbinput"))
+            check([(c, b) for c, _, b in got] == [(at, b"p")],
+                  f"{tag}: 'p' arrives at the receiver's tick {at}, a character time after its store: {got}")
+            mem = {m["name"]: m for m in js["members"]}
+            # The receiver's trace says when it saw the byte (the poller's
+            # reads, the spin the interrupt broke); the sender runs on to
+            # the boundary after the receiver's exit, which the slice moves.
+            res = (digest(os.path.join(td, "a.trace")), digest(os.path.join(td, "b.trace")), mem["b"]["state_hash"],
+                   mem["b"]["clock"])
+            if first is None:
+                first = (q, res)
+                check(mem["b"]["stopped"] and mem["b"]["emu"]["console"] == "p\n",
+                      f"{tag}: the receiver printed the byte and exited ({mem['b']['emu']['console']!r})")
+                continue
+            check(res == first[1], f"{tag}: the sender's trace, the receiver's trace, state and clock as with the slice {first[0]}")
 
 
 # Pairs of corpus runs, and the set time that takes both past their solo
@@ -308,6 +419,35 @@ def part_two_core(lb, work, imgs):
         check(ok, f"{tag}: both members' traces, clocks and states as the first run's")
 
 
+def part_stops(lb, work, imgs):
+    print("stops")
+    a, b = member(LM3S, imgs["ping"]), member(LM3S, imgs["pong"])
+    uart = [{"kind": "uart", "ends": ["a:uart1", "b:uart1"], "baud": 115200}]
+    for rule in ("any", "all", "a", "b"):
+        lf = link_file(os.path.join(work, f"stop-{rule}.json"), {"a": a, "b": b}, uart, stop=rule)
+        r, js, td, ld = link_run(lb, lf, work, f"stop-{rule}", timeout=120)
+        if not check(r.returncode in (0, 1) and js is not None and js["ended"] == "stopped",
+                     f"stop {rule!r}: the set stops ({r.returncode}, {r.stderr.decode()[-200:]})"):
+            continue
+        mem = {m["name"]: m for m in js["members"]}
+        for m in "ab":
+            rd = os.path.join(work, f"stop-{rule}-replay-{m}")
+            r2 = run([lb, "link", lf, "--json", "--state-hash", "--replay-member", m, "--link-log", ld, "--trace-dir", rd], 120)
+            try:
+                js2 = json.loads(r2.stdout)
+            except ValueError:
+                js2 = None
+            ok = js2 is not None and len(js2["members"]) == 1
+            if ok:
+                x = js2["members"][0]
+                ok = digest(os.path.join(rd, f"{m}.trace")) == digest(os.path.join(td, f"{m}.trace")) and \
+                    x["state_hash"] == mem[m]["state_hash"] and x["clock"] == mem[m]["clock"] and \
+                    x["stopped"] == mem[m]["stopped"] and js2["ended"] == js["ended"] and js2["time_ns"] <= js["time_ns"]
+            check(ok, f"stop {rule!r}: {m} replayed alone ends where the set left it (exit {r2.returncode}; "
+                  f"set: {mem[m]['clock']} ticks at {js['time_ns']} ns; replay: "
+                  f"{(js2['members'][0]['clock'], js2['time_ns']) if js2 and js2['members'] else r2.stderr.decode()[-200:]})")
+
+
 def part_refused(lb, work, imgs):
     print("refused")
     a = {"machine": LM3S, "image": imgs["ping"]}
@@ -317,11 +457,30 @@ def part_refused(lb, work, imgs):
          [{"kind": "uart", "ends": ["a:uart1", "b:uart1"]}], {"quantum": 100000}, "latency"),
         ("no device", {"a": member(LM3S, imgs["ping"]), "b": member(LM3S, imgs["pong"])},
          [{"kind": "uart", "ends": ["a:uart9", "b:uart1"]}], {}, "uart9"),
+        ("baud 0", {"a": member(LM3S, imgs["ping"]), "b": member(LM3S, imgs["pong"])},
+         [{"kind": "uart", "ends": ["a:uart1", "b:uart1"], "baud": 0}], {}, "baud"),
+        ("self-link", {"a": member(LM3S, imgs["ping"])}, [{"kind": "uart", "ends": ["a:uart1", "a:uart1"]}], {}, "itself"),
     ]
+    # Two cores on host threads: not exact, and a set is.
+    with open(A15) as f:
+        thr = json.load(f)
+    thr["schedule"] = "threads"
+    thr_m = os.path.join(work, "virt-a15-smp2-threads.json")
+    with open(thr_m, "w") as f:
+        json.dump(thr, f)
+    cases.append(("threads", {"m": member(thr_m, T_SMP), "b": member(LM3S, imgs["pong"])},
+                  [{"kind": "uart", "ends": ["m:uart0", "b:uart1"]}], {}, "threads"))
     for what, members, links, kw, word in cases:
         lf = link_file(os.path.join(work, f"bad-{what.replace(' ', '-')}.json"), members, links, **kw)
         r = run([lb, "link", lf, "--max-time", "1ms"], 60)
         check(r.returncode == 3 and word in r.stderr.decode(), f"{what}: exit 3 ({r.returncode}), {r.stderr.decode().strip()[:160]}")
+    # A member named twice: JSON with the key twice, which json.dump cannot write.
+    twice = os.path.join(work, "bad-dup.json")
+    with open(twice, "w") as f:
+        m = json.dumps(member(LM3S, imgs["ping"]))
+        f.write(f'{{"link": 1, "members": {{"a": {m}, "a": {m}}}}}')
+    r = run([lb, "link", twice, "--max-time", "1ms"], 60)
+    check(r.returncode == 3 and "twice" in r.stderr.decode(), f"a member twice: exit 3 ({r.returncode}), {r.stderr.decode().strip()[:160]}")
 
 
 def part_qemu(work, imgs, lb, lf):
@@ -369,7 +528,13 @@ def main() -> int:
     imgs = build(work)
     lf = part_pingpong(lb, work, imgs)
     part_replay(lb, work, imgs, lf)
+    part_slices(lb, work, imgs)
+    part_stops(lb, work, imgs)
     if not part_idle(lb, work):
+        # A missing prerequisite skips -- unless something already failed.
+        if failures:
+            print(f"link-uart: {len(failures)} FAILED (and the idle part could not run)")
+            return 1
         return 77
     part_two_core(lb, work, imgs)
     part_refused(lb, work, imgs)

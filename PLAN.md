@@ -9308,6 +9308,62 @@ and are kept, so they have gaps.
   the slice length (220 vs 262 instructions in 3 ms); --replay-member is
   not a complete replay under `any` or a named-member stop rule; a
   deadline at the limit fires before that boundary's arrivals.
+  *Stage 1's proofreading (2026-12-10).* (1) A byte could arrive before
+  the boundary it was put in at, so the receiver depended on the slice:
+  `End.send` stamped the departure with `icount()`, the block's start --
+  and a block a boundary cut resumes in the next slice with its start
+  in the one before; with Q = L the arrival fell behind the receiver's
+  answered queries. (2) A deadline due exactly at a slice's limit fired
+  before that boundary's arrivals were in (the engine's top serviced the
+  timers at clock == limit before its budget-0 return; a sleep with
+  w == lim skipped to the limit and fired). (3) `--replay-member` was no
+  full replay under `stop: "any"` or a named member: the log held no end,
+  and a rule naming a member not replayed held at once. (4) link_check
+  returned 77 from its idle part after failures; a member named twice
+  said "not JSON (DuplicateField)", a self-link "the end of more than one
+  link"; no refusal cases for threads, baud 0, a member twice, a
+  self-link; nothing said which devices may be ends.
+  *Done, the proofreading's fixes (2026-12-10).* (1) A byte leaves at
+  `Session.accessClock()`: the running core's retired count, exact at
+  every device access, plus its sleep (with several cores, at least the
+  shared clock) -- not the clock devices read, which is unchanged, so no
+  solo trace moves. (2) `Engine.runLoop` returns `.max_insns` at its top
+  when a time-bounded run's clock has reached the limit, before the
+  timers fire and `beforeBlock`; `roundTop`'s warp stops at the limit
+  for a deadline at it too (`d >= lim`). With both, a byte stored at t in
+  [B, B+Q) arrives at or after B+Q, where the receiver has answered no
+  query at or past its first tick: docs/link.md states the invariant.
+  Guest-visible only in linked sets (arrival times and the receiver's
+  view of them); the pingpong's traces, states and consoles are as with
+  the base build, its link logs' arrival clocks later (each byte leaves at
+  its store, not its block's start) and an `S` record longer -- which the
+  pingpong part now leaves out when it compares logs across slices (the
+  set's end is the boundary after the last stop, which the slice moves),
+  and checks against the JSON's `time_ns`.
+  (3) A link log ends with an `S` record (input_log.zig: the set time of
+  the last boundary and why -- stop rule or `--max-time`); a member
+  replayed alone stops on its own or there, the stop rule otherwise not
+  judged, and reports the set's reason; replaying a member that is the
+  end of no link is refused (it has no log). (4) main reports the
+  failures before a skip; the two messages say what is wrong ("a key is
+  given twice ... (a member named twice?)", "both ends are a:uart1 -- a
+  link joins a device to another, not to itself"); any plugin peripheral
+  may be an end, documented (UARTs are what stage 1 checks). Tests:
+  link_check's new parts `slices` (link/link_sender.S stores 'p' mid-block
+  across the 80 us boundary at 125000 baud into link_poller.S, which reads
+  DR every three instructions, and on a boundary's first tick so it
+  arrives on uart.lua's poll tick into link_irqrx.S's interrupt; slices
+  auto, 40 us, 1 us, 7919 ns: the arrival at its tick, traces, state and
+  clock identical -- failed before on both) and `stops` (the pair under
+  any, all, a and b, each member replayed: trace, state, clock, stopped
+  and ended as in the set -- any/a/b failed before), refusals for threads,
+  baud 0, a member twice and a self-link; unit tests for the limit's tick
+  (linkset.zig: SysTick due on a slice's last tick is never taken in that
+  slice -- failed before), the `S` record (input_log.zig) and the
+  refusal messages. Not done: an instruction whose extra ticks carry a
+  member's clock past a boundary (RISC-V WFI's TB tail, `takeExtraTicks`)
+  still leaves an arrival before its new clock to its next query -- no
+  linked check has a RISC-V receiver yet; noted in docs/link.md.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
