@@ -9297,6 +9297,17 @@ and are kept, so they have gaps.
   first, then AN385 to AN385 against two QEMU -M mps2-an385 joined by
   `-netdev stream`, then AN385 to F407. Not started here: it did not fit
   beside stage 1, and stage 1 is complete and verified on its own.
+  *Stage 1 merge gate (2026-12-10, Debug of de4eae3 -- FT-12 stage 1 and
+  FT-13 S1-S2 -- against 0855509's ReleaseFast, z3 on PATH):* 0 failed, 0
+  skipped; link-uart all passed. *Proofreading:* runUntil invisible
+  (irregular slices prefix-equal to solo traces on two-core, timer and
+  interrupt programs), member order irrelevant, the default path one
+  compare per run. Found, a fix in hand: a byte sent from a block begun
+  before a boundary is stamped with the block's start time, so it can
+  arrive before its delivery boundary and the receiver's trace depends on
+  the slice length (220 vs 262 instructions in 3 ms); --replay-member is
+  not a complete replay under `any` or a named-member stop rule; a
+  deadline at the limit fires before that boundary's arrivals.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
@@ -9522,6 +9533,16 @@ and are kept, so they have gaps.
     Flipping the path's last branch whenever the input ran out (tried)
     reached none of them and spent the budget on poll chains: S3's
     search needs the loop bound per context, not per pc.
+  *S1-S2 proofreading (2026-12-10):* the ops' semantics, the SMT-LIB2
+  export and the reply handling sound; --solver not a shell; the plain
+  interpreter within noise (1.018). Found, a fix in hand: fuzz bytes
+  consumed without a hooked load (a bit-band store, MMIO-model
+  transforms, the fuzzed IRQ trigger, injections) are credited to the
+  next load (K64F-RIOT-GPIO_INT 0x10c2#5: the query over fuzz[141..144],
+  the load read [145..148]); sym-p2im skipped a sat whose replay missed
+  instead of failing; host writes of an equal value keep a stale shadow;
+  past the node cap no pin; --sym-timeout unchecked; a solver wrapper's
+  child survives the timeout.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
