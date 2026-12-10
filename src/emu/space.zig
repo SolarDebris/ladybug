@@ -19,6 +19,7 @@ const interp = @import("../ir/interp.zig");
 const MemOp = @import("../ir/op.zig").MemOp;
 const mmio_model = @import("modelling/mmio_model.zig");
 const input_log = @import("io/input_log.zig");
+const streams = @import("../fuzz/streams.zig");
 const Schedule = @import("schedule.zig").Schedule;
 const mt = @import("mt.zig");
 
@@ -149,6 +150,9 @@ pub const InputStream = struct {
     /// arrived by the time it asks. Null: all of `data` is there from the
     /// start.
     timeline: ?*input_log.Timeline = null,
+    /// A typed fuzz input whole (`setFuzz`): the devices' named streams.
+    /// Empty for a plain input.
+    typed: []const u8 = &.{},
 
     pub const Live = struct {
         fd: std.posix.fd_t,
@@ -171,6 +175,26 @@ pub const InputStream = struct {
 
     pub fn reset(self: *InputStream, data: []const u8) void {
         self.* = .{ .data = data };
+    }
+
+    /// A fuzz input (the fuzzer's exec, `emu --input`, the C API's): a
+    /// typed one (fuzz/streams.zig, PLAN.md M33 FT-5) gives this stream its
+    /// default record and keeps the whole for the devices' named streams; a
+    /// plain one is all of this stream, as `reset` makes it.
+    pub fn setFuzz(self: *InputStream, input: []const u8) void {
+        if (!streams.isTyped(input)) return self.reset(input);
+        self.* = .{ .data = streams.defaultOf(input), .typed = input };
+    }
+
+    /// Has a fuzz input been given -- bytes for this stream, or a typed
+    /// input's named streams?
+    pub fn given(self: *const InputStream) bool {
+        return self.data.len > 0 or self.typed.len > 0;
+    }
+
+    /// The typed input's record named `name` (null: none, or a plain input).
+    pub fn named(self: *const InputStream, name: []const u8) ?streams.Record {
+        return streams.find(self.typed, name);
     }
 
     /// Bytes left in the stream.
@@ -2153,6 +2177,22 @@ test "unmapped accesses follow the policy" {
     try testing.expect(!s.input.exhausted);
     try testing.expectError(AccessError.InputExhausted, s.load(0x5000_0000, 1, .little));
     try testing.expect(s.input.exhausted);
+
+    // A typed input (PLAN.md M33 FT-5): unmapped reads take its default
+    // record only; a device's named record is beside it, unread.
+    const typed = "LBS1" ++ "\x03dev\x01\x03\x00\xaa\xbb\xcc" ++ "\x00\x00\x02\x00\x34\x12";
+    s.input.setFuzz(typed);
+    try testing.expect(s.input.given());
+    try testing.expectEqual(0x1234, try s.load(0x5000_0000, 2, .little));
+    try testing.expectError(AccessError.InputExhausted, s.load(0x5000_0000, 1, .little));
+    try testing.expectEqualSlices(u8, &.{ 0xaa, 0xbb, 0xcc }, s.input.named("dev").?.data);
+    try testing.expect(s.input.named("other") == null);
+    // A plain one: all of it, and no named records.
+    s.input.setFuzz(&.{ 0x07, 0x08 });
+    try testing.expectEqual(0x0807, try s.load(0x5000_0000, 2, .little));
+    try testing.expect(s.input.named("dev") == null);
+    s.input.reset(&.{});
+    try testing.expect(!s.input.given());
 
     // Whatever the policy, fetching from nowhere is fatal.
     s.policy = .log;

@@ -27,6 +27,7 @@ pub const fuzz = @import("fuzz/fuzz.zig");
 pub const i2s = @import("emu/io/i2s.zig");
 pub const sanitizer = @import("fuzz/sanitizer.zig");
 pub const crashes = @import("fuzz/crashes.zig");
+pub const streams = @import("fuzz/streams.zig");
 pub const trace = @import("emu/trace.zig");
 pub const snapfile = @import("emu/snapfile.zig");
 pub const snapcopy = @import("emu/snapcopy.zig");
@@ -66,6 +67,7 @@ test {
     _ = i2s;
     _ = sanitizer;
     _ = crashes;
+    _ = streams;
     _ = trace;
     _ = snapfile;
     _ = input_log;

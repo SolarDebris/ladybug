@@ -92,6 +92,35 @@ sensor, a drawn frame, HELLO.TXT read through the flash's FAT volume and
 a LittleFS formatted and mounted in its second MiB. Run twice, the
 counters say 2: the files were written back.
 
+### Fuzzing through the bus devices (PLAN.md M33 FT-5)
+
+A device spec's `"fuzz": true` gives the device a stream of the fuzz input
+of its own, named `<controller>.<spec "name", or the type>` (`"fuzz":
+"NAME"` names it). The input is then *typed*: the magic `LBS1`, then
+records `u8 name length, name, u8 kind, u16le data length, data` to the
+end. The record with the empty name is the default stream -- what
+`"unmapped": "fuzz"`, the MMIO models, `"net"`/`"usb"` with `"fuzz": true`,
+injections and `dev:fuzz_input` read, as they read a plain input -- and a
+named record is read only by its device. An input without the magic is all
+default stream, as it always was. `src/fuzz/streams.zig` has the format.
+
+| Device | Stream (kind) | What it does |
+|---|---|---|
+| `sensor` | replies (1): entries `u8 register, u8 n, n bytes` | a read starting at register R takes R's next unused entry, its n bytes first, then the model |
+| `at24c`, `spinor` | patches (3): entries `u32le offset, u16le n, n bytes` | laid over the contents at the exec's first access (a run-local overlay: never written to the host file); a write or erase there replaces them |
+| a sensor's `"int": {"line": L, "every": N}` | deltas (2), the stream `<name>.int`: `u32le` gaps | its data-ready pin: a pulse on the controller's irq line L (an index into its `irqs`) every N instructions, each next gap from the stream while it lasts (STM32 I2C only: the controller forwards its timer) |
+
+With no record for it, or once its stream is used up, a device answers as
+its model does, so a typed seed with empty records is the modelled run.
+`ladybug fuzz`'s standalone mutator knows the kinds: a reply's length and
+bytes at boundary values, entries duplicated, dropped or re-addressed; gaps
+halved, doubled, made small, bursts inserted; a patch's 1/2/4-byte windows
+at boundary values, its offset nudged, patches grown or added -- each one
+time in three left to the byte-level havoc instead. A crash file is the
+whole input: `ladybug emu --machine M --input CRASH --start ...` replays it.
+`tests/firmware/fuzz_bus_check.py` (the gate's `fuzz-bus`) finds the planted
+bugs of firmware/io/stm32g474-busfuzz this way.
+
 ## The packet port
 
 ```json

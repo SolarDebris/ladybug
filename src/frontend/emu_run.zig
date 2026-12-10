@@ -487,7 +487,7 @@ pub const Run = struct {
             // Build the machine as a boot does, then put the snapshot's state
             // over it: memory, core, devices, clock and input positions.
             _ = s.boot();
-            if (input.len > 0) s.sys.space.input.reset(input);
+            if (input.len > 0) s.sys.space.input.setFuzz(input);
             s.apply(snap, opts.force) catch |e| {
                 switch (e) {
                     error.Refused => try err.print("ladybug: cannot restore '{s}': {s}{s}\n", .{ restore_path, s.snap_diag.message(), if (opts.force) "" else " (--force to restore anyway)" }),
@@ -533,7 +533,7 @@ pub const Run = struct {
                 return EXIT_SETUP;
             };
         }
-        if (!restored and input.len > 0) s.sys.space.input.reset(input);
+        if (!restored and input.len > 0) s.sys.space.input.setFuzz(input);
 
         // Instrumentation (M12.SI I1): coverage, the profile and the analysis
         // scripts all attach through one core, and nothing is installed for a

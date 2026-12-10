@@ -2232,6 +2232,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "mem_fill", devMemFill },
     .{ "fuzz_input", devFuzzInput },
     .{ "fuzz_active", devFuzzActive },
+    .{ "fuzz_stream", devFuzzStream },
     .{ "shadow", devShadow },
     .{ "shadowed", devShadowed },
     .{ "counter", devCounter },
@@ -2606,6 +2607,20 @@ fn devFuzzInput(L0: ?*State) callconv(.c) c_int {
     const n = c.luaL_checkinteger(L, 2);
     if (n < 1 or n > 8) return c.luaL_argerror(L, 2, "1 to 8 bytes");
     if (d.inst.fuzzInput(@intCast(n))) |v| c.lua_pushinteger(L, @bitCast(v)) else c.lua_pushnil(L);
+    return 1;
+}
+
+/// dev:fuzz_stream(name): a typed fuzz input's record `name` as a string
+/// ("" when the input has none), or nil while no input is given (PLAN.md
+/// M33 FT-5).
+fn devFuzzStream(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    var n: usize = 0;
+    const p = c.luaL_checklstring(L, 2, &n);
+    if (d.inst.fuzzStream(p[0..n])) |data| {
+        _ = c.lua_pushlstring(L, data.ptr, data.len);
+    } else c.lua_pushnil(L);
     return 1;
 }
 
@@ -3069,6 +3084,79 @@ test "stm32 USART: console input wakes a core waiting in WFI for RXNE" {
     try testing.expect(try ts.load(0x4001_1000) & (1 << 5) != 0); // SR.RXNE
     try testing.expectEqual('z', try ts.load(0x4001_1004)); // DR
     try testing.expect(!IrqLevels.level[37]);
+}
+
+/// An STM32 I2C v2 register read of `out.len` bytes at device `a7`'s
+/// register `reg` (a write of the register, then a read with AUTOEND).
+fn i2cV2Read(ts: *TestSys, a7: u64, reg: u64, out: []u8) !void {
+    const base = 0x4000_5400;
+    try ts.store(base + 0x04, (a7 << 1) | (1 << 16) | (1 << 13));
+    try ts.store(base + 0x28, reg);
+    try ts.store(base + 0x04, (a7 << 1) | (1 << 10) | (@as(u64, out.len) << 16) | (1 << 13) | (1 << 25));
+    for (out) |*b| b.* = @intCast(try ts.load(base + 0x24));
+}
+
+test "busdev typed fuzz streams: a sensor's replies, its interrupt's gaps, an EEPROM's patches (PLAN.md M33 FT-5)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "i2c1", "plugin": "lib-stm32", "model": "i2c", "base": "0x40005400", "size": "0x400",
+        \\    "irqs": [31, 32, 6], "args": { "layout": "v2", "devices": [
+        \\      { "type": "sensor", "addr": "0x48", "regs": { "0x3a": 4, "0x3b": "0x11" }, "fuzz": true,
+        \\        "int": { "line": 2, "every": 100 } },
+        \\      { "type": "at24c", "addr": "0x50", "size": 256, "fuzz": true } ] } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    const Rises = struct {
+        var n: u32 = 0;
+        fn f(ctx: ?*anyopaque, source: usize, i: u32, l: bool) void {
+            _ = ctx;
+            _ = source;
+            if (i == 6 and l) n += 1;
+        }
+    };
+    Rises.n = 0;
+    ts.sys.setIrqSink(.{ .func = Rises.f });
+    try ts.store(0x4000_5400, 1); // CR1.PE
+    var b: [4]u8 = undefined;
+    // No input given yet (a boot to the start point): the model.
+    try i2cV2Read(ts, 0x48, 0x3a, b[0..1]);
+    try testing.expectEqual(4, b[0]);
+
+    // A typed input: replies for the sensor, gaps for its pin, a patch over
+    // the EEPROM, and a default stream nobody here reads.
+    const input = "LBS1" ++
+        "\x0bi2c1.sensor\x01\x05\x00\x3a\x01\x40\x3b\x00" ++
+        "\x0fi2c1.sensor.int\x02\x08\x00\x0a\x00\x00\x00\x0a\x00\x00\x00" ++
+        "\x0ai2c1.at24c\x03\x08\x00\x02\x00\x00\x00\x02\x00\xaa\xbb" ++
+        "\x00\x00\x01\x00\x99";
+    ts.sys.space.input.setFuzz(input);
+    try i2cV2Read(ts, 0x48, 0x3a, b[0..1]);
+    try testing.expectEqual(0x40, b[0]); // the reply
+    try i2cV2Read(ts, 0x48, 0x3a, b[0..1]);
+    try testing.expectEqual(4, b[0]); // used up: the model
+    try i2cV2Read(ts, 0x48, 0x3b, b[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 0x11, 0 }, b[0..2]); // an empty reply: the model
+
+    // The pin: every 100 from the model, then the stream's gaps of 10 while
+    // they last, then the model's again.
+    for ([_]u64{ 100, 110, 120 }, 1..) |t, k| {
+        try testing.expectEqual(t, ts.sys.nextDeadline().?);
+        ts.clock = t;
+        ts.sys.serviceTimers(t);
+        try testing.expectEqual(@as(u32, @intCast(k)), Rises.n);
+    }
+    try testing.expectEqual(220, ts.sys.nextDeadline().?);
+
+    // The EEPROM: the patch over its erased bytes; a write replaces it.
+    try i2cV2Read(ts, 0x50, 0, b[0..4]);
+    try testing.expectEqualSlices(u8, &.{ 0xff, 0xff, 0xaa, 0xbb }, b[0..4]);
+    try ts.store(0x4000_5404, (0x50 << 1) | (2 << 16) | (1 << 13) | (1 << 25));
+    try ts.store(0x4000_5428, 3);
+    try ts.store(0x4000_5428, 0x55);
+    try i2cV2Read(ts, 0x50, 2, b[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 0xaa, 0x55 }, b[0..2]);
+    // The default stream is untouched by all of it.
+    try testing.expectEqual(@as(usize, 1), ts.sys.space.input.remaining());
 }
 
 test "nrf UART: console input wakes a core waiting in WFI for RXDRDY" {

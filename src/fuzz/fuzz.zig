@@ -683,9 +683,12 @@ pub const Fuzzer = struct {
         core.vt.rewind(core.engine, snap.retired, snap.sleep_offset, snap.faults);
         if (self.sys.space.models) |m| m.restoreState(snap.models);
         if (self.opts.console_input) {
-            self.sys.space.input.reset(&.{});
-            self.sys.space.console_in.reset(input);
-        } else self.sys.space.input.reset(input);
+            // The console takes the default stream; a typed input's named
+            // records stay for the devices (PLAN.md M33 FT-5).
+            self.sys.space.input.setFuzz(input);
+            self.sys.space.console_in.reset(self.sys.space.input.data);
+            self.sys.space.input.data = &.{};
+        } else self.sys.space.input.setFuzz(input);
         if (self.opts.watch) |w| {
             w.reset();
             w.armed = true;
