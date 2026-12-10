@@ -76,6 +76,8 @@ pub const pylaunch = @import("frontend/pylaunch.zig");
 pub const identify = @import("analysis/identify.zig");
 /// `ladybug triage`: what an image is, statically (PLAN.md M28 RH-4).
 pub const triage = @import("analysis/triage.zig");
+/// `ladybug unpack`: update files and filesystems (PLAN.md M33 FT-1).
+pub const unpack = @import("analysis/unpack.zig");
 
 pub const GuestMemory = mem.GuestMemory;
 pub const CpuMode = arch.CpuMode;
@@ -126,5 +128,6 @@ test {
     _ = pylaunch;
     _ = identify;
     _ = triage;
+    _ = unpack;
     std.testing.refAllDecls(@This());
 }

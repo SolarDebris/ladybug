@@ -10,6 +10,7 @@ output is the default and does not change.
 | `emu ... --json` | one object at the end of the run | `ladybug.emu/1` |
 | `emu ... --mmio-report FILE` | the peripheral report, written to FILE | `ladybug.mmio-report/1` |
 | `inspect FILE --json` | one object | `ladybug.inspect/1` |
+| `unpack FILE -o DIR --json` | the tree of what was found and written | `ladybug.unpack/1` |
 | `disas ... --json` | one object per instruction, a line each | `ladybug.disas/1` |
 | `fuzz ... --json` (standalone) | one object when the campaign ends | `ladybug.fuzz/1` |
 | `info --json` | one object | `ladybug.info/1` |
@@ -50,7 +51,7 @@ The same with and without `--json`; stable.
 | Code | Meaning |
 |---|---|
 | 0 | The run stopped cleanly: the budget (`--max-insns`), a halt, wfi, a breakpoint, an `--end-output` marker. `fuzz`: no crash saved. |
-| 1 | The guest faulted, or printed a `--crash-output` marker: to a fuzzer, a crash. `fuzz`: a crash was saved. `inspect`/`disas`: the file could not be read or parsed. |
+| 1 | The guest faulted, or printed a `--crash-output` marker: to a fuzzer, a crash. `fuzz`: a crash was saved. `inspect`/`disas`: the file could not be read or parsed. `unpack`: nothing was found, or the file could not be read. |
 | 2 | The command line was wrong. |
 | 3 | ladybug could not set up or run the machine: a bad machine file, a plugin that would not load or raised an error (`plugin_error`), an image that does not fit, an internal error. Never the guest's doing. |
 | 4 | `emu --stop-on unmodelled`: the run stopped at the first access that no device or memory region claims. |
@@ -265,6 +266,44 @@ A raw image has `"segments": []` and `base_finder`: `method`, `machine`
 and `why`. `header` is the text output's header lines (uImage, FIT,
 Android). `elf_arch` is the ELF's architecture (`arm`, `aarch64`, `mips`,
 `mipsel`, `riscv32`, `riscv64`, `xtensa`, `x86`) or `null`.
+
+## `ladybug.unpack/1`
+
+`ladybug unpack FILE -o DIR --json` (PLAN.md M33 FT-1): what FILE holds
+and what was written into DIR.
+
+```json
+{"schema":"ladybug.unpack/1","path":"fw.bin","bytes":6422853,"sha256":"4e22...","out":"x",
+ "exit_code":0,"truncated":false,
+ "found":[{"format":"tplink","offset":0,"size":6394776,"sha256":"...","dir":"0x00000000-tplink",
+   "facts":{"vendor":"OpenWrt","hw_id":"0xc7000002","fw_length":16252928},
+   "files":[{"path":"kernel","kind":"file","size":2338109,"sha256":"...","offset":512,
+             "part":true,"out":"0x00000000-tplink/kernel",
+             "found":[{"format":"lzma","offset":0,...}]}]}]}
+```
+
+`found` is a list of nodes, each a format found in a blob: `format`
+(`trx`, `tplink`, `seama`, `bcmtag`, `uf2`, `cpio`, `esp-image`,
+`esp-partitions`, `mcuboot`, `zip`, `squashfs`, `jffs2`, `ubi`, `gzip`,
+`xz`, `zstd`, `lzma`),
+`offset` and `size` in bytes within that blob (integers), the sha256 of
+those bytes, `dir` (where its files went, relative to DIR), `facts` (its
+header's fields: strings, integers, booleans, words as `"0x..."`; a key
+given more than once is an array) and `files`. A file record has `path`
+(the name as the archive has it; bytes that are not UTF-8 as `\xNN`),
+`kind` (`file`, `dir`, `symlink`, `chardev`, `blockdev`, `fifo`,
+`socket`), `size`, `sha256` (files), `offset` (where its bytes are in the
+blob, when they are a slice of it), `mode` (octal string), `target`
+(symlinks), `major`/`minor` (devices), `part` (a container's part: it is
+searched whole), `out` (where it was written, relative to DIR, or
+`null`), `refused` (why it was not written: a name that would leave DIR,
+a duplicate, past `--max-bytes`), `bad` (why its contents could not be
+read: a corrupt block, encryption, an erased partition) and `found`
+(what it holds, the same nodes). Links, devices, fifos and sockets are
+never made on disk: `out` is `null`. `exit_code` is 0 when something was
+found, 1 when nothing was or FILE could not be read (then `error`), 3
+when DIR could not be made or is not empty. `truncated` is true when
+`--max-bytes` stopped the writing.
 
 ## `ladybug.disas/1`
 

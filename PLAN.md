@@ -8165,6 +8165,109 @@ and are kept, so they have gaps.
   hashes against binwalk, unsquashfs and esptool on pinned images.
   Every parser under BUG-3's cursor and mutation test from its first
   commit.
+  *Design (2026-12-10).* **What.** `ladybug unpack FILE -o DIR [--json]
+  [--depth N] [--max-bytes N]`: finds what FILE holds, writes it into
+  DIR (which must not exist or be empty) and recurses into what it
+  wrote. The text output is the tree, one line per thing found (offset,
+  format, size, its header's facts); `--json` is one `ladybug.unpack/1`
+  object (docs/json.md): the input's size and sha256, then a tree of
+  `found` nodes -- format, offset, size, sha256, the directory it went
+  to, its header's facts, and its `files` (path, kind, size, sha256,
+  mode, a link's target, `refused` and why), a file that holds more
+  having `found` of its own. Exit 0 when something was found, 1 when
+  nothing was or the file could not be read, 2 usage, 3 DIR unusable.
+  **Where.** src/analysis/unpack.zig (the command, the walk, the
+  writer), src/analysis/unpack/ a module per format, each a pure
+  function from bytes to a list of entries (no I/O, so the unit tests
+  and the mutation test run them in memory): `container.zig` (TRX v1/v2
+  with its CRC, TP-Link v1 header, D-Link SEAMA with its MD5,
+  Broadcom's BCM63xx image tag with its CRC), `uf2.zig`, `cpio.zig`
+  (newc, crc, odc), `esp.zig` (partition table and its MD5 entry,
+  otadata's two selects, app/bootloader images with segments, checksum
+  and SHA-256), `mcuboot.zig` (header, payload, TLVs, the SHA-256 TLV
+  checked), `zip.zig` (stored and deflate, from the central directory;
+  a `manifest.json` names it an nRF DFU package), `squashfs.zig` (v4,
+  both endians), `jffs2.zig` (both endians, the latest version of each
+  inode, node CRCs), `ubi.zig` (EC/VID headers, volume table, volumes
+  by LEB order) and `ubifs.zig`, and `decomp.zig`: one entry to every
+  decompressor, each failing as an error, never a panic -- gzip/zlib/raw
+  deflate through core/inflate.zig, xz, lzma and zstd from Zig's std,
+  LZO1X and LZ4 (block) as small decoders here, JFFS2's rtime. All read
+  through core/cursor.zig. **Finding.** At offset 0 every format is
+  tried; in a blob that is none of them (a raw image, a container's
+  partition) the strong magics are searched at every offset and a hit is
+  taken only when its header parses (binwalk's way), the next search
+  starting past it. Files from a filesystem are recursed into only when
+  a format starts at their offset 0 (a rootfs's every ELF is not
+  scanned); a container's parts and compressed streams are searched
+  whole. Bounded: depth (8), total bytes written (`--max-bytes`, 1 GiB),
+  entries per filesystem, each decompression by its declared size.
+  **Safety.** Every name from an archive is split into components; a
+  `..` component, a NUL, or one over 255 bytes refuses the entry (listed
+  with `refused`, nothing written); empty and `.` components (a leading
+  `/`, cpio's `./`) are dropped. Directories are made one component at a time and opened
+  without following links; files are created exclusively (a second file
+  of the same name is refused, never overwrites). Symlinks, device
+  nodes, fifos and sockets are never made on disk: listed with their
+  target or major/minor. **Reference.** `tests/firmware/unpack_check.py`
+  (gate `unpack`, tooling area): fixtures built in the check from a
+  source tree with mksquashfs (gzip, lzo, lz4, xz, zstd, lzma; both
+  with and without fragments), `cpio -o -H newc/crc/odc`, esptool
+  `elf2image`/`merge_bin`, imgtool `sign`, Python's zipfile, and for
+  JFFS2, UBI and TRX/SEAMA/TP-Link small writers in the check (no
+  mkfs.jffs2/ubinize here; building mtd-utils was not allowed), plus
+  pinned public files (the OpenWrt Archer C7 sysupgrade and InfiniTime's
+  DFU zip already in firmware/fetch.sh, the ESP32-C3 flash images,
+  a MicroPython UF2). Each extracted regular file's sha256, each link's
+  target, against unsquashfs, `cpio -i`, jefferson, ubireader, esptool
+  `image_info`, imgtool, uf2conv.py, binwalk (TRX's parts; SEAMA's and
+  TP-Link's offsets) and Python's zipfile/lzma; the Python tools pinned
+  in tests/firmware/unpack/requirements.txt, in a venv the check makes.
+  The Broadcom tag has no reference tool here: crafted images only,
+  said in the check. Hostile archives (`../` names, absolute names, a
+  symlink then a file through it, devices, duplicate names) are checked
+  to write nothing outside DIR. **Mutation test.** One unit test per
+  parser in `zig build test`, over committed small fixtures
+  (src/analysis/unpack/testdata/, made by tests/firmware/unpack/
+  mkfixtures.py): byte flips and cuts, each run to an error or a tree,
+  never a panic. **Out of scope.** Encrypted or signed-only checks
+  (signatures are listed, not verified), YAFFS, cramfs, ext, FAT, tar,
+  TP-Link's v2/v3 and safeloader headers, D-Link's other headers,
+  writing images back. **Stages.** This design; the command and the
+  containers (TRX and the headers, UF2, CPIO, ESP, MCUboot, DFU zips);
+  SquashFS with its compressors; JFFS2; UBI then UBIFS -- each verified
+  and committed, what does not fit written below.
+  *Done (2026-12-10), but for UBIFS.* `ladybug unpack` as designed, with
+  the parsers in src/analysis/unpack/ and the formats `trx`, `tplink`,
+  `seama`, `bcmtag`, `uf2`, `cpio`, `esp-image`, `esp-partitions`,
+  `mcuboot`, `zip` (nRF DFU), `squashfs` (gzip, lzo, lz4, xz, lzma,
+  zstd), `jffs2` (both endians; zlib, rtime, lzo, none), `ubi` (its
+  volumes as parts, so the squashfs in one is unpacked) and gzip/xz/
+  zstd/lzma streams. core/inflate.zig gained `inflateUsed`, which
+  reports where a stream ends. Tests: a mutation test per parser and
+  one over the whole walk in `zig build test`, on the fixtures in
+  src/analysis/unpack/testdata/. Gate `unpack` (unpack_check.py, 188
+  cases) compares against cpio, unsquashfs (nine variants and the
+  OpenWrt rootfs), jefferson, ubireader_extract_images, esptool and
+  gen_esp32part.py, imgtool, uf2conv.py (a pinned MicroPython UF2,
+  `fetch.sh --unpack`), binwalk and Python's zipfile/gzip/lzma.
+  Hostile cpio and zip archives are checked to write nothing outside
+  DIR. **Not done.** UBIFS: ubi.zig gives a UBIFS volume as a part, but
+  nothing yet reads the files inside. It needs a reader for the
+  superblock, the master node and the index B-tree, and with no
+  mkfs.ubifs here, a writer in unpack/images.py that ubireader_extract_files
+  accepts as the reference. SquashFS is little-endian v4 only. A
+  big-endian v4 image (written by some old vendor mksquashfs builds)
+  is not read, and mksquashfs here cannot make one. **Without a
+  reference.** No mkfs.jffs2 or ubinize is installed, and building
+  mtd-utils was not allowed. So JFFS2 and UBI images come from the
+  writers in unpack/images.py, compared with jefferson and ubireader;
+  no kernel-made image is tested. The Broadcom tag and the otadata
+  selects have no reference tool: crafted images only, a round trip of
+  the writer. jefferson extracts a name deleted by a later dirent, but
+  unpack (like the kernel) does not, so the check leaves that name out.
+  Its device nodes are not compared either: it took the test's
+  character device for a block device and failed to make it.
 - **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
   No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
   region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's

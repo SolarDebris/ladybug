@@ -33,6 +33,8 @@ pub const Command = enum {
     ci,
     // PLAN.md M31 RE-2.
     model,
+    // PLAN.md M33 FT-1.
+    unpack,
     help,
     version,
 
@@ -57,6 +59,7 @@ pub const Command = enum {
             .{ "bdiff", Command.bdiff },
             .{ "ci", Command.ci },
             .{ "model", Command.model },
+            .{ "unpack", Command.unpack },
             .{ "help", Command.help },
             .{ "-h", Command.help },
             .{ "--help", Command.help },

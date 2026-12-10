@@ -34,6 +34,7 @@ pub const schema = struct {
     pub const info = "ladybug.info/1";
     pub const mmio_report = "ladybug.mmio-report/1";
     pub const scaffold = "ladybug.scaffold/1";
+    pub const unpack = "ladybug.unpack/1";
 };
 
 /// `ladybug` exit statuses. Stable: an agent or a harness may branch on

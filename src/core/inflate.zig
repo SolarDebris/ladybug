@@ -58,6 +58,14 @@ pub const Limit = union(enum) {
 /// `.at_most`, the trailer's checksum (and gzip's length) is checked.
 /// The caller owns the result, allocated in `gpa`.
 pub fn inflate(gpa: Allocator, data: []const u8, container: flate.Container, limit: Limit) Error![]u8 {
+    var used: usize = 0;
+    return inflateUsed(gpa, data, container, limit, &used);
+}
+
+/// `inflate`, also saying how many bytes of `data` the stream took
+/// (trailer included): a stream found inside a larger blob ends there
+/// (`ladybug unpack`, PLAN.md M33 FT-1).
+pub fn inflateUsed(gpa: Allocator, data: []const u8, container: flate.Container, limit: Limit, used: *usize) Error![]u8 {
     var in_buf: [16 << 10]u8 = undefined;
     var src = Padded.init(data, &in_buf);
     switch (limit) {
@@ -73,6 +81,7 @@ pub fn inflate(gpa: Allocator, data: []const u8, container: flate.Container, lim
             // Bits from the padding: the stream was cut short. (What the
             // window decoded ahead of `out` counts too: it is the stream's.)
             if (src.consumed() > data.len) return Error.Corrupt;
+            used.* = src.consumed();
             return out;
         },
         .at_most => |max| {
@@ -95,6 +104,7 @@ pub fn inflate(gpa: Allocator, data: []const u8, container: flate.Container, lim
                 .zlib => |z| if (z.adler != std.hash.Adler32.hash(out)) return Error.Corrupt,
                 .raw => {},
             }
+            used.* = src.consumed();
             return aw.toOwnedSlice();
         },
     }
@@ -215,6 +225,22 @@ test "every container round-trips, and every cut of it is Corrupt, never a panic
                 try testing.expectEqualSlices(u8, raw, o);
             } else |e| try testing.expectEqual(Error.Corrupt, e);
         }
+    }
+}
+
+test "inflateUsed says where the stream ends" {
+    const gpa = testing.allocator;
+    const raw = try sample(gpa, 3000, 4);
+    defer gpa.free(raw);
+    for ([_]flate.Container{ .gzip, .zlib, .raw }) |container| {
+        const z = try compress(gpa, raw, container);
+        defer gpa.free(z);
+        const more = try std.mem.concat(gpa, u8, &.{ z, "trailing bytes" });
+        defer gpa.free(more);
+        var used: usize = 0;
+        const out = try inflateUsed(gpa, more, container, .{ .at_most = 1 << 20 }, &used);
+        defer gpa.free(out);
+        try testing.expectEqual(z.len, used);
     }
 }
 
