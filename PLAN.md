@@ -8237,6 +8237,37 @@ and are kept, so they have gaps.
   containers (TRX and the headers, UF2, CPIO, ESP, MCUboot, DFU zips);
   SquashFS with its compressors; JFFS2; UBI then UBIFS -- each verified
   and committed, what does not fit written below.
+  *Done (2026-12-10), but for UBIFS.* `ladybug unpack` as designed, with
+  the parsers in src/analysis/unpack/ and the formats `trx`, `tplink`,
+  `seama`, `bcmtag`, `uf2`, `cpio`, `esp-image`, `esp-partitions`,
+  `mcuboot`, `zip` (nRF DFU), `squashfs` (gzip, lzo, lz4, xz, lzma,
+  zstd), `jffs2` (both endians; zlib, rtime, lzo, none), `ubi` (its
+  volumes as parts, so the squashfs in one is unpacked) and gzip/xz/
+  zstd/lzma streams. core/inflate.zig gained `inflateUsed`, which
+  reports where a stream ends. Tests: a mutation test per parser and
+  one over the whole walk in `zig build test`, on the fixtures in
+  src/analysis/unpack/testdata/. Gate `unpack` (unpack_check.py, 188
+  cases) compares against cpio, unsquashfs (nine variants and the
+  OpenWrt rootfs), jefferson, ubireader_extract_images, esptool and
+  gen_esp32part.py, imgtool, uf2conv.py (a pinned MicroPython UF2,
+  `fetch.sh --unpack`), binwalk and Python's zipfile/gzip/lzma.
+  Hostile cpio and zip archives are checked to write nothing outside
+  DIR. **Not done.** UBIFS: ubi.zig gives a UBIFS volume as a part, but
+  nothing yet reads the files inside. It needs a reader for the
+  superblock, the master node and the index B-tree, and with no
+  mkfs.ubifs here, a writer in unpack/images.py that ubireader_extract_files
+  accepts as the reference. SquashFS is little-endian v4 only. A
+  big-endian v4 image (written by some old vendor mksquashfs builds)
+  is not read, and mksquashfs here cannot make one. **Without a
+  reference.** No mkfs.jffs2 or ubinize is installed, and building
+  mtd-utils was not allowed. So JFFS2 and UBI images come from the
+  writers in unpack/images.py, compared with jefferson and ubireader;
+  no kernel-made image is tested. The Broadcom tag and the otadata
+  selects have no reference tool: crafted images only, a round trip of
+  the writer. jefferson extracts a name deleted by a later dirent, but
+  unpack (like the kernel) does not, so the check leaves that name out.
+  Its device nodes are not compared either: it took the test's
+  character device for a block device and failed to make it.
 - **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
   No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
   region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's
