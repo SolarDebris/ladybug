@@ -8327,6 +8327,14 @@ and are kept, so they have gaps.
   block's CRC32/CRC64/SHA-256 (`// TODO` in xz/Decompress.zig), so unpack
   accepts an xz stream with a wrong check. `jsonName` cuts a name that
   is not UTF-8 at about 1000 bytes (a 4096-byte buffer).
+  *Hardening merged (c2a8c1e, 2026-12-10):* the proofreader's ten crafted
+  files rerun on the Debug build under --max-bytes 4096 -- no panic, each
+  exit 0 or 1, at most 2.1 s and 46 MiB (before: zip magics 300+ s on
+  Debug, the JFFS2 bomb 1.5 GiB, the bad-CRC streams 10 s ReleaseFast);
+  the reference venv reinstalled with --require-hashes. Gate unit, fmt,
+  formats (123 ELFs), agent, python (161), unpack (230): 0 failed, 0
+  skipped. Open: Zig 0.16's std xz does not verify block checks (a
+  corrupted xz stream is accepted); MCUboot and TRX have no extent.
 - **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
   No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
   region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's
