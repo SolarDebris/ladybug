@@ -772,6 +772,14 @@ pub const Session = struct {
         };
     }
 
+    /// Attach a symbolic tracker to the interpreter (null: detach; PLAN.md
+    /// M33 FT-13).
+    pub fn setSym(self: *Session, t: ?*@import("../ir.zig").sym.Tracker) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.env.sym = t,
+        };
+    }
+
     /// Instructions retired so far.
     pub fn retired(self: *Session) u64 {
         var n: u64 = 0;
@@ -2335,6 +2343,8 @@ pub const Session = struct {
                     return "taint tracking (--taint, --dataflow, --triage)" ++ threads_refused;
                 if (e.env.cmplog != null)
                     return "comparison logging (the fuzzer's cmplog)" ++ threads_refused;
+                if (e.env.sym != null)
+                    return "a concolic run (--sym)" ++ threads_refused;
                 if (e.env.breaks != null or e.debug_exact)
                     return "a breakpoint (the debuggers, lb_breakpoint_add)" ++ threads_refused;
                 if (e.coverage != null)

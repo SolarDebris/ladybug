@@ -17,6 +17,7 @@ const op = @import("op.zig");
 const block_mod = @import("block.zig");
 const taint_mod = @import("taint.zig");
 const cmplog_mod = @import("cmplog.zig");
+const sym_mod = @import("sym.zig");
 const sf = @import("softfloat.zig");
 const vec = @import("vec.zig");
 
@@ -202,6 +203,11 @@ pub const Env = struct {
     /// engine runs blocks in the exact form (this interpreter) while it is
     /// set.
     cmplog: ?*cmplog_mod.Log = null,
+    /// A concolic run's symbolic tracker (`ir/sym.zig`, PLAN.md M33
+    /// FT-13): expressions ride along the concrete values. Null on every
+    /// ordinary run; the engine runs blocks in the exact form (this
+    /// interpreter) while it is set.
+    sym: ?*sym_mod.Tracker = null,
     /// Other cores run on other host threads at the same time (PLAN.md M32
     /// SP-6, `"schedule": "threads"`): `cmpxchg` and a conditional store's
     /// compare and store are one host atomic (`Memory.cmpxchg`), not a
@@ -452,6 +458,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
     // fuzzer comparing runs depends on. A verified block needs none of it.
     if (!block.verified) @memset(scratch[0..temps.len], 0);
     if (env.taint) |tk| tk.resetTemps(temps.len);
+    if (env.sym) |sy| sy.resetTemps(temps.len);
     if (env.cmplog) |l| l.newBlock();
 
     var cur: Loc = .{ .pc = block.pc };
@@ -472,6 +479,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 env.retired += merged;
                 cur = .{ .pc = inst.imm, .extra = inst.extra, .op = @intCast(ip - 1) };
                 if (env.taint) |tk| tk.pc = cur.pc;
+                if (env.sym) |sy| sy.pc = cur.pc;
                 if (env.exit_request) |f| if (f.*) {
                     f.* = false;
                     if (in_insn) return .{ .interrupted = cur };
@@ -500,6 +508,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
                 if (env.cmplog) |l| logCompare(l, inst, a, b, cur.pc);
                 const taken = inst.cond.eval(a, b, inst.ty);
                 if (env.taint) |tk| tk.condition(block, inst, a, b, taken);
+                if (env.sym) |sy| sy.branch(block, inst, taken, env.state, scratch);
                 if (taken) ip = try target(block, inst);
             },
             .exit_tb => {
@@ -536,6 +545,7 @@ pub fn run(block: *const Block, env: *Env, scratch: []u64) Error!Exit {
 pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst, cur: Loc) Error!?Exit {
     switch (inst.op) {
         .ld => {
+            if (env.sym) |sy| sy.stateLoad(block, inst, env.state);
             if (inst.mem.size == .o) {
                 const lo = try loadState(env, inst.imm, .{ .size = .q });
                 const hi = try loadState(env, inst.imm + 8, .{ .size = .q });
@@ -547,6 +557,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             if (env.taint) |tk| tk.stateLoad(block, inst, inst.imm, inst.mem.size.bytes());
         },
         .st => {
+            if (env.sym) |sy| sy.stateStore(block, inst, env.state, scratch);
             if (inst.mem.size == .o) {
                 const v = try getV(block, env, scratch, inst.args[0]);
                 try storeState(env, inst.imm, .{ .size = .q }, @truncate(v));
@@ -567,6 +578,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             };
             try setV(block, env, scratch, inst.dst, v);
             if (env.taint) |tk| tk.guestLoad(block, inst, addr, 16);
+            if (env.sym) |sy| sy.guestLoad(block, inst, addr, 0);
         } else {
             const addr = try get(block, env, scratch, inst.args[0]);
             const size = inst.mem.size.bytes();
@@ -581,6 +593,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
             try set(block, env, scratch, inst.dst, v, inst.ty);
             if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
+            if (env.sym) |sy| sy.guestLoad(block, inst, addr, raw);
         },
         .guest_ld_excl => {
             const addr = try get(block, env, scratch, inst.args[0]);
@@ -597,6 +610,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             const v = if (inst.mem.signed) signExtendBytes(raw, size) else raw;
             try set(block, env, scratch, inst.dst, v, inst.ty);
             if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
+            if (env.sym) |sy| sy.guestLoad(block, inst, addr, raw);
         },
         .guest_st_cond => {
             const addr = try get(block, env, scratch, inst.args[0]);
@@ -645,6 +659,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             }
             try set(block, env, scratch, inst.dst, @intFromBool(ok), inst.ty);
             if (env.taint) |tk| tk.writeRef(block, inst.dst, false);
+            if (env.sym) |sy| sy.storeCond(block, inst, addr, ok, env.state, scratch);
         },
         .excl_clear => if (env.monitor) |mon| mon.clear(),
         .mb => {},
@@ -685,10 +700,12 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
                 if (old == expected & sizeMaskBytes(size)) tk.storeValue(block, inst.args[2], addr, size);
             }
             if (env.taint) |tk| tk.guestLoad(block, inst, addr, size);
+            if (env.sym) |sy| sy.atomic(block, inst, addr, old, expected, old == expected & sizeMaskBytes(size), env.state, scratch);
         },
         .fadd, .fsub, .fmul, .fdiv, .fmin, .fmax, .fminnm, .fmaxnm, .fcmp, .fsqrt, .frint, .fcvt, .fmuladd => if (inst.ty == .v128) {
             try fpLanes(block, env, scratch, inst);
         } else {
+            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             const n = op.shapeTable[@intFromEnum(inst.op)].args;
             var v: [op.MAX_ARGS]u64 = undefined;
             for (0..n) |i| v[i] = try get(block, env, scratch, inst.args[i]);
@@ -706,6 +723,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
                 return .{ .mem_fault = .{ .at = cur, .addr = at, .kind = .write, .err = e } };
             };
             if (env.taint) |tk| tk.guestStore(block, inst, addr, 16);
+            if (env.sym) |sy| sy.guestStore(block, inst, addr, env.state, scratch);
         } else {
             const addr = try get(block, env, scratch, inst.args[0]);
             const v = try get(block, env, scratch, inst.args[1]);
@@ -719,10 +737,12 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
                 return .{ .mem_fault = .{ .at = cur, .addr = addr, .kind = .write, .err = e } };
             };
             if (env.taint) |tk| tk.guestStore(block, inst, addr, size);
+            if (env.sym) |sy| sy.guestStore(block, inst, addr, env.state, scratch);
         },
 
         .call => {
             if (inst.imm >= env.helpers.len) return Error.NoSuchHelper;
+            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             var vals: [op.MAX_ARGS]u64 = undefined;
             const n = inst.argCount();
             for (inst.args[0..n], 0..) |a, i| vals[i] = try get(block, env, scratch, a);
@@ -736,6 +756,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
         // The scalar-operand vector ops read their scalar as the low
         // bits; everything else is v128 in and out.
         .mov_vec, .dup_vec, .extract_vec, .insert_vec, .cat_vec, .and_vec, .or_vec, .xor_vec, .andc_vec, .orc_vec, .not_vec, .bitsel_vec, .add_vec, .sub_vec, .mul_vec, .neg_vec, .abs_vec, .ssadd_vec, .usadd_vec, .sssub_vec, .ussub_vec, .smin_vec, .umin_vec, .smax_vec, .umax_vec, .shli_vec, .shri_vec, .sari_vec, .sshl_vec, .ushl_vec, .cmp_vec, .cnt_vec, .clz_vec, .zip1_vec, .zip2_vec, .uzp1_vec, .uzp2_vec, .trn1_vec, .trn2_vec, .ext_vec, .tbl_vec, .rev_vec, .widenu_vec, .widens_vec, .narrow_vec, .qnarrows_vec, .qnarrowu_vec, .qnarrowsu_vec => {
+            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             const n = op.shapeTable[@intFromEnum(inst.op)].args;
             var v: [3]u128 = .{ 0, 0, 0 };
             for (0..n) |i| v[i] = try getV(block, env, scratch, inst.args[i]);
@@ -750,6 +771,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
         },
 
         .add2, .sub2, .mulu2, .muls2, .addsat_s, .subsat_s, .addsat_u, .subsat_u, .sat_s, .sat_u => {
+            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             const r = try compute2(block, env, scratch, inst);
             try set(block, env, scratch, inst.dst, r[0], inst.ty);
             try set(block, env, scratch, inst.dst2, r[1], inst.ty);
@@ -758,10 +780,12 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
 
         else => if (inst.ty == .v128) {
             // `mov` is the one generic op a v128 takes.
+            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             try setV(block, env, scratch, inst.dst, try getV(block, env, scratch, inst.args[0]));
             if (env.taint) |tk| tk.compute(block, inst);
         } else {
             if (env.cmplog) |l| try noteCmpLog(l, block, env, scratch, inst, cur.pc);
+            if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
             const v = try compute(block, env, scratch, inst);
             try set(block, env, scratch, inst.dst, v, inst.ty);
             if (env.taint) |tk| tk.compute(block, inst);
@@ -1262,6 +1286,7 @@ fn guestStore128(env: *Env, mem: op.MemOp, addr: *u64, pc: u64, v: u128) MemErro
 /// An FP op at type v128: the scalar op on each lane of `fp.fmt`'s width,
 /// the flags ORed; or `fcmp_vec`, a mask per lane.
 fn fpLanes(block: *const Block, env: *Env, scratch: []u64, inst: *const Inst) Error!void {
+    if (env.sym) |sy| sy.compute(block, inst, env.state, scratch);
     const n = op.shapeTable[@intFromEnum(inst.op)].args;
     var v: [3]u128 = undefined;
     for (0..n - 1) |i| v[i] = try getV(block, env, scratch, inst.args[i]);
@@ -1893,6 +1918,136 @@ test "taint flows through run: a fuzz-sourced value reaches a register and a fau
     // knows the faulting address was input-derived.
     try testing.expect(exit == .mem_fault);
     try testing.expect(tk.fault.?.addr_tainted);
+}
+
+/// The symbolic tracker's memory for the tests: [0x1010, 0x1018) is a
+/// source (a fuzz byte per address), the rest of [0x1000, 0x2000) RAM.
+const SymMem = struct {
+    fn source(ctx: *anyopaque, x: *sym_mod.Exprs, addr: u64, n: u8, raw: u64) sym_mod.Id {
+        _ = ctx;
+        if (addr < 0x1010 or addr >= 0x1018) return 0;
+        var e: sym_mod.Id = 0;
+        var i: u8 = n;
+        while (i > 0) {
+            i -= 1;
+            const v = x.variable(.fuzz, addr - 0x1010 + i, 8, raw >> @intCast(8 * i)) catch return 0;
+            e = if (e == 0) v else x.concat(e, v) catch return 0;
+        }
+        return e;
+    }
+    fn isRam(ctx: *anyopaque, addr: u64) bool {
+        _ = ctx;
+        return addr >= 0x1000 and addr < 0x2000 and !(addr >= 0x1010 and addr < 0x1018);
+    }
+};
+
+test "symbolic: an input byte through memory and arithmetic reaches a branch, which flips" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.mem.bytes[0x10] = 0x10;
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    const t = try b.newTemp(.i32);
+    const l = try b.newLabel();
+
+    // r0 = [0x1010] (a byte of input); [0x1100] = r0; r1 = [0x1100];
+    // r2 = r1 * 3 + 5; r3 = [r1 + 0x1200] (an input-steered address);
+    // if (r2 == 0x41) exit 1 else exit 0.
+    try b.insnStart(0x10, 0);
+    try b.guestLoad(.i32, r[0], try b.constant(.i32, 0x1010), .{ .size = .b });
+    try b.insnStart(0x12, 0);
+    try b.guestStore(.i32, try b.constant(.i32, 0x1100), r[0], .{ .size = .l });
+    try b.insnStart(0x14, 0);
+    try b.guestLoad(.i32, r[1], try b.constant(.i32, 0x1100), .{ .size = .l });
+    try b.insnStart(0x16, 0);
+    try b.binop(.mul, .i32, t, r[1], try b.constant(.i32, 3));
+    try b.binop(.add, .i32, r[2], t, try b.constant(.i32, 5));
+    try b.insnStart(0x18, 0);
+    try b.binop(.add, .i32, t, r[1], try b.constant(.i32, 0x1200));
+    try b.guestLoad(.i32, r[3], t, .{ .size = .l });
+    try b.insnStart(0x1a, 0);
+    try b.brcond(.i32, .eq, r[2], try b.constant(.i32, 0x41), l);
+    try b.exitTb(0);
+    try b.setLabel(l);
+    try b.exitTb(1);
+
+    var x = try sym_mod.Exprs.init(testing.allocator);
+    defer x.deinit();
+    var st_ids = [_]sym_mod.Id{0} ** @sizeOf(TestState);
+    var tmp_ids = [_]sym_mod.Id{0} ** 64;
+    var dummy: u8 = 0;
+    var sy = sym_mod.Tracker.init(testing.allocator, &x, &tmp_ids, &st_ids, .{ .ctx = &dummy, .source = SymMem.source, .isRam = SymMem.isRam });
+    defer sy.deinit();
+    var e = f.env();
+    e.sym = &sy;
+    const exit = try run(&b, &e, &f.scratch);
+    try testing.expectEqual(@as(u64, 0), exit.exit_tb);
+
+    // The path: the address pinned at 0x18, then the branch at 0x1a.
+    try testing.expectEqual(@as(usize, 2), sy.path.items.len);
+    try testing.expectEqual(.pin, sy.path.items[0].kind);
+    try testing.expectEqual(sym_mod.Why.address, sy.path.items[0].why.?);
+    const br = sy.path.items[1];
+    try testing.expectEqual(.branch, br.kind);
+    try testing.expectEqual(@as(u64, 0x1a), br.pc);
+    try testing.expectEqual(@as(u32, 1), br.occ);
+    try testing.expect(!br.taken);
+    // r2 is 3*in+5 in the shadow, its value as the run computed it.
+    try testing.expectEqual(@as(u128, 0x35), x.cur(sy.stateExpr(@offsetOf(TestState, "r2"), 4, e.state)));
+
+    // Flip it: the input that takes it. The pin is on the same byte, so
+    // it would hold the address -- the branch alone is the question here.
+    var vals = [_]u128{0};
+    try testing.expect((try sym_mod.enumerate(&x, testing.allocator, &.{br.cond}, &.{0}, &vals, 16)).?);
+    try testing.expectEqual(@as(u128, 0x14), vals[0]);
+    // With the pin as well, there is none: the address fixes the byte.
+    try testing.expect(!(try sym_mod.enumerate(&x, testing.allocator, &.{ br.cond, sy.path.items[0].cond }, &.{0}, &vals, 16)).?);
+
+    // Rerun with the answer: the branch goes the other way.
+    f.mem.bytes[0x10] = 0x14;
+    sy.reset();
+    x.reset();
+    const exit2 = try run(&b, &e, &f.scratch);
+    try testing.expectEqual(@as(u64, 1), exit2.exit_tb);
+    try testing.expect(sy.path.items[1].taken);
+}
+
+test "symbolic: a register written behind the IR's back loses its expression" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.mem.bytes[0x10] = 7;
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    try b.insnStart(0x10, 0);
+    try b.guestLoad(.i32, r[0], try b.constant(.i32, 0x1010), .{ .size = .b });
+    try b.exitTb(0);
+    var b2 = Block.init(testing.allocator);
+    defer b2.deinit();
+    const r2 = try globals(&b2);
+    const l = try b2.newLabel();
+    try b2.insnStart(0x20, 0);
+    try b2.brcond(.i32, .eq, r2[0], try b2.constant(.i32, 9), l);
+    try b2.exitTb(0);
+    try b2.setLabel(l);
+    try b2.exitTb(1);
+
+    var x = try sym_mod.Exprs.init(testing.allocator);
+    defer x.deinit();
+    var st_ids = [_]sym_mod.Id{0} ** @sizeOf(TestState);
+    var tmp_ids = [_]sym_mod.Id{0} ** 64;
+    var dummy: u8 = 0;
+    var sy = sym_mod.Tracker.init(testing.allocator, &x, &tmp_ids, &st_ids, .{ .ctx = &dummy, .source = SymMem.source, .isRam = SymMem.isRam });
+    defer sy.deinit();
+    var e = f.env();
+    e.sym = &sy;
+    _ = try run(&b, &e, &f.scratch);
+    // An exception entry, a helper: r0 changes where the IR does not see.
+    f.state.r0 = 9;
+    _ = try run(&b2, &e, &f.scratch);
+    try testing.expectEqual(@as(usize, 0), sy.path.items.len);
+    try testing.expectEqual(@as(u64, 1), sy.stats.stale);
 }
 
 test "taint flows through the saturating, FP, bit and atomic ops" {

@@ -20,7 +20,8 @@
 //! `lift` and `lift2` turn an IR op into an expression with the IR's
 //! defined edges spelled out (shift counts modulo the width, division by
 //! zero, the saturating ops); the unit tests below check every op against
-//! `interp.evalScalar` at both widths.
+//! `interp.evalScalar` at both widths. The tracker that runs beside the
+//! interpreter (`Tracker`) is below them.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -895,6 +896,492 @@ pub fn enumerate(x: *const Exprs, gpa: Allocator, asserts: []const Id, vars: []c
     }
     return false;
 }
+
+// -- the tracker ----------------------------------------------------------------
+//
+// Called by the lifted interpreter where it calls `env.taint` (`Env.sym`),
+// so it runs only in the exact form; null on every ordinary run. A shadow
+// per temp, per CPU-state byte and per guest-memory byte (a sparse map)
+// holds an expression or 0. Addresses stay concrete: a symbolic address, a
+// computed jump, a helper's or an FP op's symbolic operand is *pinned*
+// (`expr == its value` joins the path, so an answer keeps it). Each
+// `brcond` whose condition has an expression joins the path with its
+// outcome. A hook that reads an operand reads it before the op writes its
+// result, so the shadows and the concrete values are of one instant.
+
+/// Guest memory as the tracker sees it, from whoever decides the sources.
+pub const MemIface = struct {
+    ctx: *anyopaque,
+    /// A load of `n` bytes at `addr` read `raw` (zero-extended): the
+    /// expression of a source read (`n * 8` bits), or 0 if it is not one.
+    source: *const fn (ctx: *anyopaque, x: *Exprs, addr: u64, n: u8, raw: u64) Id,
+    /// Is `addr` plain memory, whose bytes the shadow keeps?
+    isRam: *const fn (ctx: *anyopaque, addr: u64) bool,
+};
+
+/// Why a value was pinned.
+pub const Why = enum {
+    /// A load's or store's address.
+    address,
+    /// A store to the program counter: a computed jump.
+    jump,
+    /// A helper's operand (`call`).
+    helper,
+    /// An FP op's operand (softfloat's rules are not SMT's FP theory).
+    float,
+    /// A vector op's scalar operand.
+    vector,
+    /// An atomic's compare.
+    atomic,
+    /// The arena's node cap: what the expression was built from.
+    cap,
+};
+
+pub const Item = struct {
+    kind: enum { branch, pin },
+    pc: u64,
+    /// A branch: its occurrence at `pc` (the `brcond`s run there so far,
+    /// this one included, symbolic or not).
+    occ: u32 = 0,
+    /// 1 bit: the condition (a branch) or `expr == its value` (a pin).
+    cond: Id,
+    /// A branch: whether it was taken. A pin: true.
+    taken: bool = true,
+    why: ?Why = null,
+
+    /// The 1-bit expression that holds on this path.
+    pub fn holds(it: Item, x: *Exprs) Error!Id {
+        return if (it.taken) it.cond else x.not1(it.cond);
+    }
+};
+
+/// Told of every `brcond`, for a caller that waits for one.
+pub const BranchHook = struct {
+    ctx: *anyopaque,
+    /// `item`: its index in the path, if its condition is symbolic.
+    func: *const fn (ctx: *anyopaque, pc: u64, occ: u32, taken: bool, item: ?usize) void,
+};
+
+pub const Tracker = struct {
+    gpa: Allocator,
+    x: *Exprs,
+    /// One per block temporary (sized to the interpreter's scratch).
+    temps: []Id,
+    /// One 8-bit expression per byte of the CPU state.
+    state: []Id,
+    /// One 8-bit expression per byte of guest memory that has one.
+    mem: std.AutoHashMapUnmanaged(u64, Id) = .empty,
+    iface: MemIface,
+    path: std.ArrayList(Item) = .empty,
+    occ: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// The instruction being run (set at each boundary).
+    pc: u64 = 0,
+    /// Where the program counter is in the state (a store there with an
+    /// expression is a computed jump); size 0: unknown.
+    pc_off: u64 = 0,
+    pc_size: u64 = 0,
+    on_branch: ?BranchHook = null,
+    stats: Stats = .{},
+
+    pub const Stats = struct {
+        /// Shadows dropped because the concrete value had moved away
+        /// from them (written behind the IR's back).
+        stale: u64 = 0,
+        /// Expressions not built (the node cap, or memory).
+        lost: u64 = 0,
+        /// Helpers that read the CPU state while it held expressions
+        /// (reported, not pinned: the replay is the check).
+        helper_reads: u64 = 0,
+        /// Symbolic values stored to something that is not memory.
+        device_writes: u64 = 0,
+        /// Branches whose expression disagreed with their outcome
+        /// (dropped).
+        inconsistent: u64 = 0,
+    };
+
+    pub fn init(gpa: Allocator, x: *Exprs, temps: []Id, state: []Id, iface: MemIface) Tracker {
+        @memset(temps, 0);
+        @memset(state, 0);
+        return .{ .gpa = gpa, .x = x, .temps = temps, .state = state, .iface = iface };
+    }
+
+    pub fn deinit(self: *Tracker) void {
+        self.mem.deinit(self.gpa);
+        self.path.deinit(self.gpa);
+        self.occ.deinit(self.gpa);
+    }
+
+    /// Forget the shadows and the path (a new run; the expressions are
+    /// the caller's to reset).
+    pub fn reset(self: *Tracker) void {
+        @memset(self.temps, 0);
+        @memset(self.state, 0);
+        self.mem.clearRetainingCapacity();
+        self.path.clearRetainingCapacity();
+        self.occ.clearRetainingCapacity();
+        self.stats = .{};
+    }
+
+    /// Give the memory bytes `[addr, addr+len)` expressions (a `mem:`
+    /// source): one variable per byte, its value `bytes[i]`.
+    pub fn symbolicMemory(self: *Tracker, addr: u64, bytes: []const u8) Error!void {
+        for (bytes, 0..) |b, i| {
+            const v = try self.x.variable(.mem, addr + i, 8, b);
+            try self.mem.put(self.gpa, addr + i, v);
+        }
+    }
+
+    pub fn resetTemps(self: *Tracker, n: usize) void {
+        @memset(self.temps[0..@min(n, self.temps.len)], 0);
+    }
+
+    // -- operands --------------------------------------------------------
+
+    fn readLE(bytes: []const u8, off: u64, n: u64) u64 {
+        if (off + n > bytes.len) return 0;
+        var v: u64 = 0;
+        for (0..@intCast(n)) |i| v |= @as(u64, bytes[@intCast(off + i)]) << @intCast(i * 8);
+        return v;
+    }
+
+    /// `ref`'s concrete value, as `interp.get` reads it.
+    fn valueOf(block: *const Block, ref: TempRef, state: []const u8, scratch: []const u64) u64 {
+        const t = block.temps.items[ref.index()];
+        return switch (t.kind) {
+            .constant => t.value,
+            .global => readLE(state, t.offset, t.ty.bits() / 8),
+            .local, .temp => scratch[ref.index()] & t.ty.mask(),
+        };
+    }
+
+    /// `ref`'s expression, or 0 if it is concrete. A shadow that no longer
+    /// agrees with `ref`'s concrete value is dropped.
+    fn symOf(self: *Tracker, block: *const Block, ref: TempRef, state: []const u8, scratch: []const u64) Id {
+        if (ref.isNone()) return 0;
+        const t = block.temps.items[ref.index()];
+        if (t.ty == .v128) return 0;
+        return switch (t.kind) {
+            .constant => 0,
+            .global => self.stateExpr(t.offset, t.ty.bits() / 8, state[0..]),
+            .local, .temp => self.tempExpr(ref.index(), scratch[ref.index()] & t.ty.mask()),
+        };
+    }
+
+    /// As `symOf`, checked against `expect` (an operand the op has
+    /// already overwritten: the address of a load into itself).
+    fn symOfExpect(self: *Tracker, block: *const Block, ref: TempRef, expect: u64) Id {
+        if (ref.isNone()) return 0;
+        const t = block.temps.items[ref.index()];
+        if (t.ty == .v128) return 0;
+        const e: Id = switch (t.kind) {
+            .constant => 0,
+            .global => blk: {
+                const off = t.offset;
+                const n = t.ty.bits() / 8;
+                if (off + n > self.state.len) break :blk 0;
+                var any = false;
+                for (self.state[off..][0..n]) |b| any = any or b != 0;
+                if (!any) break :blk 0;
+                var vals: [8]u8 = undefined;
+                for (0..n) |i| vals[i] = @truncate(expect >> @intCast(8 * i));
+                break :blk self.bytesExpr(self.state[off..][0..n], vals[0..n], .little);
+            },
+            .local, .temp => if (ref.index() < self.temps.len) self.temps[ref.index()] else 0,
+        };
+        if (e == 0) return 0;
+        if (self.x.cur(e) != expect & t.ty.mask()) {
+            self.stats.stale += 1;
+            return 0;
+        }
+        return e;
+    }
+
+    fn tempExpr(self: *Tracker, i: usize, value: u64) Id {
+        if (i >= self.temps.len) return 0;
+        const e = self.temps[i];
+        if (e == 0) return 0;
+        if (self.x.cur(e) != value) {
+            self.temps[i] = 0;
+            self.stats.stale += 1;
+            return 0;
+        }
+        return e;
+    }
+
+    /// The operand as an expression: its own, or its value as a constant.
+    fn opnd(self: *Tracker, block: *const Block, ref: TempRef, e: Id, state: []const u8, scratch: []const u64) Error!Id {
+        if (e != 0) return e;
+        const t = block.temps.items[ref.index()];
+        return self.x.konst(t.ty.bits(), valueOf(block, ref, state, scratch));
+    }
+
+    /// The expression of `n` (<= 8) bytes whose shadows are `ids` and
+    /// concrete values `vals` (memory order), read in `order`; shadows
+    /// that disagree with their byte are dropped. 0 if none is left.
+    fn bytesExpr(self: *Tracker, ids: []Id, vals: []const u8, order: std.builtin.Endian) Id {
+        var any = false;
+        for (ids, vals) |*id, v| if (id.* != 0) {
+            if (self.x.cur(id.*) != v) {
+                id.* = 0;
+                self.stats.stale += 1;
+            } else any = true;
+        };
+        if (!any) return 0;
+        return self.assemble(ids, vals, order) catch {
+            self.stats.lost += 1;
+            return 0;
+        };
+    }
+
+    fn assemble(self: *Tracker, ids: []const Id, vals: []const u8, order: std.builtin.Endian) Error!Id {
+        const n = ids.len;
+        // Most significant first.
+        var r: Id = 0;
+        for (0..n) |k| {
+            const i = if (order == .little) n - 1 - k else k;
+            const b = if (ids[i] != 0) ids[i] else try self.x.konst(8, vals[i]);
+            r = if (r == 0) b else try self.x.concat(r, b);
+        }
+        return r;
+    }
+
+    /// The expression of the state bytes `[off, off+n)` (little-endian, as
+    /// the interpreter keeps the state), or 0.
+    pub fn stateExpr(self: *Tracker, off: u64, n: u64, state: []const u8) Id {
+        if (n == 0 or n > 8 or off + n > self.state.len or off + n > state.len) return 0;
+        const ids = self.state[@intCast(off)..][0..@intCast(n)];
+        var any = false;
+        for (ids) |b| any = any or b != 0;
+        if (!any) return 0;
+        return self.bytesExpr(ids, state[@intCast(off)..][0..@intCast(n)], .little);
+    }
+
+    fn writeState(self: *Tracker, off: u64, n: u64, e_in: Id) void {
+        if (off + n > self.state.len) return;
+        const ids = self.state[@intCast(off)..][0..@intCast(n)];
+        var e = e_in;
+        if (e != 0 and self.pc_size != 0 and off < self.pc_off + self.pc_size and self.pc_off < off + n) {
+            // A computed jump: where it went is kept, not solved for.
+            self.pin(e, .jump);
+            e = 0;
+        }
+        if (e == 0 or n > 16) return @memset(ids, 0);
+        const fitted = self.x.fit(e, @intCast(n * 8)) catch return self.lose(ids);
+        for (ids, 0..) |*id, i| id.* = self.x.extract(fitted, @intCast(8 * i), 8) catch return self.lose(ids);
+    }
+
+    fn lose(self: *Tracker, ids: []Id) void {
+        self.stats.lost += 1;
+        @memset(ids, 0);
+    }
+
+    fn writeDst(self: *Tracker, block: *const Block, ref: TempRef, e: Id) void {
+        if (ref.isNone()) return;
+        const t = block.temps.items[ref.index()];
+        const i = ref.index();
+        const bits = t.ty.bits();
+        var v = e;
+        if (v != 0 and (t.ty == .v128 or self.x.isConst(v))) v = 0;
+        if (v != 0 and self.x.width(v) != bits) v = self.x.fit(v, bits) catch blk: {
+            self.stats.lost += 1;
+            break :blk 0;
+        };
+        switch (t.kind) {
+            .constant => {},
+            .global => self.writeState(t.offset, bits / 8, v),
+            .local, .temp => {
+                if (i < self.temps.len) self.temps[i] = v;
+                if (t.ty == .v128 and i + 1 < self.temps.len) self.temps[i + 1] = 0;
+            },
+        }
+    }
+
+    /// `e == its value` joins the path.
+    fn pin(self: *Tracker, e: Id, why: Why) void {
+        if (e == 0 or self.x.isConst(e)) return;
+        const saved = self.x.force;
+        self.x.force = true;
+        defer self.x.force = saved;
+        const k = self.x.konst(self.x.width(e), self.x.cur(e)) catch return self.noteLost();
+        const c = self.x.cmp(.eq, e, k) catch return self.noteLost();
+        self.path.append(self.gpa, .{ .kind = .pin, .pc = self.pc, .cond = c, .why = why }) catch self.noteLost();
+    }
+
+    fn noteLost(self: *Tracker) void {
+        self.stats.lost += 1;
+    }
+
+    fn stateHasExpr(self: *const Tracker) bool {
+        for (self.state) |b| if (b != 0) return true;
+        return false;
+    }
+
+    // -- the hooks -----------------------------------------------------------
+
+    /// Before a value-producing op (not a memory access or control flow)
+    /// runs: its result's expression from its operands'.
+    pub fn compute(self: *Tracker, block: *const Block, inst: *const Inst, state: []const u8, scratch: []const u64) void {
+        const shape = op.shapeTable[@intFromEnum(inst.op)];
+        const n: usize = if (shape.variadic) inst.argCount() else shape.args;
+        var syms: [op.MAX_ARGS]Id = .{ 0, 0, 0, 0 };
+        var any = false;
+        for (0..n) |i| {
+            syms[i] = self.symOf(block, inst.args[i], state, scratch);
+            any = any or syms[i] != 0;
+        }
+        if (inst.op == .call and inst.flags.reads_globals and self.stateHasExpr()) self.stats.helper_reads += 1;
+        if (any) blk: {
+            if (inst.ty == .v128 or shape.fp or shape.vec or inst.op == .call) {
+                const why: Why = if (inst.op == .call) .helper else if (shape.fp) .float else .vector;
+                for (syms[0..n]) |e| self.pin(e, why);
+                break :blk;
+            }
+            var ops: [op.MAX_ARGS]Id = .{ 0, 0, 0, 0 };
+            const ok = ok: {
+                for (0..n) |i| ops[i] = self.opnd(block, inst.args[i], syms[i], state, scratch) catch break :ok false;
+                if (shape.dst2) {
+                    const r = lift2(self.x, inst, ops[0..n]) catch break :ok false;
+                    self.writeDst(block, inst.dst, r[0]);
+                    self.writeDst(block, inst.dst2, r[1]);
+                } else {
+                    const r = lift(self.x, inst, ops[0..n]) catch break :ok false;
+                    self.writeDst(block, inst.dst, r);
+                }
+                break :ok true;
+            };
+            if (ok) return;
+            self.stats.lost += 1;
+            for (syms[0..n]) |e| self.pin(e, .cap);
+        }
+        self.writeDst(block, inst.dst, 0);
+        self.writeDst(block, inst.dst2, 0);
+    }
+
+    /// A `brcond` whose outcome was `taken`.
+    pub fn branch(self: *Tracker, block: *const Block, inst: *const Inst, taken: bool, state: []const u8, scratch: []const u64) void {
+        const g = self.occ.getOrPut(self.gpa, self.pc) catch return self.noteLost();
+        if (!g.found_existing) g.value_ptr.* = 0;
+        g.value_ptr.* += 1;
+        const occ = g.value_ptr.*;
+        var item: ?usize = null;
+        const sa = self.symOf(block, inst.args[0], state, scratch);
+        const sb = self.symOf(block, inst.args[1], state, scratch);
+        if (sa != 0 or sb != 0) blk: {
+            const w = inst.ty.bits();
+            const a = self.x.fit(self.opnd(block, inst.args[0], sa, state, scratch) catch break :blk self.noteLost(), w) catch break :blk self.noteLost();
+            const b = self.x.fit(self.opnd(block, inst.args[1], sb, state, scratch) catch break :blk self.noteLost(), w) catch break :blk self.noteLost();
+            const c = self.x.cond(inst.cond, a, b) catch break :blk self.noteLost();
+            if (self.x.isConst(c)) break :blk;
+            if ((self.x.cur(c) != 0) != taken) {
+                self.stats.inconsistent += 1;
+                break :blk;
+            }
+            self.path.append(self.gpa, .{ .kind = .branch, .pc = self.pc, .occ = occ, .cond = c, .taken = taken }) catch break :blk self.noteLost();
+            item = self.path.items.len - 1;
+        }
+        if (self.on_branch) |h| h.func(h.ctx, self.pc, occ, taken, item);
+    }
+
+    /// Before an `ld` from the CPU state.
+    pub fn stateLoad(self: *Tracker, block: *const Block, inst: *const Inst, state: []const u8) void {
+        const n = inst.mem.size.bytes();
+        var e = if (n > 8) 0 else self.stateExpr(inst.imm, n, state);
+        if (e != 0 and inst.mem.signed) e = self.x.sext(e, @max(inst.ty.bits(), self.x.width(e))) catch 0;
+        self.writeDst(block, inst.dst, e);
+    }
+
+    /// Before an `st` to the CPU state.
+    pub fn stateStore(self: *Tracker, block: *const Block, inst: *const Inst, state: []const u8, scratch: []const u64) void {
+        const n = inst.mem.size.bytes();
+        const e = if (n > 8) 0 else self.symOf(block, inst.args[0], state, scratch);
+        self.writeState(inst.imm, n, e);
+    }
+
+    /// After a guest load (`guest_ld`, `guest_ld_excl`) at `addr` that
+    /// read `raw` (zero-extended; ignored for a 16-byte load).
+    pub fn guestLoad(self: *Tracker, block: *const Block, inst: *const Inst, addr: u64, raw: u64) void {
+        const n = inst.mem.size.bytes();
+        self.pin(self.symOfExpect(block, inst.args[0], addr), .address);
+        if (n > 8) return self.writeDst(block, inst.dst, 0);
+        var e = self.iface.source(self.iface.ctx, self.x, addr, n, raw);
+        if (e == 0 and self.iface.isRam(self.iface.ctx, addr)) e = self.memExpr(addr, n, raw, inst.mem.endian);
+        if (e != 0) {
+            const w = @max(inst.ty.bits(), self.x.width(e));
+            e = (if (inst.mem.signed) self.x.sext(e, w) else self.x.zext(e, w)) catch blk: {
+                self.stats.lost += 1;
+                break :blk 0;
+            };
+        }
+        self.writeDst(block, inst.dst, e);
+    }
+
+    fn memExpr(self: *Tracker, addr: u64, n: u8, raw: u64, order: std.builtin.Endian) Id {
+        var ids: [8]Id = undefined;
+        var vals: [8]u8 = undefined;
+        var any = false;
+        for (0..n) |i| {
+            ids[i] = self.mem.get(addr + i) orelse 0;
+            any = any or ids[i] != 0;
+            const sh: u6 = @intCast(8 * (if (order == .little) i else n - 1 - i));
+            vals[i] = @truncate(raw >> sh);
+        }
+        if (!any) return 0;
+        const e = self.bytesExpr(ids[0..n], vals[0..n], order);
+        // Put back what `bytesExpr` found stale.
+        for (0..n) |i| if (ids[i] == 0) {
+            _ = self.mem.remove(addr + i);
+        };
+        return e;
+    }
+
+    /// After a guest store (`guest_st`) at `addr`.
+    pub fn guestStore(self: *Tracker, block: *const Block, inst: *const Inst, addr: u64, state: []const u8, scratch: []const u64) void {
+        const n = inst.mem.size.bytes();
+        self.pin(self.symOfExpect(block, inst.args[0], addr), .address);
+        const v = if (n > 8) 0 else self.symOf(block, inst.args[1], state, scratch);
+        self.storeBytes(addr, n, v, inst.mem.endian);
+    }
+
+    fn storeBytes(self: *Tracker, addr: u64, n: u8, v: Id, order: std.builtin.Endian) void {
+        if (!self.iface.isRam(self.iface.ctx, addr)) {
+            if (v != 0) self.stats.device_writes += 1;
+            return;
+        }
+        const e = if (v != 0) self.x.fit(v, n * 8) catch 0 else 0;
+        for (0..n) |i| {
+            const sh: u8 = @intCast(8 * (if (order == .little) i else n - 1 - i));
+            const b = if (e == 0) 0 else self.x.extract(e, sh, 8) catch 0;
+            if (b == 0) {
+                _ = self.mem.remove(addr + i);
+            } else self.mem.put(self.gpa, addr + i, b) catch {
+                self.stats.lost += 1;
+                _ = self.mem.remove(addr + i);
+            };
+        }
+    }
+
+    /// After a conditional store (`guest_st_cond`): its value went to
+    /// memory if `stored`; its result is concrete.
+    pub fn storeCond(self: *Tracker, block: *const Block, inst: *const Inst, addr: u64, stored: bool, state: []const u8, scratch: []const u64) void {
+        if (stored) {
+            const n = inst.mem.size.bytes();
+            self.pin(self.symOfExpect(block, inst.args[0], addr), .address);
+            self.storeBytes(addr, n, self.symOf(block, inst.args[1], state, scratch), inst.mem.endian);
+        }
+        self.writeDst(block, inst.dst, 0);
+    }
+
+    /// After a `cmpxchg` at `addr` that read `old` (and stored if
+    /// `stored`): the compare is pinned, the result concrete.
+    pub fn atomic(self: *Tracker, block: *const Block, inst: *const Inst, addr: u64, old: u64, expected: u64, stored: bool, state: []const u8, scratch: []const u64) void {
+        const n = inst.mem.size.bytes();
+        self.pin(self.symOfExpect(block, inst.args[0], addr), .address);
+        self.pin(self.memExpr(addr, n, old, inst.mem.endian), .atomic);
+        self.pin(self.symOfExpect(block, inst.args[1], expected), .atomic);
+        if (stored) self.storeBytes(addr, n, self.symOf(block, inst.args[2], state, scratch), inst.mem.endian);
+        self.writeDst(block, inst.dst, 0);
+    }
+};
 
 // -----------------------------------------------------------------------------
 

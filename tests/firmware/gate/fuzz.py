@@ -37,6 +37,17 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  and instruction count; beside it plain "unmapped": "fuzz"
                  on the same budget, as measured (skipped without
                  firmware/build_io.sh g474busfuzz's image)
+  sym            sym_check.py: concolic execution (PLAN.md M33 FT-13 S2)
+                 -- fuzz/arch/sym.c's three checks cmplog cannot pass on a
+                 Cortex-M3, RV32 and MIPS, from a snapshot at main: the
+                 path's symbolic branches listed, each check's branch
+                 flipped with the in-tree enumeration (a*3+b and the
+                 record's checksum answered, the CRC's 32 bits refused
+                 with exit 5 and its query kept), every answer replayed
+                 in the run and alone from the snapshot to its win_*
+  sym-z3         sym_check.py --z3: the same with z3 as the solver, all
+                 three answered, CRC included (skipped without z3 on the
+                 PATH or $LADYBUG_SMT)
 """
 
 from . import C, HERE
@@ -46,6 +57,8 @@ CHECKS = [
     C("fuzz-boot", [f"{HERE}/fuzz_boot_check.py", "--ladybug", "{lb}"], mem=1, est=100),
     C("fuzz-bugs", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}", "--m28"], cpu=6, est=60),
     C("fuzz-bus", [f"{HERE}/fuzz_bus_check.py", "--ladybug", "{lb}"], est=30),
+    C("sym", [f"{HERE}/sym_check.py", "--ladybug", "{lb}"], est=20),
+    C("sym-z3", [f"{HERE}/sym_check.py", "--ladybug", "{lb}", "--z3"], est=20),
 ]
 
 QUICK_TIER = ()

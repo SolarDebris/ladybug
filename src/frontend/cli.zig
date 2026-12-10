@@ -440,6 +440,17 @@ pub const EmuOptions = struct {
     taint_branch_buf: [16][]const u8 = undefined,
     taint_branch_len: usize = 0,
     dataflow: []const u8 = "",
+    /// A concolic run (PLAN.md M33 FT-13): `--sym SRC` (repeatable) the
+    /// symbolic sources, `--sym-flip ADDR[#N]` the branch to take the
+    /// other way, `--solve DIR` where the answers and `ladybug.solve/1`
+    /// go, `--solver CMD` the SMT solver (`none`: the in-tree
+    /// enumeration only), `--sym-timeout MS` per query.
+    sym_buf: [16][]const u8 = undefined,
+    sym_len: usize = 0,
+    sym_flip: []const u8 = "",
+    solve: []const u8 = "",
+    solver: []const u8 = "",
+    sym_timeout: ?u64 = null,
     /// `--svd FILE`: a CMSIS-SVD file naming the report's peripherals,
     /// registers and fields.
     svd: []const u8 = "",
@@ -454,6 +465,10 @@ pub const EmuOptions = struct {
     /// The analysis scripts (`--script`).
     pub fn taints(self: *const EmuOptions) []const []const u8 {
         return self.taint_buf[0..self.taint_len];
+    }
+
+    pub fn syms(self: *const EmuOptions) []const []const u8 {
+        return self.sym_buf[0..self.sym_len];
     }
 
     pub fn taintBranches(self: *const EmuOptions) []const []const u8 {
@@ -892,6 +907,26 @@ pub const emu_table = [_]Row(EmuOptions){
     .{ .names = &.{"--dataflow"}, .value = true, .set = E.str("dataflow"), .help =
     \\      --dataflow FILE    where the sources reach and what they decide,
     \\                         as JSON (docs/json.md, ladybug.dataflow/1)
+    },
+    .{ .names = &.{"--sym"}, .value = true, .set = E.list("sym_buf", "sym_len", ParseError.TooManyPlugins), .help =
+    \\      --sym SRC          a symbolic source of a concolic run (repeatable):
+    \\                         fuzz, console, mem:ADDR+LEN
+    },
+    .{ .names = &.{"--sym-flip"}, .value = true, .set = E.str("sym_flip"), .help =
+    \\      --sym-flip ADDR[#N]  solve for the input that takes the N-th branch
+    \\                         at ADDR (a number or SYMBOL[+OFF]) the other way
+    },
+    .{ .names = &.{"--solve"}, .value = true, .set = E.str("solve"), .help =
+    \\      --solve DIR        the answers, the SMT-LIB2 queries and the report
+    \\                         (docs/json.md, ladybug.solve/1) go to DIR
+    },
+    .{ .names = &.{"--solver"}, .value = true, .set = E.str("solver"), .help =
+    \\      --solver CMD       the SMT solver (its query file appended), or none
+    \\                         for the in-tree enumeration only [default:
+    \\                         $LADYBUG_SMT, else z3, bitwuzla or cvc5]
+    },
+    .{ .names = &.{"--sym-timeout"}, .value = true, .set = E.addr("sym_timeout"), .help =
+    \\      --sym-timeout MS   per query [default: 10000]
     },
     .{ .names = &.{"--stop-on"}, .value = true, .set = struct {
         fn s(o: *EmuOptions, v: []const u8) ParseError!void {
@@ -1732,6 +1767,8 @@ test "a threads run refuses every option off its allowlist, the ones a proofread
         .{ "--taint", &[_][]const u8{ "--taint", "console" } },
         .{ "--dataflow", &[_][]const u8{ "--dataflow", "d.json" } },
         .{ "--triage", &[_][]const u8{"--triage"} },
+        .{ "--sym", &[_][]const u8{ "--sym", "fuzz" } },
+        .{ "--solve", &[_][]const u8{ "--solve", "d" } },
         .{ "--sanitize", &[_][]const u8{"--sanitize"} },
         .{ "--profile", &[_][]const u8{"--profile"} },
         .{ "--restore", &[_][]const u8{ "--restore", "s.snap" } },
@@ -2093,6 +2130,15 @@ test "emu parses the agent options (PLAN.md M27)" {
     try testing.expectEqualStrings("mem:0x20000000+16", df.taints()[1]);
     try testing.expectEqualStrings("main+0x10", df.taintBranches()[0]);
     try testing.expectEqualStrings("d.json", df.dataflow);
+    // A concolic run (PLAN.md M33 FT-13).
+    const sy = try parseEmu(&.{ "--machine", "m", "--sym", "fuzz", "--sym", "mem:0x20000000+4", "--sym-flip", "check+0xc#2", "--solver", "none", "--sym-timeout", "500", "--solve", "out", "fw" }, &diag);
+    try testing.expectEqual(@as(usize, 2), sy.syms().len);
+    try testing.expectEqualStrings("mem:0x20000000+4", sy.syms()[1]);
+    try testing.expectEqualStrings("check+0xc#2", sy.sym_flip);
+    try testing.expectEqualStrings("none", sy.solver);
+    try testing.expectEqualStrings("out", sy.solve);
+    try testing.expectEqual(@as(?u64, 500), sy.sym_timeout);
+    try testing.expectEqual(@as(?u64, null), plain.sym_timeout);
     const f = try parseFuzz(&.{ "--machine", "m", "--corpus", "c", "--out", "o", "--json", "fw" }, &diag);
     try testing.expect(f.json);
 }
