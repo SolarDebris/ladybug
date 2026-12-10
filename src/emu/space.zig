@@ -117,6 +117,13 @@ pub const Mmu = struct {
     /// (RISC-V's PMP faults an access that is not wholly inside the entry
     /// that matches it). Null (the default): none.
     check: ?*const fn (ctx: *anyopaque, pa: u64, size: u8, kind: AccessKind, unpriv: bool) AccessError!void = null,
+    /// Where an access is split in two, each part translated on its own:
+    /// QEMU's TARGET_PAGE_SIZE for the core. 4 KiB (`AddressSpace.PAGE`)
+    /// but for an MPU (PMSA, A/R and M profile), where QEMU keeps 1 KiB
+    /// pages (target/arm/cpu.c's pagebits = 10), so an unaligned access
+    /// crossing a 1 KiB boundary has its second part checked against the
+    /// regions too. A power of two, at most `AddressSpace.PAGE`.
+    granule: u64 = AddressSpace.PAGE,
 };
 
 /// A failed guest access (`AddressSpace.last_fault`).
@@ -893,8 +900,8 @@ pub const AddressSpace = struct {
     fn accessPlain(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, value: u64, info: Info) AccessError!u64 {
         // Through an MMU, an access that crosses a page is two accesses:
         // each part translated on its own (both before either is done).
-        if (self.mmu != null and size > 1 and (addr & (PAGE - 1)) + size > PAGE)
-            return self.splitAccess(kind, addr, size, value, info.endian, info.pc, info.unpriv);
+        if (self.mmu) |m| if (size > 1 and (addr & (m.granule - 1)) + size > m.granule)
+            return self.splitAccess(kind, addr, size, value, m.granule, info.endian, info.pc, info.unpriv);
         const pa = self.translate(kind, addr, info.unpriv) catch |e| {
             self.last_fault = .{ .kind = kind, .va = addr, .pa = null, .err = e };
             return e;
@@ -948,8 +955,8 @@ pub const AddressSpace = struct {
     /// A device a page-crossing access reaches sees it as single bytes. (On
     /// the M profile the Security Extension's check is an Mmu too, so an
     /// unaligned MMIO access across 4 KiB on a TrustZone core is split.)
-    fn splitAccess(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, value: u64, endian: Endian, pc: u64, unpriv: bool) AccessError!u64 {
-        const first: u64 = PAGE - (addr & (PAGE - 1));
+    fn splitAccess(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, value: u64, granule: u64, endian: Endian, pc: u64, unpriv: bool) AccessError!u64 {
+        const first: u64 = granule - (addr & (granule - 1));
         var pas: [2]u64 = undefined;
         for (&pas, [_]u64{ addr, addr +% first }) |*pa, va| {
             pa.* = self.translate(kind, va, unpriv) catch |e| {
@@ -2619,6 +2626,38 @@ test "through an MMU, a page-crossing access is split and each half translated" 
     // The second page untranslatable: nothing is written, the fault names it.
     try std.testing.expectError(AccessError.Translation, sp.store(0x2ffe, 4, .little, 0));
     try std.testing.expectEqual(@as(u64, 0x3000), sp.last_fault.?.va);
+}
+
+test "a PMSA core's MPU splits an access at 1 KiB: the second part is checked on its own (PLAN.md M33 FT-2)" {
+    var sp = AddressSpace.init(std.testing.allocator);
+    defer sp.deinit();
+    sp.policy = .fault;
+    try sp.addRam("ram", 0, 0x2000);
+    // An identity check that refuses writes to 0x400-0x7ff (a read-only
+    // 1 KiB region), as QEMU's get_phys_addr_pmsav7 does for its page.
+    const M = struct {
+        fn tr(ctx: *anyopaque, va: u64, kind: AccessKind, unpriv: bool) AccessError!u64 {
+            _ = ctx;
+            _ = unpriv;
+            if (kind == .write and va >= 0x400 and va < 0x800) return AccessError.Translation;
+            return va;
+        }
+    };
+    var dummy: u8 = 0;
+    // Split at 4 KiB (the A profile's VMSA): only the first byte is
+    // checked, and the store lands in the protected bytes.
+    sp.mmu = .{ .ctx = &dummy, .translate = M.tr, .identity = true };
+    try sp.store(0x3fe, 4, .little, 0x11223344);
+    try std.testing.expectEqual(0x1122, try sp.load(0x400, 2, .little));
+    // Split at 1 KiB (QEMU's TARGET_PAGE_BITS 10 for PMSA): the second
+    // part faults, the fault names it, and nothing is written.
+    sp.mmu = .{ .ctx = &dummy, .translate = M.tr, .identity = true, .granule = 0x400 };
+    try std.testing.expectError(AccessError.Translation, sp.store(0x7fe, 4, .little, 0x55667788));
+    try std.testing.expectError(AccessError.Translation, sp.store(0x3fe, 4, .little, 0xaabbccdd));
+    try std.testing.expectEqual(@as(u64, 0x400), sp.last_fault.?.va);
+    try std.testing.expectEqual(0x3344, try sp.load(0x3fe, 2, .little));
+    // A read of the same bytes is allowed, and still one value.
+    try std.testing.expectEqual(0x11223344, try sp.load(0x3fe, 4, .little));
 }
 
 test "a hook sees where a write lands, and what ladybug writes for the guest (proofreader round 15)" {

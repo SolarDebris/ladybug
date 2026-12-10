@@ -581,7 +581,7 @@ fn systemCoprocessor(hw1: u16, hw2: u16) ?Insn {
 /// others (or none) in the same encodings, decoded as their A32 forms are
 /// so they share the lifting: MRS and MSR of CPSR/SPSR (the M profile's
 /// MRS/MSR name special registers there), CPS with A and a mode (in the
-/// hints' space when imod or M is set), SRS and RFE. Null for anything
+/// hints' space when imod or M is set), SRS, RFE and SUBS PC, LR. Null for anything
 /// else. Banked MRS/MSR (bit 5; the Virtualization Extensions) are not
 /// decoded: undefined.
 fn systemA(hw1: u16, hw2: u16) ?Insn {
@@ -622,6 +622,18 @@ fn systemA(hw1: u16, hw2: u16) ?Insn {
         if (i.rn == 15) return i;
         i.op = .rfe;
         i.imm2 = ((ia ^ 1) << 2) | (ia << 1) | bit(hw1, 5);
+        return i;
+    }
+    // SUBS PC, LR, #imm8: 1111 0011 1101 1110 | 1000 1111 imm8 -- the
+    // exception return (MOVS PC, LR is its imm8 = 0; ERET from v7VE on,
+    // which differs only in Hyp mode). As A32's SUBS PC, LR, #imm8: the
+    // lifter's exception return for an S-flagged SUB to PC.
+    if (hw1 == 0xf3de and hw2 & 0xff00 == 0x8f00) {
+        i.op = .sub;
+        i.s = true;
+        i.rd = 15;
+        i.rn = 14;
+        i.op2 = .{ .imm = .{ .value = bits(hw2, 7, 0) } };
         return i;
     }
     // CPS: 1111 0011 1010 1111 | 1000 0 imod M A I F mode, with imod or M

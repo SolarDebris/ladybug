@@ -200,9 +200,10 @@ pub const HelperId = enum(u32) {
     /// (rn, load, pc): VLSTM (load 0) / VLLDM (load 1).
     vlsm,
     // -- the A profile --------------------------------------------------------
-    /// (target, pc): CPSR = SPSR, then branch to `target` in the restored
-    /// instruction set -- an S-flagged data-processing write to PC, or an
-    /// LDM with PC and ^.
+    /// (target, pc, alu): CPSR = SPSR, then branch to `target` in the
+    /// restored instruction set -- an S-flagged data-processing write to
+    /// PC (alu 1: UNDEFINED in User mode, as QEMU has it), or an LDM with
+    /// PC and ^ (alu 0).
     exc_return,
     /// (r) -> value: user-mode r8-r14, for STM ^.
     user_get,
@@ -660,9 +661,10 @@ const L = struct {
         return .jumped;
     }
 
-    /// An S-flagged write to PC in A32: the exception return.
-    fn excReturn(self: *L, v: TempRef) !Flow {
-        try self.call(.exc_return, null, &.{ v, try self.c(self.pc) }, .{});
+    /// An S-flagged write to PC: the exception return. `alu`: a
+    /// data-processing form (SUBS PC, LR and friends), not LDM ^.
+    fn excReturn(self: *L, v: TempRef, alu: bool) !Flow {
+        try self.call(.exc_return, null, &.{ v, try self.c(self.pc), try self.c(@intFromBool(alu)) }, .{});
         try self.b.exitTb(0);
         return .jumped;
     }
@@ -1299,7 +1301,7 @@ const L = struct {
         if (self.arm and i.s and i.rd == 15 and !compare) {
             // MOVS pc, lr and friends: CPSR = SPSR, no flags from the ALU.
             const o0 = try self.operand2(false);
-            return self.excReturn(try self.logicalResult(o0.v));
+            return self.excReturn(try self.logicalResult(o0.v), true);
         }
         const o = try self.operand2(i.s);
         const res = try self.logicalResult(o.v);
@@ -1332,10 +1334,13 @@ const L = struct {
             const o0 = try self.operand2(false);
             _ = try self.spLimit(try self.arithResult(try self.reg(i.rn), o0.v, false));
         }
-        if (self.arm and i.s and i.rd == 15 and i.op != .cmp and i.op != .cmn) {
+        // T32's one S-flagged SUB to PC is SUBS PC, LR, #imm8 (the decoder's
+        // A-profile form; every other T32 encoding with Rd = PC and S is a
+        // compare).
+        if (i.s and i.rd == 15 and i.op != .cmp and i.op != .cmn and (self.arm or (self.a_arch != null and i.op == .sub))) {
             // SUBS pc, lr, #4 and friends: CPSR = SPSR, no flags.
             const o0 = try self.operand2(false);
-            return self.excReturn(try self.arithResult(try self.reg(i.rn), o0.v, false));
+            return self.excReturn(try self.arithResult(try self.reg(i.rn), o0.v, false), true);
         }
         const o = try self.operand2(false);
         const rn = try self.reg(i.rn);
@@ -1769,7 +1774,7 @@ const L = struct {
             } else try self.setReg(@intCast(r), vals[r]);
         }
         if (i.list & 0x8000 != 0) {
-            if (i.s) return self.excReturn(vals[15]);
+            if (i.s) return self.excReturn(vals[15], false);
             return self.loadPc(vals[15]);
         }
         return .next;

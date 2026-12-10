@@ -290,7 +290,8 @@ pub const Machine = struct {
     /// How many cores ("cpus", PLAN.md M19): 1 to `max_cpus`, all of the
     /// frontend's kind, taking turns as QEMU's round-robin TCG does.
     cpus: u8 = 1,
-    /// A profile: QEMU's CPU index of the first core ("cpu_index"), where
+    /// AArch32 A and R profile (refused elsewhere): QEMU's CPU index of the
+    /// first core ("cpu_index"), where
     /// the board has others before it -- MPIDR's affinity (xlnx-zcu102's
     /// first RPU core is 4; PLAN.md M33 FT-2).
     cpu_index: u8 = 0,
@@ -687,6 +688,13 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         m.cpus = @intCast(n);
     }
     if (try optNumber(obj, "cpu_index", diag)) |n| {
+        // Only the AArch32 frontend puts it in MPIDR: elsewhere it would be
+        // a key that is read and does nothing.
+        const a32 = if (m.aArch()) |aa| aa != .v8a else false;
+        if (!a32) {
+            diag.set("cpu_index (the AArch32 A and R profiles' alone: armv4t, armv5te, armv7a)", .{});
+            return Error.BadValue;
+        }
         if (n > 255) {
             diag.set("cpu_index", .{});
             return Error.BadValue;
@@ -1517,6 +1525,25 @@ test "a schedule is named, or the machine's default; one that does not fit is re
     try testing.expectError(Error.BadValue, parse(testing.allocator,
         \\{ "arch": "armv8a", "memory": [], "cpus": 2, "schedule": "mttcg" }
     , &diag));
+}
+
+test "cpu_index is the AArch32 A and R profiles'; any other architecture refuses it (PLAN.md M33 FT-2)" {
+    var diag: Diagnostic = .{};
+    var a = try parse(testing.allocator,
+        \\{ "arch": "armv7a", "cpu": "cortex-r5f", "memory": [], "cpu_index": 4 }
+    , &diag);
+    try testing.expectEqual(@as(u8, 4), a.cpu_index);
+    a.deinit();
+    for ([_][]const u8{
+        \\{ "arch": "armv7m", "memory": [], "cpu_index": 1 }
+        ,
+        \\{ "arch": "armv8a", "memory": [], "cpu_index": 1 }
+        ,
+        \\{ "arch": "rv32imac", "memory": [], "cpu_index": 0 }
+    }) |src| {
+        try testing.expectError(Error.BadValue, parse(testing.allocator, src, &diag));
+        try testing.expectEqualStrings("cpu_index (the AArch32 A and R profiles' alone: armv4t, armv5te, armv7a)", diag.fieldName());
+    }
 }
 
 test "hostile nesting is refused before it can overflow a stack" {

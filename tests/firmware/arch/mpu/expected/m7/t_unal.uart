@@ -1,0 +1,37 @@
+unal: none_yet 00000000
+unal: w 1k 00000001
+unal: mmfsr 00000082
+unal: mmfar 20002400
+unal: r 3fc 00000000
+unal: r 3fc 00000000
+unal: r 400 00000000
+unal: r 400 00000000
+unal: r 1k 00000000
+unal: r 1k 00000000
+unal: h 1k 00000001
+unal: mmfsr 00000082
+unal: mmfar 20002400
+unal: g 3fe 00000000
+unal: g 3fe 00000000
+unal: w 1k out 00000001
+unal: mmfsr 00000082
+unal: mmfar 200027fe
+unal: w 32 00000000
+unal: r 81c 281e0000
+unal: r 81c 00000000
+unal: r 820 00005a5a
+unal: r 820 00000000
+unal: w 32 out 00000001
+unal: mmfsr 00000082
+unal: mmfar 2000283e
+unal: w 4k 00000001
+unal: mmfsr 00000082
+unal: mmfar 20003000
+unal: r ffc 00000000
+unal: r ffc 00000000
+unal: w 4k b 00000001
+unal: mmfsr 00000082
+unal: mmfar 20003000
+unal: r 1000 00000000
+unal: r 1000 00000000
+DONE bf783818

@@ -3307,10 +3307,10 @@ pub const Cpu = struct {
         return from(ctx).undef32(args[0], args[2]);
     }
 
-    /// (target, pc, it): an exception return (MOVS PC, LR; LDM with PC
+    /// (target, pc, alu, it): an exception return (MOVS PC, LR; LDM with PC
     /// and ^), UNDEFINED in User mode as QEMU chooses.
     fn h32ExcReturn(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        return from(ctx).undef32(args[1], args[2]);
+        return from(ctx).undef32(args[1], args[3]);
     }
 
     /// LDM/STM of the User registers (r, [v,] pc, it): UNDEFINED in User

@@ -1228,6 +1228,29 @@ test "SRS and RFE: T32 forms decode as their A32 twins" {
     }
 }
 
+test "T32 SUBS PC, LR, #imm8 (the exception return; MOVS PC, LR in Thumb) decodes as A32's (PLAN.md M33 FT-2)" {
+    const pairs = [_][3]u32{
+        .{ 0xe25ef004, 0xf3de, 0x8f04 }, // subs pc, lr, #4
+        .{ 0xe25ef000, 0xf3de, 0x8f00 }, // subs pc, lr, #0 (movs pc, lr; ERET)
+        .{ 0xe25ef0ff, 0xf3de, 0x8fff }, // subs pc, lr, #255
+    };
+    for (pairs) |p| {
+        const a = decodeA32(.v7a, p[0]);
+        try testing.expectEqual(Op.sub, a.op);
+        for ([_]decode.Profile{ .a_v7a, .a_v8a }) |prof| {
+            const t = decode.decodeWith(prof, null, @intCast(p[1]), @intCast(p[2]), false);
+            try testing.expectEqual(a.op, t.op);
+            try testing.expect(t.s);
+            try testing.expectEqual(@as(u4, 15), t.rd);
+            try testing.expectEqual(@as(u4, 14), t.rn);
+            try testing.expectEqual(a.op2.imm.value, t.op2.imm.value);
+            try testing.expectEqual(@as(u8, 4), t.len);
+        }
+        // The M profile has no such instruction.
+        try testing.expectEqual(Op.undefined, decode.decodeWith(.v7em, null, @intCast(p[1]), @intCast(p[2]), false).op);
+    }
+}
+
 test "what QEMU's max adds to AArch32 decodes with max alone and prints as the reference does" {
     const cases = @import("gen/max_disas_tests.zig").cases;
     const disas = @import("disas.zig");

@@ -116,7 +116,9 @@ with the MPU off too (the default map: execute-never from 0x80000000,
 0xf0000000 up executable only with SCTLR.V); SDIV/UDIV; the R5F's
 VFPv3-D16, without fused multiply-add or the half-precision conversions.
 `"cpu_index"` (default 0) is added to MPIDR's affinity: QEMU's CPU index
-of the first core where the board has others before it.
+of the first core where the board has others before it. It is the AArch32
+A and R profiles' alone (`armv4t`, `armv5te`, `armv7a`): a machine file of
+any other architecture that has it is refused.
 `tests/firmware/machines/zcu102-rpu.json` is QEMU's xlnx-zcu102 booted on
 its first RPU core (`cpu_index` 4) with a Cadence UART
 (`plugins/cadence_uart.lua`).

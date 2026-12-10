@@ -787,7 +787,9 @@ pub const Cpu = struct {
     fn syncMmu(self: *Cpu) void {
         const want = self.nvic.security or self.nvic.mpu.anyEnabled();
         if (want) {
-            self.space.mmu = .{ .ctx = self, .translate = accessCheck, .identity = true, .probe = accessProbe };
+            // QEMU's M-profile cores have 1 KiB pages: an access across
+            // one is checked part by part (target/arm/cpu.c's pagebits).
+            self.space.mmu = .{ .ctx = self, .translate = accessCheck, .identity = true, .probe = accessProbe, .granule = 0x400 };
         } else self.space.mmu = null;
         self.space.tlb.flush();
     }

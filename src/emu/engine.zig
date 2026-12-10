@@ -119,18 +119,23 @@ pub const MemFault = struct {
 
 /// Is `at` the first byte of the page after the one `va` is in, within an
 /// access of at most 16 bytes from `va`: the half of a page-crossing access
-/// (`AddressSpace.splitAccess`) that faulted.
-fn secondPage(va: u64, at: u64) bool {
-    const page = AddressSpace.PAGE;
+/// (`AddressSpace.splitAccess`) that faulted. `page` is where the MMU
+/// splits (`Mmu.granule`: 1 KiB for an MPU).
+fn secondPage(va: u64, at: u64, page: u64) bool {
     return at > va and at - va < 16 and at & (page - 1) == 0 and (va & ~(page - 1)) +% page == at;
 }
 
 test "a page-crossing access's fault names the second page's first byte (PLAN.md M31 EX-6)" {
-    try std.testing.expect(secondPage(0xffff87286fff, 0xffff87287000));
-    try std.testing.expect(secondPage(0x1ff9, 0x2000));
-    try std.testing.expect(!secondPage(0x2000, 0x2000));
-    try std.testing.expect(!secondPage(0x1000, 0x2000));
-    try std.testing.expect(!secondPage(0x1ffe, 0x2001));
+    const P = AddressSpace.PAGE;
+    try std.testing.expect(secondPage(0xffff87286fff, 0xffff87287000, P));
+    try std.testing.expect(secondPage(0x1ff9, 0x2000, P));
+    try std.testing.expect(!secondPage(0x2000, 0x2000, P));
+    try std.testing.expect(!secondPage(0x1000, 0x2000, P));
+    try std.testing.expect(!secondPage(0x1ffe, 0x2001, P));
+    // An MPU's 1 KiB pages (PLAN.md M33 FT-2).
+    try std.testing.expect(!secondPage(0x3fe, 0x400, P));
+    try std.testing.expect(secondPage(0x3fe, 0x400, 0x400));
+    try std.testing.expect(secondPage(0xffe, 0x1000, 0x400));
 }
 
 /// Something outside the CPU that can stop a run: a peripheral script error.
@@ -1260,7 +1265,7 @@ pub fn Engine(comptime Arch: type) type {
         /// fetch the MMU refused is a translation fault, whatever the lifter
         /// saw, and an LDRT's fault keeps its unprivileged translation.
         fn fault(self: *Self, kind: AccessKind, va: u64, pc: u64, err: AccessError) MemFault {
-            if (self.space.last_fault) |f| if (f.kind == kind and (f.va == va or secondPage(va, f.va)) and (kind == .fetch or f.err == err)) {
+            if (self.space.last_fault) |f| if (f.kind == kind and (f.va == va or secondPage(va, f.va, if (self.space.mmu) |m| m.granule else AddressSpace.PAGE)) and (kind == .fetch or f.err == err)) {
                 self.space.last_fault = null;
                 // An access across a page whose second page faulted names
                 // that page's first byte, as QEMU's softmmu does (mmu_lookup
