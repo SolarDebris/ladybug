@@ -1,0 +1,158 @@
+rd: 0 c0 c0 0 411fc153
+rd: 0 c0 c0 1 00000000
+rd: 0 c0 c0 2 00000000
+rd: 0 c0 c0 3 411fc153
+rd: 0 c0 c0 4 00001000
+rd: 0 c0 c0 5 c0000004
+rd: 0 c0 c0 6 411fc153
+rd: 0 c0 c0 7 411fc153
+rd: 0 c0 c1 0 00000131
+rd: 0 c0 c1 1 00000001
+rd: 0 c0 c1 2 00000400
+rd: 0 c0 c1 3 00000000
+rd: 0 c0 c1 4 00210030
+rd: 0 c0 c1 5 00000000
+rd: 0 c0 c1 6 01200000
+rd: 0 c0 c1 7 00000211
+rd: 0 c0 c2 0 02101111
+rd: 0 c0 c2 1 13112111
+rd: 0 c0 c2 2 21232141
+rd: 0 c0 c2 3 01112131
+rd: 0 c0 c2 4 00010142
+rd: 0 c0 c2 5 00000000
+rd: 0 c0 c2 6 00000000
+rd: 0 c0 c2 7 00000000
+rd: 0 c0 c3 0 00000000
+rd: 0 c0 c7 7 00000000
+rd: 1 c0 c0 0 00000000
+rd: 1 c0 c0 1 00000000
+rd: 1 c0 c0 7 00000000
+rd: 2 c0 c0 0 00000000
+rd: 0 c1 c0 0 00000000
+rd: 0 c1 c0 1 00000000
+rd: 0 c1 c0 2 c0000000
+rd: 0 c1 c1 0 undef 00000000
+rd: 0 c1 c1 1 undef 00000000
+rd: 0 c1 c1 2 undef 00000000
+rd: 0 c2 c0 0 undef 00000000
+rd: 0 c2 c0 1 undef 00000000
+rd: 0 c2 c0 2 undef 00000000
+rd: 0 c3 c0 0 00000000
+rd: 0 c5 c0 0 00000000
+rd: 0 c5 c0 1 00000000
+rd: 0 c5 c1 0 00000000
+rd: 0 c5 c1 1 00000000
+rd: 0 c6 c0 0 00000000
+rd: 0 c6 c0 1 00000000
+rd: 0 c6 c0 2 00000000
+rd: 0 c6 c1 0 00000000
+rd: 0 c6 c1 1 undef 00000000
+rd: 0 c6 c1 2 00000000
+rd: 0 c6 c1 3 undef 00000000
+rd: 0 c6 c1 4 00000000
+rd: 0 c6 c1 5 undef 00000000
+rd: 0 c6 c2 0 00000000
+rd: 0 c6 c2 1 undef 00000000
+rd: 0 c7 c4 0 00000000
+rd: 0 c9 c1 0 00000000
+rd: 0 c9 c1 1 00000000
+rd: 0 c9 c1 2 undef 00000000
+rd: 0 c9 c12 0 41151800
+rd: 0 c9 c12 1 00000000
+rd: 0 c9 c12 3 00000000
+rd: 0 c9 c12 5 00000000
+rd: 0 c10 c2 0 00000000
+rd: 0 c10 c2 1 00000000
+rd: 0 c11 c0 0 undef 00000000
+rd: 0 c12 c0 0 001000e0
+rd: 0 c12 c0 1 undef 00000000
+rd: 0 c13 c0 0 00000000
+rd: 0 c13 c0 1 00000000
+rd: 0 c13 c0 2 00000000
+rd: 0 c13 c0 3 00000000
+rd: 0 c13 c0 4 00000000
+rd: 0 c14 c0 0 undef 00000000
+rd: 0 c15 c0 0 undef 00000000
+wr: 0 c1 c0 1 undef 00000000
+rd: 0 c1 c0 1 00000000
+wr: 0 c1 c0 2 undef 00000000
+rd: 0 c1 c0 2 c0f00000
+wr: 0 c1 c0 2 undef 00000000
+wr: 0 c5 c0 0 undef 00000000
+rd: 0 c5 c0 0 ffffffff
+wr: 0 c5 c0 1 undef 00000000
+rd: 0 c5 c0 1 ffffffff
+wr: 0 c5 c1 0 undef 00000000
+rd: 0 c5 c1 0 00000000
+wr: 0 c6 c0 0 undef 00000000
+rd: 0 c6 c0 0 89abcdef
+wr: 0 c6 c0 1 undef 00000000
+rd: 0 c6 c0 1 00000000
+wr: 0 c6 c0 2 undef 00000000
+rd: 0 c6 c0 2 13572468
+wr: 0 c6 c2 0 undef 00000000
+rd: 0 c6 c2 0 00000005
+wr: 0 c6 c1 0 undef 00000000
+rd: 0 c6 c1 0 ffffffff
+wr: 0 c6 c1 2 undef 00000000
+rd: 0 c6 c1 2 fffffffe
+wr: 0 c6 c1 4 undef 00000000
+rd: 0 c6 c1 4 ffffffff
+wr: 0 c6 c2 0 undef 00000000
+rd: 0 c6 c2 0 00000005
+wr: 0 c6 c2 0 undef 00000000
+rd: 0 c6 c1 0 00000000
+wr: 0 c9 c1 0 undef 00000000
+rd: 0 c9 c1 0 00000000
+wr: 0 c9 c1 1 undef 00000000
+rd: 0 c9 c1 1 00000000
+wr: 0 c12 c0 0 undef 00000000
+rd: 0 c12 c0 0 001000e0
+wr: 0 c13 c0 1 undef 00000000
+rd: 0 c13 c0 1 fedcba98
+wr: 0 c13 c0 2 undef 00000000
+rd: 0 c13 c0 2 11111111
+wr: 0 c13 c0 3 undef 00000000
+rd: 0 c13 c0 3 22222222
+wr: 0 c13 c0 4 undef 00000000
+rd: 0 c13 c0 4 33333333
+wr: 2 c0 c0 0 undef 00000000
+rd: 2 c0 c0 0 0000000f
+wr: 0 c15 c5 0 undef 00000000
+wr: 0 c7 c5 0 undef 00000000
+wr: 0 c7 c5 4 undef 00000000
+wr: 0 c7 c10 4 undef 00000000
+wr: 0 c7 c10 5 undef 00000000
+wr: 0 c7 c14 1 undef 00000000
+wr: 0 c8 c7 0 undef 00000000
+wr: 0 c8 c3 0 undef 00000001
+wr: 0 c7 c0 4 undef 00000000
+wr: 0 c7 c8 0 undef 00000000
+wr: 0 c7 c4 0 undef 00000000
+rd: 0 c7 c4 0 fffff6ff
+wr: 0 c10 c2 0 undef 00000000
+rd: 0 c10 c2 0 12345678
+wr: 0 c10 c2 1 undef 00000000
+rd: 0 c10 c2 1 9abcdef0
+wr: 0 c3 c0 0 undef 00000000
+rd: 0 c3 c0 0 55555555
+wr: 0 c0 c0 4 undef 00000001
+wr: 0 c9 c1 2 undef 00000001
+wr: 0 c6 c1 1 undef 00000001
+wr: 0 c2 c0 0 undef 00000001
+wr: 0 c3 c0 0 undef 00000000
+wr: 0 c0 c0 0 undef 00000001
+sctlr: rr 00004000
+sctlr: back 00000000
+div: sdiv fffffff2
+div: udiv 55555550
+div: by0 00000000
+user: tpidruro 22222222
+user: tpidrurw 11111111
+user: sctlr cafef00d
+user: midr cafef00d
+user: undefs 00000003
+user: tpidrurw after 44444444
+user: tpidruro after 22222222
+undef: count 00000018
+DONE dc1e1e2a

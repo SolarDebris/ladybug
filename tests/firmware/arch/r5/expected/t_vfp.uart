@@ -1,0 +1,27 @@
+vfp: cpacr c0000000
+undef: vfp off 00000001
+vfp: cpacr all c0f00000
+vfp: cpacr none c0000000
+vfp: cpacr cp10 c0f00000
+undef: fpexc off 00000001
+vfp: fpsid 00000000
+vfp: mvfr0 10110221
+vfp: mvfr1 00000011
+vfp: fpexc 40000000
+undef: vmov imm 00000000
+undef: vldr d16 00000001
+undef: vmov d16 00000001
+undef: vfma 00000001
+undef: vfma.f64 00000001
+undef: vcvtb f16 00000001
+undef: vcvtb to16 00000001
+undef: vadd.i32 00000001
+undef: vdup 00000001
+undef: vmov scalar 00000000
+undef: vld1 00000001
+vfp: single 1ec6dac7
+vfp: double f19c1b3b
+vfp: convert dd8aa484
+vfp: vldm 5e651458
+undef: count 0000000b
+DONE fe799b58

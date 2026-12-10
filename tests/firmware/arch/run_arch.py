@@ -4,7 +4,7 @@ run them on the right QEMU board, and diff UART against the recorded expected/
 output. A companion to the Cortex-M ../run.py; once ladybug grows each
 frontend, point --ladybug at it and this compares its output/trace instead.
 
-    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|v8a32|a64|mips|mipsel|riscv|riscv64|xtensa|xtensa-lx106|x86|all] [--ladybug BIN]
+    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|v8a32|r5|a64|mips|mipsel|riscv|riscv64|xtensa|xtensa-lx106|x86|all] [--ladybug BIN]
 
 Each arch declares its QEMU board, CPU and (proposed) ladybug trace format.
 With --ladybug, every test is also run through `ladybug emu` and its UART is
@@ -274,6 +274,18 @@ ARCHES = {
         trace="pc r0-r12 sp lr xpsr  (as v7-M; secure state only)",
         oracle="oracle_qemu.py", omachine="mps3-an547", unicorn=False,
         lmachine="../machines/mps3-an547.json"),
+    # The R profile (PLAN.md M33 FT-2): the Cortex-R5F, QEMU's xlnx-zcu102
+    # booted on its first RPU core, the A53s left powered off.
+    "r5": dict(
+        dir="r5", make=["make", "-s"],
+        board="xlnx-zcu102", qemu="qemu-system-aarch64", cpu=None, mem="256M",
+        qemu_extra=["-smp", "6", "-global", "xlnx-zynqmp.boot-cpu=rpu-cpu[0]"],
+        elfs="build/*.elf",
+        trace="pc r0-r12 sp lr cpsr  (as A32)",
+        oracle="oracle_a32.py", omachine="xlnx-zcu102", unicorn=False,
+        oflags=["--mem", "256M", "--qemu", "qemu-system-aarch64",
+                "--qemu-args", "-smp 6 -global xlnx-zynqmp.boot-cpu=rpu-cpu[0]"],
+        lmachine="../machines/zcu102-rpu.json"),
     # The M-profile MPU (PLAN.md M33 FT-2): one source tree, built for each
     # core QEMU has an MPU on, on the board that has it -- PMSAv7 on the
     # M3/M4/M7, PMSAv8 on the M33 and M55 (Secure state).
@@ -306,7 +318,8 @@ def run_qemu(a, elf, timeout=25):
         # A flat ROM (x86) is the .bin beside the ELF, given as -bios.
         image = ["-bios", elf[:-4] + ".bin"] if a.get("image") == "bios" else ["-kernel", elf]
         cpu = a.get("cpus", {}).get(os.path.splitext(os.path.basename(elf))[0], a["cpu"])
-        cmd = [a["qemu"], "-M", board, "-cpu", cpu, "-m", a.get("mem", "256"),
+        # A board with its own cores (xlnx-zcu102) takes no -cpu.
+        cmd = [a["qemu"], "-M", board] + (["-cpu", cpu] if cpu else []) + ["-m", a.get("mem", "256"),
                "-display", "none", "-monitor", "none", "-serial", f"file:{ser}"] + image + \
             a.get("qemu_extra", []) + a.get("qemu_test_extra", {}).get(os.path.splitext(os.path.basename(elf))[0], [])
         uart, _ = qemu_oracle.run_until_done(cmd, ser, timeout, r"DONE |UNHANDLED|FAULT",
@@ -461,7 +474,7 @@ def main(argv=None):
         d = os.path.join(HERE, a["dir"])
         mk = subprocess.run(a["make"], cwd=d, capture_output=True, text=True)
         elfs = sorted(glob.glob(os.path.join(d, a["elfs"])))
-        print(f"\n== {name}  (QEMU -M {a['board']} -cpu {a['cpu']}; trace: {a['trace']})")
+        print(f"\n== {name}  (QEMU -M {a['board']} {'-cpu ' + a['cpu'] if a['cpu'] else 'its own cores'}; trace: {a['trace']})")
         # Every test with an expected UART must have been built: a `make`
         # that failed, or built only some, would otherwise shrink the total
         # and still read N/N (PLAN.md M32 BUG-1).
