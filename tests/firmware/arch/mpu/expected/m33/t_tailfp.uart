@@ -1,0 +1,25 @@
+tailfp: lazy 00000011
+tailfp: lazy 00000022
+tailfp: lazy ffffffff
+tailfp: lazy 80000000
+tailfp: lazy ffffffe9
+tailfp: lazy 00000000
+tailfp: lazy c000003d
+tailfp: lazy c000003c
+tailfp: s0 3f800000
+tailfp: s1 3f800000
+tailfp: ctl 0000000c
+tailfp: fpccr c000003c
+tailfp: eager 00000011
+tailfp: eager 00000022
+tailfp: eager ffffffff
+tailfp: eager 80000000
+tailfp: eager ffffffe9
+tailfp: eager 00000000
+tailfp: eager 8000003c
+tailfp: eager 8000003c
+tailfp: s0 3f800000
+tailfp: s1 3f800000
+tailfp: ctl 0000000c
+tailfp: fpccr 8000003c
+DONE 5ed261d2

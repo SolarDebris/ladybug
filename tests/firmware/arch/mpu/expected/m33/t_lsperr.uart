@@ -1,0 +1,8 @@
+lsperr: after_s0 40400000
+lsperr: svc_fpccr c000003c
+lsperr: thread_s0 00000000
+lsperr: n 00000001
+lsperr: cfsr 00000020
+lsperr: hard 00000000
+lsperr: sfsr 00000000
+DONE 5b3a974b

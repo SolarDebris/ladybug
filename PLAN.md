@@ -8451,6 +8451,69 @@ and are kept, so they have gaps.
   (mpu regions default 8), fuzzing ~2.5x slower; a lazy-FP save the MPU
   refuses becomes a SecureFault (QEMU: MemManage MLSPERR); v8-M
   unstacking the MPU refuses locks up (QEMU: MUNSTKERR).
+
+  *Proofreading fixes done (2026-12-10).* Four of the proofreader's
+  findings, each against QEMU 11.1.1 (m_helper.c, armv7m_nvic.c). (1) A
+  core restore dropped the block cache whenever the core had MPU regions
+  (every M3/M4/M7: `tb_flush = ... or regions != 0`), so `ladybug fuzz`
+  on tests/firmware/fuzz/parser.json (M3, seed 1, 20000 execs) ran at
+  about half the pre-FT-2 rate; it now drops them only when the restored
+  SAU or MPU is on (blocks lifted under the MPU are keyed MODE_MPU, so
+  with it off none can match). ReleaseFast, rounds interleaved, pre-FT-2
+  / FT-2 / this fix: 28.3-28.9k / 12.9-13.2k / 23.5-23.8k exec/s (three
+  rounds, the final build), and 23.5-25.8k / 10.2-11.3k / 19.4-20.7k
+  (five rounds, a busier host). The remaining ~17% is not the flush;
+  not found (see the finding below). Unit test: "a core restore drops the block cache only when the
+  MPU it restores is on". (2) Lazy FP preservation is QEMU's
+  v7m_preserve_fp_state: saved as the context FPCCR recorded (S, USER,
+  HFRDY clear for negative priority) rather than the running code; the
+  MPU's refusal a MemManage MLSPERR (it was a SecureFault on every core),
+  the SAU's SecureFault LSPERR, a bus error BusFault LSPERR, a context
+  without the FPU a NOCP UsageFault; pended and escalated by FPCCR's RDY
+  bits (armv7m_nvic_set_pending_lazyfp), taken at once only if it may
+  preempt -- otherwise the FP instruction completes and the fault waits
+  (from an SVC handler, until its return tail-chains to it). For that,
+  exception entry and VLSTM set FPCCR's RDY bits as UpdateFPCCR does
+  (MMRDY, BFRDY, UFRDY, SFRDY, HFRDY from the priority; HFRDY was always
+  set, the others never), an FP instruction sets FPCCR.S to its Security
+  state and, in Secure state, starts a context with CONTROL.SFPA (it set
+  FPCA only), and an ARMv8-M FPCCR write keeps S, SFRDY, UFRDY and the
+  Secure-only bits. (3) Stacking and unstacking faults are QEMU's on
+  ARMv7-M too, its v7m_push_stack/v7m_stack_read being the same for both:
+  a frame word refused or failing pends MemManage MSTKERR/MUNSTKERR (or
+  SecureFault, or BusFault STKERR/UNSTKERR), escalated to HardFault by
+  priority as well as by being disabled (only the latter before); an
+  entry takes it if more urgent, a return takes it on the frame still
+  stacked (r0-r3 and r12 as far as popped) where both profiles locked
+  up; a failure in the FP part of a return zeroes S0-S15 and FPSCR and
+  the return completes, the fault taken after. A lockup is left only
+  where QEMU aborts (HardFault itself cannot preempt). (4) The gate
+  runs the proofreader's tests: v6m t_tail (the tail-chain fix on
+  microbit), and in the mpu suites t_unstk (M3, M4, M7, M33, M55),
+  t_lsperr (M4, M7, M33) and t_tailfp (M4, M7, M33, M55; lazy and
+  immediate FP stacking), the FP ones built softfp for each core's FPU;
+  each UART and trace equal to QEMU's. A v7 return that tail-chains now
+  traces its exception_return before the new exception_entry (it came
+  after, pointing at the new handler; unit test "a tail-chained ARMv7-M
+  return traces the return, then the entry"). Unit test for (3) on v7:
+  "an ARMv7-M return whose frame the MPU refuses takes MemManage
+  MUNSTKERR on it". Not done: t_lsperr on the M55 -- QEMU's MVE keeps
+  FPSCR.LTPSIZE, which the unwritten FP frame's FPSCR of 0 sets to 0, and
+  its next LE then takes an INVSTATE UsageFault (escalated); ladybug has
+  no LTPSIZE (nor VPR, which QEMU's lazy save also stores, at FPCAR+0x44).
+  Findings, left: FPCCR (and FPCAR, FPDSCR) are one register, not banked
+  by Security state, with SPLIMVIOL not kept, no TS (S16-S31) stacking
+  and MONRDY never set (no DebugMonitor); immediate (LSPEN clear) FP
+  stacking does not zero S0-S15 and FPSCR afterwards as QEMU's does; a
+  new FP context merges FPDSCR's modes into FPSCR where QEMU sets FPSCR
+  to FPDSCR; an ARMv8-M exception return emits no exception_return trace
+  event at all, and its INVPC/INVIS faults stack a new frame where QEMU
+  tail-chains on the old one; the exception_entry event names the
+  exception asked for, not a derived one taken instead; and the M3
+  fuzz loop's remaining ~17% against pre-FT-2 (no profiler here; the
+  flushes are cheap; the candidates are the larger NVIC copied per
+  restore, `mode()`'s MPU test per block and ipsr/faultmask now in
+  `engine_state`). The trace corpus gains arch/v6m/t_tail (127 runs).
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console

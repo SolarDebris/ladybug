@@ -13,6 +13,7 @@ arch/v6m/t_alu
 arch/v6m/t_fault
 arch/v6m/t_hello
 arch/v6m/t_ldst
+arch/v6m/t_tail
 arch/v81m/t_clrm
 arch/v81m/t_csel
 arch/v81m/t_hello

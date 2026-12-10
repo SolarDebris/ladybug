@@ -3,7 +3,7 @@
 CC := clang
 CFLAGS := --target=thumbv6m-none-eabi -mcpu=cortex-m0 -mthumb -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -Wall -Wextra -Wno-unused-parameter -ffunction-sections
-TESTS := t_hello t_alu t_ldst t_fault
+TESTS := t_hello t_alu t_ldst t_fault t_tail
 all: $(TESTS:%=build/%.elf)
 build/%.o: src/%.c src/rt.h
 	@mkdir -p build
