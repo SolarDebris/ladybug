@@ -8732,6 +8732,41 @@ and are kept, so they have gaps.
   EXTI from GPIO edges (inputs do not change). Staging: this design; the
   F0 (models, manifest, machine file, build and examples in the library
   check), committed when verified; then the L0 the same way.
+
+  *Done, the STM32F0 and STM32L0 (2026-12-10).* As designed, in two
+  commits. Families `stm32f0` and `stm32l0` with every model the design
+  lists; `dma_ch` and `exti` in stm32.lua; the RCC `f0`/`l0`, PWR `l0`
+  and FLASH `l0` branches; the USART's DMA hook takes a request name
+  beside the H7's DMAMUX id; `dma_kick` runs an entry's own `run`, so the
+  stream DMA's entries are unchanged. One design call was wrong:
+  scaffold did need code. cmsis-svd-data's STM32F072x.svd has no
+  `<cpu>`, and scaffold took the default M4 for an M0 part. It now asks
+  `cpuAlias` for the SVD's device name when the SVD names no core (a
+  scaffold.zig test, which failed first; every check SVD has a `<cpu>`).
+  STM32L0x3.svd's interrupt numbers are wrong (shifted), so the manifest's
+  are used, and it names the LPUART `LPUSART1`, which the USART model's
+  globs match. The reference: the examples' own consoles and verdicts,
+  since QEMU has no F0 or L0 board. The two UART_HyperTerminal_DMA
+  examples print no closing line: the check reads their LEDs from
+  --mmio-log (LED1/LED2 on through BRR; the error LED never). The timer
+  checks are the HAL's PSC/ARR: F0 47/999 every 48000 instructions, L0
+  1/999 every 2000. All pass in library_check.py on scaffold's first
+  round from the SVD (f0-uart-dma, f0-timebase, l0-printf, l0-lpuart-dma,
+  l0-timebase), and the two DMA examples also on
+  machines/nucleo-f072rb.json and machines/nucleo-l073rz.json (the L0's
+  data EEPROM as RAM). build_library.sh pins both Cubes' files, the
+  submodule tarballs (the L0 EVAL BSP also needs the mfxstm32l152
+  component), the SVDs and each ELF; two clean builds gave the same
+  bytes. The existing families' check: the H7's three examples, the
+  G474, and P2IM PLC and CNC were run on scaffold's first round with the
+  base commit's stm32.lua and manifest and with the new ones. Machine
+  files, consoles, stops and --mmio-log over 0x40000000-0x60000000 were
+  byte-identical (3.2M lines for the H7's DMA example). Unit tests: the
+  new models in lua_plugin.zig (RCC/PWR/FLASH ready bits and keys,
+  dma_ch's fixed and CSELR requests and memory-to-memory with shared
+  lines, EXTI), and the shipped manifest's F0 and L0 in modellib.zig.
+  Not done: everything the design puts out of scope; the F0's USART3/4
+  and the L0's USART4/5 raise no DMA requests (no example uses them).
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

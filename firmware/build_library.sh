@@ -59,6 +59,14 @@
 #   stm32f0/timebase_tim.elf     STM32F070RB-Nucleo HAL/HAL_TimeBase_TIM: the
 #                                HAL tick from TIM6's interrupt
 #   stm32f0/STM32F072x.svd       cmsis-svd-data's
+#   stm32l0/uart_printf.elf      STM32CubeL0 v1.12.4 STM32L073Z-EVAL
+#                                UART/UART_Printf: printf on USART2 from MSI
+#   stm32l0/lpuart_dma.elf       UART/UART_LowPower_HyperTerminal_DMA: LPUART1
+#                                through DMA1 channels 2 and 3 (CSELR), ten
+#                                characters received and sent back
+#   stm32l0/timebase_tim.elf     NUCLEO-L053R8 HAL/HAL_TimeBase_TIM: the HAL
+#                                tick from TIM6's interrupt
+#   stm32l0/STM32L0x3.svd        cmsis-svd-data's
 #
 #   firmware/build_library.sh           build them
 #   firmware/build_library.sh --verify  only check what is present
@@ -137,6 +145,22 @@ STM32F0_EXAMPLES=(
     "timebase_tim ca81fc8faba84eafc0f93afb6c55766e2b460b96c9927f934b9a6e46c09bb7ac"
 )
 
+CUBEL0_COMMIT=55f74a2b83d86dba63ca4da9a978b677a63a16a1   # STM32CubeL0 v1.12.4
+CUBEL0_SUBS=(
+    "Drivers/STM32L0xx_HAL_Driver stm32l0xx_hal_driver 9f614d91f5a4aa094a86c7ee3ca9292e8492f2c0 7e7845dd54466e02254aaad781612f5c024717b85a24d004368f902abb6ea86d"
+    "Drivers/CMSIS/Device/ST/STM32L0xx cmsis_device_l0 7b7ae8cd71437331e1d7824f157d00c7bb4a5044 5f329930708f646549aa7f3b10c0dc0b6ebaee4addf427f10df4372c3779dee3"
+    "Drivers/BSP/STM32L073Z_EVAL stm32l073z-eval-bsp ae7ff92a64b51c8927393bae1a00cee92797db3f cdd90bbf977282684a316315ea84c1248044df66de3860dbb8d703e22f043051"
+    "Drivers/BSP/STM32L0xx_Nucleo stm32l0xx-nucleo-bsp f33840797523ff2fc9f3eeaf944f3cc96fe64500 7200816890d4fea03b05f4ca8ef83f3ffb76ffa84244813b51ac568347815c0f"
+    "Drivers/BSP/Components/Common stm32-bsp-common defdf38cdc32c81daa9486d5b4b56358b6645c80 b68ae42e03f89a81a1e47852150fba4f24b1098a29eee229a341b80d9990cba3"
+    "Drivers/BSP/Components/mfxstm32l152 stm32-mfxstm32l152 d597607ed4cfebbe2931f4422423f829b12b979d 9834f3161ed7956a9da77aa7cc7b5ae7d52b58c875320d4db3d570ff8f9ca487"
+)
+L0X3_SVD_SHA=e01ece3aabc8a3c5a99d69c76db4a3c41054a2345f98b8c2e910c0862b153be0
+STM32L0_EXAMPLES=(
+    "uart_printf 38abfe44352e1eb0385aa76e6b967de934169bc1c14bd7a3daab580074129cbb"
+    "lpuart_dma 8bde2885a9dd94cef450e969f716eb93d6420dbfc3c1d49460a9a4964a4dd61d"
+    "timebase_tim 4d7e38ec1004c24c9a1159aeef699c61c9c53c365887a364aa2bde53be1f90e3"
+)
+
 say() { printf '==> %s\n' "$*" >&2; }
 
 fetch() {
@@ -189,6 +213,11 @@ verify() {
         check "${2:-}" "$DEST/stm32f0/$1.elf"
     done
     check "$F072_SVD_SHA" "$DEST/stm32f0/STM32F072x.svd"
+    for e in "${STM32L0_EXAMPLES[@]}"; do
+        set -- $e
+        check "${2:-}" "$DEST/stm32l0/$1.elf"
+    done
+    check "$L0X3_SVD_SHA" "$DEST/stm32l0/STM32L0x3.svd"
 }
 
 arm_toolchain() {
@@ -404,11 +433,38 @@ build_stm32f0() {
     "$tc/bin/arm-none-eabi-size" "$DEST"/stm32f0/*.elf >&2
 }
 
+build_stm32l0() {
+    local tc; tc="$(arm_toolchain)" || exit 1
+    local t; t="$(cube_tree STM32CubeL0 "$CUBEL0_COMMIT" stm32l0 "${CUBEL0_SUBS[@]}")" || exit 1
+    local hal=Drivers/STM32L0xx_HAL_Driver/Src/stm32l0xx_hal
+    local uart=(Src/system_stm32l0xx.c "$hal.c" "${hal}_cortex.c" "${hal}_dma.c" "${hal}_gpio.c" "${hal}_rcc.c" "${hal}_rcc_ex.c"
+        "${hal}_uart.c" "${hal}_uart_ex.c")
+    local pj=STM32L073Z-EVAL/Examples/UART/UART_Printf
+    build_m0_example "$tc" "$t" stm32l0 uart_printf "$pj" cortex-m0plus "-DSTM32L073xx -DUSE_STM32L073Z_EVAL" STM32L073Z_EVAL \
+        STM32L073Z_EVAL/STM32L073VZ_FLASH.ld startup_stm32l073xx.s \
+        "${uart[@]}" SW4STM32/syscalls.c Src/main.c Src/stm32l0xx_hal_msp.c Src/stm32l0xx_it.c Drivers/BSP/STM32L073Z_EVAL/stm32l073z_eval.c
+    pj=STM32L073Z-EVAL/Examples/UART/UART_LowPower_HyperTerminal_DMA
+    build_m0_example "$tc" "$t" stm32l0 lpuart_dma "$pj" cortex-m0plus "-DSTM32L073xx -DUSE_STM32L073Z_EVAL" STM32L073Z_EVAL \
+        STM32L073Z_EVAL/STM32L073VZ_FLASH.ld startup_stm32l073xx.s \
+        "${uart[@]}" Src/main.c Src/stm32l0xx_hal_msp.c Src/stm32l0xx_it.c Drivers/BSP/STM32L073Z_EVAL/stm32l073z_eval.c
+    pj=NUCLEO-L053R8/Examples/HAL/HAL_TimeBase_TIM
+    build_m0_example "$tc" "$t" stm32l0 timebase_tim "$pj" cortex-m0plus "-DSTM32L053xx -DUSE_STM32L0XX_NUCLEO" STM32L0xx_Nucleo \
+        STM32L053R8_NUCLEO/STM32L053R8Tx_FLASH.ld startup_stm32l053xx.s \
+        "${hal}_tim.c" "${hal}_rcc.c" "${hal}_flash_ex.c" Src/system_stm32l0xx.c "$hal.c" "${hal}_dma.c" "${hal}_pwr_ex.c" \
+        "${hal}_rcc_ex.c" "${hal}_gpio.c" Drivers/BSP/STM32L0xx_Nucleo/stm32l0xx_nucleo.c "${hal}_tim_ex.c" "${hal}_spi.c" \
+        "${hal}_adc_ex.c" Src/main.c Src/stm32l0xx_hal_timebase_tim.c Src/stm32l0xx_hal_msp.c "${hal}_adc.c" Src/stm32l0xx_it.c \
+        "${hal}_cortex.c" "${hal}_flash.c" "${hal}_pwr.c"
+    fetch "https://raw.githubusercontent.com/cmsis-svd/cmsis-svd-data/$SVD_COMMIT/data/STMicro/STM32L0x3.svd" "$L0X3_SVD_SHA" "$DL/stm32l0/STM32L0x3.svd"
+    cp "$DL/stm32l0/STM32L0x3.svd" "$DEST/stm32l0/STM32L0x3.svd"
+    "$tc/bin/arm-none-eabi-size" "$DEST"/stm32l0/*.elf >&2
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_rp2040; build_stm32h7; build_stm32f0; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     rp2040) build_rp2040 ;;
     stm32h7) build_stm32h7 ;;
     stm32f0) build_stm32f0 ;;
-    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0]" >&2; exit 2 ;;
+    stm32l0) build_stm32l0 ;;
+    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0]" >&2; exit 2 ;;
 esac

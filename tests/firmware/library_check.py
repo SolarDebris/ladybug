@@ -84,6 +84,16 @@ and STM32CubeL0 v1.12.4's examples as their SW4STM32 projects build them
   f0-timebase        STM32F070RB-Nucleo HAL_TimeBase_TIM: TIM6 as the HAL
                      tick, PSC 47 and ARR 999 from the 48 MHz the HAL reads
                      back, its interrupt every 48000 instructions
+  l0-printf          STM32L073Z-EVAL UART_Printf: printf on USART2 from MSI
+                     at 2.097 MHz to its "Test finished successfully" line
+  l0-lpuart-dma      STM32L073Z-EVAL UART_LowPower_HyperTerminal_DMA: LPUART1
+                     through DMA1 channels 2 and 3 as CSELR selects them, its
+                     banner and ten characters echoed back; LED1 and LED2
+                     (PE4/PE5, active low) on, LED3 (PD1, the error) never;
+                     also on machines/nucleo-l073rz.json
+  l0-timebase        NUCLEO-L053R8 HAL_TimeBase_TIM: TIM6 as the HAL tick at
+                     MSI range 5 (PSC 1: the HAL's 2097152 / 1000000 - 1),
+                     its interrupt every 2000 instructions
 
 Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
 images in firmware/images/agent-trial/; firmware/build_library.sh's).
@@ -164,6 +174,14 @@ EXAMPLES = {
                                 "using keyboard :\n\r0123456789"]),
     "f0-timebase": (os.path.join(LIB, "stm32f0/timebase_tim.elf"), os.path.join(LIB, "stm32f0/STM32F072x.svd"), None,
                     3_000_000, []),
+    "l0-printf": (os.path.join(LIB, "stm32l0/uart_printf.elf"), os.path.join(LIB, "stm32l0/STM32L0x3.svd"), None,
+                  3_000_000, ["\n\r UART Printf Example: retarget the C library printf function to the UART\n\r",
+                              "** Test finished successfully. **"]),
+    "l0-lpuart-dma": (os.path.join(LIB, "stm32l0/lpuart_dma.elf"), os.path.join(LIB, "stm32l0/STM32L0x3.svd"), None,
+                      3_000_000, ["\n\r ****UART-Hyperterminal communication based on DMA****\n\r Enter 10 characters "
+                                  "using keyboard :\n\r0123456789"]),
+    "l0-timebase": (os.path.join(LIB, "stm32l0/timebase_tim.elf"), os.path.join(LIB, "stm32l0/STM32L0x3.svd"), None,
+                    3_000_000, []),
 }
 
 
@@ -223,7 +241,21 @@ EXAMPLE_RUNS = {
                     "shipped": os.path.join(ROOT, "machines", "nucleo-f072rb.json")},
     "f0-timebase": {"mmio_log": "0x40001000+0x400",
                     "check": tim_tick(0x40001000, 47, 999, 33, 48_000, ("TIM6_DAC_IRQHandler",))},
+    "l0-printf": {"end": "Test finished successfully. **"},
+    "l0-lpuart-dma": {"console_in": "0123456789", "mmio_log": "0x50000c00+0x800",
+                      "check": lambda log, stop: leds_l0(log, stop),
+                      "shipped": os.path.join(ROOT, "machines", "nucleo-l073rz.json")},
+    "l0-timebase": {"mmio_log": "0x40001000+0x400",
+                    "check": tim_tick(0x40001000, 1, 999, 33, 2_000, ("TIM6_DAC_IRQHandler",))},
 }
+
+
+def leds_l0(log, stop):
+    """STM32L073Z-EVAL's LEDs are on two ports: LED1/LED2 on GPIOE (PE4,
+    PE5), LED3 on GPIOD (PD1), both in the one --mmio-log window."""
+    ok_e, e = leds(0x50001000, (4, 5), ())(log, stop)
+    ok_d, d = leds(0x50000c00, (), (1,))(log, stop)
+    return ok_e and ok_d, f"GPIOE {e}; GPIOD {d}"
 
 
 def usb_lowlevel(c):
