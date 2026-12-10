@@ -1,0 +1,44 @@
+r32 below: ok 00000000
+r32 in: dabt fsr 0000080d
+r32 in: dabt far 00800020
+r32 end: dabt fsr 0000080d
+r32 end: dabt far 0080003c
+r32 after: ok 00000000
+r32 rd: ok 00000000
+r32 again: dabt fsr 0000080d
+r32 again: dabt far 00800024
+unal 1k: dabt fsr 0000080d
+unal 1k: dabt far 00800400
+unal 1k: ok 00000000
+unal 32: ok 00000000
+unal 32h: ok 00005a00
+unal 32w: dabt fsr 0000080d
+unal 32w: dabt far 0080003e
+unal 4k: dabt fsr 0000080d
+unal 4k: dabt far 00801000
+srd64: dabt fsr 0000000d
+srd64: dabt far 00801000
+srd64: dabt fsr 0000000d
+srd64: dabt far 0080103c
+x run: pabt fsr 0000000d
+x run: pabt far 00802020
+x run2: pabt fsr 0000000d
+x run2: pabt far 00802020
+x 3000: ok 00000001
+t32 32: pabt fsr 0000000d
+t32 32: pabt far 00805020
+t32 1k: pabt fsr 0000000d
+t32 1k: pabt far 00805400
+priv b priv: ok 00000002
+priv r priv: ok e12fff1e
+usr b priv: pabt fsr 0000000d
+usr b priv: pabt far 00806020
+usr r priv: dabt fsr 0000000d
+usr r priv: dabt far 00806024
+usr b priv2: pabt fsr 0000000d
+usr b priv2: pabt far 00806020
+priv b priv2: ok 00000002
+x run3: ok 00000010
+x: dabts 00000009
+x: pabts 00000006
+DONE 35e77e5c

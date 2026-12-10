@@ -2108,7 +2108,9 @@ pub const Cpu = struct {
     /// A PMSA core's access hook: every access looked up (`pmsa.zig`),
     /// the address unchanged.
     fn pmsaHook(self: *Cpu) emu.space.Mmu {
-        return .{ .ctx = self, .translate = pmsaTranslate, .probe = pmsaProbe, .identity = true };
+        // QEMU's PMSA cores have 1 KiB pages: an access across one is two
+        // lookups (target/arm/cpu.c's pagebits).
+        return .{ .ctx = self, .translate = pmsaTranslate, .probe = pmsaProbe, .identity = true, .granule = 0x400 };
     }
 
     fn pmsaNeed(kind: emu.space.AccessKind) u3 {
