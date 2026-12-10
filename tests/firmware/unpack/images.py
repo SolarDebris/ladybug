@@ -378,6 +378,57 @@ def jffs2_small(endian: str = "<") -> bytes:
     return j.image()
 
 
+# --- UBI (the kernel's ubi-media.h; ubinize's layout) -------------------------
+
+def ubi_crc(b: bytes) -> int:
+    """crc32_le(UBI_CRC32_INIT, ...): seeded with ~0, no final inversion."""
+    return ~binascii.crc32(b) & 0xFFFFFFFF
+
+
+def ubi(volumes: list, peb: int = 8192, vid_off: int = 64, data_off: int = 128, image_seq: int = 0x1234,
+        free: int = 1, stale: bool = False) -> bytes:
+    """`volumes`: [(name, bytes, static)], volume ids from 0. With
+    `stale`, a first volume's LEB 0 is written twice, the older copy
+    (lower sqnum) first."""
+    leb = peb - data_off
+    sq = [0]
+
+    def ec() -> bytes:
+        h = b"UBI#" + bytes([1, 0, 0, 0]) + struct.pack(">QIII", 1, vid_off, data_off, image_seq) + b"\0" * 32
+        return h + struct.pack(">I", ubi_crc(h))
+
+    def block(vol_type, vol_id, lnum, data, used_ebs, compat=0, static=False) -> bytes:
+        sq[0] += 1
+        dsize, dcrc = (len(data), ubi_crc(data)) if static else (0, 0)
+        h = b"UBI!" + struct.pack(">BBBBII4sIIII4sQ12s", 1, vol_type, 0, compat, vol_id, lnum, b"\0" * 4,
+                                  dsize, used_ebs if static else 0, 0, dcrc, b"\0" * 4, sq[0], b"\0" * 12)
+        h += struct.pack(">I", ubi_crc(h))
+        p = ec() + b"\xff" * (vid_off - 64) + h
+        p += b"\xff" * (data_off - len(p)) + data
+        return p + b"\xff" * (peb - len(p))
+
+    slots = min(128, leb // 172)
+    vtbl = b""
+    for i in range(slots):
+        if i < len(volumes):
+            name, data, static = volumes[i]
+            nb = name.encode()
+            r = struct.pack(">IIIBBH128sB23s", (len(data) + leb - 1) // leb or 1, 1, 0, 2 if static else 1, 0,
+                            len(nb), nb, 0, b"\0" * 23)
+        else:
+            r = b"\0" * 168
+        vtbl += r + struct.pack(">I", ubi_crc(r))
+    pebs = [block(1, 0x7FFFEFFF, 0, vtbl, 0, compat=5), block(1, 0x7FFFEFFF, 1, vtbl, 0, compat=5)]
+    for vid, (name, data, static) in enumerate(volumes):
+        lebs = [data[i:i + leb] for i in range(0, len(data), leb)] or [b""]
+        for lnum, d in enumerate(lebs):
+            if stale and vid == 0 and lnum == 0:
+                pebs.append(block(2 if static else 1, vid, lnum, b"\xa5" * len(d), len(lebs), static=static))
+            pebs.append(block(2 if static else 1, vid, lnum, d, len(lebs), static=static))
+    pebs += [ec() + b"\xff" * (peb - 64)] * free
+    return b"".join(pebs)
+
+
 def fixtures() -> dict:
     p = payload
     k, r = p(700, 1), p(1500, 2)
@@ -406,6 +457,7 @@ def fixtures() -> dict:
         "hostile.cpio": hostile_cpio(),
         "fs-le.jffs2": jffs2_small("<"),
         "fs-be.jffs2": jffs2_small(">"),
+        "fs.ubi": ubi([("rootfs", p(12000, 30), False), ("cfg", p(3000, 31), True)], stale=True),
     }
 
 

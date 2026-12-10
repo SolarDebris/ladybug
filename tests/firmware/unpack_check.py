@@ -30,7 +30,10 @@ the directories -- with what a reference tool extracts from the same image:
                (zlib, rtime, lzo, none; unpack/images.py's writer: no
                mkfs.jffs2 here) and a small one with versions, a deletion,
                a device: jefferson -d
-  bcmtag       a crafted BCM63xx tag: no reference tool exists here, so a
+  ubi-*        UBI images (NOR- and NAND-like, a LEB written twice; images.py's
+               writer: no ubinize here) of a squashfs, a static and a
+               dynamic volume: ubireader_extract_images, unsquashfs
+  bcmtag      a crafted BCM63xx tag: no reference tool exists here, so a
                round trip of the writer in unpack/images.py only
 
 The Python tools come from a venv (LADYBUG_UNPACK_VENV, default
@@ -598,10 +601,46 @@ def case_jffs2(c: Check) -> None:
             c.ok(f"jffs2-{tag} deleted", all(norm(f["path"]) != "gone" for f in node["files"]), "gone listed")
 
 
+def case_ubi(c: Check) -> None:
+    d = c.dir("ubi")
+    src = os.path.join(d, "src")
+    os.makedirs(src)
+    source_tree(src)
+    sq = os.path.join(d, "root.sqfs")
+    subprocess.run(["mksquashfs", src, sq, "-comp", "xz", "-noappend", "-quiet", "-no-progress"], check=True,
+                   stdout=subprocess.DEVNULL)
+    with open(sq, "rb") as f:
+        root = f.read()
+    for tag, kw in (("nor", dict(peb=0x10000, vid_off=64, data_off=128)),
+                    ("nand", dict(peb=0x20000, vid_off=2048, data_off=4096, stale=True)),
+                    ("small", dict(peb=0x2000, vid_off=64, data_off=128, free=3))):
+        p = os.path.join(d, f"{tag}.ubi")
+        with open(p, "wb") as f:
+            f.write(images.ubi([("rootfs", root, False), ("u-boot-env", images.payload(5000, 40), True),
+                                ("data", images.payload(70000, 41), False)], **kw))
+        ref = os.path.join(d, f"ref-{tag}")
+        subprocess.run(["timeout", "-s", "KILL", "120", c.tool("ubireader_extract_images"), "-o", ref, p],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        want = {}
+        for base, _, files in os.walk(ref):
+            for n in files:
+                m = re.match(r"img-\d+_vol-(.*)\.ubifs$", n)
+                if m:
+                    want[m.group(1)] = sha_file(os.path.join(base, n))
+        out = os.path.join(d, f"out-{tag}")
+        j = c.unpack(p, out)
+        u = first(j, "ubi")
+        got = {f["path"]: f["sha256"] for f in u["files"]} if u else {}
+        c.ok(f"ubi-{tag} volumes", got == want and len(want) == 3, f"ours {sorted(got)} ubireader {sorted(want)}")
+        sub = os.path.join(d, f"sq-{tag}")
+        os.makedirs(sub)
+        compare_squash(c, f"ubi-{tag} rootfs", first(j, "squashfs"), out, sq, sub)
+
+
 CASES = {
     "cpio": case_cpio, "hostile": case_hostile, "dfu": case_dfu, "mcuboot": case_mcuboot, "esp": case_esp,
     "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams,
-    "bcmtag": case_bcmtag, "squashfs": case_squashfs, "jffs2": case_jffs2,
+    "bcmtag": case_bcmtag, "squashfs": case_squashfs, "jffs2": case_jffs2, "ubi": case_ubi,
 }
 
 
