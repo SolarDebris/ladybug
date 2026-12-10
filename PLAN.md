@@ -8918,6 +8918,22 @@ and are kept, so they have gaps.
   lines, EXTI), and the shipped manifest's F0 and L0 in modellib.zig.
   Not done: everything the design puts out of scope; the F0's USART3/4
   and the L0's USART4/5 raise no DMA requests (no example uses them).
+
+  *Done, the proofreading fixes (2026-12-10).* (5) The L0 FLASH let PECR
+  be written while PELOCK was set (a write of 0 cleared PRGLOCK and
+  PELOCK without keys), and a wrong key restarted the sequence. Now
+  (RM0377 3.3.4) PECR ignores writes while PELOCK is set, its three lock
+  bits are set by a write but cleared only by their keys, and a wrong key
+  (a wrong value or order) in PEKEYR, PRGKEYR or OPTKEYR keeps that lock
+  until reset. The bus error the part raises on a wrong key is not
+  modelled (a write is never refused by the model). Only the L0 layout
+  has the new fields (`pelock`, `rs`, `sticky`); the other families' key
+  path is unchanged. Test: lua_plugin.zig's L0 FLASH test; the existing
+  F0/L0 test and the library check's L0 examples unchanged. (6)
+  cpuAlias's prefixes: STM32WB0x (`stm32wb0`, Cortex-M0+) and STM32WBA
+  (`stm32wba`, M33) matched `stm32wb` (M4), the LPC11U6x/E6x (`lpc11u6`,
+  `lpc11e6`, M0+) `lpc11` (M0); added, with a machine_file.zig test of
+  those names beside the WB55/WB15/LPC1114/LPC11U37 that keep theirs.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

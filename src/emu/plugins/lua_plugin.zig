@@ -3320,6 +3320,51 @@ test "stm32 F0/L0 RCC, PWR and FLASH: the ready bits, MSI range, VOSF and PECR's
     try testing.expectEqual(0x80, try ts.load(0x4003_2010));
 }
 
+test "stm32 L0 FLASH: PECR is read-only while PELOCK is set, its locks only set by a write, a wrong key locks until reset (RM0377 3.3.4)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv6m", "cpu": "cortex-m0+", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "fll", "plugin": "lib-stm32", "model": "flash", "base": "0x40022000", "size": "0x400", "args": { "family": "l0" } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    const pecr = 0x4002_2004;
+    const pekeyr = 0x4002_200c;
+    const prgkeyr = 0x4002_2010;
+    // PELOCK set: a PECR write changes nothing, its locks included.
+    try ts.store(pecr, 0);
+    try testing.expectEqual(7, try ts.load(pecr));
+    // Unlocked: the locks are set by a write, never cleared by one.
+    try ts.store(pekeyr, 0x89abcdef);
+    try ts.store(pekeyr, 0x02030405);
+    try testing.expectEqual(6, try ts.load(pecr));
+    try ts.store(pecr, 0x8); // PROG; PRGLOCK and OPTLOCK written 0
+    try testing.expectEqual(0xe, try ts.load(pecr));
+    try ts.store(prgkeyr, 0x8c9daebf);
+    try ts.store(prgkeyr, 0x13141516);
+    try testing.expectEqual(0xc, try ts.load(pecr));
+    try ts.store(pecr, 0xe); // HAL_FLASH_Lock: PRGLOCK, then PELOCK
+    try ts.store(pecr, 0xf);
+    try testing.expectEqual(0xf, try ts.load(pecr));
+    try ts.store(pecr, 0);
+    try testing.expectEqual(0xf, try ts.load(pecr));
+    // A wrong key: PELOCK stays set until reset, the right pair included.
+    try ts.store(pekeyr, 0x89abcdef);
+    try ts.store(pekeyr, 0x12345678);
+    try ts.store(pekeyr, 0x89abcdef);
+    try ts.store(pekeyr, 0x02030405);
+    try testing.expectEqual(0xf, try ts.load(pecr));
+    ts.sys.reset(.warm);
+    try testing.expectEqual(7, try ts.load(pecr));
+    try ts.store(pekeyr, 0x89abcdef);
+    try ts.store(pekeyr, 0x02030405);
+    try testing.expectEqual(6, try ts.load(pecr));
+    // The same for PRGKEYR: a wrong key keeps PRGLOCK until reset.
+    try ts.store(prgkeyr, 0x11111111);
+    try ts.store(prgkeyr, 0x8c9daebf);
+    try ts.store(prgkeyr, 0x13141516);
+    try testing.expectEqual(6, try ts.load(pecr));
+}
+
 test "stm32 channel DMA (F0/L0): a USART's TX on its channel, memory-to-memory, CSELR's choice, shared lines (M33 FT-7)" {
     const ts = try TestSys.init(
         \\{ "arch": "armv6m", "cpu": "cortex-m0",

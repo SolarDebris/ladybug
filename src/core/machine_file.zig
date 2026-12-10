@@ -100,6 +100,8 @@ pub const cpu_aliases = [_]CpuAlias{
     .{ .name = "stm32g4", .core = "cortex-m4" },
     .{ .name = "stm32l4", .core = "cortex-m4" },
     .{ .name = "stm32wb", .core = "cortex-m4" },
+    .{ .name = "stm32wb0", .core = "cortex-m0+" }, // STM32WB05/06/07/09
+    .{ .name = "stm32wba", .core = "cortex-m33" },
     .{ .name = "stm32wl", .core = "cortex-m4", .fpu_none = true },
     .{ .name = "stm32f7", .core = "cortex-m7" },
     .{ .name = "stm32h7", .core = "cortex-m7" },
@@ -124,6 +126,8 @@ pub const cpu_aliases = [_]CpuAlias{
     .{ .name = "samd51", .core = "cortex-m4" },
     .{ .name = "lm3s", .core = "cortex-m3" },
     .{ .name = "lpc11", .core = "cortex-m0" },
+    .{ .name = "lpc11u6", .core = "cortex-m0+" },
+    .{ .name = "lpc11e6", .core = "cortex-m0+" },
     .{ .name = "lpc17", .core = "cortex-m3" },
     .{ .name = "lpc55", .core = "cortex-m33" },
     .{ .name = "gd32f1", .core = "cortex-m3" },
@@ -134,8 +138,8 @@ pub const cpu_aliases = [_]CpuAlias{
 
 /// The alias names, for a refusal's message.
 pub const cpu_alias_help = "cortex-m4f, cortex-m7f, cortex-m33f, cortex-m55f, an SVD's CM0/CM0+/CM3/CM4/CM7/CM23/CM33/CM55, " ++
-    "or a part: STM32F0/F1/F2/F3/F4/F7/G0/G4/H5/H7/L0/L1/L4/L5/U5/WB/WL/C0..., nRF51/nRF52/nRF53/nRF91..., RP2040, RP2350, " ++
-    "(AT)SAMD21/SAMD51..., LM3S..., LPC11/LPC17/LPC55..., GD32F1/F3/F4..., MIMXRT10...";
+    "or a part: STM32F0/F1/F2/F3/F4/F7/G0/G4/H5/H7/L0/L1/L4/L5/U5/WB/WB0/WBA/WL/C0..., nRF51/nRF52/nRF53/nRF91..., RP2040, RP2350, " ++
+    "(AT)SAMD21/SAMD51..., LM3S..., LPC11/LPC11U6/LPC11E6/LPC17/LPC55..., GD32F1/F3/F4..., MIMXRT10...";
 
 /// The alias `name` is, or null (a core's own name, or one ladybug does
 /// not know: left for the frontend to accept or refuse).
@@ -1307,6 +1311,25 @@ test "a core named with its FPU, by an SVD or by the part is the core (M32 RE-4)
     , &diag);
     defer a.deinit();
     try testing.expectEqualStrings("cm4", a.cpu);
+}
+
+test "a part whose family prefix names another core: STM32WB0x, STM32WBA, LPC11U6x/E6x (M33 FT-7)" {
+    const Case = struct { []const u8, []const u8, bool };
+    for ([_]Case{
+        .{ "STM32WB55RG", "cortex-m4", false },
+        .{ "STM32WB15CC", "cortex-m4", false },
+        .{ "STM32WB05KZ", "cortex-m0+", false },
+        .{ "stm32wb09ke", "cortex-m0+", false },
+        .{ "STM32WBA52CG", "cortex-m33", false },
+        .{ "LPC1114", "cortex-m0", false },
+        .{ "LPC11U37", "cortex-m0", false },
+        .{ "LPC11U68", "cortex-m0+", false },
+        .{ "LPC11E68", "cortex-m0+", false },
+    }) |c| {
+        const al = cpuAlias(c[0]) orelse return error.TestExpectedAlias;
+        try testing.expectEqualStrings(c[1], al.core);
+        try testing.expectEqual(c[2], al.fpu_none);
+    }
 }
 
 test "an unknown top-level key is an error, not a silent default" {
