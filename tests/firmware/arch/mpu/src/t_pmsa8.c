@@ -162,6 +162,12 @@ int main(void) {
     __asm__ volatile("cpsie f" ::: "memory");
     report(T, "faultmask_overlap", fm);
     faults(T, "faultmask_f");
+    /* An exception return (not from NMI) clears FAULTMASK. */
+    g_svc_fm = 1;
+    priv();
+    g_svc_fm = 0;
+    __asm__ volatile("mrs %0, faultmask" : "=r"(fm));
+    report(T, "faultmask_ret", fm);
 
     MPU_CTRL = 0;
     barrier();

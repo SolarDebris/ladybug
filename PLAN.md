@@ -8229,6 +8229,45 @@ and are kept, so they have gaps.
   stores them only), the Cortex-M0+'s optional MPU (QEMU has none), the
   M-profile lazy-FP MLSPERR path beyond what QEMU reaches, and
   multi-core R clusters (lockstep is one core to software).
+
+  *Stage 1 done (2026-12-10).* The M-profile MPU as designed, in
+  arm/m/mpu.zig (registers, PMSAv7 and PMSAv8 lookups, five unit tests)
+  and arm/m/cpu.zig (the access hook, MemManage, MSTKERR, TT). One
+  correction to the design: region counts are what QEMU's boards report,
+  not the cores' defaults -- 8 on the M3, M4 and M33 (an505's MPU_TYPE is
+  0x800), 16 on the M7 (an500) and M55 (an547). The suite,
+  tests/firmware/arch/mpu (t_pmsa7 or t_pmsa8, and t_task), runs as
+  `arch-mpu-m3/m4/m7/m33/m55` in the arch group, each trace equal to
+  QEMU's instruction for instruction; two new test boards,
+  tests/firmware/machines/mps2-an386.json and mps2-an500.json.
+  Two fixes outside the MPU that the suite needed, both as QEMU's
+  do_v7m_exception_exit: *tail-chaining* (an exception pending that may
+  preempt what a return goes back to is taken on the frame still
+  stacked; ladybug unstacked and stacked it again, so the handler saw
+  the background's r0-r3, r12 and flags instead of the last handler's --
+  a FreeRTOS yield, SVC then PendSV, needs it), and *FAULTMASK cleared
+  on an ARMv7-M exception return* (it was cleared only on v8-M). The
+  first moves the reference trace of upy-c and upy-lua (nRF51 MicroPython
+  takes a tail-chained interrupt at #139649, where r0-r3 and the flags
+  are now the last handler's; the other 124 runs are identical against
+  the pre-FT-2 reference), so the trace checks are to be run against a
+  reference built from this commit.
+  Left, as findings: an ARMv7-M stacking or unstacking fault still locks
+  up where QEMU derives MSTKERR/MUNSTKERR (STKERR/UNSTKERR) and goes on;
+  ARMv8-M across Security states unstacks and takes the pending exception
+  at the next boundary rather than tail-chaining (QEMU tail-chains;
+  untested, no suite crosses states with one pending); the default
+  map's execute-never for fetches is not checked while the MPU is off;
+  sub-word reads of the MPU registers are not RAZ as QEMU's; and
+  machines/mps2-an505.json (FT-7's area) still has no MPU note.
+  *Not done:* stage 2 (Cortex-R5/R5F, the CP15 PMSAv7 MPU on the
+  A-profile frontend, against QEMU's xlnx-zcu102 RPU) and stage 3
+  (Cortex-R52, ARMv8-R AArch32 with the two-stage EL1/EL2 PMSAv8-32 MPU
+  and GICv3 on mps3-an536), each with its machine file and suite. What
+  stage 2 starts from: a/cpu.zig's `syncMmu`/`mmuTranslate` is where an
+  MPU lookup replaces the walk (the M side's mpu.zig PMSAv7 lookup
+  carries over with DRBAR/DRSR/DRACR in place of RBAR/RASR), and its
+  `setFaultRegs` the PMSA fault codes.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console

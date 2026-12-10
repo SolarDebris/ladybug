@@ -63,6 +63,8 @@ extern volatile struct fault g_fault;
 /* A HardFault handler's probe: an address it reads (if not 0) into
  * g_hf_val, to see what the MPU lets it do. */
 extern volatile u32 g_hf_probe, g_hf_val;
+/* Set: the runtime's SVC also sets FAULTMASK, which the return clears. */
+extern volatile u32 g_svc_fm;
 /* Report the faults since the last call: how many, and the last one's
  * MMFSR and (if valid) MMFAR. */
 void faults(const char *name, const char *label);

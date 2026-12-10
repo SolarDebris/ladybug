@@ -146,6 +146,12 @@ int main(void) {
     __asm__ volatile("cpsie f" ::: "memory");
     report(T, "faultmask_r5", fm);
     faults(T, "faultmask_f");
+    /* An exception return (not from NMI) clears FAULTMASK. */
+    g_svc_fm = 1;
+    priv();
+    g_svc_fm = 0;
+    __asm__ volatile("mrs %0, faultmask" : "=r"(fm));
+    report(T, "faultmask_ret", fm);
     MPU_CTRL = CTRL_ENABLE | CTRL_PRIVDEFENA | CTRL_HFNMIENA;
     report(T, "ctrl_hfnmiena", MPU_CTRL);
 

@@ -58,6 +58,7 @@ pmsa8: hfsr 40000000
 pmsa8: esc_probe 00000000
 pmsa8: faultmask_overlap 00000000
 pmsa8: faultmask_f 00000000
+pmsa8: faultmask_ret 00000000
 pmsa8: off_overlap 00000000
 pmsa8: off_f 00000000
-DONE 09d79988
+DONE d92aaaba

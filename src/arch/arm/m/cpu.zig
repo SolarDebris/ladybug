@@ -1951,6 +1951,9 @@ pub const Cpu = struct {
         const s = &self.state;
         const n = s.ipsr;
         const kind = exc_return & 0xf;
+        // FAULTMASK clears on return from anything but NMI (QEMU's
+        // do_v7m_exception_exit; ARMv7-M B1.5.8).
+        if (n != nvic_mod.NMI) s.faultmask = 0;
         self.nvic.active.unset(n);
         self.monitor.clear(); // returning from an exception clears it
         // A level-sensitive line still asserted pends again.

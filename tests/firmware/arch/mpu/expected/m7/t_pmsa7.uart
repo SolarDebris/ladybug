@@ -62,7 +62,8 @@ pmsa7: hfsr 40000000
 pmsa7: esc_probe 5a5a1234
 pmsa7: faultmask_r5 5a5a1234
 pmsa7: faultmask_f 00000000
+pmsa7: faultmask_ret 00000000
 pmsa7: ctrl_hfnmiena 00000007
 pmsa7: off_r5 5a5a1234
 pmsa7: off_f 00000000
-DONE 58ab3e54
+DONE 22a73371

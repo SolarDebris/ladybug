@@ -2,7 +2,7 @@
 u32 g_sum = 0x1badb002u;
 volatile u32 result;
 volatile struct fault g_fault;
-volatile u32 g_hf_probe, g_hf_val;
+volatile u32 g_hf_probe, g_hf_val, g_svc_fm;
 static u32 seen;
 
 static void mix(u32 v) { g_sum = ((g_sum << 5) | (g_sum >> 27)) ^ v; g_sum += 0x9e3779b9u; }
@@ -75,6 +75,7 @@ void svc_c(u32 *frame) {
     __asm__ volatile("mrs %0, control" : "=r"(c));
     c &= ~1u;
     __asm__ volatile("msr control, %0\n\tisb" :: "r"(c) : "memory");
+    if (g_svc_fm) __asm__ volatile("cpsid f" ::: "memory");
 }
 
 /* An exception's C half gets the frame (MSP or PSP, by EXC_RETURN). */
