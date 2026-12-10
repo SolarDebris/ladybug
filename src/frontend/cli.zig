@@ -451,6 +451,12 @@ pub const EmuOptions = struct {
     sym_buf: [16][]const u8 = undefined,
     sym_len: usize = 0,
     sym_flip: []const u8 = "",
+    /// `--sym-target ADDR`: search (SAGE's generational way) for an input
+    /// that reaches ADDR; `--sym-loop-bound K` (a branch's occurrences
+    /// past K not flipped) and `--sym-max-queries N` bound it.
+    sym_target: []const u8 = "",
+    sym_loop_bound: ?u64 = null,
+    sym_max_queries: ?u64 = null,
     solve: []const u8 = "",
     solver: []const u8 = "",
     sym_timeout: ?u64 = null,
@@ -918,6 +924,18 @@ pub const emu_table = [_]Row(EmuOptions){
     .{ .names = &.{"--sym-flip"}, .value = true, .set = E.str("sym_flip"), .help =
     \\      --sym-flip ADDR[#N]  solve for the input that takes the N-th branch
     \\                         at ADDR (a number or SYMBOL[+OFF]) the other way
+    },
+    .{ .names = &.{"--sym-target"}, .value = true, .set = E.str("sym_target"), .help =
+    \\      --sym-target ADDR  search for an input that reaches ADDR (a number or
+    \\                         SYMBOL[+OFF]): each run's branches flipped, each
+    \\                         answer run, the best-covering one expanded next
+    },
+    .{ .names = &.{"--sym-loop-bound"}, .value = true, .set = E.addr("sym_loop_bound"), .help =
+    \\      --sym-loop-bound K  a branch's occurrences past K are not flipped
+    \\                         [default: 8]
+    },
+    .{ .names = &.{"--sym-max-queries"}, .value = true, .set = E.addr("sym_max_queries"), .help =
+    \\      --sym-max-queries N  ask the solver at most N queries [default: 1000]
     },
     .{ .names = &.{"--solve"}, .value = true, .set = E.str("solve"), .help =
     \\      --solve DIR        the answers, the SMT-LIB2 queries and the report
@@ -2142,6 +2160,11 @@ test "emu parses the agent options (PLAN.md M27)" {
     try testing.expectEqualStrings("out", sy.solve);
     try testing.expectEqual(@as(?u64, 500), sy.sym_timeout);
     try testing.expectEqual(@as(?u64, null), plain.sym_timeout);
+    const st = try parseEmu(&.{ "--machine", "m", "--sym", "fuzz", "--sym-target", "win_lin", "--sym-loop-bound", "4", "--sym-max-queries", "50", "--solve", "out", "fw" }, &diag);
+    try testing.expectEqualStrings("win_lin", st.sym_target);
+    try testing.expectEqual(@as(?u64, 4), st.sym_loop_bound);
+    try testing.expectEqual(@as(?u64, 50), st.sym_max_queries);
+    try testing.expectEqual(@as(?u64, null), plain.sym_loop_bound);
     const f = try parseFuzz(&.{ "--machine", "m", "--corpus", "c", "--out", "o", "--json", "fw" }, &diag);
     try testing.expect(f.json);
 }

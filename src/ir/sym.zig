@@ -700,9 +700,20 @@ pub fn lift2(x: *Exprs, inst: *const Inst, ops: []const Id) Error![2]Id {
 /// asking for the values of `vars` (indexes into `Exprs.vars`): a
 /// `declare-const` per variable, a `define-fun` per shared node.
 pub fn writeScript(x: *const Exprs, gpa: Allocator, w: *std.Io.Writer, asserts: []const Id, vars: []const u32) !void {
+    try w.writeAll(script_header);
+    try writeAsserts(x, gpa, w, asserts, vars);
+    try w.writeAll("(check-sat)\n");
+    try writeGetValue(w, vars);
+}
+
+/// What a script starts with, once per solver process.
+pub const script_header = "(set-option :produce-models true)\n(set-logic QF_BV)\n";
+
+/// `writeScript`'s middle: the declarations, the shared nodes and the
+/// assertions (an incremental solver gets them between `push` and `pop`).
+pub fn writeAsserts(x: *const Exprs, gpa: Allocator, w: *std.Io.Writer, asserts: []const Id, vars: []const u32) !void {
     const ids = try x.cone(gpa, asserts);
     defer gpa.free(ids);
-    try w.writeAll("(set-option :produce-models true)\n(set-logic QF_BV)\n");
     for (vars) |vi| {
         const v = x.vars.items[vi];
         try w.print("(declare-const v{d} (_ BitVec {d})) ; {f}\n", .{ vi, v.w, v });
@@ -722,7 +733,10 @@ pub fn writeScript(x: *const Exprs, gpa: Allocator, w: *std.Io.Writer, asserts: 
         try writeRef(x, w, a);
         try w.writeAll(" #b1))\n");
     }
-    try w.writeAll("(check-sat)\n");
+}
+
+/// `writeScript`'s `get-value` of `vars` (nothing if there are none).
+pub fn writeGetValue(w: *std.Io.Writer, vars: []const u32) !void {
     if (vars.len > 0) {
         try w.writeAll("(get-value (");
         for (vars, 0..) |vi, i| try w.print("{s}v{d}", .{ if (i > 0) " " else "", vi });
@@ -1092,6 +1106,12 @@ pub const Item = struct {
     }
 };
 
+/// Told when the instruction at `Tracker.watch_pc` starts.
+pub const WatchHook = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, pc: u64) void,
+};
+
 /// Told of every `brcond`, for a caller that waits for one.
 pub const BranchHook = struct {
     ctx: *anyopaque,
@@ -1119,7 +1139,14 @@ pub const Tracker = struct {
     pc_off: u64 = 0,
     pc_size: u64 = 0,
     on_branch: ?BranchHook = null,
+    /// An instruction a caller waits for (`--sym-target`): `on_watch` is
+    /// told each time the one at `watch_pc` starts (the lifted
+    /// interpreter's boundary, so an address inside a block is seen too).
+    watch_pc: u64 = no_watch,
+    on_watch: ?WatchHook = null,
     stats: Stats = .{},
+
+    pub const no_watch = std.math.maxInt(u64);
 
     pub const Stats = struct {
         /// Shadows dropped because the concrete value had moved away
@@ -1192,6 +1219,13 @@ pub const Tracker = struct {
     /// A write whose bytes cannot be placed: every memory shadow goes.
     pub fn forgetAll(self: *Tracker) void {
         self.mem.clearRetainingCapacity();
+    }
+
+    /// An instruction boundary at `pc` (the lifted interpreter's): the
+    /// watched one is told.
+    pub inline fn boundary(self: *Tracker, pc: u64) void {
+        self.pc = pc;
+        if (pc == self.watch_pc) if (self.on_watch) |h| h.func(h.ctx, pc);
     }
 
     /// Before a guest load's access (`MemIface.before`).
