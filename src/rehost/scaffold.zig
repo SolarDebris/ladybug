@@ -1115,8 +1115,9 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             try r.put(a, "base", try hexStr(a, f.base));
             try r.put(a, "size", try hexStr(a, f.size));
             try mem.append(.{ .object = r });
-            if (f.base == 0x0800_0000) {
-                // STM32: the boot alias of flash at 0.
+            if (f.base == 0x0800_0000 and plan.family_memory == null) {
+                // STM32: the boot alias of flash at 0 (a family's own
+                // map says what is at 0 instead: the H7's ITCM).
                 var al: std.json.ObjectMap = .empty;
                 try al.put(a, "name", .{ .string = "flash_alias" });
                 try al.put(a, "kind", .{ .string = "alias" });

@@ -8242,6 +8242,35 @@ and are kept, so they have gaps.
   this design; the models with their unit-level checks and the machine
   file; the build script and the examples in the library check; then,
   if it fits, triage's device map for Xtensa, MIPS and the A profile.
+
+  *Done, the STM32H7 (2026-12-10).* As designed, with these differences.
+  The examples are UART_Printf, UART_HyperTerminal_DMA and
+  HAL_TimeBase_TIM; HAL_TimeBase_TIM toggles its LED every 1000 ms, 200M
+  instructions at the HAL's 200 MHz timer clock, too long for the gate:
+  the check reads TIM6 instead (`--mmio-log`: PSC 199 and ARR 999, which
+  the HAL derives from the clock tree it reads back from the RCC model,
+  and the update interrupt every 200000 instructions). The family also
+  has DBGMCU's IDCODE (revision V: SystemInit and HAL_GetREVID test it;
+  unmapped, the HAL took the revision Y paths). Scaffold needed one fix:
+  a family with its own memory map no longer gets the note that flash at
+  0x08000000 is aliased at 0 (the H7 has ITCM there; the alias itself
+  was already not written). What the library check runs: the three on
+  scaffold's first round with the SVD (39 models), the DMA one also on
+  machines/nucleo-h743zi.json; the unit test "the shipped manifest knows
+  the STM32H7" (modellib.zig) checks the family, the page match, the DMA's
+  lines and the USARTs' request ids. Not done: the H7's SPI (its own
+  block), I2C and SPI over DMA (only the USARTs raise requests), the
+  I2C_EEPROM_fast_mode_plus example (its result is an LED on the EVAL's
+  MFX I/O expander, an I2C device busdev.lua does not have), MDMA/BDMA,
+  EXTI events, flash programming, the SMPS parts. Findings: (1)
+  STM32CubeH7 v1.13.1's UART_HyperTerminal_DMA STM32CubeIDE linker
+  script gives SRAM4 128 KiB at 0x38000000 (the H743 has 64, RM0433
+  2.3.2), so its initial stack pointer 0x38020000 is past SRAM4's end:
+  build_library.sh links it with RAM in the AXI SRAM instead (DMA1
+  reaches both), the one change to an example; (2) plugins/lib/stm32.lua
+  said the SPI v2 model covered the H7, which it cannot (the H7's SPI has
+  CFG1/CFG2 and TXDR/RXDR at 0x20/0x30): the manifest never wired it
+  there, the comment is fixed.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several
