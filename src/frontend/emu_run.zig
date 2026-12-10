@@ -733,10 +733,18 @@ pub const Run = struct {
                 };
             }
             if (opts.sym_target.len > 0) {
-                c.target = flowAddr(s, opts.sym_target) orelse {
-                    try err.print("ladybug: --sym-target {s}: expected a number or SYMBOL[+OFF] of the image\n", .{opts.sym_target});
-                    return 2;
-                };
+                // `A,B,...,T`: T reached after A, B, ... in that order.
+                var seq: std.ArrayList(u64) = .empty;
+                var it = std.mem.splitScalar(u8, opts.sym_target, ',');
+                while (it.next()) |part| {
+                    const pc = flowAddr(s, std.mem.trim(u8, part, " ")) orelse {
+                        try err.print("ladybug: --sym-target {s}: expected ADDR[,ADDR...], each a number or SYMBOL[+OFF] of the image\n", .{opts.sym_target});
+                        return 2;
+                    };
+                    try seq.append(c.arena.allocator(), pc);
+                }
+                c.target = seq.items[seq.items.len - 1];
+                if (seq.items.len > 1) c.seq = seq.items;
             }
             if (opts.sym_loop_bound) |k| c.loop_bound = @intCast(k);
             if (opts.sym_max_queries) |n| c.max_queries = @intCast(n);

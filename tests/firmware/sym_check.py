@@ -12,7 +12,11 @@ branch (the last on the path in check_lin, check_crc, check_rec) is
 flipped with `--sym-flip`, and every answer is replayed: in the run
 (`replay: reached`, the branch the other way) and again by a plain `emu
 --restore SNAP --input ANSWER` that must reach the check's win_* function
-(`--snapshot-at pc=`), which the seed does not.
+(`--snapshot-at pc=`), which the seed does not. Then (S3) each win_* as
+`--sym-target` from the all-zero seed: the generational search alone
+finds the input, every query counted (none sat+missed or failed), and
+the reaching input, run alone, reaches the function -- with the
+enumeration check_crc's is not found (its query no-solver, exit 5).
 
   (default)  the in-tree enumeration (`--solver none`), from an all-zero
              seed: check_lin's two bytes and check_rec's checksum byte
@@ -255,7 +259,9 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 P2IM = os.path.join(ROOT, "firmware", "images", "fuzzware", "01-access-modeling-for-fuzzing", "p2im-unittests")
 P2IM_SUMS = os.path.join(HERE, "sym_p2im.sha256")
 P2IM_RUNS = 150
-P2IM_QUERIES = int(os.environ.get("SYM_P2IM_QUERIES", "200"))
+P2IM_QUERIES = int(os.environ.get("SYM_P2IM_QUERIES", "80"))
+# The 0xff seed is tried for what it reaches itself and a few flips from it.
+P2IM_QUERIES_FF = 5
 P2IM_MODE = os.environ.get("SYM_P2IM_MODE", "target")
 P2IM_SEED = 2048
 P2IM_INSNS = "3000000"
@@ -501,11 +507,13 @@ FLIP_NAMES = {"sat_reached": "sat+reached", "sat_missed": "sat+missed", "unsat":
 
 
 def target_search(lb, machine, elf, cases, tmp, solver, counts, bad):
-    """`emu --sym-target` per case (S3): for each alternative of its
-    requirement, its last address the target, from the all-0x00 and then
-    the all-0xff seed, at most P2IM_QUERIES queries each; the reaching
-    input confirmed by its own instruction trace in order. Returns
-    ({testcase: input}, runs, searches)."""
+    """`emu --sym-target` per case (S3): each alternative of its
+    requirement whole as the target (`--sym-target A,B,...`: its addresses
+    in that order), from the all-0x00 seed (at most P2IM_QUERIES queries)
+    and then the all-0xff one (P2IM_QUERIES_FF); the reaching input
+    confirmed by its own instruction trace in order -- a search that says
+    reached and a trace that disagrees is a failure. Returns ({testcase:
+    input}, runs, searches)."""
     tag = os.path.basename(elf)[:-4]
     seeds = []
     for name, byte in (("00", 0), ("ff", 0xff)):
@@ -515,29 +523,25 @@ def target_search(lb, machine, elf, cases, tmp, solver, counts, bad):
         seeds.append((name, s))
     found, runs, searches = {}, 0, 0
     for tc, alts in cases.items():
-        # Each alternative's addresses as targets, its last first: a
-        # search stops at its target's first run, and in `A -> f -> B -> f`
-        # reaching B is what takes the input past the first f.
-        targets = []
+        # Each alternative whole as the target: `--sym-target A,B,...`
+        # is reached when its addresses run in that order.
         for alt in alts:
-            for t in reversed(alt):
-                if t not in targets:
-                    targets.append(t)
-        for t in targets:
             if tc in found:
                 break
+            t = ",".join(hex(a) for a in alt)
             for sname, seed in seeds:
                 d = os.path.join(tmp, f"{tag}-t{searches}")
                 searches += 1
                 p = proc.run([lb, "emu", "-M", machine, elf, "--input", seed, "--max-insns", P2IM_INSNS, "--sym", "fuzz",
-                              "--sym-target", hex(t), "--sym-max-queries", str(P2IM_QUERIES), "--solve", d,
+                              "--sym-target", t, "--sym-max-queries",
+                              str(P2IM_QUERIES if sname == "00" else P2IM_QUERIES_FF), "--solve", d,
                               "--solver", solver], 900, text=True, errors="replace")
                 try:
                     rep = json.load(open(os.path.join(d, "solve.json")))
                     s = rep["search"]
                 except (OSError, ValueError, KeyError):
                     counts["failed"] += 1
-                    bad.append(f"{tag} {tc} target {hex(t)} from {sname}: no report ({p.returncode})")
+                    bad.append(f"{tag} {tc} target {t} from {sname}: no report ({p.returncode})")
                     continue
                 runs += s["runs"]
                 for k, v in s["flips"].items():
@@ -546,10 +550,16 @@ def target_search(lb, machine, elf, cases, tmp, solver, counts, bad):
                     o = outcome(q)
                     if o in ("sat+missed", "failed"):
                         dv = (q["replay"] or {}).get("diverged") or {}
-                        bad.append(f"{tag} {q['pc']}#{q['occurrence']} (target {hex(t)} from {sname}): {o}"
+                        bad.append(f"{tag} {q['pc']}#{q['occurrence']} (target {t} from {sname}): {o}"
                                    + (f" ({q['message']})" if q.get("message") else "")
                                    + (f", first branch otherwise {dv.get('pc')}#{dv.get('occurrence')}" if dv else ""))
-                if s["reached"] and trace_meets(lb, machine, elf, s["input"], alts):
+                if s["reached"]:
+                    # The search watched the sequence at every instruction
+                    # boundary: its input's own trace must agree.
+                    if not trace_meets(lb, machine, elf, s["input"], [alt]):
+                        bad.append(f"{tag} {tc}: target {t} said reached from {sname}, but its input's trace "
+                                   "does not meet it")
+                        continue
                     found[tc] = s["input"] if s["by_query"] is not None else seed
                     break
     return found, runs, searches

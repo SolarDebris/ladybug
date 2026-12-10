@@ -214,6 +214,11 @@ pub const Concolic = struct {
     /// run so far has taken -- the search's coverage.
     target: ?u64 = null,
     hit: bool = false,
+    /// `--sym-target A,B,...,T`: the addresses to pass, in this order, on
+    /// the way to the target T (empty: the target alone), and how many
+    /// of them this run has passed.
+    seq: []const u64 = &.{},
+    progress: usize = 0,
     cov: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Outcomes this run added to `cov` (its score).
     new_cov: u64 = 0,
@@ -306,12 +311,15 @@ pub const Concolic = struct {
         self.seen = null;
         self.hit = false;
         self.new_cov = 0;
+        self.progress = 0;
         if (self.target) |t| {
-            self.tk.watch_pc = t;
+            const seq = self.sequence();
+            self.tk.watch_pc = seq[0];
             self.tk.on_watch = .{ .ctx = self, .func = onWatch };
             // A target that starts a block is stopped before by the
-            // engine (the tracker sees the ones inside a block).
-            self.s.setStopAt(t);
+            // engine (the tracker sees the ones inside a block); the
+            // sequence's earlier addresses are only passed.
+            if (seq.len == 1) self.s.setStopAt(t);
         }
         for (self.specs.items) |spec| switch (spec) {
             .mem => |m| {
@@ -338,7 +346,10 @@ pub const Concolic = struct {
         self.s.setSym(null);
         if (self.target != null) {
             self.s.setStopAt(null);
-            if (self.s.programCounter() == self.target.?) self.hit = true;
+            if (!self.hit and self.progress + 1 == self.sequence().len and self.s.programCounter() == self.target.?) {
+                self.hit = true;
+                self.progress += 1;
+            }
         }
         const sp = &self.s.sys.space;
         sp.input.watch = null;
@@ -402,13 +413,34 @@ pub const Concolic = struct {
         self.first_vars = self.x.vars.items.len;
     }
 
-    /// The target's instruction starts: the search is over.
-    fn onWatch(ctx: *anyopaque, pc: u64) void {
+    /// A run's score in the search: how far along the sequence it got,
+    /// then the branch outcomes it added to the coverage.
+    fn score(self: *const Concolic) u64 {
+        return @as(u64, @intCast(self.progress)) << 40 | @min(self.new_cov, (1 << 40) - 1);
+    }
+
+    /// The addresses the target is reached through, in order (its last
+    /// the target).
+    pub fn sequence(self: *const Concolic) []const u64 {
+        return if (self.seq.len > 0) self.seq else (&self.target.?)[0..1];
+    }
+
+    /// The next address of the sequence starts: the next is watched, or,
+    /// the last, the search is over (the run stops on it).
+    fn onWatch(ctx: *anyopaque, pc: u64) bool {
         _ = pc;
         const self: *Concolic = @ptrCast(@alignCast(ctx));
-        if (self.hit) return;
+        if (self.hit) return false;
+        const seq = self.sequence();
+        self.progress += 1;
+        if (self.progress < seq.len) {
+            self.tk.watch_pc = seq[self.progress];
+            if (self.progress + 1 == seq.len) self.s.setStopAt(seq[self.progress]);
+            return false;
+        }
         self.hit = true;
         self.s.requestStop();
+        return true;
     }
 
     fn onBranch(ctx: *anyopaque, pc: u64, occ: u32, taken: bool, item: ?usize) void {
@@ -839,7 +871,7 @@ pub const Concolic = struct {
         defer open.deinit(self.gpa);
         self.dedupe = true;
         defer self.dedupe = false;
-        try entries.append(self.gpa, .{ .in = .{ .input = self.input, .console = self.console }, .score = self.new_cov });
+        try entries.append(self.gpa, .{ .in = .{ .input = self.input, .console = self.console }, .score = self.score() });
         // The entry whose run the tracker holds.
         var live: ?usize = 0;
         var reaching: ?usize = null;
@@ -925,7 +957,7 @@ pub const Concolic = struct {
                 q.replay = self.compare(prefix[0 .. q.item.? + 1], q.branch);
                 q.replay.?.retired = self.s.retired();
                 if (q.replay.?.verdict != .reached or res.reached()) continue;
-                try entries.append(self.gpa, .{ .in = c.in, .bound = q.item.? + 1, .gen = q.generation, .query = c.q, .score = self.new_cov });
+                try entries.append(self.gpa, .{ .in = c.in, .bound = q.item.? + 1, .gen = q.generation, .query = c.q, .score = self.score() });
                 live = entries.items.len - 1;
                 if (self.hit) {
                     _ = try self.reachedBy(io, dir, entries.items[live.?]);
@@ -1250,6 +1282,10 @@ pub const Concolic = struct {
             try agent_json.hex(&jw, r.target);
             try jw.objectField("symbol");
             if (syms) |sy| try sy.write(&jw, r.target) else try jw.write(null);
+            try jw.objectField("sequence");
+            try jw.beginArray();
+            for (self.sequence()) |pc| try agent_json.hex(&jw, pc);
+            try jw.endArray();
             try jw.objectField("reached");
             try jw.write(r.reached());
             try jw.objectField("stopped");
@@ -1823,7 +1859,13 @@ test "a write the IR did not make drops a memory shadow, an equal value included
 const two_checks = thumb(&.{ 0x4B05, 0x7818, 0x2841, 0xD104, 0x7819, 0x2942, 0xD101, 0xE001, 0xBF00, 0xE7FE, 0xE7FE, 0xBF00, 0x0000, 0x4000 });
 
 /// A target search over `two_checks` from an all-zero input.
-fn searchTwoChecks(tmp: *std.testing.TmpDir, target: u64, max_queries: u32) !struct { s: *Session, c: *Concolic } {
+const Searched = struct { s: *Session, c: *Concolic };
+
+fn searchTwoChecks(tmp: *std.testing.TmpDir, target: u64, max_queries: u32) !Searched {
+    return searchTwoChecksSeq(tmp, &.{target}, max_queries);
+}
+
+fn searchTwoChecksSeq(tmp: *std.testing.TmpDir, seq: []const u64, max_queries: u32) !Searched {
     const input = [_]u8{0} ** 4;
     const s = try testSession(tmp, &two_checks, &input);
     errdefer s.destroy();
@@ -1832,7 +1874,8 @@ fn searchTwoChecks(tmp: *std.testing.TmpDir, target: u64, max_queries: u32) !str
     c.* = try Concolic.init(testing.allocator, s);
     errdefer c.deinit();
     try c.addSource(.fuzz);
-    c.target = target;
+    c.target = seq[seq.len - 1];
+    if (seq.len > 1) c.seq = seq;
     c.max_queries = max_queries;
     c.input = &input;
     try c.prepare();
@@ -1885,6 +1928,24 @@ test "a target inside a block stops the run on it" {
     try testing.expect(r.c.result.?.reached());
     try testing.expectEqual(@as(u32, 1), r.c.result.?.generation);
     try testing.expectEqual(@as(u64, 0x10a), r.s.programCounter());
+}
+
+test "a target reached through a sequence, in its order only" {
+    for ([_][2]u64{ .{ 0x108, 0x114 }, .{ 0x114, 0x108 } }, [_]bool{ true, false }) |seq, want| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const r = try searchTwoChecksSeq(&tmp, &seq, default_max_queries);
+        defer {
+            r.c.deinit();
+            testing.allocator.destroy(r.c);
+            r.s.destroy();
+        }
+        try testing.expectEqual(want, r.c.result.?.reached());
+        if (want) {
+            try testing.expectEqual(@as(u32, 2), r.c.result.?.generation);
+            try testing.expectEqual(@as(u64, 0x114), r.s.programCounter());
+        } else try testing.expect(r.c.result.?.stopped == .exhausted);
+    }
 }
 
 test "the target search stops at --sym-max-queries" {

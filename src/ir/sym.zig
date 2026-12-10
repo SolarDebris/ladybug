@@ -1106,10 +1106,11 @@ pub const Item = struct {
     }
 };
 
-/// Told when the instruction at `Tracker.watch_pc` starts.
+/// Told when the instruction at `Tracker.watch_pc` starts; true: the run
+/// stops there.
 pub const WatchHook = struct {
     ctx: *anyopaque,
-    func: *const fn (ctx: *anyopaque, pc: u64) void,
+    func: *const fn (ctx: *anyopaque, pc: u64) bool,
 };
 
 /// Told of every `brcond`, for a caller that waits for one.
@@ -1229,8 +1230,7 @@ pub const Tracker = struct {
         self.pc = pc;
         if (pc != self.watch_pc) return false;
         const h = self.on_watch orelse return false;
-        h.func(h.ctx, pc);
-        return true;
+        return h.func(h.ctx, pc);
     }
 
     /// Before a guest load's access (`MemIface.before`).
