@@ -94,7 +94,7 @@ test "an MCUboot image: payload, TLVs, the hash checked" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var budget = types.Budget{ .left = 1 << 30 };
-    var ctx = Ctx{ .arena = arena.allocator(), .budget = &budget };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
     const img = @embedFile("testdata/fw.mcuboot");
     const f = try parse(&ctx, img, 0);
     try testing.expectEqual(img.len, f.size);
@@ -108,4 +108,29 @@ test "an MCUboot image: payload, TLVs, the hash checked" {
 
 test "mutated MCUboot images: an error or a payload, never a panic" {
     try types.mutate(parse, @embedFile("testdata/fw.mcuboot"), 1000, 51);
+}
+
+test "MCUboot: the header's sizes and each TLV's length at their extremes" {
+    const img = @embedFile("testdata/fw.mcuboot");
+    var fields: std.ArrayList(types.Field) = .empty;
+    defer fields.deinit(testing.allocator);
+    const a = testing.allocator;
+    for ([_]types.Field{ .{ .off = 8, .width = 2 }, .{ .off = 10, .width = 2 }, .{ .off = 12, .width = 4 } }) |f| try fields.append(a, f);
+    // The TLV areas: each info header's total, each TLV's length.
+    const hdr = std.mem.readInt(u16, img[8..10], .little);
+    const size = std.mem.readInt(u32, img[12..16], .little);
+    var p: usize = hdr + size;
+    while (p + 4 <= img.len) {
+        const tot = std.mem.readInt(u16, img[p + 2 ..][0..2], .little);
+        try fields.append(a, .{ .off = p + 2, .width = 2 });
+        const end = p + tot;
+        p += 4;
+        while (p + 4 <= end) {
+            try fields.append(a, .{ .off = p + 2, .width = 2 });
+            p += 4 + std.mem.readInt(u16, img[p + 2 ..][0..2], .little);
+        }
+        p = end;
+    }
+    try testing.expect(fields.items.len > 4);
+    try types.sweep(parse, img, fields.items, null);
 }

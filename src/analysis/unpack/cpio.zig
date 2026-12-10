@@ -89,6 +89,9 @@ pub fn parse(ctx: *Ctx, blob: []const u8, at: u64) Error!Found {
             trailer = true;
             break;
         }
+        // A broken archive (no trailer) is not searched again for a
+        // header inside it: from each, the same headers to the same end.
+        ctx.reach(c.pos);
         const data_off = c.pos;
         const data = try c.take(size);
         if (!odc) c.pos = std.mem.alignForward(usize, c.pos, 4);
@@ -132,7 +135,7 @@ test "cpio newc, crc and odc: files, a hard link's data, a device, a symlink" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var budget = types.Budget{ .left = 1 << 30 };
-    var ctx = Ctx{ .arena = arena.allocator(), .budget = &budget };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
     const f = try parse(&ctx, @embedFile("testdata/fs.cpio"), 0);
     try testing.expectEqual(6, f.entries.len);
     try testing.expectEqual(types.Kind.dir, f.entries[0].kind);
@@ -146,6 +149,52 @@ test "cpio newc, crc and odc: files, a hard link's data, a device, a symlink" {
     const r = try parse(&ctx, @embedFile("testdata/fs.crc.cpio"), 0);
     try testing.expectEqual(78, r.entries[0].data.len);
     for (r.facts) |x| try testing.expect(!std.mem.eql(u8, x.key, "crc_mismatches"));
+}
+
+/// Each newc/crc header field set as text to the extremes: 8 hex digits.
+fn sweepText(seed: []const u8, hex: bool) !void {
+    const gpa = testing.allocator;
+    const copy = try gpa.dupe(u8, seed);
+    defer gpa.free(copy);
+    // The fields of the first three headers.
+    var heads: [3]usize = undefined;
+    var nh: usize = 0;
+    var from: usize = 0;
+    while (nh < heads.len) {
+        const i = std.mem.indexOfPos(u8, seed, from, "07070") orelse break;
+        heads[nh] = i;
+        nh += 1;
+        from = i + 6;
+    }
+    const n = seed.len;
+    for (heads[0..nh]) |h| {
+        // newc: 13 fields of 8 hex digits from 6; odc: 6, 6, 6, 6, 6, 6,
+        // 6, 11, 6, 11 octal digits from 6.
+        const widths_odc = [_]usize{ 6, 6, 6, 6, 6, 6, 6, 11, 6, 11 };
+        var off: usize = h + 6;
+        for (0..if (hex) 13 else widths_odc.len) |k| {
+            const w: usize = if (hex) 8 else widths_odc[k];
+            const vals = [_]u64{ 0, 1, 2, n - 1, n, n + 1, n - off, std.math.maxInt(u64), std.math.maxInt(u32), 0xfffffffe };
+            for (vals) |v| {
+                @memcpy(copy, seed);
+                var buf: [24]u8 = undefined;
+                const max_v: u64 = if (hex) std.math.maxInt(u32) else (@as(u64, 1) << @intCast(3 * w)) - 1;
+                const t = if (hex)
+                    std.fmt.bufPrint(&buf, "{x:0>8}", .{@min(v, max_v)}) catch unreachable
+                else
+                    std.fmt.bufPrint(&buf, "{o:0>[1]}", .{ @min(v, max_v), w }) catch unreachable;
+                @memcpy(copy[off..][0..w], t[0..w]);
+                try types.runOnce(parse, copy);
+            }
+            off += w;
+        }
+    }
+}
+
+test "cpio: every header's sizes and numbers at their extremes, as text" {
+    try sweepText(@embedFile("testdata/fs.cpio"), true);
+    try sweepText(@embedFile("testdata/fs.crc.cpio"), true);
+    try sweepText(@embedFile("testdata/fs.odc.cpio"), false);
 }
 
 test "mutated cpio: an error or entries, never a panic" {

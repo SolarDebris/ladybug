@@ -472,3 +472,129 @@ def hostile_cpio() -> bytes:
                  ("link", 0o120777, b"/tmp", 6, 1, 0, 0),
                  ("link/file", 0o100644, b"through the link", 7, 1, 0, 0),
                  ("dev/sda", 0o60660, b"", 8, 1, 8, 0)])
+
+
+# --- adversarial blobs (PLAN.md M33 FT-1's proofreading) -----------------------
+# Each is `n` bytes (about) of one format's headers, made so that a search
+# that re-reads from every header, or charges nothing for what it makes,
+# is quadratic in `n` or unbounded in memory. The check runs each under a
+# time and memory bound.
+
+def adv_zip(n: int) -> bytes:
+    """Local headers back to back, an end record naming none of them: a
+    scan for the end record from each was quadratic."""
+    return b"PK\x03\x04" * (n // 4) + b"PK\x05\x06" + b"\0" * 18
+
+
+def adv_cpio(n: int) -> bytes:
+    """newc headers without a trailer: each parse read to the end."""
+    one = cpio([("a", 0o100644, b"abcd", 1, 1, 0, 0)])
+    one = one[:one.index(b"070701", 6)]
+    return one * (n // len(one))
+
+
+def adv_uf2(n: int) -> bytes:
+    """A block per family: a span list searched per block."""
+    out = bytearray()
+    for i in range(n // 512):
+        out += struct.pack("<IIIIIIII", 0x0A324655, 0x9E5D5157, 0x2000, 0x1000 * i, 4, i, n // 512, 0x10000 + i)
+        out += b"abcd" + b"\0" * 472 + struct.pack("<I", 0x0AB16F30)
+    return bytes(out)
+
+
+def adv_jffs2(n: int) -> bytes:
+    """One name, then inode nodes each saying 1 MiB of zeros for a
+    16-byte file (poc/bomb.jffs2's): run under a small --max-bytes the
+    tree fails, and a parse from every later node read them all again."""
+    j = Jffs2("<")
+    j.dirent(1, 2, "f", 8)
+    out = bytearray(j.nodes[0] + b"\0" * (-len(j.nodes[0]) % 4))
+    v = 1
+    while len(out) < n:
+        v += 1
+        body = struct.pack("<IIIHHIIIIIIIBBH", 2, v, 0o100644, 0, 0, 16, 0, 0, 0, 0, 0, 1 << 20, 1, 0, 0)
+        hdr = struct.pack("<HHI", 0x1985, 0xE002, 68)
+        hdr += struct.pack("<I", jffs2_crc(hdr))
+        node = hdr + body + struct.pack("<I", jffs2_crc(b""))
+        out += node + struct.pack("<I", jffs2_crc(node))
+    return bytes(out)
+
+
+def adv_ubi(n: int) -> bytes:
+    """2 KiB erase blocks whose last header disagrees on the data offset:
+    a parse from every block scanned to it."""
+    def ec(data_off: int) -> bytes:
+        h = b"UBI#" + bytes([1, 0, 0, 0]) + struct.pack(">QIII", 1, 64, data_off, 1) + b"\0" * 32
+        return h + struct.pack(">I", ubi_crc(h))
+    peb = ec(128) + b"\xff" * (2048 - 64)
+    count = n // 2048
+    return peb * (count - 1) + ec(256) + b"\xff" * (2048 - 64)
+
+
+def adv_trx(n: int) -> bytes:
+    """A TRX header every 32 bytes, each the length of the rest and a
+    first part past its end: the CRC of the rest was taken from each."""
+    out = bytearray()
+    while len(out) + 32 <= n:
+        left = n - len(out)
+        out += b"HDR0" + struct.pack("<IIHHIII", left, 0, 0, 1, left + 1, 0, 0) + b"\0" * 4
+    return bytes(out)
+
+
+def adv_squashfs(n: int) -> bytes:
+    """A superblock every 96 bytes, each the size of the rest, its root
+    inode garbage."""
+    out = bytearray()
+    while len(out) + 96 <= n:
+        left = n - len(out)
+        sb = b"hsqs" + struct.pack("<IIIIHHHHHH", 1, 0, 4096, 0, 1, 12, 0, 1, 4, 0)
+        sb += struct.pack("<QQQQQQQQ", 0, left, 0, 0, 96, 96, 96, 0)
+        out += sb
+    return bytes(out)
+
+
+def adv_mcuboot(n: int) -> bytes:
+    """An MCUboot header every 32 bytes whose image is the rest and whose
+    TLVs are not there."""
+    out = bytearray()
+    while len(out) + 32 <= n:
+        left = n - len(out)
+        out += struct.pack("<IIHHIIBBHII", 0x96F3B83D, 0, 32, 0, left - 32, 0, 1, 0, 0, 0, 0)
+    return bytes(out)
+
+
+def adv_esp(n: int) -> bytes:
+    """An erased first half, then a partition table every 4 KiB, each
+    naming 95 partitions of the erased half: a scan of it per table."""
+    half = n // 2
+    step = half // 95
+    parts = [(f"p{i}", 1, 0x80, i * step, step, 0) for i in range(95)]
+    table = esp_partitions(parts)[:0x1000]
+    table += b"\xff" * (0x1000 - len(table))
+    return b"\xff" * half + table * ((n - half) // 0x1000)
+
+
+def adv_gzip(n: int, each: int = 64 << 20) -> bytes:
+    """gzip members each inflating to `each` bytes of zeros, their CRCs
+    wrong: a failed stream's work was not charged (poc/badcrc.gz)."""
+    import gzip as _gzip
+    one = bytearray(_gzip.compress(b"\0" * each, mtime=0))
+    one[-8] ^= 0xFF
+    return bytes(one) * max(1, n // len(one))
+
+
+def adv_xz(n: int, each: int = 64 << 20) -> bytes:
+    """xz streams of `each` zeros, each one's check wrong."""
+    import lzma as _lzma
+    one = bytearray(_lzma.compress(b"\0" * each, check=_lzma.CHECK_CRC32))
+    # The CRC32 of the block: just before the index (the 12-byte footer and
+    # the index follow it).
+    idx = one.rindex(b"\x00\x01", 0, len(one) - 12)
+    one[idx - 4] ^= 0xFF
+    return bytes(one) * max(1, n // len(one))
+
+
+ADVERSARIAL = {
+    "zip": adv_zip, "cpio": adv_cpio, "uf2": adv_uf2, "jffs2": adv_jffs2, "ubi": adv_ubi, "trx": adv_trx,
+    "squashfs": adv_squashfs, "mcuboot": adv_mcuboot, "esp-partitions": adv_esp, "gzip": adv_gzip, "xz": adv_xz,
+}

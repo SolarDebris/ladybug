@@ -31,35 +31,61 @@ pub const Method = enum {
 
 /// A whole stream, up to `max` bytes out. `used`, when given, is set to the
 /// stream's length in `data` (for gzip, xz, zstd and the deflates; for the
-/// others `data.len`).
+/// others `data.len`). `made`, when given, is set to the bytes the
+/// decompressor made, and on failure the most it held if more: the work a
+/// bad stream cost (at most memoryFor(max)).
 pub fn stream(gpa: Allocator, m: Method, data: []const u8, max: usize, used: ?*usize) Error![]u8 {
+    return streamMade(gpa, m, data, max, used, null);
+}
+
+pub fn streamMade(gpa: Allocator, m: Method, data: []const u8, max: usize, used: ?*usize, made: ?*usize) Error![]u8 {
     var u: usize = data.len;
+    var k: usize = 0;
     defer if (used) |p| {
         p.* = u;
     };
-    const out = switch (m) {
-        .gzip, .zlib, .deflate => inflate_mod.inflateUsed(gpa, data, switch (m) {
+    // A decoder holds at most memoryFor(max): its output's room (a MiB
+    // past `max` for deflate), as much again while that doubles, std xz's
+    // block buffer, a dictionary; past it the stream is TooLarge.
+    var meter = types.Meter{ .child = gpa, .quota = memoryFor(max) };
+    const out = streamIn(meter.allocator(), gpa, m, data, max, &u, &k) catch |e| {
+        // What it made and held, the work a bad stream cost.
+        if (made) |p| p.* = @max(k, meter.peak);
+        return if (meter.hit) Error.TooLarge else e;
+    };
+    if (made) |p| p.* = out.len;
+    if (out.len > max) {
+        gpa.free(out);
+        return Error.TooLarge;
+    }
+    return out;
+}
+
+/// The most a decoder of `max` bytes out may hold.
+pub fn memoryFor(max: usize) usize {
+    return (max +| (1 << 20)) *| 4 +| (16 << 20);
+}
+
+/// `a` (metered) for what the decoder grows; `gpa` for its fixed window.
+fn streamIn(a: Allocator, gpa: Allocator, m: Method, data: []const u8, max: usize, u: *usize, k: *usize) Error![]u8 {
+    return switch (m) {
+        .gzip, .zlib, .deflate => inflate_mod.inflateMade(a, data, switch (m) {
             .gzip => .gzip,
             .zlib => .zlib,
             else => .raw,
-        }, .{ .at_most = max }, &u) catch |e| return switch (e) {
+        }, .{ .at_most = max }, u, k) catch |e| return switch (e) {
             error.Corrupt => Error.Corrupt,
             error.TooLarge => Error.TooLarge,
             error.OutOfMemory => Error.OutOfMemory,
         },
         // std's readers are asked for one byte past `max`: a limit
         // reached exactly is StreamTooLong to them.
-        .xz => try xz(gpa, data, max, &u),
-        .lzma => try lzma(gpa, data, max, null),
-        .zstd => try zstd(gpa, data, max, &u),
+        .xz => try xz(a, data, max, u, k),
+        .lzma => try lzma(a, data, max, null, k),
+        .zstd => try zstd(a, gpa, data, max, u, k),
         // Block formats: the output size is the caller's (`block`).
         .lzo, .lz4 => return Error.Unsupported,
     };
-    if (out.len > max) {
-        gpa.free(out);
-        return Error.TooLarge;
-    }
-    return out;
 }
 
 /// A block of a known output size `out.len` (a filesystem block):
@@ -79,7 +105,17 @@ pub fn block(gpa: Allocator, m: Method, data: []const u8, out: []u8, at_most: bo
     }
 }
 
-fn xz(gpa: Allocator, data: []const u8, max: usize, used: *usize) Error![]u8 {
+/// All of `reader` up to `max` + 1 bytes, `made` said also on failure.
+fn drain(gpa: Allocator, reader: *Io.Reader, max: usize, made: *usize) Io.Reader.LimitedAllocError![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    defer made.* = list.items.len;
+    try reader.appendRemaining(gpa, &list, .limited(max +| 1));
+    made.* = list.items.len;
+    return list.toOwnedSlice(gpa);
+}
+
+fn xz(gpa: Allocator, data: []const u8, max: usize, used: *usize, made: *usize) Error![]u8 {
     var r = Io.Reader.fixed(data);
     const buf = try gpa.alloc(u8, 1 << 16);
     var d = std.compress.xz.Decompress.init(&r, gpa, buf) catch {
@@ -87,7 +123,7 @@ fn xz(gpa: Allocator, data: []const u8, max: usize, used: *usize) Error![]u8 {
         return Error.Corrupt;
     };
     defer d.deinit();
-    const out = d.reader.allocRemaining(gpa, .limited(max +| 1)) catch |e| return switch (e) {
+    const out = drain(gpa, &d.reader, max, made) catch |e| return switch (e) {
         error.StreamTooLong => Error.TooLarge,
         error.OutOfMemory => Error.OutOfMemory,
         error.ReadFailed => if (d.err) |de| switch (de) {
@@ -103,7 +139,7 @@ fn xz(gpa: Allocator, data: []const u8, max: usize, used: *usize) Error![]u8 {
 /// The .lzma format, or with `size` the raw stream after a 5-byte
 /// properties header whose size is the caller's (squashfs's lzma has the
 /// 13-byte header itself).
-fn lzma(gpa: Allocator, data: []const u8, max: usize, size: ?u64) Error![]u8 {
+fn lzma(gpa: Allocator, data: []const u8, max: usize, size: ?u64, made: *usize) Error![]u8 {
     const L = std.compress.lzma;
     var r = Io.Reader.fixed(data);
     const params = L.Decode.Params.readHeader(&r, if (size) |s| .{ .unpacked_size = .{ .use_provided = s } } else .{}) catch return Error.Corrupt;
@@ -118,7 +154,7 @@ fn lzma(gpa: Allocator, data: []const u8, max: usize, size: ?u64) Error![]u8 {
         };
     };
     defer d.deinit();
-    return d.reader.allocRemaining(gpa, .limited(max +| 1)) catch |e| switch (e) {
+    return drain(gpa, &d.reader, max, made) catch |e| switch (e) {
         error.StreamTooLong => Error.TooLarge,
         error.OutOfMemory => Error.OutOfMemory,
         error.ReadFailed => if (d.err) |de| switch (de) {
@@ -170,15 +206,16 @@ pub fn zstdFrameLen(data: []const u8) Error!usize {
     return p;
 }
 
-fn zstd(gpa: Allocator, all: []const u8, max: usize, used: *usize) Error![]u8 {
+fn zstd(gpa: Allocator, scratch: Allocator, all: []const u8, max: usize, used: *usize, made: *usize) Error![]u8 {
     const Z = std.compress.zstd;
     const data = all[0..try zstdFrameLen(all)];
     var r = Io.Reader.fixed(data);
     const window = Z.default_window_len;
-    const buf = try gpa.alloc(u8, window + Z.block_size_max);
-    defer gpa.free(buf);
+    // The window is fixed (8 MiB): not what a bad stream is charged.
+    const buf = try scratch.alloc(u8, window + Z.block_size_max);
+    defer scratch.free(buf);
     var d = Z.Decompress.init(&r, buf, .{ .window_len = window });
-    const out = d.reader.allocRemaining(gpa, .limited(max +| 1)) catch |e| return switch (e) {
+    const out = drain(gpa, &d.reader, max, made) catch |e| return switch (e) {
         error.StreamTooLong => Error.TooLarge,
         error.OutOfMemory => Error.OutOfMemory,
         error.ReadFailed => Error.Corrupt,

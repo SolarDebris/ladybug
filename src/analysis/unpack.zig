@@ -103,12 +103,24 @@ const specs = [_]Spec{
 fn compressed(ctx: *types.Ctx, blob: []const u8, at: u64, m: decomp.Method) Error!types.Found {
     const data = blob[@intCast(at)..];
     var used: usize = 0;
+    var made: usize = 0;
+    // With nothing left, nothing is decoded: a decoder makes a chunk (a
+    // MiB, an LZMA2 chunk) before its limit is looked at, and a stream per
+    // few KiB of input would make one each.
+    if (ctx.budget.left == 0) return Error.TooLarge;
     const max: usize = @intCast(@min(ctx.budget.left, 1 << 30));
-    const out = decomp.stream(ctx.arena, m, data, max, &used) catch |e| return switch (e) {
-        error.OutOfMemory, error.TooLarge => e,
-        else => Error.NotThis,
+    // What a bad stream made counts: eight streams that each decode 512
+    // MiB before their CRC fails are 4 GiB of work, whatever the input.
+    const got = decomp.streamMade(ctx.gpa, m, data, max, &used, &made) catch |e| {
+        ctx.budget.spend(made);
+        return switch (e) {
+            error.OutOfMemory, error.TooLarge => e,
+            else => Error.NotThis,
+        };
     };
-    try ctx.budget.take(out.len);
+    defer ctx.gpa.free(got);
+    try ctx.budget.take(got.len);
+    const out = try ctx.arena.dupe(u8, got);
     var b = types.Builder{ .ctx = ctx };
     try b.fact("decompressed", .{ .int = out.len });
     try b.add(.{ .path = "data", .data = out, .part = true });
@@ -183,6 +195,8 @@ pub const Walk = struct {
     root: ?Io.Dir = null,
     opts: Options,
     budget: types.Budget,
+    /// Bytes of files hashed and written (or refused for their name):
+    /// at most --max-bytes.
     written: u64 = 0,
     /// Something was not written for --max-bytes.
     truncated: bool = false,
@@ -193,11 +207,19 @@ pub const Walk = struct {
     }
 
     /// Everything found in `blob`; `whole` searches past offset 0.
+    ///
+    /// Linear in the blob (but for what --max-bytes bounds): a hit is
+    /// skipped whole; a format whose parse failed is not tried again
+    /// inside what that parse read of its own image (Ctx.extent); zip's
+    /// end records are found once for the blob (types.Index).
     pub fn walk(w: *Walk, blob: []const u8, dir: []const u8, depth: u8, whole: bool) Allocator.Error![]const Node {
         var nodes: std.ArrayList(Node) = .empty;
+        var ix = types.Index{ .blob = blob };
+        defer ix.deinit(w.gpa);
+        var dead = [_]u64{0} ** @typeInfo(Format).@"enum".fields.len;
         var pos: u64 = 0;
         while (pos < blob.len) {
-            const hit = w.tryAt(blob, pos, pos == 0);
+            const hit = try w.tryAt(blob, pos, pos == 0, &ix, &dead);
             if (hit) |h| {
                 var arena = h.arena;
                 defer arena.deinit();
@@ -214,7 +236,7 @@ pub const Walk = struct {
 
     const Hit = struct { spec: Spec, found: types.Found, arena: std.heap.ArenaAllocator };
 
-    fn tryAt(w: *Walk, blob: []const u8, pos: u64, at0: bool) ?Hit {
+    fn tryAt(w: *Walk, blob: []const u8, pos: u64, at0: bool, ix: *types.Index, dead: []u64) Allocator.Error!?Hit {
         for (specs) |s| {
             if (s.magic.len == 0) {
                 if (!at0) continue;
@@ -223,8 +245,9 @@ pub const Walk = struct {
                 const m = pos + s.magic_at;
                 if (m + s.magic.len > blob.len or !std.mem.eql(u8, blob[@intCast(m)..][0..s.magic.len], s.magic)) continue;
             }
+            if (pos < dead[@intFromEnum(s.format)]) continue;
             var arena = std.heap.ArenaAllocator.init(w.gpa);
-            var ctx = types.Ctx{ .arena = arena.allocator(), .budget = &w.budget };
+            var ctx = types.Ctx{ .arena = arena.allocator(), .gpa = w.gpa, .budget = &w.budget, .index = ix };
             if (s.parse(&ctx, blob, pos)) |f| {
                 if (f.size == 0 or f.size > blob.len - pos) {
                     arena.deinit();
@@ -233,6 +256,8 @@ pub const Walk = struct {
                 return .{ .spec = s, .found = f, .arena = arena };
             } else |e| {
                 arena.deinit();
+                const d = &dead[@intFromEnum(s.format)];
+                d.* = @max(d.*, pos +| ctx.extent);
                 if (e != Error.NotThis and w.first_error == null) w.first_error = .{ .format = s.format, .offset = pos, .err = e };
             }
         }
@@ -289,7 +314,17 @@ pub const Walk = struct {
             .bad = if (e.bad) |b| try w.rec.dupe(u8, b) else null,
             .part = e.part,
         };
+        // A file's bytes are hashed, and written, within --max-bytes: the
+        // entries of one image may all be the same bytes of the input (an
+        // ESP partition table every 4 KiB, each naming the whole flash), so
+        // hashing them all, written or not, is unbounded work.
         if (e.kind == .file and e.bad == null) {
+            if (w.written + e.data.len > w.opts.max_bytes) {
+                w.truncated = true;
+                r.refused = "past --max-bytes";
+                return r;
+            }
+            w.written += e.data.len;
             var d: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(e.data, &d, .{});
             r.sha256 = d;
@@ -301,20 +336,12 @@ pub const Walk = struct {
         if (e.kind != .file and e.kind != .dir) return r;
         if (e.bad != null) return r;
         const out = try std.fmt.allocPrint(w.rec, "{s}/{s}", .{ dir, rel });
-        if (e.kind == .file) {
-            if (w.written + e.data.len > w.opts.max_bytes) {
-                w.truncated = true;
-                r.refused = "past --max-bytes";
-                return r;
-            }
-        }
         if (w.root) |root| {
             if (w.put(root, out, if (e.kind == .file) e.data else null)) |why| {
                 r.refused = why;
                 return r;
             }
         }
-        if (e.kind == .file) w.written += e.data.len;
         r.out = out;
         if (e.kind != .file or depth + 1 >= w.opts.max_depth) return r;
         // What the file holds: a part is searched whole, an archive's
@@ -651,15 +678,53 @@ fn indent(out: *Io.Writer, n: usize) !void {
     for (0..n) |_| try out.writeAll("  ");
 }
 
+/// A name or a fact from the input as the text output prints it: control
+/// characters (C0, DEL, C1, U+2028-202E, U+2066-2069) and bytes that are
+/// not UTF-8 as `\xNN` (each byte), a backslash as `\\`, so an archive
+/// cannot write terminal escapes, fake lines or reorder what is shown.
+fn textStr(out: *Io.Writer, s: []const u8) !void {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        const n = std.unicode.utf8ByteSequenceLength(c) catch 0;
+        if (n > 1 and i + n <= s.len) {
+            if (std.unicode.utf8Decode(s[i..][0..n])) |cp| {
+                // Not C1, the line and paragraph separators or the
+                // bidirectional overrides and isolates.
+                const quiet = (cp >= 0x2028 and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069);
+                if (cp >= 0xa0 and !quiet) {
+                    try out.writeAll(s[i..][0..n]);
+                    i += n;
+                    continue;
+                }
+            } else |_| {}
+        }
+        if (c >= 0x20 and c < 0x7f and c != '\\') {
+            try out.writeByte(c);
+        } else if (c == '\\') {
+            try out.writeAll("\\\\");
+        } else {
+            try out.print("\\x{x:0>2}", .{c});
+        }
+        i += 1;
+    }
+}
+
 fn textNodes(out: *Io.Writer, nodes: []const Node, level: usize) !void {
     for (nodes) |n| {
         try indent(out, level);
-        try out.print("0x{x:0>8}  {s}, {d} bytes -> {s}\n", .{ n.offset, n.format.name(), n.size, n.dir });
+        try out.print("0x{x:0>8}  {s}, {d} bytes -> ", .{ n.offset, n.format.name(), n.size });
+        try textStr(out, n.dir);
+        try out.writeAll("\n");
         for (n.facts) |f| {
             try indent(out, level + 2);
-            try out.print("{s}: ", .{f.key});
+            try textStr(out, f.key);
+            try out.writeAll(": ");
             switch (f.value) {
-                .str => |s| try out.print("{s}\n", .{s}),
+                .str => |s| {
+                    try textStr(out, s);
+                    try out.writeAll("\n");
+                },
                 .int => |x| try out.print("{d}\n", .{x}),
                 .hex => |x| try out.print("0x{x:0>8}\n", .{x}),
                 .boolean => |x| try out.print("{}\n", .{x}),
@@ -677,7 +742,8 @@ fn textNodes(out: *Io.Writer, nodes: []const Node, level: usize) !void {
             // Parts, what holds more, and what was not written are named.
             if (!r.part and r.found.len == 0 and r.refused == null and r.bad == null) continue;
             try indent(out, level + 1);
-            try out.print("{s}, {d} bytes", .{ r.path, r.size });
+            try textStr(out, r.path);
+            try out.print(", {d} bytes", .{r.size});
             if (r.refused) |why| try out.print(" (not written: {s})", .{why});
             if (r.bad) |why| try out.print(" (not extracted: {s})", .{why});
             try out.writeAll("\n");
@@ -797,6 +863,31 @@ test "the walk writes nothing outside DIR: .., absolute names, duplicates, links
     // The absolute name went inside.
     var f = try outer.openFile(io, "0x00000000-cpio/etc/passwd", .{});
     f.close(io);
+}
+
+test "names from an archive: the text output escapes control bytes, the JSON is valid" {
+    const name = "a\x1b[2J\x07b\r\nfake line\xff\xc2\x9b\xe2\x80\xae\\ok \xc3\xa9";
+    const facts = [_]types.Fact{.{ .key = "volume \x1b]0;x\x07", .value = .{ .str = "v\x1b[31m" } }};
+    const files = [_]FileRec{.{ .path = name, .kind = .file, .size = 1, .refused = "past --max-bytes" }};
+    const nodes = [_]Node{.{ .format = .cpio, .offset = 0, .size = 1, .sha256 = @splat(0), .dir = "d\x1b", .facts = &facts, .files = &files }};
+    var buf: [2048]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try textNodes(&w, &nodes, 0);
+    const text = w.buffered();
+    for (text) |c| try testing.expect(c == '\n' or (c >= 0x20 and c != 0x7f));
+    // One line per thing: no line the archive made.
+    try testing.expectEqual(4, std.mem.count(u8, text, "\n"));
+    try testing.expect(std.mem.indexOf(u8, text, "a\\x1b[2J\\x07b\\x0d\\x0afake line\\xff\\xc2\\x9b\\xe2\\x80\\xae\\\\ok \xc3\xa9, 1 bytes") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "volume \\x1b]0;x\\x07: v\\x1b[31m") != null);
+    // The JSON of the same: valid, the name's bytes said.
+    var jbuf: [4096]u8 = undefined;
+    var jw_out = Io.Writer.fixed(&jbuf);
+    var jw: std.json.Stringify = .{ .writer = &jw_out };
+    try jsonNodes(&jw, &nodes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, jw_out.buffered(), .{});
+    defer parsed.deinit();
+    const path = parsed.value.array.items[0].object.get("files").?.array.items[0].object.get("path").?.string;
+    try testing.expect(std.mem.startsWith(u8, path, "a\x1b[2J\x07b\r\nfake line\\xff"));
 }
 
 test "mutated inputs through the whole walk: never a panic" {

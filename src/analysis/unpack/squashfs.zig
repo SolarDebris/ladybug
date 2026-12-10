@@ -11,12 +11,16 @@ const decomp = @import("decomp.zig");
 const Error = types.Error;
 const Ctx = types.Ctx;
 const Found = types.Found;
-const Cur = @import("../../core/cursor.zig").Bytes(Error.Truncated);
+const cursor = @import("../../core/cursor.zig");
+const Cur = cursor.Bytes(Error.Truncated);
 
 pub const magic = "hsqs";
 const metadata_max = 8192;
 const no_fragment: u32 = 0xffffffff;
 const max_depth = 128;
+/// PATH_MAX: a longer path is not one a kernel made, and building every
+/// entry's path under a deep tree of long names is quadratic.
+const max_path = 4096;
 
 const Super = struct {
     inodes: u32,
@@ -52,6 +56,8 @@ const Fs = struct {
     frags: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     b: types.Builder,
     visited: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// One data block's worth, shared by every file.
+    scratch: []u8 = &.{},
 
     const Meta = struct { data: []const u8, next: u64 };
 
@@ -63,8 +69,11 @@ const Fs = struct {
         const raw = try fs.c.at(at + 2, len);
         var bytes: []const u8 = raw;
         if (hdr & 0x8000 == 0) {
+            // Each block is decompressed once (cached), its 8 KiB charged:
+            // a few bytes of input can name thousands of them.
+            try fs.ctx.budget.take(metadata_max);
             const out = try fs.ctx.arena.alloc(u8, metadata_max);
-            const n = decomp.block(fs.ctx.arena, fs.sb.method, raw, out, true) catch |e| return switch (e) {
+            const n = decomp.block(fs.ctx.gpa, fs.sb.method, raw, out, true) catch |e| return switch (e) {
                 error.OutOfMemory => e,
                 else => Error.Corrupt,
             };
@@ -109,6 +118,8 @@ const Fs = struct {
 
         fn bytes(s: *Stream, n: usize) Error![]u8 {
             if (n > 1 << 24) return Error.Corrupt;
+            // A symlink's target, a name: many entries may read the same.
+            try s.fs.ctx.budget.take(n);
             const buf = try s.fs.ctx.arena.alloc(u8, n);
             try s.read(buf);
             return buf;
@@ -133,7 +144,7 @@ const Fs = struct {
             @memcpy(out[0..want], raw[0..want]);
             return;
         }
-        const n = decomp.block(fs.ctx.arena, fs.sb.method, raw, out, true) catch |e| return switch (e) {
+        const n = decomp.block(fs.ctx.gpa, fs.sb.method, raw, out, true) catch |e| return switch (e) {
             error.OutOfMemory => e,
             else => Error.Corrupt,
         };
@@ -144,15 +155,18 @@ const Fs = struct {
         if (fs.frags.get(idx)) |f| return f;
         if (idx >= fs.sb.fragments) return Error.Corrupt;
         // The table: u64 locations of metadata blocks of 512 entries each.
-        const loc = try fs.c.int(u64, fs.sb.fragment_table + @as(u64, idx / 512) * 8, .little);
+        const at = cursor.entry(fs.sb.fragment_table, idx / 512, 8) orelse return Error.Corrupt;
+        const loc = try fs.c.int(u64, at, .little);
         var s = Stream{ .fs = fs, .at = loc, .off = @as(usize, idx % 512) * 16 };
         const start = try s.int(u64);
         const word = try s.int(u32);
         const raw = try fs.c.at(start, word & 0xffffff);
-        // A fragment block's length is what it decompresses to.
+        // A fragment block's length is what it decompresses to. Each is
+        // decompressed once (cached), its block charged.
         const got = if (word & (1 << 24) != 0) raw[0..@min(raw.len, fs.sb.block_size)] else blk: {
+            try fs.ctx.budget.take(fs.sb.block_size);
             const out = try fs.ctx.arena.alloc(u8, fs.sb.block_size);
-            const m = decomp.block(fs.ctx.arena, fs.sb.method, raw, out, true) catch |e| return switch (e) {
+            const m = decomp.block(fs.ctx.gpa, fs.sb.method, raw, out, true) catch |e| return switch (e) {
                 error.OutOfMemory => e,
                 else => Error.Corrupt,
             };
@@ -183,16 +197,21 @@ const Fs = struct {
             size = try s.int(u32);
         }
         const bs: u64 = fs.sb.block_size;
-        const nblocks: u64 = if (frag == no_fragment) (size + bs - 1) / bs else size / bs;
+        // A size of 2^64 - 1 is a declared number: no arithmetic on it
+        // that can overflow (PLAN.md M33 FT-1's proofreading).
+        const tail_block = frag == no_fragment and size % bs != 0;
+        const nblocks: u64 = size / bs + @intFromBool(tail_block);
         if (nblocks > 1 << 22) return Error.Corrupt;
         try fs.ctx.budget.take(size);
         const out = try fs.ctx.arena.alloc(u8, @intCast(size));
-        var words = try fs.ctx.arena.alloc(u32, @intCast(nblocks));
+        const words = try fs.ctx.gpa.alloc(u32, @intCast(nblocks));
+        defer fs.ctx.gpa.free(words);
         for (words) |*w| w.* = try s.int(u32);
         var bad: ?[]const u8 = null;
         var at = start;
         var pos: u64 = 0;
-        const scratch = try fs.ctx.arena.alloc(u8, @intCast(bs));
+        if (fs.scratch.len == 0) fs.scratch = try fs.ctx.arena.alloc(u8, @intCast(bs));
+        const scratch = fs.scratch;
         for (words, 0..) |w, i| {
             const want: usize = @intCast(@min(bs, size - pos));
             fs.data(at, w, want, scratch) catch |e| switch (e) {
@@ -204,9 +223,11 @@ const Fs = struct {
             };
             @memcpy(out[@intCast(pos)..][0..want], scratch[0..want]);
             pos += want;
-            at += w & 0xffffff;
+            at = std.math.add(u64, at, w & 0xffffff) catch {
+                bad = try fs.b.print("block {d} past the image", .{i + 1});
+                break;
+            };
         }
-        words = &.{};
         if (bad == null and pos < size) {
             const tail: usize = @intCast(size - pos);
             if (frag == no_fragment) {
@@ -303,7 +324,11 @@ const Fs = struct {
                 if (left < 8 + nlen) return Error.Corrupt;
                 const name = try s.bytes(nlen);
                 left -= 8 + nlen;
-                const child = if (path.len == 0) name else try fs.b.print("{s}/{s}", .{ path, name });
+                if (path.len + 1 + nlen > max_path) return Error.Corrupt;
+                const child = if (path.len == 0) name else blk: {
+                    try fs.ctx.budget.take(path.len + 1 + nlen);
+                    break :blk try fs.b.print("{s}/{s}", .{ path, name });
+                };
                 try fs.inode((@as(u64, start) << 16) | off, child, depth + 1);
             }
         }
@@ -333,6 +358,8 @@ pub fn parse(ctx: *Ctx, blob: []const u8, at: u64) Error!Found {
         .fragment_table = try c.int(u64, 80, .little),
     };
     if (sb.bytes_used > c.data.len) return Error.Truncated;
+    // A broken image is not searched again for a superblock inside it.
+    ctx.reach(sb.bytes_used);
     var fs = Fs{ .ctx = ctx, .c = Cur.init(c.data[0..@intCast(sb.bytes_used)]), .sb = sb, .b = .{ .ctx = ctx } };
     try fs.b.str("compression", sb.method.name());
     try fs.b.fact("block_size", .{ .int = bs });
@@ -358,7 +385,7 @@ test "squashfs with each compressor: the same tree, the same bytes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var budget = types.Budget{ .left = 1 << 30 };
-    var ctx = Ctx{ .arena = arena.allocator(), .budget = &budget };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
     var first: ?Found = null;
     for (fixtures) |img| {
         const f = try parse(&ctx, img, 0);
@@ -385,4 +412,215 @@ test "squashfs with each compressor: the same tree, the same bytes" {
 
 test "mutated squashfs images: an error or a tree, never a panic" {
     for (fixtures, 0..) |img, i| try types.mutate(parse, img, 300, 80 + i);
+}
+
+/// A small image with uncompressed metadata, so every declared number in
+/// it is at a known offset: the root directory, a basic file `f` and an
+/// extended file `g` (a 4096-byte block and a 10-byte tail in fragment
+/// 0), a symlink `l` and a character device `d`.
+const Crafted = struct {
+    img: [5000]u8 = undefined,
+    len: usize = 0,
+    // Offsets of the fields the sweep sets.
+    root: usize = 0,
+    f: usize = 0,
+    g: usize = 0,
+    l: usize = 0,
+    d: usize = 0,
+    dir: usize = 0,
+    frag_meta: usize = 0,
+    frag_index: usize = 0,
+
+    fn put(c: *Crafted, comptime T: type, v: T) void {
+        std.mem.writeInt(T, c.img[c.len..][0..@sizeOf(T)], v, .little);
+        c.len += @sizeOf(T);
+    }
+    fn bytes(c: *Crafted, b: []const u8) void {
+        @memcpy(c.img[c.len..][0..b.len], b);
+        c.len += b.len;
+    }
+    fn hdr(c: *Crafted, ty: u16, ino: u32) void {
+        c.put(u16, ty);
+        c.put(u16, 0o644);
+        c.put(u16, 0);
+        c.put(u16, 0);
+        c.put(u32, 0);
+        c.put(u32, ino);
+    }
+
+    fn build() Crafted {
+        var c = Crafted{};
+        @memset(&c.img, 0);
+        c.len = 96;
+        const data_at: u32 = 351;
+        const frag_at: u64 = 4447;
+        const word: u32 = 4096 | 1 << 24;
+        // The inode table: one uncompressed metadata block.
+        const inodes = c.len;
+        c.put(u16, 177 | 0x8000);
+        c.root = c.len;
+        c.hdr(1, 1);
+        c.put(u32, 0); // the directory's block, from the table
+        c.put(u32, 2);
+        c.put(u16, 3 + 12 + 4 * 9);
+        c.put(u16, 0);
+        c.put(u32, 0);
+        c.f = c.len;
+        c.hdr(2, 2);
+        c.put(u32, data_at);
+        c.put(u32, 0); // fragment 0
+        c.put(u32, 0); // at offset 0 in it
+        c.put(u32, 4106);
+        c.put(u32, word);
+        c.g = c.len;
+        c.hdr(9, 3);
+        c.put(u64, data_at);
+        c.put(u64, 4106);
+        c.put(u64, 0);
+        c.put(u32, 1);
+        c.put(u32, 0);
+        c.put(u32, 0);
+        c.put(u32, 0xffffffff);
+        c.put(u32, word);
+        c.l = c.len;
+        c.hdr(3, 4);
+        c.put(u32, 1);
+        c.put(u32, 1);
+        c.bytes("f");
+        c.d = c.len;
+        c.hdr(5, 5);
+        c.put(u32, 1);
+        c.put(u32, 0x0501);
+        std.debug.assert(c.len == inodes + 2 + 177);
+        // The directory table: one header, four entries.
+        const dirs = c.len;
+        c.put(u16, 48 | 0x8000);
+        c.dir = c.len;
+        c.put(u32, 3);
+        c.put(u32, 0);
+        c.put(u32, 1);
+        for ([_]struct { usize, u16, u8 }{ .{ c.f, 2, 'f' }, .{ c.g, 2, 'g' }, .{ c.l, 3, 'l' }, .{ c.d, 5, 'd' } }, 1..) |e, k| {
+            c.put(u16, @intCast(e[0] - inodes - 2));
+            c.put(i16, @intCast(k));
+            c.put(u16, e[1]);
+            c.put(u16, 0);
+            c.bytes(&.{e[2]});
+        }
+        // The fragment table: its one entry, then the index of its block.
+        c.frag_meta = c.len;
+        c.put(u16, 16 | 0x8000);
+        c.put(u64, frag_at);
+        c.put(u32, 10 | 1 << 24);
+        c.put(u32, 0);
+        c.frag_index = c.len;
+        c.put(u64, c.frag_meta);
+        std.debug.assert(c.len == data_at);
+        for (0..4096) |i| c.img[c.len + i] = @truncate(i *% 7);
+        c.len += 4096;
+        std.debug.assert(c.len == frag_at);
+        c.bytes("0123456789");
+        // The superblock.
+        const sb = c.img[0..96];
+        @memcpy(sb[0..4], magic);
+        std.mem.writeInt(u32, sb[4..8], 5, .little);
+        std.mem.writeInt(u32, sb[12..16], 4096, .little);
+        std.mem.writeInt(u32, sb[16..20], 1, .little);
+        std.mem.writeInt(u16, sb[20..22], 1, .little);
+        std.mem.writeInt(u16, sb[22..24], 12, .little);
+        std.mem.writeInt(u16, sb[26..28], 1, .little);
+        std.mem.writeInt(u16, sb[28..30], 4, .little);
+        std.mem.writeInt(u64, sb[32..40], c.root - inodes - 2, .little);
+        std.mem.writeInt(u64, sb[40..48], c.len, .little);
+        std.mem.writeInt(u64, sb[48..56], std.math.maxInt(u64), .little);
+        std.mem.writeInt(u64, sb[56..64], std.math.maxInt(u64), .little);
+        std.mem.writeInt(u64, sb[64..72], inodes, .little);
+        std.mem.writeInt(u64, sb[72..80], dirs, .little);
+        std.mem.writeInt(u64, sb[80..88], c.frag_index, .little);
+        std.mem.writeInt(u64, sb[88..96], std.math.maxInt(u64), .little);
+        return c;
+    }
+
+    fn slice(c: *const Crafted) []const u8 {
+        return c.img[0..c.len];
+    }
+};
+
+test "the crafted squashfs reads back: two files through block and fragment, a link, a device" {
+    const c = Crafted.build();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var budget = types.Budget{ .left = 1 << 30 };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
+    const f = try parse(&ctx, c.slice(), 0);
+    try testing.expectEqual(4, f.entries.len);
+    for (f.entries[0..2]) |e| {
+        try testing.expectEqual(null, e.bad);
+        try testing.expectEqual(4106, e.data.len);
+        try testing.expectEqualStrings("0123456789", e.data[4096..]);
+    }
+    try testing.expectEqualStrings("f", f.entries[2].target);
+    try testing.expectEqual(5, f.entries[3].major);
+}
+
+test "squashfs: the proofread's crafted sizes and offsets are errors, not panics" {
+    // An extended file of 2^64 - 1 bytes, no fragment: (size + bs - 1)
+    // overflowed (poc/size.sqfs).
+    {
+        var c = Crafted.build();
+        std.mem.writeInt(u64, c.img[c.g + 24 ..][0..8], std.math.maxInt(u64), .little);
+        std.mem.writeInt(u32, c.img[c.g + 44 ..][0..4], no_fragment, .little);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var budget = types.Budget{ .left = 1 << 30 };
+        var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
+        try testing.expectError(Error.Corrupt, parse(&ctx, c.slice(), 0));
+    }
+    // Fragment 512 of 2^32 - 1, the table at 2^64 - 4: its offset
+    // overflowed (poc/frag.sqfs). The file is listed as bad.
+    {
+        var c = Crafted.build();
+        std.mem.writeInt(u32, c.img[16..20], 0xffffffff, .little);
+        std.mem.writeInt(u64, c.img[80..88], 0xfffffffffffffffc, .little);
+        std.mem.writeInt(u32, c.img[c.f + 20 ..][0..4], 512, .little);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var budget = types.Budget{ .left = 1 << 30 };
+        var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
+        const f = try parse(&ctx, c.slice(), 0);
+        try testing.expectEqualStrings("fragment corrupt", f.entries[0].bad.?);
+    }
+}
+
+test "squashfs: every declared size, offset, count and index at its extremes" {
+    const c = Crafted.build();
+    const F = types.Field;
+    var fields: std.ArrayList(F) = .empty;
+    defer fields.deinit(testing.allocator);
+    const a = testing.allocator;
+    // The superblock.
+    for ([_]F{ .{ .off = 4, .width = 4 }, .{ .off = 12, .width = 4 }, .{ .off = 16, .width = 4 }, .{ .off = 22, .width = 2 }, .{ .off = 32, .width = 8 }, .{ .off = 40, .width = 8 }, .{ .off = 64, .width = 8 }, .{ .off = 72, .width = 8 }, .{ .off = 80, .width = 8 } }) |x| try fields.append(a, x);
+    // The metadata block headers.
+    try fields.append(a, .{ .off = 96, .width = 2 });
+    try fields.append(a, .{ .off = c.dir - 2, .width = 2 });
+    try fields.append(a, .{ .off = c.frag_meta, .width = 2 });
+    // The directory inode: its block, size and offset.
+    for ([_]usize{ 16, 20, 24, 26 }) |o| try fields.append(a, .{ .off = c.root + o, .width = if (o >= 24) 2 else 4 });
+    // The basic file: start, fragment, its offset, size, the block word.
+    for ([_]usize{ 16, 20, 24, 28, 32 }) |o| try fields.append(a, .{ .off = c.f + o, .width = 4 });
+    // The extended file: start, size, sparse, fragment, offset, the word.
+    for ([_]usize{ 16, 24, 32 }) |o| try fields.append(a, .{ .off = c.g + o, .width = 8 });
+    for ([_]usize{ 44, 48, 56 }) |o| try fields.append(a, .{ .off = c.g + o, .width = 4 });
+    // The symlink's size, the device's number.
+    try fields.append(a, .{ .off = c.l + 20, .width = 4 });
+    try fields.append(a, .{ .off = c.d + 20, .width = 4 });
+    // The directory header (count, block) and each entry's offset, type
+    // and name size.
+    try fields.append(a, .{ .off = c.dir, .width = 4 });
+    try fields.append(a, .{ .off = c.dir + 4, .width = 4 });
+    for (0..4) |k| for ([_]usize{ 0, 4, 6 }) |o| try fields.append(a, .{ .off = c.dir + 12 + 9 * k + o, .width = 2 });
+    // The fragment entry (start, size word) and the index.
+    try fields.append(a, .{ .off = c.frag_meta + 2, .width = 8 });
+    try fields.append(a, .{ .off = c.frag_meta + 10, .width = 4 });
+    try fields.append(a, .{ .off = c.frag_index, .width = 8 });
+    try types.sweep(parse, c.slice(), fields.items, null);
 }

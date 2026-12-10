@@ -38,9 +38,13 @@ pub fn trx(ctx: *Ctx, blob: []const u8, at: u64) Error!Found {
     var b = Builder{ .ctx = ctx };
     try b.fact("version", .{ .int = version });
     try b.fact("flags", .{ .hex = flags });
-    const got = crcNoInvert(body[12..]);
     try b.fact("crc", .{ .hex = crc });
-    try b.fact("crc_ok", .{ .boolean = got == crc });
+    // The CRC is over the whole body: taken after the offsets are found
+    // good, so a header that fails costs nothing however long it says it
+    // is, and a "HDR0" every 4 bytes of a blob is not a CRC of the rest
+    // from each (PLAN.md M33 FT-1's proofreading).
+    const crc_fact = b.facts.items.len;
+    try b.fact("crc_ok", .{ .boolean = false });
     var offs: [4]u32 = .{ 0, 0, 0, 0 };
     for (0..nparts) |i| offs[i] = try c.int(u32, 16 + 4 * i, .little);
     for (0..nparts) |i| {
@@ -60,6 +64,7 @@ pub fn trx(ctx: *Ctx, blob: []const u8, at: u64) Error!Found {
             .part = true,
         });
     }
+    b.facts.items[crc_fact].value = .{ .boolean = crcNoInvert(body[12..]) == crc };
     return b.done(len);
 }
 
@@ -215,7 +220,7 @@ fn withCtx(comptime f: anytype, bytes: []const u8) !struct { arena: std.heap.Are
     const budget = try arena.allocator().create(types.Budget);
     budget.* = .{ .left = 1 << 30 };
     const ctx = try arena.allocator().create(Ctx);
-    ctx.* = .{ .arena = arena.allocator(), .budget = budget };
+    ctx.* = .{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = budget };
     return .{ .found = try f(ctx, bytes, 0), .arena = arena };
 }
 
@@ -249,6 +254,40 @@ test "TP-Link, SEAMA and the BCM63xx tag: their parts, their checks" {
         defer r.arena.deinit();
         try testing.expectEqual(2, r.found.entries.len);
         for (r.found.facts) |f| if (std.mem.eql(u8, f.key, "header_crc_ok")) try testing.expect(f.value.boolean);
+    }
+}
+
+test "vendor headers: every declared length, offset and size at its extremes" {
+    const F = types.Field;
+    // TRX: length, flags, version, the part offsets.
+    try types.sweep(trx, fixtures.trx1, &[_]F{ .{ .off = 4, .width = 4 }, .{ .off = 12, .width = 2 }, .{ .off = 14, .width = 2 }, .{ .off = 16, .width = 4 }, .{ .off = 20, .width = 4 }, .{ .off = 24, .width = 4 } }, null);
+    try types.sweep(trx, fixtures.trx2, &[_]F{ .{ .off = 4, .width = 4 }, .{ .off = 16, .width = 4 }, .{ .off = 20, .width = 4 }, .{ .off = 24, .width = 4 }, .{ .off = 28, .width = 4 } }, null);
+    // TP-Link: fw_length and each part's offset and length.
+    var tp: [7]F = undefined;
+    tp[0] = .{ .off = 0x7c, .width = 4, .endian = .big };
+    for (0..6) |i| tp[1 + i] = .{ .off = 0x80 + 4 * i, .width = 4, .endian = .big };
+    try types.sweep(tplink, fixtures.tplink_fw, &tp, null);
+    // SEAMA: the metadata size and the image size.
+    try types.sweep(seama, fixtures.seama_fw, &[_]F{ .{ .off = 6, .width = 2, .endian = .big }, .{ .off = 8, .width = 4, .endian = .big } }, null);
+}
+
+test "the BCM63xx tag: every decimal field at its extremes, as text" {
+    const gpa = testing.allocator;
+    const copy = try gpa.dupe(u8, fixtures.bcm);
+    defer gpa.free(copy);
+    const n = fixtures.bcm.len;
+    // total, cfe address and length, rootfs address and length, kernel
+    // address and length.
+    for ([_][2]usize{ .{ 62, 10 }, .{ 72, 12 }, .{ 84, 10 }, .{ 94, 12 }, .{ 106, 10 }, .{ 116, 12 }, .{ 128, 10 } }) |fd| {
+        for ([_]u64{ 0, 1, n - 1, n, n + 1, 9999999999, 999999999999, 255 }) |v| {
+            @memcpy(copy, fixtures.bcm);
+            var buf: [16]u8 = undefined;
+            const t = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable;
+            if (t.len > fd[1]) continue;
+            @memset(copy[fd[0]..][0..fd[1]], 0);
+            @memcpy(copy[fd[0]..][0..t.len], t);
+            try types.runOnce(bcmtag, copy);
+        }
     }
 }
 
