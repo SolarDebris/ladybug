@@ -3,8 +3,9 @@
 `ladybug link FILE` runs several machines in one process on one clock,
 joined by links (PLAN.md M33 FT-12; src/core/linkset.zig). Each member is a
 machine file and an image, booted as `ladybug emu` boots them; the machine
-files do not change. Stage 1 has UART links; Ethernet, CAN, a 2.4 GHz
-radio, scripted peers and snapshots of a set come later (PLAN.md FT-12).
+files do not change. There are UART links (stage 1) and Ethernet links
+(stage 3); CAN, a 2.4 GHz radio, scripted peers and snapshots of a set
+come later (PLAN.md FT-12).
 
 ```sh
 ladybug link pair.json --max-time 50ms
@@ -42,6 +43,9 @@ which changes nothing but the order of the work.
   device that never uses its console carries nothing.
   `baud` (default 115200) sets the character time (10 bits); `delay_ns`
   adds to it. The latency is the two.
+  An `ethernet` link joins two devices with packet ports, or more (a
+  hub): `{"kind": "ethernet", "ends": ["a:eth", "b:eth"], "rate":
+  100000000, "delay_ns": 0, "pcap": "wire.pcap"}` -- see below.
 - `stop`: `any` (default: at the boundary after any member stops), `all`
   (after every member has), or a member's name. `--max-time T` stops at
   set time T (ns, or `us`, `ms`, `s` after the number) whatever the rule.
@@ -110,6 +114,40 @@ uart.lua's PL011 with `"args": {"rx": "console"}`, which raises its
 receive interrupt at its next poll (tests/firmware/link/lm3s6965evb-link.json
 is machines/lm3s6965evb.json with that on UART1).
 
+## An Ethernet link
+
+An end is a peripheral whose machine file gives it a packet port
+(`"net"`, src/emu/io/netdev.zig) with no source of its own -- no
+`socket`, `tap`, `pcap_in`, `fuzz` or `loopback`; `"net": {}` will do,
+and its own `"pcap"` is kept. What the MAC model sends (`dev:net_send`)
+goes on the link, and what arrives is what it receives
+(`dev:net_pending`, `dev:net_recv`): no model changes.
+tests/firmware/link/an385-eth-a.json and -b.json are two MPS2-AN385s
+(lan9118.lua) so.
+
+Each end has its own transmit line (full duplex: no collisions); a frame
+goes to every other end. It leaves when its sender's line is free and
+no sooner than the sender's time -- the instruction whose write sent it,
+as a UART byte -- holds the line for its wire time (preamble 8 bytes,
+the frame padded to 60, FCS 4, gap 12, at `rate` bits a second, default
+100 Mb/s; floored to the ns), and arrives that time plus `delay_ns`
+after it leaves. The latency, and so the auto slice, is the shortest
+frame's: 84 bytes, 6.72 us at 100 Mb/s.
+
+At each boundary the frames on the wire go into each receiving port's
+queue at the receiver's first tick at or after their arrival; the device
+gets a frame once the clock it reads (`dev:icount`) reaches that tick. The
+queue is ordered by that tick, then the arrival in ns, then the sending
+end and its sequence -- not by the boundary that put a frame in, which
+the slice moves. With the invariant above (a frame put in at B arrives
+at or after B, and the receiver has taken no frame whose tick is not
+before B's) every query sees the same frames whatever the slice. An
+arrival arms no deadline: the model finds a frame when it looks (on a
+register read, on its own poll), as from a socket.
+
+`"pcap"` (relative to the link file) writes every frame as it left, its
+departure in set time as a nanosecond pcap, in departure order.
+
 ## Logs and replay
 
 `--link-log D` writes each end's arrivals to `D/<member>.<device>.lbinput`,
@@ -122,15 +160,21 @@ nowhere. It runs until it stops on its own or reaches the set's end --
 whatever the stop rule, which names members not there -- and so reaches
 the state it had in the set, trace for trace; `ended` is the set's
 reason. A member that is the end of no link has no log, and is refused
-(it ran as `emu` runs it). The log of a member's only console
+(it ran as `emu` runs it). An Ethernet end's log is of kind "frames"
+(the header's word after the version): a record a frame, keyed by the
+receiver's tick of arrival and its place among the frames at that tick,
+each written once no later boundary can put a frame before it, and only
+the frames that arrived by the set's end. `--replay-member` puts them in
+the port's queue at their ticks; `emu --replay-input` refuses such a log.
+The log of a member's only console
 receiver is also `emu --replay-input`'s: `ladybug emu -M M IMG
 --replay-input D/b.uart1.lbinput --trace` replays it with the debugger,
 reverse execution and `diff` on one side without the other.
 
 ## Output
 
-Text: each member's console, its stop and clock, the bytes each link
-carried, and where the set ended. `--json`: one `ladybug.link/1` object
+Text: each member's console, its stop and clock, the bytes (and for
+Ethernet the frames) each link carried, and where the set ended. `--json`: one `ladybug.link/1` object
 (docs/json.md). `--trace-dir D`: each member's trace (emu `--trace`'s
 lines) in `D/<member>.trace` and its log lines in `D/<member>.log`.
 `--state-hash`: emu's state hash per member. The exit status is the first

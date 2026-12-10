@@ -24,6 +24,11 @@
 //!     little-endian length, then that many bytes -- once the run has an
 //!     input (`fuzz_active`); running out ends the run, as for any input.
 //!
+//! A linked set's Ethernet link (PLAN.md M33 FT-12, src/core/linkset.zig)
+//! takes a port with none of these: `linkTo` hands every sent frame to the
+//! set, and the set puts what arrives in a timed queue (`arrive`), each
+//! frame given once the device's clock reaches its tick.
+//!
 //! `"pcap": FILE` writes every frame both ways to a pcap file (Ethernet
 //! link type), timestamped with the machine clock as microseconds.
 //! Sent frames go to the socket or TAP if there is one, else only to the
@@ -61,6 +66,29 @@ pub const Error = error{ BadPcap, ConnectFailed, TapFailed, FileNotFound, ReadFa
 
 const Frame = struct { at: u64, data: []u8 };
 
+/// Where a linked port's sent frames go (src/core/linkset.zig).
+pub const LinkHook = struct {
+    ctx: *anyopaque,
+    send: *const fn (ctx: *anyopaque, frame: []const u8) void,
+};
+
+/// A frame a link put in, in the receiver's time: given once the device's
+/// clock reaches `at`. Ordered by (`at`, `ns`, `ord`) -- its tick, then the
+/// arrival in set time and the sender's end and sequence -- so the order
+/// does not depend on which boundary put it in.
+pub const Timed = struct {
+    at: u64,
+    ns: u64 = 0,
+    ord: u64 = 0,
+    data: []const u8,
+
+    pub fn before(a: Timed, b: Timed) bool {
+        if (a.at != b.at) return a.at < b.at;
+        if (a.ns != b.ns) return a.ns < b.ns;
+        return a.ord < b.ord;
+    }
+};
+
 pub const Port = struct {
     gpa: Allocator,
     name: []const u8 = "",
@@ -85,6 +113,10 @@ pub const Port = struct {
     out: ?std.posix.fd_t = null,
     stats: Stats = .{},
     loopback: bool = false,
+    /// A linked set's link (`linkTo`): frames sent go to it, frames
+    /// received come from `timed` (owned copies).
+    link: ?LinkHook = null,
+    timed: std.ArrayList(Timed) = .empty,
     /// A message for the user when setup failed.
     why: [256]u8 = undefined,
     why_len: usize = 0,
@@ -144,11 +176,36 @@ pub const Port = struct {
         gpa.free(self.frames);
         for (self.queue.items) |q| gpa.free(q);
         self.queue.deinit(gpa);
+        for (self.timed.items) |t| gpa.free(t.data);
+        self.timed.deinit(gpa);
         self.sbuf.deinit(gpa);
         if (self.last.len != 0) gpa.free(self.last);
         if (self.fd >= 0) _ = std.c.close(self.fd);
         if (self.out) |o| _ = std.c.close(o);
         gpa.destroy(self);
+    }
+
+    /// Has the port a source of its own (pcap_in, socket, TAP, fuzz or
+    /// loopback)? A link's end must not: the link is its source.
+    pub fn hasSource(self: *const Port) bool {
+        return !std.mem.eql(u8, self.spec_backend, "none") or self.loopback;
+    }
+
+    /// Join the port to a linked set's link: sent frames go to `hook`,
+    /// received ones come from `arrive`.
+    pub fn linkTo(self: *Port, hook: LinkHook) void {
+        self.link = hook;
+        self.spec_backend = "link";
+    }
+
+    /// A frame the link put in (copied), in its place in the timed queue:
+    /// after every frame ordered before it or equal to it.
+    pub fn arrive(self: *Port, t: Timed) Allocator.Error!void {
+        const data = try self.gpa.dupe(u8, t.data);
+        errdefer self.gpa.free(data);
+        var i = self.timed.items.len;
+        while (i > 0 and t.before(self.timed.items[i - 1])) i -= 1;
+        try self.timed.insert(self.gpa, i, .{ .at = t.at, .ns = t.ns, .ord = t.ord, .data = data });
     }
 
     fn resolve(buf: []u8, dir: []const u8, p: []const u8) []const u8 {
@@ -190,6 +247,7 @@ pub const Port = struct {
 
     /// Is a frame waiting for the model at clock `now`? Consumes nothing.
     pub fn pending(self: *Port, now: u64, input: *InputStream) bool {
+        if (self.link != null) return self.timed.items.len != 0 and now >= self.timed.items[0].at;
         if (self.queue.items.len != 0) return true;
         if (self.next < self.frames.len) return now >= self.dueAt(self.next);
         if (self.fuzz) {
@@ -219,7 +277,10 @@ pub const Port = struct {
         }
         if (self.queue.items.len == 0 and self.next >= self.frames.len and !self.fuzz) self.poll();
         var frame: []u8 = undefined;
-        if (self.queue.items.len != 0) {
+        if (self.link != null) {
+            if (self.timed.items.len == 0 or now < self.timed.items[0].at) return null;
+            frame = @constCast(self.timed.orderedRemove(0).data);
+        } else if (self.queue.items.len != 0) {
             frame = self.queue.orderedRemove(0);
         } else if (self.next < self.frames.len) {
             if (now < self.dueAt(self.next)) return null;
@@ -247,6 +308,7 @@ pub const Port = struct {
         self.stats.tx_frames += 1;
         self.stats.tx_bytes += frame.len;
         self.record(now, frame);
+        if (self.link) |h| return h.send(h.ctx, frame);
         if (self.loopback) {
             if (self.gpa.dupe(u8, frame)) |f| {
                 self.queue.append(self.gpa, f) catch self.gpa.free(f);
@@ -525,6 +587,45 @@ test "netdev: a restore drops the loopback frames queued after the snapshot" {
     _ = l.restoreFrom(snap.items).?;
     try std.testing.expect(!l.pending(4, &input));
     try std.testing.expect(l.recv(4, &input) == null);
+}
+
+test "netdev: a linked port: sends go to the link, arrivals in (tick, ns, ord) order from their tick on" {
+    // PLAN.md M33 FT-12: a linked set puts frames in at its boundaries, not
+    // in the order they arrive; the queue's order is theirs.
+    const gpa = std.testing.allocator;
+    var input: InputStream = .{};
+    const p = try Port.create(gpa, null, ".", .{});
+    defer p.destroy();
+    try std.testing.expect(!p.hasSource());
+    const Sink = struct {
+        got: std.ArrayList(u8) = .empty,
+        fn send(ctx: *anyopaque, frame: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.got.appendSlice(std.testing.allocator, frame) catch {};
+        }
+    };
+    var sink: Sink = .{};
+    defer sink.got.deinit(gpa);
+    p.linkTo(.{ .ctx = &sink, .send = Sink.send });
+    p.send(3, "out");
+    try std.testing.expectEqualStrings("out", sink.got.items);
+    try p.arrive(.{ .at = 20, .ns = 800, .ord = 1, .data = "late" });
+    try p.arrive(.{ .at = 10, .ns = 400, .ord = 0, .data = "first" });
+    try p.arrive(.{ .at = 20, .ns = 790, .ord = 2, .data = "early" });
+    try p.arrive(.{ .at = 20, .ns = 800, .ord = 1, .data = "tie" });
+    try std.testing.expect(!p.pending(9, &input));
+    try std.testing.expect(p.recv(9, &input) == null);
+    try std.testing.expect(p.pending(10, &input));
+    try std.testing.expectEqualStrings("first", p.recv(15, &input).?);
+    try std.testing.expect(!p.pending(19, &input));
+    try std.testing.expectEqualStrings("early", p.recv(20, &input).?);
+    try std.testing.expectEqualStrings("late", p.recv(20, &input).?);
+    try std.testing.expectEqualStrings("tie", p.recv(25, &input).?);
+    try std.testing.expect(p.recv(1000, &input) == null);
+    try std.testing.expectEqual(@as(u64, 4), p.stats.rx_frames);
+    const s = try Port.create(gpa, null, ".", .{ .loopback = true });
+    defer s.destroy();
+    try std.testing.expect(s.hasSource());
 }
 
 test "netdev: the socket's stream framing" {

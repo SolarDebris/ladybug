@@ -14,6 +14,11 @@
 #   io/an385-net/app.elf      IO-1: lwIP 2.2.1 (BSD-3-Clause) on the MPS2-
 #                             AN385's LAN9118, built with clang as the arch
 #                             suites are -- QEMU's mps2-an385 runs it too.
+#   io/an385-net-client/app.elf  M33 FT-12: an lwIP echo client of the
+#                             image above (firmware/io/net/client.c in
+#                             app.c's place): pings it, TCP-echoes four
+#                             lines, exits by semihosting -- the other end
+#                             of an Ethernet link (`ladybug link`).
 #   io/stm32f407-net/app.elf  IO-1: the same lwIP application on ST's STM32F4
 #                             HAL ETH driver (stm32f4xx_hal_driver v1.8.6,
 #                             cmsis_device_f4 v2.6.12) and a LAN8742A PHY.
@@ -42,7 +47,7 @@
 #
 #   firmware/build_io.sh            build all (a few minutes)
 #   firmware/build_io.sh --verify   only check what is present
-#   firmware/build_io.sh g474bus | g474busfuzz | an385net | f407net | f407usb | f407tusb | n52usb | n52bus
+#   firmware/build_io.sh g474bus | g474busfuzz | an385net | an385netc | f407net | f407usb | f407tusb | n52usb | n52bus
 #                        | n52spim3
 #
 # Inputs are pinned by SHA-256 (GitHub tarballs by commit); the Arm GNU
@@ -85,6 +90,7 @@ NRFX_SHA=0f31fae4297f8307448f32ac19195df6a5e3b0c62ae5c123aa3895cc95dc8816
 # What the builds give (two clean builds, the same bytes).
 G474BUS_SHA=a33ae341d9b02121c8072ca4efabd7809a0d3a71c22d7a6d2a32e99fa5c4577a
 AN385NET_SHA=5864159316a71e1247266cdf11d24836cccc5be2daa6d9425ca511094f374c73
+AN385NETC_SHA=d9c6f681d8ce0bfa658e25e22bccf27f68c879b5aeb121a465942f38d9bf0307
 F407NET_SHA=75e991035881c29c6e32588eb5481b5c210c1baa2543407f3c10cdc85adc0186
 F407USB_SHA=758040d694e2379faed1206320ac974cdf66b47aa0496d4a3ceef4815bb1afa7
 F407TUSB_SHA=40bfa82c6b97e2ade670f2a25d0928a03aa3425aad9cc94dc1071a0fef9fbfe2
@@ -136,6 +142,7 @@ verify() {
     check "$G474BUS_SHA" "$DEST/stm32g474-bus/app.elf"
     [[ -f "$DEST/stm32g474-bus/flash.img" ]] || { echo "missing: $DEST/stm32g474-bus/flash.img" >&2; return 1; }
     if [[ -f "$DEST/an385-net/app.elf" || -n "$AN385NET_SHA" ]]; then check "$AN385NET_SHA" "$DEST/an385-net/app.elf"; fi
+    if [[ -f "$DEST/an385-net-client/app.elf" || -n "$AN385NETC_SHA" ]]; then check "$AN385NETC_SHA" "$DEST/an385-net-client/app.elf"; fi
     if [[ -f "$DEST/stm32f407-net/app.elf" || -n "$F407NET_SHA" ]]; then check "$F407NET_SHA" "$DEST/stm32f407-net/app.elf"; fi
     if [[ -f "$DEST/stm32f407-usb/app.elf" || -n "$F407USB_SHA" ]]; then check "$F407USB_SHA" "$DEST/stm32f407-usb/app.elf"; fi
     if [[ -f "$DEST/stm32f407-tinyusb/app.elf" || -n "$F407TUSB_SHA" ]]; then check "$F407TUSB_SHA" "$DEST/stm32f407-tinyusb/app.elf"; fi
@@ -251,16 +258,20 @@ lwip_sources() {
     echo "$l/src/netif/ethernet.c"
 }
 
-build_an385net() {
+# An AN385 lwIP image: $1 its directory under io/, $2 the application in
+# firmware/io/net (app.c, the server; client.c, FT-12's echo client), the
+# rest extra C flags.
+build_an385lwip() {
+    local name="$1" app="$2"; shift 2
     local bin; bin="$(arm_toolchain)"
     local lwip; lwip="$(gh lwip-tcpip/lwip "$LWIP_COMMIT" "$LWIP_SHA" lwip)"
-    local b="$WORK/build/an385-net" n="$SRCDIR/net"
+    local b="$WORK/build/$name" n="$SRCDIR/net"
     rm -rf "$b"; mkdir -p "$b"
     local cflags=(-mcpu=cortex-m3 -mthumb -Os -g -ffunction-sections -fdata-sections -Wall
-        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=.
+        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. "$@"
         -I"$n" -I"$lwip/src/include")
     local objs=() f o
-    for f in $(lwip_sources "$lwip") "$n/app.c" "$n/main_an385.c"; do
+    for f in $(lwip_sources "$lwip") "$n/$app" "$n/main_an385.c"; do
         o="$b/$(basename "$(dirname "$f")")_$(basename "$f" .c).o"
         "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$f" -o "$o"
         objs+=("$o")
@@ -268,9 +279,25 @@ build_an385net() {
     "$bin/arm-none-eabi-gcc" -mcpu=cortex-m3 -mthumb -nostartfiles -T "$n/an385.ld" \
         --specs=nano.specs --specs=nosys.specs -Wl,--gc-sections -Wl,--build-id=none \
         -Wl,--no-warn-rwx-segments -Wl,-Map="$b/app.map" "${objs[@]}" -o "$b/app.elf"
-    mkdir -p "$DEST/an385-net"
-    cp "$b/app.elf" "$DEST/an385-net/app.elf"
-    "$bin/arm-none-eabi-size" "$DEST/an385-net/app.elf"
+    mkdir -p "$DEST/$name"
+    cp "$b/app.elf" "$DEST/$name/app.elf"
+    "$bin/arm-none-eabi-size" "$DEST/$name/app.elf"
+}
+
+build_an385net() { build_an385lwip an385-net app.c; }
+
+# PLAN.md M33 FT-12: the echo client of an385-net's server (client.c in
+# app.c's place; lwIP's raw API on, for its ping). The working directory
+# and the toolchain's place are mapped out of its debug information too, so
+# it is the same bytes wherever it is built (the images above hold both).
+# GCC takes the last map that matches: the work and source maps again after
+# the working directory's, the toolchain's last.
+build_an385netc() {
+    local bin; bin="$(arm_toolchain)"
+    build_an385lwip an385-net-client client.c -DLWIP_RAW=1 -ffile-prefix-map="$PWD"=. \
+        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. \
+        -ffile-prefix-map="$(realpath "$bin/..")"=/arm-gnu-toolchain
+    check "$AN385NETC_SHA" "$DEST/an385-net-client/app.elf"
 }
 
 build_f407net() {
@@ -485,7 +512,7 @@ build_n52spim3() {
 
 case "${1:-}" in
     --verify) verify ;;
-    "") build_g474bus; build_g474busfuzz; build_an385net; build_f407net; build_f407usb; build_f407tusb; build_n52usb; build_n52bus; build_n52spim3; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_g474bus; build_g474busfuzz; build_an385net; build_an385netc; build_f407net; build_f407usb; build_f407tusb; build_n52usb; build_n52bus; build_n52spim3; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     f407net) build_f407net ;;
     f407usb) build_f407usb ;;
     f407tusb) build_f407tusb ;;
@@ -498,5 +525,6 @@ case "${1:-}" in
     g474bus) build_g474bus ;;
     g474busfuzz) build_g474busfuzz ;;
     an385net) build_an385net ;;
-    *) echo "usage: $0 [--verify|g474bus|g474busfuzz|an385net|f407net|f407usb|f407tusb|n52usb|n52bus|n52spim3]" >&2; exit 2 ;;
+    an385netc) build_an385netc ;;
+    *) echo "usage: $0 [--verify|g474bus|g474busfuzz|an385net|an385netc|f407net|f407usb|f407tusb|n52usb|n52bus|n52spim3]" >&2; exit 2 ;;
 esac
