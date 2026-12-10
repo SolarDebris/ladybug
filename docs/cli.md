@@ -63,6 +63,7 @@ them in their own `--help` and documents.
 | `--mmio-report FILE`, `--svd FILE`, `--names FILE` | the peripheral report, an SVD naming its registers, identify/triage names (docs/json.md) |
 | `--taint SPEC`, `--taint-branch ADDR`, `--dataflow FILE` | a data-flow query and its report (docs/json.md) |
 | `--stop-on unmodelled` | stop (exit 4) at the first access nothing claims |
+| `--sym SRC`, `--sym-flip ADDR[#N]`, `--solve DIR`, `--solver CMD\|none`, `--sym-timeout MS` | a concolic run: SRC (`fuzz`, `console`, `mem:ADDR+LEN`) symbolic, the N-th run of the branch at ADDR flipped by a solver, the answer replayed; `DIR/solve.json` (docs/json.md), exit 5 when not answered |
 
 ## fuzz
 

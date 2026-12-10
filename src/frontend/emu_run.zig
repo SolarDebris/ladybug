@@ -146,8 +146,14 @@ pub fn run(
         .stop => |st| st,
         .exit => |code| return code,
     };
-    return r.finish(stop);
+    const code = try r.finish(stop);
+    if (r.conc) |c| return r.solveAfter(c, code);
+    return code;
 }
+
+/// `emu --solve`'s status when a query was not answered `sat`, or its
+/// answer's replay did not take the branch the other way (docs/json.md).
+pub const EXIT_UNSOLVED: u8 = 5;
 
 const OutputWatch = ladybug.emu.output_watch.OutputWatch;
 const InputLog = ladybug.emu.input_log;
@@ -178,6 +184,7 @@ pub const Run = struct {
     /// The guest console: through the debugger's gate, then the markers.
     console: *Io.Writer,
     debugging: bool = false,
+    gated: bool = false,
     gate_buf: [1024]u8 = undefined,
     gate: ladybug.emu_debug.Gate = undefined,
     watch: OutputWatch = undefined,
@@ -231,6 +238,7 @@ pub const Run = struct {
     temp_taint: []bool = &.{},
     tracker: ladybug.ir.taint.Tracker = undefined,
     flow: ?ladybug.dataflow.DataFlow = null,
+    conc: ?*ladybug.solve.Concolic = null,
 
     budget: ?u64 = null,
     snap_now: bool = false,
@@ -275,7 +283,9 @@ pub const Run = struct {
         // Debugging: the guest console goes through a gate, so a replay (`rs`,
         // `rc`, `goto`) can mute what the guest has already said.
         self.debugging = opts.debug or opts.break_len > 0 or opts.gdb.len > 0;
-        if (self.debugging) {
+        // A concolic run gates it too: its replays are not this run.
+        self.gated = self.debugging or opts.solve.len > 0;
+        if (self.gated) {
             self.gate = .init(out, &self.gate_buf);
             self.console = &self.gate.interface;
         }
@@ -675,6 +685,64 @@ pub const Run = struct {
             try flow.attach();
         }
 
+        // A concolic run (PLAN.md M33 FT-13): the symbolic tracker over the
+        // exact interpreter, from where the run starts (kept for replays).
+        if (opts.sym_len > 0 or opts.sym_flip.len > 0 or opts.solve.len > 0) {
+            if (opts.solve.len == 0) {
+                try err.writeAll("ladybug: --sym and --sym-flip need --solve DIR for the answers and the report\n");
+                return 2;
+            }
+            if (self.flow != null or opts.triage) {
+                try err.writeAll("ladybug: a concolic run (--sym) and taint tracking (--triage, --taint, --dataflow) are one at a time\n");
+                return 2;
+            }
+            if (self.debugging) {
+                try err.writeAll("ladybug: --sym is for a run, not a debugging session (-i, --break, --gdb)\n");
+                return 2;
+            }
+            const c = try gpa.create(ladybug.solve.Concolic);
+            c.* = try ladybug.solve.Concolic.init(gpa, s);
+            self.conc = c;
+            for (opts.syms()) |t| {
+                const spec = ladybug.solve.Spec.parse(t) catch {
+                    try err.print("ladybug: --sym {s}: expected fuzz, console or mem:ADDR+LEN\n", .{t});
+                    return 2;
+                };
+                try c.addSource(spec);
+            }
+            if (opts.sym_flip.len > 0) {
+                c.flip = ladybug.solve.Branch.parse(opts.sym_flip, s, flowAddr) orelse {
+                    try err.print("ladybug: --sym-flip {s}: expected ADDR[#N], ADDR a number or SYMBOL[+OFF] of the image, N from 1\n", .{opts.sym_flip});
+                    return 2;
+                };
+            }
+            for (c.specs.items) |sp| switch (sp) {
+                .fuzz => if (s.sys.space.input.typed.len > 0) {
+                    try err.writeAll("ladybug: --sym fuzz: a typed input's named streams are not symbolic yet (PLAN.md M33 FT-13 S5)\n");
+                    return EXIT_SETUP;
+                },
+                .console => if (s.sys.space.console_in.timeline != null or s.sys.space.console_in.live != null) {
+                    try err.writeAll("ladybug: --sym console: console input from a file (--console-in FILE), not live or a log\n");
+                    return EXIT_SETUP;
+                },
+                .mem => {},
+            };
+            c.input = input;
+            c.console = self.console_data;
+            Io.Dir.cwd().createDirPath(io, opts.solve) catch |e| {
+                try err.print("ladybug: --solve {s}: {t}\n", .{ opts.solve, e });
+                return EXIT_SETUP;
+            };
+            c.prepare() catch |e| {
+                try err.print("ladybug: --sym: cannot keep the start of the run: {t}\n", .{e});
+                return EXIT_SETUP;
+            };
+            c.attach() catch |e| {
+                try err.print("ladybug: --sym: {t}\n", .{e});
+                return EXIT_SETUP;
+            };
+        }
+
         // The budget is a limit on the instructions retired, which a restored
         // snapshot carries.
         self.budget = if (opts.max_insns) |m| m -| s.retired() else null;
@@ -760,6 +828,7 @@ pub const Run = struct {
         s.releaseTraces();
 
         // Guest output first, so it cannot land after the summary.
+        if (self.conc != null) self.gate.interface.flush() catch {};
         out.flush() catch {};
         // The console marker that ended the run, if one did.
         const marker = if (stop == .requested) self.watch.hitPattern() else null;
@@ -909,10 +978,66 @@ pub const Run = struct {
         return code;
     }
 
+    /// A concolic run is over (its stop said): answer the query, replay
+    /// the answer, write the report. The status is the run's, or
+    /// `EXIT_UNSOLVED`.
+    fn solveAfter(self: *Run, c: *ladybug.solve.Concolic, code: u8) !u8 {
+        const opts = self.opts;
+        const err = self.err;
+        const io = self.io;
+        try c.ranFirst();
+        var ok = true;
+        if (c.flip) |f| {
+            // The replay's console is not this run's.
+            self.gate.interface.flush() catch {};
+            self.gate.muted = true;
+            defer self.gate.muted = false;
+            const choice: ladybug.solve.SolverChoice = if (opts.solver.len == 0)
+                .{ .auto = if (std.c.getenv("LADYBUG_SMT")) |v| std.mem.span(v) else null }
+            else if (std.mem.eql(u8, opts.solver, "none")) .none else .{ .cmd = opts.solver };
+            const q = c.solveFlip(io, opts.solve, choice, opts.sym_timeout orelse 10_000, self.budget, err) catch |e| {
+                try err.print("ladybug: --sym-flip: {t}\n", .{e});
+                return EXIT_SETUP;
+            };
+            try err.print("solve: flip 0x{x}#{d}: {s}", .{ f.pc, f.occ, q.outcome.name() });
+            if (q.solver.len > 0) try err.print(" ({s}, {d} variable(s), {d} constraint(s))", .{ q.solver, q.vars.len, q.used.len + 1 });
+            if (q.outcome == .sat) try err.print(", {d} byte(s) changed", .{q.changed.len});
+            if (q.message.len > 0) try err.print(": {s}", .{q.message});
+            try err.writeByte('\n');
+            if (q.replay) |r| {
+                try err.print("solve: replay {s}", .{@tagName(r.verdict)});
+                if (r.diverged) |d| try err.print(", first branch otherwise than predicted: 0x{x}#{d}", .{ d.pc, d.occ });
+                try err.writeByte('\n');
+            }
+            ok = q.outcome == .sat and q.replay != null and q.replay.?.verdict == .reached;
+        }
+        var bytes: Io.Writer.Allocating = .init(self.gpa);
+        defer bytes.deinit();
+        var syms = try AgentJson.Symbols.init(self.gpa, &self.sess().image, std.mem.eql(u8, self.sess().traceArch().arch, "arm-m"));
+        defer syms.deinit();
+        try c.writeJson(&bytes.writer, &syms, self.image_path);
+        const path = try std.fmt.allocPrint(self.gpa, "{s}/solve.json", .{opts.solve});
+        defer self.gpa.free(path);
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes.written() }) catch |e| {
+            try err.print("ladybug: cannot write '{s}': {t}\n", .{ path, e });
+            return EXIT_SETUP;
+        };
+        var nb: usize = 0;
+        for (c.first_path.items) |it| {
+            if (it.kind == .branch) nb += 1;
+        }
+        try err.print("solve: {d} symbolic branch(es), {d} pin(s) on the path -> {s}\n", .{ nb, c.first_path.items.len - nb, path });
+        return if (ok) code else EXIT_UNSOLVED;
+    }
+
     /// Take down what `setup` built, last first.
     fn deinit(self: *Run) void {
         const gpa = self.gpa;
         const io = self.io;
+        if (self.conc) |c| {
+            c.deinit();
+            gpa.destroy(c);
+        }
         if (self.flow) |*f| f.deinit();
         if (self.taint_on) {
             self.sess().setTaint(null);
@@ -947,7 +1072,7 @@ pub const Run = struct {
         if (self.syms) |*x| x.deinit();
         if (self.s_) |s| s.destroy();
         if (self.restored) |*r| r.deinit();
-        if (self.debugging) self.gate.interface.flush() catch {};
+        if (self.gated) self.gate.interface.flush() catch {};
         if (self.trace_file) |f| {
             self.rec.end();
             self.err.flush() catch {};

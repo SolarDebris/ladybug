@@ -909,7 +909,8 @@ pub fn Engine(comptime Arch: type) type {
         /// missing `on_pc`.
         ///
         /// Every instruction: tracing (and a retire observer, which
-        /// `on_retire` carries), taint, comparison logging, breakpoints,
+        /// `on_retire` carries), taint, comparison logging, the symbolic
+        /// tracker (PLAN.md M33 FT-13), breakpoints,
         /// the debugger. An `on_insn` hook is per pc: `needsExact` asks
         /// whether it is in the block (`blockHasHook`), `chain_quiet`
         /// whether there is one at all (`watchers(true)`).
@@ -921,7 +922,7 @@ pub fn Engine(comptime Arch: type) type {
 
         pub fn watchers(self: *const Self, any_insn_hook: bool) Watch {
             return .{
-                .insns = self.env.on_retire != null or self.env.taint != null or self.env.cmplog != null or
+                .insns = self.env.on_retire != null or self.env.taint != null or self.env.cmplog != null or self.env.sym != null or
                     self.env.breaks != null or self.debug_exact or (any_insn_hook and self.env.on_insn != null),
                 .blocks = self.coverage != null or self.on_block != null or self.on_pc != null or self.stop_at != null,
             };

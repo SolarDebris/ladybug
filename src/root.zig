@@ -52,6 +52,8 @@ pub const hle = @import("rehost/hle.zig");
 pub const timeline = @import("core/timeline.zig");
 /// Data-flow queries over the taint tracker (PLAN.md M28 AN-1).
 pub const dataflow = @import("analysis/dataflow.zig");
+/// Concolic queries over the symbolic tracker (PLAN.md M33 FT-13).
+pub const solve = @import("analysis/solve.zig");
 pub const capi = @import("frontend/capi.zig");
 /// Host calls outside the KVM layer, portable to a non-Linux build (PLAN.md M28 PK-1).
 pub const host = @import("core/host.zig");

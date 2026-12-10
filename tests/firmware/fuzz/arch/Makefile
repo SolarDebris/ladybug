@@ -34,7 +34,8 @@ TARGETS += xtensa
 endif
 
 all: $(TARGETS:%=$(OUT)/fz-%.elf) $(OUT)/fz-esp32c3.bin $(OUT)/fz-linux-rv32.cpio \
-	$(OUT)/fz-heap-cm.elf $(OUT)/fz-heap-rv32.elf
+	$(OUT)/fz-heap-cm.elf $(OUT)/fz-heap-rv32.elf \
+	$(OUT)/fz-sym-cm.elf $(OUT)/fz-sym-rv32.elf $(OUT)/fz-sym-mips.elf
 
 # AArch64 on virt (machines/virt-a53.json's board): the input at 0x0a000000.
 $(OUT)/a64/%.o: $(T)/arch/a64/src/%.S
@@ -137,6 +138,25 @@ $(OUT)/heap-rv32/heap.o: heap.c
 	$(CLANG) $(RV_CFLAGS) -O0 -fno-jump-tables -DFZ_MMIO=0x10010000u -c -o $@ $<
 $(OUT)/fz-heap-rv32.elf: $(OUT)/rv32/start.o $(OUT)/heap-rv32/heap.o $(OUT)/rv32/common.o heap-rv32.ld
 	$(LLD) -T heap-rv32.ld -o $@ $(filter %.o,$^)
+
+# FT-13's concolic target (PLAN.md M33): sym.c on the Cortex-M3 board of
+# fz-heap-cm, on RV32 virt as fz-rv32 and on MIPS Malta as fz-mips
+# (tests/firmware/sym_check.py).
+$(OUT)/sym-cm/sym.o: sym.c
+	@mkdir -p $(@D)
+	$(CLANG) $(CM_CFLAGS) -O1 -DSYM_CM -c -o $@ $<
+$(OUT)/fz-sym-cm.elf: $(OUT)/sym-cm/sym.o
+	$(LLD) -T ../src/link.ld --gc-sections -e Reset_Handler -o $@ $^
+$(OUT)/sym-rv32/sym.o: sym.c
+	@mkdir -p $(@D)
+	$(CLANG) $(RV_CFLAGS) -DFZ_MMIO=0x10010000u -c -o $@ $<
+$(OUT)/fz-sym-rv32.elf: $(OUT)/rv32/start.o $(OUT)/sym-rv32/sym.o $(OUT)/rv32/common.o
+	$(LLD) -T $(T)/riscv/src/link.ld -o $@ $^
+$(OUT)/sym-mips/sym.o: sym.c
+	@mkdir -p $(@D)
+	$(CLANG) $(MIPS_CFLAGS) -DFZ_MMIO=0xb0000000u -c -o $@ $<
+$(OUT)/fz-sym-mips.elf: $(OUT)/mips/start.o $(OUT)/sym-mips/sym.o $(OUT)/mips/common.o
+	$(LLD) -T $(T)/mips/src/link.ld -o $@ $^
 
 clean:
 	rm -rf $(OUT)

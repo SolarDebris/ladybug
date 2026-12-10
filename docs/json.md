@@ -56,6 +56,7 @@ The same with and without `--json`; stable.
 | 2 | The command line was wrong. |
 | 3 | ladybug could not set up or run the machine: a bad machine file, a plugin that would not load or raised an error (`plugin_error`), an image that does not fit, an internal error. Never the guest's doing. |
 | 4 | `emu --stop-on unmodelled`: the run stopped at the first access that no device or memory region claims. |
+| 5 | `emu --sym-flip`: the query was not answered `sat`, or its answer's replay did not take the branch the other way (`ladybug.solve/1`). |
 
 When `emu --json` ends before it has a stop to report (exit 2 or 3 at
 setup), stdout is still one object:
@@ -813,6 +814,56 @@ as crash triage's does; control dependences are not followed (a value
 chosen by an input-decided branch is clean unless its operands are). The
 query runs in the interpreter's exact form: several times slower than a
 plain run.
+
+## `ladybug.solve/1`
+
+A concolic run (PLAN.md M33 FT-13): `emu --sym SRC ... [--sym-flip
+ADDR[#N]] --solve DIR`, written to `DIR/solve.json`. The run goes in the
+interpreter's exact form with an expression beside every value a source
+reached; `--sym-flip` asks for an input that takes the N-th run (from 1)
+of the conditional branch at ADDR the other way, and replays it.
+
+```json
+{
+  "schema": "ladybug.solve/1", "image": "fz-sym-cm.elf", "sources": ["fuzz"],
+  "path": { "branches": 2, "pins": 0, "variables": 16, "nodes": 1468,
+            "stale": 0, "lost": 0, "helper_reads": 2, "device_writes": 0,
+            "inconsistent": 0, "unexplained_reads": 0,
+            "listed": [ { "kind": "branch", "pc": "0x00000116", "symbol": "check_crc+0x36",
+                          "occurrence": 1, "taken": false } ] },
+  "queries": [ { "kind": "flip", "pc": "0x00000116", "symbol": "check_crc+0x36", "occurrence": 1,
+                 "taken": false, "result": "sat", "solver": "z3", "message": null,
+                 "query": "DIR/query-0.smt2", "variables": 4, "constraints": 1,
+                 "input": "DIR/input-0.bin", "console": null,
+                 "changed": [ { "source": "fuzz[2]", "from": 0, "to": 124 } ],
+                 "pins": [],
+                 "replay": { "verdict": "reached", "taken": true, "retired": 112, "diverged": null } } ]
+}
+```
+
+- `sources`: `fuzz` (the fuzz input's bytes, `fuzz[i]` by offset),
+  `console` (console input bytes, matched to the device read whose value
+  each is), `mem:ADDR+LEN` (memory as the run began, a variable per byte).
+- `path`: the run's symbolic branches (`occurrence` counts every run of
+  the branch at that pc) and pins: values a source reached that the run
+  used concretely (`why`: an address, a jump target, a helper's or a
+  floating-point operand, ...), each a constraint that keeps it. `stale`
+  counts values the tracker dropped because something wrote them behind
+  the IR's back, `lost` expressions over the node cap; `listed` is the
+  first 4096 items.
+- `queries[].result`: `sat`, `unsat`, `unknown`, `timeout` (`--sym-timeout`,
+  default 10000 ms), `no-solver` (more than 16 variable bits and no
+  external solver: the query is in its `.smt2` file), `not-reached`,
+  `not-symbolic` (the sources do not decide the branch), `failed`.
+  `solver`: `enumeration` (the in-tree search, up to 16 bits), or the
+  external command (`--solver CMD`, else `$LADYBUG_SMT`, else `z3`,
+  `bitwuzla`, `cvc5` on the PATH; `--solver none`: the enumeration
+  alone). The query is QF_BV SMT-LIB2: the flipped branch's condition
+  negated, with the path's constraints that share a variable with it.
+- `input`/`console`: the answer as a whole input file (the original with
+  the changed bytes); `replay`: the answer run from the start again,
+  `reached` when the branch went the other way (`diverged`: the first
+  branch on the path that went otherwise than the answer predicted).
 
 ## `ladybug.timeline/1`, `ladybug.last-write/1`, `ladybug.last-change/1`
 
