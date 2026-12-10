@@ -7893,9 +7893,17 @@ now an allowlist, in three places that refuse by default.
   hart 0's pc, and the writer's turn may run on past the power-off until
   hart 0 next reaches a boundary. QEMU exits at the write. No two-core check
   powers off from hart 1 today.
-- *Finding:* `ladybug fuzz` on a threads machine fails at its first
-  snapshot (`NotExact`, said as the error's name); the fuzzer itself is
-  not refused up front.
+- *Not a finding (proofreading corrected it):* `ladybug fuzz` cannot reach
+  a threads machine -- it refuses any machine of more than one core ("fuzz
+  drives one core"), and a one-core threads machine is refused by the
+  machine file. *Proofreading of the follow-up (71ff8ab):* the exact
+  schedule unchanged (the tagged CAS lifted only when parallel; rv64
+  two-hart console identical over 300M); the CLI, Python, machine-file
+  "hle" and plugin paths all refused; the device-AMO hold released on
+  every exit (2 harts x 20,000 AMOs: 40,000 reads, 40,000 writes). Fixed
+  by the orchestrator: `lb_open` took a fuzz input stream `emu --input`
+  refuses (now refused at open); a refusal named the C call twice in
+  Python's error.
 
 **Exactness (EX-7), what EX-6 left.**
 - *The ESP32's second boot.* The fork's post-reset rounds have budgets

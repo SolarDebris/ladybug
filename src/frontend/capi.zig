@@ -414,13 +414,13 @@ fn own(m: *Machine, s: ?[*:0]const u8) Allocator.Error![]const u8 {
 /// does neither, so a call added later is refused until it is shown to
 /// work with a host thread per core and listed here.
 const threads_allowed = [_][]const u8{
-    "lb_api_version",  "lb_version",          "lb_error",          "lb_open",           "lb_close",
-    "lb_run",          "lb_retired",          "lb_request_stop",   "lb_reg_count",      "lb_reg_name",
-    "lb_reg_read",     "lb_reg_write",        "lb_pc",             "lb_mem_read",       "lb_mem_write",
-    "lb_region_count", "lb_region_at",        "lb_symbol",         "lb_hook_remove",    "lb_coverage_write",
-    "lb_history_enable", "lb_breakpoint_remove", "lb_watchpoint_remove", "lb_stop_on_output", "lb_console_input",
-    "lb_report_json",  "lb_stop_json",        "lb_disas_json",     "lb_symbol_at",      "lb_symbols_json",
-    "lb_timeline_disable", "lb_timeline_json", "lb_dataflow_json", "lb_dataflow_end",
+    "lb_api_version",      "lb_version",           "lb_error",             "lb_open",           "lb_close",
+    "lb_run",              "lb_retired",           "lb_request_stop",      "lb_reg_count",      "lb_reg_name",
+    "lb_reg_read",         "lb_reg_write",         "lb_pc",                "lb_mem_read",       "lb_mem_write",
+    "lb_region_count",     "lb_region_at",         "lb_symbol",            "lb_hook_remove",    "lb_coverage_write",
+    "lb_history_enable",   "lb_breakpoint_remove", "lb_watchpoint_remove", "lb_stop_on_output", "lb_console_input",
+    "lb_report_json",      "lb_stop_json",         "lb_disas_json",        "lb_symbol_at",      "lb_symbols_json",
+    "lb_timeline_disable", "lb_timeline_json",     "lb_dataflow_json",     "lb_dataflow_end",
 };
 
 /// A call a threads machine does not take: the error says so, and the
@@ -634,6 +634,17 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
     }
 
     if (opts.input) |p| {
+        // As `emu --input`: a fuzz input stream is an exact feature
+        // (PLAN.md M32 SP-6 item 3's proofreading).
+        if (m.s.notExact()) {
+            setOpenError("an input stream{s}", .{Session.threads_refused});
+            if (m.hle) |h| h.destroy();
+            m.instr.deinit();
+            m.tree.deinit();
+            m.s.destroy();
+            cleanup(m);
+            return .setup;
+        }
         const bytes = a.dupe(u8, @as([*]const u8, @ptrCast(p))[0..opts.input_len]) catch {
             cleanup(m);
             return .nomem;
@@ -699,7 +710,7 @@ export fn lb_close(m_in: ?*Machine) void {
 
 export fn lb_reset(m_in: ?*Machine) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_reset: a reset of the machine")) return .unsupported;
+    if (refuseThreads(m, "a reset of the machine")) return .unsupported;
     if (m.in_hook) return .reentrant;
     m.s.resetCounters();
     defer timelineRestart(m, false);
@@ -838,13 +849,13 @@ export fn lb_run(m_in: ?*Machine, max_insns: u64, out: ?*CStop) Status {
 export fn lb_step(m_in: ?*Machine, n: u64, out: ?*CStop) Status {
     const m = m_in orelse return .arg;
     // The cores claim the budget in shares: one step may retire none.
-    if (refuseThreads(m, "lb_step: a step of N instructions")) return .unsupported;
+    if (refuseThreads(m, "a step of N instructions")) return .unsupported;
     return lb_run(m, @max(n, 1), out);
 }
 
 export fn lb_run_to(m_in: ?*Machine, pc: u64, max_insns: u64, out: ?*CStop) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_run_to: a stop at a pc")) return .unsupported;
+    if (refuseThreads(m, "a stop at a pc")) return .unsupported;
     if (m.in_hook) return .reentrant;
     m.s.setStopAt(pc);
     defer m.s.setStopAt(null);
@@ -1078,7 +1089,7 @@ fn onStop(ctx: ?*anyopaque, _: instrument.Ctx, stop: Stop) void {
 
 export fn lb_hook_add(m_in: ?*Machine, opts_in: ?*const HookOptions, id_out: ?*u32) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_hook_add: a hook")) return .unsupported;
+    if (refuseThreads(m, "a hook")) return .unsupported;
     if (m.in_hook) {
         // `add` may move the list the dispatch loop is walking, and
         // attaching again from inside an access would change the address
@@ -1175,7 +1186,7 @@ export fn lb_hook_remove(m_in: ?*Machine, id: u32) Status {
 
 export fn lb_snapshot_save(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_snapshot_save: a snapshot")) return .unsupported;
+    if (refuseThreads(m, "a snapshot")) return .unsupported;
     if (!snapshotHere(m)) {
         m.setError("lb_snapshot_save: only outside a hook, or from a block hook (the machine is mid-instruction in a {t} hook)", .{m.hook_kind});
         return .reentrant;
@@ -1198,7 +1209,7 @@ export fn lb_snapshot_save(m_in: ?*Machine, path: ?[*:0]const u8) Status {
 
 export fn lb_snapshot_load(m_in: ?*Machine, path: ?[*:0]const u8, force: c_int) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_snapshot_load: restoring a snapshot")) return .unsupported;
+    if (refuseThreads(m, "restoring a snapshot")) return .unsupported;
     if (m.in_hook) return .reentrant;
     if (path == null) return .arg;
     const bytes = Io.Dir.cwd().readFileAlloc(m.io, span(path), m.gpa, .unlimited) catch |e| {
@@ -1225,7 +1236,7 @@ export fn lb_snapshot_load(m_in: ?*Machine, path: ?[*:0]const u8, force: c_int) 
 
 export fn lb_snapshot_take(m_in: ?*Machine, name: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_snapshot_take: a snapshot")) return .unsupported;
+    if (refuseThreads(m, "a snapshot")) return .unsupported;
     if (!snapshotHere(m)) {
         m.setError("lb_snapshot_take: only outside a hook, or from a block hook (the machine is mid-instruction in a {t} hook)", .{m.hook_kind});
         return .reentrant;
@@ -1244,7 +1255,7 @@ export fn lb_snapshot_take(m_in: ?*Machine, name: ?[*:0]const u8) Status {
 
 export fn lb_snapshot_goto(m_in: ?*Machine, name: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_snapshot_goto: restoring a snapshot")) return .unsupported;
+    if (refuseThreads(m, "restoring a snapshot")) return .unsupported;
     if (m.in_hook) return .reentrant;
     if (name == null) return .arg;
     const i = m.tree.find(span(name)) orelse {
@@ -1299,7 +1310,7 @@ const TRACE_BUF = 1 << 16;
 
 export fn lb_trace_text(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_trace_text: a trace")) return .unsupported;
+    if (refuseThreads(m, "a trace")) return .unsupported;
     m.s.setTrace(null);
     stopTextTrace(m);
     if (path == null) return .ok;
@@ -1318,7 +1329,7 @@ export fn lb_trace_text(m_in: ?*Machine, path: ?[*:0]const u8) Status {
 
 export fn lb_trace_binary(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_trace_binary: a trace")) return .unsupported;
+    if (refuseThreads(m, "a trace")) return .unsupported;
     m.s.setTraceRecorder(null, null) catch {};
     stopBinaryTrace(m);
     if (path == null) return .ok;
@@ -1340,7 +1351,7 @@ export fn lb_trace_binary(m_in: ?*Machine, path: ?[*:0]const u8) Status {
 
 export fn lb_coverage(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_coverage: coverage")) return .unsupported;
+    if (refuseThreads(m, "coverage")) return .unsupported;
     if (path == null) return .arg;
     if (m.cov != null) {
         m.cov_path = m.arena.allocator().dupe(u8, span(path)) catch return .nomem;
@@ -1377,7 +1388,7 @@ export fn lb_coverage_write(m_in: ?*Machine) Status {
 
 export fn lb_script(m_in: ?*Machine, path: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_script: a script")) return .unsupported;
+    if (refuseThreads(m, "a script")) return .unsupported;
     if (path == null) return .arg;
     if (m.scripts != null) {
         m.setError("one set of scripts per machine for now: lb_script was already called", .{});
@@ -1444,7 +1455,7 @@ fn applyBreaks(m: *Machine) void {
 /// resumed there gets past it).
 export fn lb_breakpoint_add(m_in: ?*Machine, pc: u64) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_breakpoint_add: a breakpoint")) return .unsupported;
+    if (refuseThreads(m, "a breakpoint")) return .unsupported;
     if (m.in_hook) return .reentrant;
     m.breaks.put(m.gpa, pc, {}) catch return .nomem;
     applyBreaks(m);
@@ -1514,7 +1525,7 @@ fn rehookWatches(m: *Machine) Allocator.Error!void {
 /// any of `[addr, addr+len)`; `id` receives a handle for removing it.
 export fn lb_watchpoint_add(m_in: ?*Machine, addr: u64, len: u64, reads: c_int, writes: c_int, id: ?*u32) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_watchpoint_add: a watchpoint")) return .unsupported;
+    if (refuseThreads(m, "a watchpoint")) return .unsupported;
     if (m.in_hook) return .reentrant;
     if (len == 0 or (reads == 0 and writes == 0)) {
         m.setError("lb_watchpoint_add: a watchpoint needs a length and reads, writes or both", .{});
@@ -1603,7 +1614,7 @@ fn onUnmodelled(ctx: ?*anyopaque) void {
 /// names the registers from a CMSIS-SVD file.
 export fn lb_report_enable(m_in: ?*Machine, svd_path: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_report_enable: the peripheral report")) return .unsupported;
+    if (refuseThreads(m, "the peripheral report")) return .unsupported;
     if (m.in_hook) return .reentrant;
     if (m.report != null) {
         m.setError("the report is already on", .{});
@@ -1640,7 +1651,7 @@ export fn lb_report_enable(m_in: ?*Machine, svd_path: ?[*:0]const u8) Status {
 /// stopped at before.
 export fn lb_report_stop_on_unmodelled(m_in: ?*Machine, on: c_int, new_only: c_int) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_report_stop_on_unmodelled: a stop at an unmodelled access")) return .unsupported;
+    if (refuseThreads(m, "a stop at an unmodelled access")) return .unsupported;
     if (m.report == null) {
         m.setError("the report is off: lb_report_enable first", .{});
         return .arg;
@@ -1845,7 +1856,7 @@ fn timelineErr(m: *Machine, what: []const u8, e: anyerror) Status {
 /// Again while on: a new interval, the timeline kept.
 export fn lb_timeline_enable(m_in: ?*Machine, keyframe_every: u64) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_timeline_enable: the timeline")) return .unsupported;
+    if (refuseThreads(m, "the timeline")) return .unsupported;
     if (m.in_hook) return .reentrant;
     const every = if (keyframe_every == 0) timeline_mod.default_every else keyframe_every;
     if (m.timeline) |t| {
@@ -1880,7 +1891,7 @@ fn liveTimeline(m: *Machine) ?*timeline_mod.Timeline {
 /// start and the furthest instruction run).
 export fn lb_timeline_seek(m_in: ?*Machine, n: u64) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_timeline_seek: the timeline")) return .unsupported;
+    if (refuseThreads(m, "the timeline")) return .unsupported;
     if (m.in_hook) return .reentrant;
     const t = liveTimeline(m) orelse return .arg;
     t.seek(n) catch |e| return timelineErr(m, "lb_timeline_seek", e);
@@ -1926,7 +1937,7 @@ fn writeLastWrites(j: *std.json.Stringify, tl: *timeline_mod.Timeline, a: u64, l
 /// `[addr, addr+len)`, newest first (`ladybug.last-write/1`).
 export fn lb_last_write_json(m_in: ?*Machine, addr: u64, len: u64, count: u32, out: ?*?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_last_write_json: the timeline")) return .unsupported;
+    if (refuseThreads(m, "the timeline")) return .unsupported;
     const t = liveTimeline(m) orelse return .arg;
     const want: usize = @min(@max(count, 1), 4096);
     const buf = m.gpa.alloc(timeline_mod.Store, want) catch return .nomem;
@@ -1971,7 +1982,7 @@ fn writeLastChange(j: *std.json.Stringify, nm: []const u8, c: ?timeline_mod.Time
 /// stays where it is.
 export fn lb_reg_last_change_json(m_in: ?*Machine, name: ?[*:0]const u8, max_back: u64, out: ?*?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_reg_last_change_json: the timeline")) return .unsupported;
+    if (refuseThreads(m, "the timeline")) return .unsupported;
     if (m.in_hook) return .reentrant;
     const t = liveTimeline(m) orelse return .arg;
     const want = span(name);
@@ -2022,7 +2033,7 @@ fn dataflowOff(m: *Machine) void {
 /// already running is replaced.
 export fn lb_dataflow_begin(m_in: ?*Machine, spec_json: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
-    if (refuseThreads(m, "lb_dataflow_begin: a data-flow query")) return .unsupported;
+    if (refuseThreads(m, "a data-flow query")) return .unsupported;
     if (m.in_hook) return .reentrant;
     dataflowOff(m);
     const f = m.gpa.create(dataflow_mod.DataFlow) catch return .nomem;

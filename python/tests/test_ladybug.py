@@ -695,7 +695,7 @@ def test_machine_json_leaves_no_file_behind(lb, tmp_path):
 # -- "schedule": "threads" (PLAN.md M32 SP-6 item 3) ------------------------
 
 
-def _threads_machine(lb, tmp_path, code):
+def _threads_machine(lb, tmp_path, code, **kw):
     """Two RV32 harts, each on its own host thread, running `code` (32-bit
     words) from the start of RAM, as tests/emu.zig's."""
     import json
@@ -712,7 +712,7 @@ def _threads_machine(lb, tmp_path, code):
         "test_device": "0x100000", "unmapped": "fault",
         "timebase": {"tick_ns": 8, "count_hz": 10000000, "boot_ticks": 0},
     }
-    return lb.Machine(machine_json=json.dumps(desc), image=str(bios))
+    return lb.Machine(machine_json=json.dumps(desc), image=str(bios), **kw)
 
 
 def test_threads_runs_and_refuses_what_is_not_exact(lb, tmp_path):
@@ -736,9 +736,17 @@ def test_threads_runs_and_refuses_what_is_not_exact(lb, tmp_path):
             "report_enable": lambda: m.report_enable(None),
         }
         for name, call in refused.items():
-            with pytest.raises(lb.Unsupported, match='not available with "schedule": "threads"'):
+            with pytest.raises(lb.Unsupported, match='not available with "schedule": "threads"') as e:
                 call()
+            # The call is named once (Python's prefix), not again by the C side.
+            assert str(e.value).count("lb_") <= 1, str(e.value)
         # Still usable after every refusal.
         before = m.retired
         m.run(200_000)
         assert m.retired > before
+
+
+def test_threads_refuses_an_input_stream(lb, tmp_path):
+    """A fuzz input stream is refused at open, as `emu --input` refuses it."""
+    with pytest.raises(lb.SetupError, match='input stream is not available with "schedule": "threads"'):
+        _threads_machine(lb, tmp_path, [0x0000006F], input=b"abc")

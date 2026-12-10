@@ -1639,13 +1639,13 @@ pub fn explain(err: ParseError) []const u8 {
 /// sanitizer, taint and the start points hook the address space or the
 /// engine in ways only one core at a time was built for.
 pub const threads_options = [_][]const u8{
-    "image",       "machine",        "max_insns",      "semihosting",   "stop_on_fault",
-    "vector_table", "console_in",    "deliver_faults", "stop_on_reset", "markers",
-    "plugin_len",  "base",           "entry",          "format",        "json",
-    "names",       "schedule",       "no_opt",         "no_chain",      "no_trace_opt",
-    "engine_stats", "trace_warmup",  "no_compact",     "jit",           "jit_after",
+    "image",         "machine",      "max_insns",      "semihosting",   "stop_on_fault",
+    "vector_table",  "console_in",   "deliver_faults", "stop_on_reset", "markers",
+    "plugin_len",    "base",         "entry",          "format",        "json",
+    "names",         "schedule",     "no_opt",         "no_chain",      "no_trace_opt",
+    "engine_stats",  "trace_warmup", "no_compact",     "jit",           "jit_after",
     "jit_cache_mib", "no_jit_chain", "no_fast_mem",    "opt_after",     "defer_after",
-    "no_exit_live", "do_defer",      "opt_promote",
+    "no_exit_live",  "do_defer",     "opt_promote",
 };
 
 /// The first option given that a threads run refuses, as the user spells
@@ -1679,8 +1679,8 @@ fn threadsTakes(comptime name: []const u8) bool {
 fn optionName(comptime field: []const u8) []const u8 {
     @setEvalBranchQuota(20_000);
     const special = .{
-        .{ "dump_op", "-d op" },                     .{ "dump_op_opt", "-d op_opt" },
-        .{ "do_defer", "--defer" },                  .{ "jit_cache_mib", "--jit-cache" },
+        .{ "dump_op", "-d op" },                           .{ "dump_op_opt", "-d op_opt" },
+        .{ "do_defer", "--defer" },                        .{ "jit_cache_mib", "--jit-cache" },
         .{ "stop_on_unmodelled", "--stop-on unmodelled" }, .{ "markers", "--crash-output" },
         .{ "jit", "--jit" },
     };
