@@ -1,0 +1,11 @@
+te: svc r0 0000002a
+te: svc cpsr 600001d3
+te: svc spsr 600001d3
+te: svc_t spsr 600001f3
+te: dabt r3 00000011
+te: dabt r0 00000000
+te: usr 00000001
+te: usr_t 00000001
+te: sys cpsr 0000001f
+te: after cpsr 600001d3
+DONE 78c9a89a

@@ -1,0 +1,11 @@
+eret: svc r0 0000002a
+eret: svc cpsr 600001d3
+eret: svc spsr 600001d3
+eret: svc_t spsr 600001f3
+eret: dabt r3 00000011
+eret: dabt r0 00000000
+eret: usr 00000001
+eret: usr_t 00000001
+eret: sys cpsr 0000001f
+eret: after cpsr 600001d3
+DONE 78c9a89a

@@ -1253,11 +1253,20 @@ pub const Cpu = struct {
     fn hExcReturn(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
         const target: u32 = @truncate(args[0]);
-        if (bankOf(self.curMode()) == 0) {
-            // No SPSR in User/System mode: UNPREDICTABLE; a plain branch.
+        if (self.curMode() == MODE_USR) {
+            const at: u32 = @truncate(args[1]);
+            // No SPSR in User mode: UNPREDICTABLE. QEMU UNDEFs the
+            // data-processing forms (its ALUExceptionReturn note); LDM ^
+            // with PC stays a plain branch here (PLAN.md M33 FT-2's notes).
+            if (args.len > 2 and args[2] != 0) {
+                self.state.r[15] = at;
+                return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            }
             self.state.r[15] = target & ~@as(u32, if (self.thumb()) 1 else 3);
             return 0;
         }
+        // System mode too, as QEMU: CPSR from the SPSR it reads there (0
+        // here: no mode in it, so the mode stays).
         const old_mode = self.curMode();
         self.writeCpsr(self.state.spsr, 0xf, true);
         self.state.r[15] = target & ~@as(u32, if (self.thumb()) 1 else 3);
