@@ -9427,6 +9427,46 @@ and are kept, so they have gaps.
   client image; (2) the link, its logs and pcap, unit tests; (3)
   `link-eth` with the QEMU pair; (4) AN385 to F407 (the F407's ETH model
   on the same link) if it fits.
+  *Done, stage 3's Ethernet (2026-12-10).* All four steps.
+  firmware/io/net/client.c and build_io.sh `an385netc`
+  (io/an385-net-client/app.elf, SHA-256 d9c6f681...; its working
+  directory and toolchain mapped out of the debug information, so two
+  builds in different places give these bytes); netdev.zig's linked mode
+  (`linkTo`, `arrive`, `hasSource`), linkset.zig's `EthLink`/`EthEnd`
+  (the link file's `ethernet` kind with `rate`, `delay_ns`, `pcap`, two
+  ends or more), input_log.zig's header kind (`frames`, refused by `emu
+  --replay-input`), link_cli.zig's logs, replay, pcaps, text and JSON
+  (`rate`, `frames`), docs/link.md and docs/json.md. Tests: netdev.zig's
+  linked port (sends to the hook; arrivals given in (tick, ns, ord)
+  order from their tick), input_log.zig's kind, linkset.zig's Ethernet
+  link file (a hub, 6.72 us at 100 Mb/s, the wire time of a full frame,
+  six refusals) and a three-end hub whose frame from one end, put in at
+  a later boundary, arrives before another's frame held behind a long
+  one: the receiver's order and its link log the same whether the two
+  boundaries are one or two (an append in place of the ordered insert
+  fails it); the gate check `link-eth` (tests/firmware/link_eth_check.py,
+  gate/io.py): the AN385 pair to --max-time 8 ms -- both consoles, the
+  client's SYS_EXIT 0, 19 frames, every one in the link's pcap; traces,
+  link logs, pcap, consoles, clocks and states byte-identical across two
+  runs, member order and the slice at 6720, 3360, 1000 and 4999 ns; each
+  member replayed alone; refusals (no packet port, a port with a source,
+  emu --replay-input of a frame log); two qemu-system-arm -M mps2-an385
+  over -netdev stream with filter-dump: the same consoles, each side's
+  sent frames equal in content and order and its received frames too
+  (gratuitous ARPs left out) -- 9 and 10 frames; and the client against
+  the server on an STM32F407 (stm32_eth.lua, `hz` 168 MHz): the client's
+  console and frames as against the AN385, deterministic across runs,
+  order and slices, each member replayed alone. Not done: collisions,
+  loss and corruption, snapshots of a set (stage 2), CAN (stage 3's
+  next); a hub of three members is unit-tested only (no three-board
+  firmware).
+  *Found, outside the item (2026-12-10):* the io images build_io.sh pins
+  (AN385NET_SHA and the others) are not reproducible elsewhere: their
+  debug information holds the build's working directory (here a
+  worktree's path) and the toolchain's place, which no prefix map covers
+  -- a rebuild of an385-net in another checkout gives 4da3a85d..., not
+  the pinned 58641593..., from the same sources. client.c's build maps
+  both; the others' pins would move if mapped the same.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
