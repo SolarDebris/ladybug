@@ -43,7 +43,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -327,30 +326,32 @@ def part_refused(lb, work, imgs):
 
 def part_qemu(work, imgs, lb, lf):
     print("qemu")
-    sock = os.path.join(work, "q.sock")
+    # Linux's abstract socket namespace: no file, and no 108-byte limit on
+    # the path of the gate's scratch directory.
+    sock = f"ladybug-link-check-{os.getpid()}"
     cons = {k: os.path.join(work, f"qemu-{k}.console") for k in "ab"}
     base = ["qemu-system-arm", "-M", "lm3s6965evb", "-display", "none", "-monitor", "none",
             "-semihosting-config", "enable=on,target=native"]
-    for p in [sock, *cons.values()]:
+    for p in cons.values():
         if os.path.exists(p):
             os.unlink(p)
     srv = subprocess.Popen(["timeout", "-s", "KILL", "60"] + base + [
-        "-chardev", f"socket,id=l,path={sock},server=on,wait=on", "-serial", f"file:{cons['a']}",
-        "-serial", "chardev:l", "-kernel", imgs["ping"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(100):
-        if os.path.exists(sock):
-            break
-        time.sleep(0.1)
-    cli = run(base + ["-chardev", f"socket,id=l,path={sock}", "-serial", f"file:{cons['b']}",
+        "-chardev", f"socket,id=l,path={sock},abstract=on,server=on,wait=on", "-serial", f"file:{cons['a']}",
+        "-serial", "chardev:l", "-kernel", imgs["ping"]], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    # It says when it listens ("QEMU waiting for connection on: ...").
+    said = srv.stderr.readline().decode(errors="replace")
+    cli = run(base + ["-chardev", f"socket,id=l,path={sock},abstract=on", "-serial", f"file:{cons['b']}",
                       "-serial", "chardev:l", "-kernel", imgs["pong"]], 60)
+    rest = srv.stderr.read().decode(errors="replace")
     srv.wait()
+    if not check(cli.returncode == 0 and srv.returncode == 0,
+                 f"both QEMUs exit 0 ({srv.returncode}, {cli.returncode}): {said.strip()} {rest.strip()} {cli.stderr.decode().strip()}"):
+        return
     r = run([lb, "link", lf, "--json"], 120)
     js = json.loads(r.stdout)
     for m in js["members"]:
-        with open(cons[m["name"]]) as f:
-            q = f.read()
+        q = open(cons[m["name"]]).read() if os.path.exists(cons[m["name"]]) else None
         check(q == m["emu"]["console"], f"{m['name']}: the console as two QEMUs over a socket print it ({q!r})")
-    check(cli.returncode == 0 and srv.returncode == 0, f"both QEMUs exit 0 ({srv.returncode}, {cli.returncode})")
 
 
 def main() -> int:

@@ -9235,10 +9235,28 @@ and are kept, so they have gaps.
   virt-a15-smp2 with UART0 receiving) deterministic across runs, order
   and the slice; refusals (no `hz`, a slice past a latency, no such
   device); the consoles equal two qemu-system-arm -M lm3s6965evb over a
-  `-chardev socket`. Not done in stage 1: Ethernet (the next kind, below),
-  `LBLINK` snapshots, the Lua peer, MCP (stage 2), a measure of the
-  boundaries' cost at small slices (the ping-pong at Q = 1 us runs in
-  well under a second in a Debug build).
+  `-chardev socket`. Not done in stage 1: `LBLINK` snapshots, the Lua
+  peer, MCP (stage 2); a measure of the boundaries' cost at small slices
+  (the ping-pong at Q = 1 us runs in well under a second in a Debug
+  build, but it is 16 ms of guest time and two short programs).
+  *Left, and next: Ethernet (stage 3's first kind).* netdev.zig's `Port`
+  gets a backend `"link"` beside socket, TAP and pcap_in: `send(now,
+  frame)` hands the frame to the set with the member's time, and the set
+  queues it for every other end (a hub) at its wire time (preamble, frame
+  and gap at the link's rate, plus a delay; the latency is the shortest
+  frame's, 64 bytes plus preamble and gap: 6.72 us at 100 Mb/s);
+  `pending`/`recv` give a frame once the member's clock reaches its
+  arrival, which the set put in at a boundary as a timed queue (the
+  pcap_in `timestamps` path, keyed by the member's clock); the link log
+  holds frames, not bytes (a new record kind in an `LBLINK`-style log, or
+  the pcap the port writes with member-clock timestamps); a pcap per link
+  in set time. Its check needs a pair of firmware that talk on their own:
+  the io apps (AN385's and F407's lwIP) answer io/netpeer.py and start
+  nothing, so an lwIP echo client app (the AN385 build with
+  `ECHO_CLIENT`, ARP, ping and a TCP echo to the other's address) comes
+  first, then AN385 to AN385 against two QEMU -M mps2-an385 joined by
+  `-netdev stream`, then AN385 to F407. Not started here: it did not fit
+  beside stage 1, and stage 1 is complete and verified on its own.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
