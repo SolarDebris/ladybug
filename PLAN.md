@@ -9599,6 +9599,64 @@ and are kept, so they have gaps.
   instead of failing; host writes of an equal value keep a stale shadow;
   past the node cap no pin; --sym-timeout unchecked; a solver wrapper's
   child survives the timeout.
+
+  *Done (2026-12-10): S1-S2's proofreading fixes.* (1) Input attributed
+  to what took it: a load was credited with every fuzz byte taken since
+  the last hooked load (`fit` kept the oldest), so a Cortex-M bit-band
+  store's read-modify-write of its unmapped target, an MMIO model's
+  transform, the fuzzed interrupt trigger and injections were pinned to
+  the wrong load (K64F-RIOT-GPIO_INT 0x10c2#5 solved over fuzz[141..144]
+  where the load read fuzz[145..148]; fz-sym-cm with a 4-bit bitextract
+  model: sat, replay missed). The stream now tells a watcher (only a
+  concolic run sets one: `InputStream.watch`) each take and its consumer
+  (`access`, `bitband` -- the space marks its window's target access --
+  `model` with its transform, `device`, `irq`, `inject`); a load's own
+  takes are those between its new `before` hook and its `source`, and
+  become its variables, through a `bitextract` or `masked` model's
+  transform as an expression; every other take stays concrete (no
+  variable, so an answer keeps it) and is counted: `unexplained_reads`,
+  `unexplained_bytes`, `unexplained_by` (json.md). (2) sym_check.py
+  counts every flip (sat+reached, sat+missed, unsat, no-solver, failed)
+  and fails on a sat+missed or failed one. (3) Memory shadows are keyed
+  by physical address, aliases followed (`MemIface.ramKey`: two names of
+  a byte share one), and a hook on the space drops the shadow of any
+  write the IR did not make, an equal value included; a bit-band window
+  is not memory to the tracker. (4) Past the node cap every expression
+  the tracker drops is pinned (`why: cap`): the assembly of a value's
+  bytes, a branch's condition, a widening, a store's bytes. (5)
+  `--sym-timeout` is 1 ms to a week (exit 2 past it); the solver runs in
+  a process group of its own (`runSolver`), the group killed on timeout
+  and after the answer. (6) A partial or changed Fuzzware tree fails
+  sym-p2im naming the files (only a missing tree skips); llvm-nm, which
+  several checks already used, is in AGENTS.md's prerequisites; `sat_u`
+  at the type's width is asserted unreachable (`Inst.validate` refuses
+  it). Tests: solve.zig (a load credited through each transform and never
+  with another consumer's bytes; a bit-band store before a load on an
+  M3, flipped over the load's own byte and replayed; a host write of the
+  same value drops the shadow; the timeout's range and a wrapper's child
+  killed), interp.zig (past the cap: two pins), and gate cases in `sym`
+  (the M3 data register with a 4-bit model, unsat, and a 7-bit model
+  shifted by one, answered and reaching win_lin alone, each from the
+  0x00 and the 0xff seed; the base build: sat+missed and not-symbolic)
+  and `sym-p2im` (K64F-RIOT-GPIO_INT: the bit-band input said
+  unattributed from both seeds -- the base build said 0 from the zero
+  seed -- and 0x10c2#5 from the search's input over fuzz[145..148],
+  replayed). The P2IM run after the fixes (enumeration): the same 32
+  cases, 17 by a solved input; its flips 406 sat+reached, 0 sat+missed,
+  28 unsat, 22 no-solver, 0 failed; with z3 the same cases, 433
+  sat+reached, 0 sat+missed, 31 unsat, 0 failed. Not done: from the zero and 0xff seeds 0x10c2#5 is not
+  reached (kinetis_mcg_init's polls eat the seed, as above), so its flip
+  runs from the search's input, kept in the check.
+  - Finding: an MMIO model's value wider than its access reaches the
+    register unmasked: `unmapped`'s model path returns `m.read` without
+    the access-size mask (fz-sym-cm, `bitextract` 7 bits shifted by 2,
+    an all-0xff input: `ldrb r1, [r6]` leaves r1 = 0x1fc). Guest-visible
+    on fuzzing runs; not fixed here (the tracker drops the shadow as
+    stale, so a query stays honest).
+  - Finding: `dataflow.zig`'s fuzz source pairs input with reads as
+    solve.zig did (`fuzz_seen`: every byte since the last hooked read),
+    so a bit-band window's or an interrupt trigger's bytes taint the
+    next load; `InputStream.watch` is the fix there too.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not

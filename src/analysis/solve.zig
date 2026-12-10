@@ -23,6 +23,8 @@ const session_mod = @import("../core/session.zig");
 const Session = session_mod.Session;
 const sym = @import("../ir/sym.zig");
 const agent_json = @import("../frontend/agent_json.zig");
+const space_mod = @import("../emu/space.zig");
+const InputStream = space_mod.InputStream;
 
 pub const schema = "ladybug.solve/1";
 const Id = sym.Id;
@@ -164,12 +166,18 @@ pub const Concolic = struct {
     temp_ids: []Id = &.{},
     has_fuzz: bool = false,
     has_console: bool = false,
-    fuzz_seen: usize = 0,
     console_seen: usize = 0,
     pending: std.ArrayList(struct { byte: u8, v: Id }) = .empty,
-    /// Reads a source consumed whose value is not the bytes it took
-    /// (a model's transform): concrete.
-    unexplained: u64 = 0,
+    /// The fuzz input's takes, each with its consumer, as the stream
+    /// reports them (`InputStream.watch`); `takes[0..settled]` are
+    /// attributed. A guest load's own takes are those since its
+    /// `MemIface.before`: they become its variables. Every other take
+    /// stays concrete -- its bytes are no variable, so an answer keeps
+    /// them -- and is counted.
+    takes: std.ArrayList(InputStream.Take) = .empty,
+    settled: usize = 0,
+    /// Takes of the fuzz input that are no guest load's value: concrete.
+    unexplained: Unexplained = .{},
     flip: ?Branch = null,
     /// What the run saw of `flip`: its outcome and path index.
     seen: ?struct { taken: bool, item: ?usize } = null,
@@ -186,10 +194,18 @@ pub const Concolic = struct {
     /// The first run's path and what the tracker counted in it.
     first_path: std.ArrayList(Seen) = .empty,
     first_stats: sym.Tracker.Stats = .{},
-    first_unexplained: u64 = 0,
+    first_unexplained: Unexplained = .{},
     first_nodes: usize = 0,
     first_vars: usize = 0,
     arena: std.heap.ArenaAllocator,
+
+    pub const Unexplained = struct {
+        /// Takes, and their bytes.
+        reads: u64 = 0,
+        bytes: u64 = 0,
+        /// Bytes by who took them.
+        by: std.EnumArray(InputStream.Consumer, u64) = .initFill(0),
+    };
 
     pub fn init(gpa: Allocator, s: *Session) Allocator.Error!Concolic {
         return .{ .gpa = gpa, .s = s, .x = try sym.Exprs.init(gpa), .arena = .init(gpa) };
@@ -205,6 +221,7 @@ pub const Concolic = struct {
         self.x.deinit();
         self.specs.deinit(self.gpa);
         self.pending.deinit(self.gpa);
+        self.takes.deinit(self.gpa);
         self.queries.deinit(self.gpa);
         self.first_path.deinit(self.gpa);
         if (self.start) |*st| st.deinit();
@@ -226,7 +243,7 @@ pub const Concolic = struct {
         const n = self.s.stateBytes().len;
         self.state_ids = try self.gpa.alloc(Id, n);
         self.temp_ids = try self.gpa.alloc(Id, 1 << 14);
-        self.tk = sym.Tracker.init(self.gpa, &self.x, self.temp_ids, self.state_ids, .{ .ctx = self, .source = source, .isRam = isRam });
+        self.tk = sym.Tracker.init(self.gpa, &self.x, self.temp_ids, self.state_ids, .{ .ctx = self, .source = source, .ramKey = ramKey, .before = beforeLoad });
         for (self.s.traceArch().schema) |r| if (std.mem.eql(u8, r.name, "pc") or (self.tk.pc_size == 0 and std.mem.eql(u8, r.name, "r15"))) {
             self.tk.pc_off = r.offset;
             self.tk.pc_size = r.size;
@@ -239,19 +256,27 @@ pub const Concolic = struct {
     /// expressions.
     pub fn attach(self: *Concolic) !void {
         const sp = &self.s.sys.space;
-        self.fuzz_seen = sp.input.pos;
         self.console_seen = sp.console_in.pos;
         self.pending.clearRetainingCapacity();
+        self.takes.clearRetainingCapacity();
+        self.settled = 0;
         self.seen = null;
         for (self.specs.items) |spec| switch (spec) {
             .mem => |m| {
                 const bytes = try self.gpa.alloc(u8, m.len);
                 defer self.gpa.free(bytes);
                 sp.readBytes(m.addr, bytes) catch return error.MemSourceUnreadable;
-                try self.tk.symbolicMemory(m.addr, bytes);
+                const pa = sp.debugPa(m.addr) orelse m.addr;
+                const key = if (sp.resolve(pa)) |r| r[1] else pa;
+                try self.tk.symbolicMemory(m.addr, key, bytes);
             },
             else => {},
         };
+        sp.input.watch = .{ .ctx = self, .took = took };
+        // Writes the IR does not make (a device's DMA, an exception's
+        // stacking, a store through another name of the bytes) drop the
+        // shadows of what they wrote.
+        try sp.addHook(.{ .ctx = self, .func = onWrite });
         self.s.setSym(&self.tk);
         self.attached = true;
     }
@@ -259,11 +284,60 @@ pub const Concolic = struct {
     pub fn detach(self: *Concolic) void {
         if (!self.attached) return;
         self.s.setSym(null);
+        const sp = &self.s.sys.space;
+        sp.input.watch = null;
+        sp.removeHook(self, onWrite);
         self.attached = false;
+    }
+
+    /// A write through the space (the guest's, or one ladybug made on its
+    /// behalf): the shadows of the bytes it wrote go, whatever the value.
+    /// A store of the IR's own puts its value's back right after
+    /// (`Tracker.guestStore`).
+    fn onWrite(ctx: ?*anyopaque, a: space_mod.Access) ?u64 {
+        if (a.kind != .write or a.phase != .after) return null;
+        const self: *Concolic = @ptrCast(@alignCast(ctx.?));
+        const sp = &self.s.sys.space;
+        const len: u64 = if (a.pa_size != 0) a.pa_size else a.size;
+        const pa = if (a.host or sp.identityMapped()) a.pa else a.phys orelse {
+            // Behind an MMU, split across pages: where it landed is not
+            // known, so nothing in memory is trusted.
+            self.tk.forgetAll();
+            return null;
+        };
+        self.tk.forget(if (sp.resolve(pa)) |r| r[1] else pa, len);
+        return null;
+    }
+
+    /// The stream took input (`InputStream.watch`).
+    fn took(ctx: *anyopaque, t: InputStream.Take) void {
+        const self: *Concolic = @ptrCast(@alignCast(ctx));
+        self.takes.append(self.gpa, t) catch self.unattributed(t);
+    }
+
+    /// A guest load is about to access memory: what was taken before it
+    /// is not its own.
+    fn beforeLoad(ctx: *anyopaque) void {
+        const self: *Concolic = @ptrCast(@alignCast(ctx));
+        self.settle();
+    }
+
+    /// The takes not yet attributed are no guest load's: concrete.
+    fn settle(self: *Concolic) void {
+        for (self.takes.items[self.settled..]) |t| self.unattributed(t);
+        self.settled = self.takes.items.len;
+    }
+
+    fn unattributed(self: *Concolic, t: InputStream.Take) void {
+        if (!self.has_fuzz) return;
+        self.unexplained.reads += 1;
+        self.unexplained.bytes += t.len;
+        self.unexplained.by.getPtr(t.by).* += t.len;
     }
 
     /// The first run is over: keep its path for the report.
     pub fn ranFirst(self: *Concolic) !void {
+        self.settle();
         self.detach();
         for (self.tk.path.items) |it| try self.first_path.append(self.gpa, .{ .kind = it.kind, .pc = it.pc, .occ = it.occ, .taken = it.taken, .why = it.why });
         self.first_stats = self.tk.stats;
@@ -280,41 +354,38 @@ pub const Concolic = struct {
         if (self.stop_at_flip) self.s.requestStop();
     }
 
-    fn isRam(ctx: *anyopaque, addr: u64) bool {
+    /// Where the tracker keeps the byte at `addr` of the access just made
+    /// (`sym.MemIface.ramKey`): its physical address -- through the MMU
+    /// as that access went (`last_phys`), aliases followed -- if RAM or
+    /// ROM is there.
+    fn ramKey(ctx: *anyopaque, addr: u64) ?u64 {
         const self: *Concolic = @ptrCast(@alignCast(ctx));
-        // An address no region claims may be a virtual one (MIPS's
-        // KSEG0, an MMU's): memory. A shadow that does not hold is
-        // dropped at the next read anyway (`sym.Tracker`).
-        const r = self.s.sys.space.resolve(addr) orelse return true;
-        return r[0].kind != .mmio;
+        const sp = &self.s.sys.space;
+        const pa = if (sp.identityMapped()) addr else sp.last_phys orelse return null;
+        const r = sp.resolve(pa) orelse return null;
+        return switch (r[0].kind) {
+            .ram, .rom => r[1],
+            else => null,
+        };
     }
 
-    /// A read that consumed input: its expression, the bytes it took
-    /// little-endian (`InputStream.take`), if that is what it read.
+    /// A guest load read `raw`: its expression, if it took input. Only
+    /// the takes since its `before` are its own; they are its value if
+    /// they are the bytes (the `fuzz` policy, a `fuzz` model) or a model's
+    /// transform of them that an expression says (`bitextract`,
+    /// `masked`). Anything else -- a `set` model, a bit-band window, a
+    /// device -- leaves its bytes concrete, counted.
     fn source(ctx: *anyopaque, x: *sym.Exprs, addr: u64, n: u8, raw: u64) Id {
         const self: *Concolic = @ptrCast(@alignCast(ctx));
         const sp = &self.s.sys.space;
         const want = raw & @as(u64, @truncate(sym.mask(n * 8)));
         // The fuzz input.
-        const fpos = sp.input.pos;
-        if (fpos < self.fuzz_seen) self.fuzz_seen = fpos;
-        if (fpos > self.fuzz_seen) {
-            const from = self.fuzz_seen;
-            self.fuzz_seen = fpos;
-            if (self.has_fuzz) {
-                if (fpos - from <= 16) {
-                    var e: Id = 0;
-                    var i = fpos;
-                    while (i > from) {
-                        i -= 1;
-                        const v = x.variable(.fuzz, i, 8, sp.input.data[i]) catch return 0;
-                        e = if (e == 0) v else x.concat(e, v) catch return 0;
-                    }
-                    const f = x.fit(e, n * 8) catch return 0;
-                    if (x.cur(f) == want) return f;
-                }
-                self.unexplained += 1;
-            }
+        if (self.settled < self.takes.items.len) {
+            const own = self.takes.items[self.settled..];
+            self.settled = self.takes.items.len;
+            if (!self.has_fuzz) return 0;
+            if (credit(x, sp.input.data, own, n, want)) |e| return e;
+            for (own) |t| self.unattributed(t);
             return 0;
         }
         // The console: a byte taken from the input waits for the device
@@ -328,12 +399,87 @@ pub const Concolic = struct {
                 const v = x.variable(.console, self.console_seen, 8, b) catch return 0;
                 self.pending.append(self.gpa, .{ .byte = b, .v = v }) catch return 0;
             }
-            if (self.pending.items.len > 0 and !isRam(self, addr) and want == self.pending.items[0].byte) {
+            if (self.pending.items.len > 0 and ramKey(self, addr) == null and want == self.pending.items[0].byte) {
                 const v = self.pending.orderedRemove(0).v;
                 return x.zext(v, n * 8) catch 0;
             }
         }
         return 0;
+    }
+
+    /// The expression of an `n`-byte load that read `want` from the takes
+    /// `own` of the input `data`, or null if they are not its value.
+    fn credit(x: *sym.Exprs, data: []const u8, own: []const InputStream.Take, n: u8, want: u64) ?Id {
+        const e: Id = if (own.len == 1) one: {
+            const t = own[0];
+            const xf: InputStream.Transform = switch (t.by) {
+                .access => .bytes,
+                .model => t.xform,
+                else => return null,
+            };
+            if (t.len > 8) return null;
+            const b = bytesVar(x, data, t.pos, t.len) catch return null;
+            break :one switch (xf) {
+                .bytes => b,
+                .bitextract => |be| bitextractExpr(x, b, be.bits, be.shift) catch return null,
+                .masked => |m| pdepExpr(x, b, m) catch return null,
+                .set, .none => return null,
+            };
+        } else many: {
+            // A page-crossing access, a byte a part, in order.
+            if (own.len != n) return null;
+            for (own) |t| if (t.by != .access or t.len != 1) return null;
+            var e: Id = 0;
+            var i = own.len;
+            while (i > 0) {
+                i -= 1;
+                const v = bytesVar(x, data, own[i].pos, 1) catch return null;
+                e = if (e == 0) v else x.concat(e, v) catch return null;
+            }
+            break :many e;
+        };
+        const f = x.fit(e, n * 8) catch return null;
+        return if (x.cur(f) == want) f else null;
+    }
+
+    /// The bytes `data[pos..pos+len]` as variables, little-endian.
+    fn bytesVar(x: *sym.Exprs, data: []const u8, pos: usize, len: usize) sym.Error!Id {
+        var e: Id = 0;
+        var i = pos + len;
+        while (i > pos) {
+            i -= 1;
+            const v = try x.variable(.fuzz, i, 8, data[i]);
+            e = if (e == 0) v else try x.concat(e, v);
+        }
+        return e;
+    }
+
+    /// `mmio_model`'s `bitextract`: the low `bits` of `b`, shifted left.
+    fn bitextractExpr(x: *sym.Exprs, b: Id, bits: u8, shift: u6) sym.Error!Id {
+        var e = try x.extract(b, 0, @min(bits, x.width(b)));
+        if (shift > 0) e = try x.concat(e, try x.konst(shift, 0));
+        return e;
+    }
+
+    /// `mmio_model`'s `masked`: `b`'s low bits scattered onto `m`'s set
+    /// bits (PDEP).
+    fn pdepExpr(x: *sym.Exprs, b: Id, m: u64) sym.Error!Id {
+        const top: u8 = 64 - @as(u8, @clz(m));
+        var bit: [64]Id = undefined;
+        var k: u8 = 0;
+        for (0..top) |p| {
+            if ((m >> @intCast(p)) & 1 != 0) {
+                bit[p] = try x.extract(b, k, 1);
+                k += 1;
+            } else bit[p] = try x.konst(1, 0);
+        }
+        var e = bit[top - 1];
+        var p: usize = top - 1;
+        while (p > 0) {
+            p -= 1;
+            e = try x.concat(e, bit[p]);
+        }
+        return e;
     }
 
     // -- the query -----------------------------------------------------------
@@ -461,7 +607,7 @@ pub const Concolic = struct {
         for (mem_bytes.items) |m| sp.writeBytes(m.addr, &.{m.b}) catch {};
         self.x.reset();
         self.tk.reset();
-        self.unexplained = 0;
+        self.unexplained = .{};
         try self.attach();
         const st = self.s.run(budget) catch |e| {
             q.message = try std.fmt.allocPrint(a, "the replay failed: {t}", .{e});
@@ -573,12 +719,7 @@ pub const Concolic = struct {
         if (argv.items.len == 0) return error.NoSuchSolver;
         try argv.append(a, q.script);
         q.solver = std.fs.path.basename(argv.items[0]);
-        const res = std.process.run(self.gpa, io, .{
-            .argv = argv.items,
-            .stdout_limit = .limited(1 << 20),
-            .stderr_limit = .limited(1 << 20),
-            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake } },
-        }) catch |e| switch (e) {
+        const res = runSolver(self.gpa, io, argv.items, timeout_ms) catch |e| switch (e) {
             error.FileNotFound => {
                 if (err) |w| try w.print("ladybug: solver '{s}': not found\n", .{argv.items[0]});
                 return error.NoSuchSolver;
@@ -653,8 +794,18 @@ pub const Concolic = struct {
         try jw.write(st.device_writes);
         try jw.objectField("inconsistent");
         try jw.write(st.inconsistent);
+        const un = self.first_unexplained;
         try jw.objectField("unexplained_reads");
-        try jw.write(self.first_unexplained);
+        try jw.write(un.reads);
+        try jw.objectField("unexplained_bytes");
+        try jw.write(un.bytes);
+        try jw.objectField("unexplained_by");
+        try jw.beginObject();
+        for (std.enums.values(InputStream.Consumer)) |c| if (un.by.get(c) > 0) {
+            try jw.objectField(@tagName(c));
+            try jw.write(un.by.get(c));
+        };
+        try jw.endObject();
         try jw.objectField("listed");
         try jw.beginArray();
         var listed: usize = 0;
@@ -780,6 +931,56 @@ pub const Concolic = struct {
     }
 };
 
+/// The longest `--sym-timeout`: a week, in milliseconds (far inside what
+/// a nanosecond clock holds).
+pub const max_timeout_ms: u64 = 7 * 24 * 3600 * 1000;
+
+pub const SolverError = error{ Timeout, BadTimeout, StreamTooLong } || std.process.SpawnError || Io.File.MultiReader.UnendingError || std.process.Child.WaitError;
+
+/// Run a solver (`argv`), its output collected, killed past `timeout_ms`
+/// (1 .. `max_timeout_ms`) -- it and whatever it started: it runs in a
+/// process group of its own, and the group is killed, so a wrapper's
+/// child does not outlive it. The caller frees `stdout` and `stderr`.
+pub fn runSolver(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u64) SolverError!std.process.RunResult {
+    if (timeout_ms == 0 or timeout_ms > max_timeout_ms) return error.BadTimeout;
+    const deadline: Io.Timeout = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake } }).toDeadline(io);
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        // Its own group, its id the child's.
+        .pgid = 0,
+    });
+    const pgid = child.id.?;
+    // Whatever is left of the group goes, however this ends.
+    defer std.posix.kill(-pgid, .KILL) catch {};
+    defer child.kill(io);
+
+    var mr_buf: Io.File.MultiReader.Buffer(2) = undefined;
+    var mr: Io.File.MultiReader = undefined;
+    mr.init(gpa, io, mr_buf.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer mr.deinit();
+    while (mr.fill(64, deadline)) |_| {
+        if (mr.reader(0).buffered().len > 1 << 20 or mr.reader(1).buffered().len > 1 << 20) return error.StreamTooLong;
+    } else |e| switch (e) {
+        error.EndOfStream => {},
+        error.Timeout => {
+            // Before `child.kill`'s wait: the group, grandchildren too.
+            std.posix.kill(-pgid, .KILL) catch {};
+            return error.Timeout;
+        },
+        else => |x| return x,
+    }
+    try mr.checkAnyError();
+    std.posix.kill(-pgid, .KILL) catch {};
+    const term = try child.wait(io);
+    const out = try mr.toOwnedSlice(0);
+    errdefer gpa.free(out);
+    const err = try mr.toOwnedSlice(1);
+    return .{ .term = term, .stdout = out, .stderr = err };
+}
+
 // -----------------------------------------------------------------------------
 
 const testing = std.testing;
@@ -807,4 +1008,216 @@ test "a branch is ADDR or ADDR#N" {
     try testing.expectEqual(@as(u32, 1), Branch.parse("0x800", {}, num).?.occ);
     try testing.expect(Branch.parse("0x800#0", {}, num) == null);
     try testing.expect(Branch.parse("main", {}, num) == null);
+}
+
+test "a load is credited with its own takes only, through a model's transform" {
+    var x = try sym.Exprs.init(testing.allocator);
+    defer x.deinit();
+    const data = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0xa5, 0x0f, 0x80, 0x01 };
+    const T = InputStream.Take;
+    const offsets = struct {
+        fn f(xx: *sym.Exprs, e: Id) ![]u64 {
+            const c = try xx.cone(testing.allocator, &.{e});
+            defer testing.allocator.free(c);
+            const vs = try xx.varsOf(testing.allocator, c);
+            defer testing.allocator.free(vs);
+            const out = try testing.allocator.alloc(u64, vs.len);
+            for (vs, out) |v, *o| o.* = xx.vars.items[v].offset;
+            std.mem.sort(u64, out, {}, std.sort.asc(u64));
+            return out;
+        }
+    }.f;
+    // The fuzz policy: the bytes, little-endian.
+    const e1 = Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 2, .by = .access }}, 2, 0x0fa5).?;
+    const v1 = try offsets(&x, e1);
+    defer testing.allocator.free(v1);
+    try testing.expectEqualSlices(u64, &.{ 4, 5 }, v1);
+    // Not its value: refused.
+    try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 2, .by = .access }}, 2, 0x1234) == null);
+    // A bit-band window's, a device's, the interrupt trigger's, an
+    // injection's: never a load's value.
+    for ([_]InputStream.Consumer{ .bitband, .device, .irq, .inject }) |by|
+        try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 0, .len = 1, .by = by }}, 1, 0x11) == null);
+    // Two takes, one a window's: refused.
+    try testing.expect(Concolic.credit(&x, &data, &.{ T{ .pos = 0, .len = 1, .by = .bitband }, T{ .pos = 1, .len = 1, .by = .access } }, 1, 0x22) == null);
+    // A page-crossing access, a byte a part.
+    const e2 = Concolic.credit(&x, &data, &.{ T{ .pos = 0, .len = 1, .by = .access }, T{ .pos = 1, .len = 1, .by = .access } }, 2, 0x2211).?;
+    try testing.expectEqual(@as(u128, 0x2211), x.cur(e2));
+    // bitextract: 4 bits of 0xa5 shifted by 3 = 0x28.
+    const e3 = Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .bitextract = .{ .bits = 4, .shift = 3 } } }}, 4, 0x28).?;
+    try testing.expectEqual(@as(u8, 32), x.width(e3));
+    // masked 0x8101: 0xa5's low three bits (1, 0, 1) onto bits 0, 8, 15.
+    const e4 = Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .masked = 0x8101 } }}, 2, 0x8001).?;
+    try testing.expectEqual(@as(u128, 0x8001), x.cur(e4));
+    // ... and under another input: 0x02 puts its bit 1 at bit 8.
+    const ids = try x.cone(testing.allocator, &.{e4});
+    defer testing.allocator.free(ids);
+    const vals = try testing.allocator.alloc(u128, ids.len);
+    defer testing.allocator.free(vals);
+    var assign = [_]u128{0} ** 16;
+    for (x.vars.items, 0..) |v, i| assign[i] = if (v.offset == 4) 0x02 else v.cur;
+    x.evalCone(ids, vals, &assign, struct {
+        fn f(a: *[16]u128, i: u32) u128 {
+            return a[i];
+        }
+    }.f);
+    try testing.expectEqual(@as(u128, 0x100), vals[sym.Exprs.indexIn(ids, e4)]);
+    // A set model's index: concrete.
+    try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .set }}, 4, 7) == null);
+}
+
+test "the solver's timeout is range-checked, and a timed-out wrapper's children die with it" {
+    const io = testing.io;
+    try testing.expectError(error.BadTimeout, runSolver(testing.allocator, io, &.{"true"}, 0));
+    try testing.expectError(error.BadTimeout, runSolver(testing.allocator, io, &.{"true"}, max_timeout_ms + 1));
+    try testing.expectError(error.BadTimeout, runSolver(testing.allocator, io, &.{"true"}, std.math.maxInt(u64)));
+
+    // A wrapper that starts the real work and waits for it: the work
+    // (its pid in a file) must not outlive the timeout.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pidfile = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/pid", .{tmp.sub_path});
+    defer testing.allocator.free(pidfile);
+    const script = try std.fmt.allocPrint(testing.allocator, "sleep 60 & echo $! > {s}; wait", .{pidfile});
+    defer testing.allocator.free(script);
+    try testing.expectError(error.Timeout, runSolver(testing.allocator, io, &.{ "sh", "-c", script }, 2000));
+    const text = try tmp.dir.readFileAlloc(io, "pid", testing.allocator, .limited(64));
+    defer testing.allocator.free(text);
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10);
+    // Gone, or a zombie waiting for its new parent to reap it.
+    var dead = false;
+    for (0..200) |_| {
+        var buf: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "/proc/{d}/stat", .{pid});
+        const st = Io.Dir.cwd().readFileAlloc(io, path, testing.allocator, .limited(4096)) catch {
+            dead = true;
+            break;
+        };
+        defer testing.allocator.free(st);
+        const close = std.mem.lastIndexOfScalar(u8, st, ')') orelse break;
+        if (st.len > close + 2 and (st[close + 2] == 'Z' or st[close + 2] == 'X')) {
+            dead = true;
+            break;
+        }
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(dead);
+
+    // An answer in time.
+    const r = try runSolver(testing.allocator, io, &.{ "sh", "-c", "echo sat" }, 5000);
+    defer testing.allocator.free(r.stdout);
+    defer testing.allocator.free(r.stderr);
+    try testing.expectEqualStrings("sat\n", r.stdout);
+}
+
+/// A Cortex-M3 session over `code` at 0x100 (Thumb; reset there, the
+/// stack in RAM at 0x20000000), "unmapped": "fuzz", the fuzz input `input`.
+fn testSession(tmp: *std.testing.TmpDir, code: []const u8, input: []const u8) !*Session {
+    const gpa = testing.allocator;
+    var flash: [0x200]u8 = @splat(0);
+    @memcpy(flash[0x100..][0..code.len], code);
+    std.mem.writeInt(u32, flash[0..4], 0x2000_1000, .little);
+    std.mem.writeInt(u32, flash[4..8], 0x101, .little);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fw.bin", .data = &flash });
+    const img_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/fw.bin", .{tmp.sub_path});
+    defer gpa.free(img_path);
+    var d = session_mod.Diagnostic{};
+    const s = Session.create(gpa, testing.io, .{
+        .machine_path = "solve.json",
+        .machine_text = "{\"name\": \"t\", \"arch\": \"armv7m\", \"cpu\": \"cortex-m3\", \"memory\": [{\"name\": \"flash\", \"kind\": \"rom\", \"base\": \"0x0\", \"size\": \"0x10000\"}, {\"name\": \"ram\", \"kind\": \"ram\", \"base\": \"0x20000000\", \"size\": \"0x10000\"}], \"flash\": \"flash\", \"vector_table\": \"0x0\", \"unmapped\": \"fuzz\"}",
+        .image_path = img_path,
+    }, &d) catch |e| {
+        std.debug.print("session: {s}\n", .{d.message()});
+        return e;
+    };
+    s.sys.space.input.setFuzz(input);
+    try testing.expect(s.boot() == null);
+    return s;
+}
+
+fn thumb(comptime hw: []const u16) [hw.len * 2]u8 {
+    var out: [hw.len * 2]u8 = undefined;
+    for (hw, 0..) |h, i| std.mem.writeInt(u16, out[2 * i ..][0..2], h, .little);
+    return out;
+}
+
+test "a bit-band store's read of its unmapped target is not the next load's input" {
+    // 0x100 ldr r5, =0x42000000   ; bit 0 of 0x40000000, through the window
+    // 0x102 movs r4, #1
+    // 0x104 str r4, [r5]          ; its read-modify-write takes fuzz[0..4]
+    // 0x106 ldr r3, =0x40000004
+    // 0x108 ldrb r0, [r3]         ; takes fuzz[4]
+    // 0x10a cmp r0, #0x41
+    // 0x10c beq 0x112
+    // 0x10e b .
+    // 0x110 nop
+    // 0x112 b .
+    // 0x114 .word 0x42000000, 0x40000004
+    const code = thumb(&.{ 0x4D04, 0x2401, 0x602C, 0x4B04, 0x7818, 0x2841, 0xD001, 0xE7FE, 0xBF00, 0xE7FE, 0x0000, 0x4200, 0x0004, 0x4000 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = [_]u8{0} ** 8;
+    const s = try testSession(&tmp, &code, &input);
+    defer s.destroy();
+    var c = try Concolic.init(testing.allocator, s);
+    defer c.deinit();
+    try c.addSource(.fuzz);
+    c.flip = .{ .pc = 0x10c };
+    c.input = &input;
+    try c.prepare();
+    try c.attach();
+    _ = try s.run(20);
+    try c.ranFirst();
+    // The window's four bytes, said unattributed.
+    try testing.expectEqual(@as(u64, 1), c.first_unexplained.reads);
+    try testing.expectEqual(@as(u64, 4), c.first_unexplained.by.get(.bitband));
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir);
+    var ebuf: [256]u8 = undefined;
+    var ew = Io.Writer.fixed(&ebuf);
+    const q = try c.solveFlip(testing.io, dir, .none, 1000, 20, &ew);
+    try testing.expectEqual(Outcome.sat, q.outcome);
+    // Over the load's own byte, fuzz[4], and it replays.
+    try testing.expectEqual(@as(usize, 1), q.vars.len);
+    try testing.expectEqual(@as(u64, 4), c.x.vars.items[q.vars[0]].offset);
+    try testing.expectEqual(Verdict.reached, q.replay.?.verdict);
+}
+
+test "a write the IR did not make drops a memory shadow, an equal value included" {
+    // 0x100 ldr r3, =0x40000000
+    // 0x102 ldrb r0, [r3]         ; fuzz[0]
+    // 0x104 ldr r2, =0x20000100
+    // 0x106 strb r0, [r2]         ; its shadow at 0x20000100
+    // 0x108 b 0x10a               ; (a block ends: the host writes here)
+    // 0x10a ldrb r1, [r2]
+    // 0x10c cmp r1, #0x41
+    // 0x10e beq 0x114
+    // 0x110 b .
+    // 0x112 nop
+    // 0x114 b .
+    // 0x118 .word 0x40000000, 0x20000100
+    const code = thumb(&.{ 0x4B05, 0x7818, 0x4A05, 0x7010, 0xE7FF, 0x7811, 0x2941, 0xD001, 0xE7FE, 0xBF00, 0xE7FE, 0xBF00, 0x0000, 0x4000, 0x0100, 0x2000 });
+    for ([_]bool{ false, true }) |host_write| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const input = [_]u8{0x10} ** 4;
+        const s = try testSession(&tmp, &code, &input);
+        defer s.destroy();
+        var c = try Concolic.init(testing.allocator, s);
+        defer c.deinit();
+        try c.addSource(.fuzz);
+        c.input = &input;
+        try c.prepare();
+        try c.attach();
+        _ = try s.run(5);
+        // A device's DMA of the very value the guest stored.
+        if (host_write) try s.sys.space.writeBytesHooked(0x2000_0100, &.{0x10});
+        _ = try s.run(10);
+        try c.ranFirst();
+        var branches: usize = 0;
+        for (c.first_path.items) |it| {
+            if (it.kind == .branch) branches += 1;
+        }
+        try testing.expectEqual(@as(usize, if (host_write) 0 else 1), branches);
+    }
 }

@@ -88,7 +88,7 @@ pub const Injector = struct {
                 // Read up to n bytes without ending the run if short.
                 var v: u64 = 0;
                 for (0..n) |i| {
-                    const b = self.input.nextByteSoft() orelse break;
+                    const b = self.input.nextByteSoftAs(.inject) orelse break;
                     v |= @as(u64, b) << @intCast(i * 8);
                 }
                 break :blk v;
@@ -105,7 +105,7 @@ pub const Injector = struct {
         var i: u64 = 0;
         while (i < w.len) : (i += 1) {
             const byte: u8 = if (w.from_input)
-                (self.input.nextByteSoft() orelse break)
+                (self.input.nextByteSoftAs(.inject) orelse break)
             else
                 w.fill;
             self.space.writeBytes(w.addr + i, &.{byte}) catch break;

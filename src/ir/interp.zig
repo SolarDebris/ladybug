@@ -585,6 +585,7 @@ inline fn execWith(comptime with_sym: bool, block: *const Block, env: *Env, scra
 
         .guest_ld => if (inst.mem.size == .o) {
             const addr = try get(block, env, scratch, inst.args[0]);
+            if (with_sym) if (env.sym) |sy| sy.beforeLoad();
             var at = addr;
             const v = guestLoad128(env, inst.mem, &at, cur.pc) catch |e| {
                 if (env.taint) |tk| tk.recordFault(block, inst, false);
@@ -597,6 +598,7 @@ inline fn execWith(comptime with_sym: bool, block: *const Block, env: *Env, scra
             const addr = try get(block, env, scratch, inst.args[0]);
             const size = inst.mem.size.bytes();
             const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem, .rmw = inst.imm == op.rmw_imm };
+            if (with_sym) if (env.sym) |sy| sy.beforeLoad();
             const raw = access: {
                 if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
                 break :access env.memory.load(env.memory.ctx, addr, info);
@@ -613,6 +615,7 @@ inline fn execWith(comptime with_sym: bool, block: *const Block, env: *Env, scra
             const addr = try get(block, env, scratch, inst.args[0]);
             const size = inst.mem.size.bytes();
             const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+            if (with_sym) if (env.sym) |sy| sy.beforeLoad();
             const raw = access: {
                 if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
                 break :access env.memory.load(env.memory.ctx, addr, info);
@@ -1949,9 +1952,9 @@ const SymMem = struct {
         }
         return e;
     }
-    fn isRam(ctx: *anyopaque, addr: u64) bool {
+    fn ramKey(ctx: *anyopaque, addr: u64) ?u64 {
         _ = ctx;
-        return addr >= 0x1000 and addr < 0x2000 and !(addr >= 0x1010 and addr < 0x1018);
+        return if (addr >= 0x1000 and addr < 0x2000 and !(addr >= 0x1010 and addr < 0x1018)) addr else null;
     }
 };
 
@@ -1991,7 +1994,7 @@ test "symbolic: an input byte through memory and arithmetic reaches a branch, wh
     var st_ids = [_]sym_mod.Id{0} ** @sizeOf(TestState);
     var tmp_ids = [_]sym_mod.Id{0} ** 64;
     var dummy: u8 = 0;
-    var sy = sym_mod.Tracker.init(testing.allocator, &x, &tmp_ids, &st_ids, .{ .ctx = &dummy, .source = SymMem.source, .isRam = SymMem.isRam });
+    var sy = sym_mod.Tracker.init(testing.allocator, &x, &tmp_ids, &st_ids, .{ .ctx = &dummy, .source = SymMem.source, .ramKey = SymMem.ramKey });
     defer sy.deinit();
     var e = f.env();
     e.sym = &sy;
@@ -2052,7 +2055,7 @@ test "symbolic: a register written behind the IR's back loses its expression" {
     var st_ids = [_]sym_mod.Id{0} ** @sizeOf(TestState);
     var tmp_ids = [_]sym_mod.Id{0} ** 64;
     var dummy: u8 = 0;
-    var sy = sym_mod.Tracker.init(testing.allocator, &x, &tmp_ids, &st_ids, .{ .ctx = &dummy, .source = SymMem.source, .isRam = SymMem.isRam });
+    var sy = sym_mod.Tracker.init(testing.allocator, &x, &tmp_ids, &st_ids, .{ .ctx = &dummy, .source = SymMem.source, .ramKey = SymMem.ramKey });
     defer sy.deinit();
     var e = f.env();
     e.sym = &sy;
@@ -2062,6 +2065,63 @@ test "symbolic: a register written behind the IR's back loses its expression" {
     _ = try run(&b2, &e, &f.scratch);
     try testing.expectEqual(@as(usize, 0), sy.path.items.len);
     try testing.expectEqual(@as(u64, 1), sy.stats.stale);
+}
+
+test "symbolic: past the node cap an expression is pinned, not dropped" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.mem.bytes[0x10] = 7;
+    f.mem.bytes[0x11] = 3;
+    // r0 = [0x1010] (an input byte); then, at the cap: r1 = [0x1011] (a
+    // second, widened to 32 bits), and a branch on r0.
+    var b = Block.init(testing.allocator);
+    defer b.deinit();
+    const r = try globals(&b);
+    try b.insnStart(0x10, 0);
+    try b.guestLoad(.i32, r[0], try b.constant(.i32, 0x1010), .{ .size = .b });
+    try b.exitTb(0);
+    var b2 = Block.init(testing.allocator);
+    defer b2.deinit();
+    const r2 = try globals(&b2);
+    const l = try b2.newLabel();
+    try b2.insnStart(0x20, 0);
+    try b2.guestLoad(.i32, r2[1], try b2.constant(.i32, 0x1011), .{ .size = .b });
+    try b2.insnStart(0x22, 0);
+    try b2.brcond(.i32, .eq, r2[0], try b2.constant(.i32, 0x41), l);
+    try b2.exitTb(0);
+    try b2.setLabel(l);
+    try b2.exitTb(1);
+
+    var x = try sym_mod.Exprs.init(testing.allocator);
+    defer x.deinit();
+    var st_ids = [_]sym_mod.Id{0} ** @sizeOf(TestState);
+    var tmp_ids = [_]sym_mod.Id{0} ** 64;
+    var dummy: u8 = 0;
+    var sy = sym_mod.Tracker.init(testing.allocator, &x, &tmp_ids, &st_ids, .{ .ctx = &dummy, .source = SymMem.source, .ramKey = SymMem.ramKey });
+    defer sy.deinit();
+    var e = f.env();
+    e.sym = &sy;
+    _ = try run(&b, &e, &f.scratch);
+    try testing.expect(sy.stateExpr(@offsetOf(TestState, "r0"), 4, e.state) != 0);
+    // No new node from here on (a variable and a pin are made anyway).
+    x.cap = x.count();
+    _ = try run(&b2, &e, &f.scratch);
+    // The second byte could not be widened, nor r0's expression put back
+    // together for the branch: each is pinned at its value, so an answer
+    // keeps them (and the branch, concrete, is no question).
+    var pins: usize = 0;
+    for (sy.path.items) |it| {
+        try testing.expectEqual(.pin, it.kind);
+        try testing.expectEqual(sym_mod.Why.cap, it.why.?);
+        try testing.expectEqual(@as(u128, 1), x.cur(it.cond));
+        pins += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), pins);
+    try testing.expectEqual(@as(u64, 2), sy.stats.lost);
+    // Under them, no input changes either byte.
+    x.cap = 1 << 19;
+    var vals = [_]u128{ 0, 0 };
+    try testing.expect(!(try sym_mod.enumerate(&x, testing.allocator, &.{ sy.path.items[0].cond, sy.path.items[1].cond, try x.cmp(.eq, x.vars.items[0].id, try x.konst(8, 0x41)) }, &.{ 0, 1 }, &vals, 16)).?);
 }
 
 test "taint flows through the saturating, FP, bit and atomic ops" {

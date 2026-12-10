@@ -44,7 +44,9 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  flipped with the in-tree enumeration (a*3+b and the
                  record's checksum answered, the CRC's 32 bits refused
                  with exit 5 and its query kept), every answer replayed
-                 in the run and alone from the snapshot to its win_*
+                 in the run and alone from the snapshot to its win_*;
+                 on the M3 also through a bitextract MMIO model, from
+                 two seeds (4 bits unsat, 7 bits shifted answered)
   sym-z3         sym_check.py --z3: the same with z3 as the solver, all
                  three answered, CRC included (skipped without z3 on the
                  PATH or $LADYBUG_SMT)
@@ -53,8 +55,11 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  pinned by sym_p2im.sha256, each searched by --sym-flip
                  from two seeds on an "unmapped": "fuzz" machine from its
                  config.yml; every case reached is confirmed by its input's
-                 own instruction trace, and the 32 recorded must be
-                 (skipped without firmware/fetch.sh's Fuzzware tree)
+                 own instruction trace, and the 32 recorded must be;
+                 every flip's outcome counted, a sat answer that misses
+                 or a failed query a failure; K64F-RIOT-GPIO_INT's
+                 bit-band input attributed (skipped without
+                 firmware/fetch.sh's Fuzzware tree or llvm-nm)
   sym-p2im-z3    the same with z3 answering the flips (skipped without z3)
 """
 

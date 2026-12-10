@@ -160,6 +160,47 @@ pub const InputStream = struct {
     /// A typed fuzz input whole (`setFuzz`): the devices' named streams.
     /// Empty for a plain input.
     typed: []const u8 = &.{},
+    /// Told of every byte taken, with who took it: a concolic run
+    /// attributes each byte to its consumer (src/analysis/solve.zig,
+    /// PLAN.md M33 FT-13). Null on every other run.
+    watch: ?Watch = null,
+    /// Set (only while `watch` is) by the space around a bit-band
+    /// read-modify-write's access to its target: what that takes is the
+    /// window's, not the guest access's own value.
+    derived: bool = false,
+
+    /// Who took input bytes.
+    pub const Consumer = enum {
+        /// The space's `fuzz` policy for an unmapped guest access: its
+        /// value is the bytes, little-endian.
+        access,
+        /// A bit-band read-modify-write's access to its target.
+        bitband,
+        /// An MMIO model (`mmio_model`): its value is `xform` of the bytes.
+        model,
+        /// A device (a plugin, USB, network).
+        device,
+        /// The fuzzed interrupt trigger.
+        irq,
+        /// Data injection.
+        inject,
+    };
+
+    /// What an MMIO model made of the bytes it took.
+    pub const Transform = union(enum) {
+        none,
+        /// The bytes themselves (a `fuzz` model).
+        bytes,
+        /// The low `bits` bits, shifted left by `shift`.
+        bitextract: struct { bits: u8, shift: u6 },
+        /// The low bits scattered onto the mask's set bits (PDEP).
+        masked: u64,
+        /// An index into a set of values.
+        set,
+    };
+
+    pub const Take = struct { pos: usize, len: u8, by: Consumer, xform: Transform = .none };
+    pub const Watch = struct { ctx: *anyopaque, took: *const fn (ctx: *anyopaque, t: Take) void };
 
     pub const Live = struct {
         fd: std.posix.fd_t,
@@ -168,20 +209,28 @@ pub const InputStream = struct {
         eof: bool = false,
     };
 
-    /// The next `size` bytes as a little-endian value.
+    /// The next `size` bytes as a little-endian value, for a device.
     pub fn take(self: *InputStream, size: u8) AccessError!u64 {
+        return self.takeAs(size, .device, .none);
+    }
+
+    /// `take`, saying who takes them (`watch`).
+    pub fn takeAs(self: *InputStream, size: u8, by: Consumer, xform: Transform) AccessError!u64 {
         if (self.pos + size > self.data.len) {
             self.exhausted = true;
             return AccessError.InputExhausted;
         }
         var v: u64 = 0;
         for (0..size) |i| v |= @as(u64, self.data[self.pos + i]) << @intCast(i * 8);
+        if (size > 0) if (self.watch) |w| w.took(w.ctx, .{ .pos = self.pos, .len = size, .by = if (self.derived) .bitband else by, .xform = xform });
         self.pos += size;
         return v;
     }
 
+    /// New data; a `watch` stays.
     pub fn reset(self: *InputStream, data: []const u8) void {
-        self.* = .{ .data = data };
+        const w = self.watch;
+        self.* = .{ .data = data, .watch = w };
     }
 
     /// A fuzz input (the fuzzer's exec, `emu --input`, the C API's): a
@@ -190,7 +239,8 @@ pub const InputStream = struct {
     /// plain one is all of this stream, as `reset` makes it.
     pub fn setFuzz(self: *InputStream, input: []const u8) void {
         if (!streams.isTyped(input)) return self.reset(input);
-        self.* = .{ .data = streams.defaultOf(input), .typed = input };
+        const w = self.watch;
+        self.* = .{ .data = streams.defaultOf(input), .typed = input, .watch = w };
     }
 
     /// Has a fuzz input been given -- bytes for this stream, or a typed
@@ -212,8 +262,14 @@ pub const InputStream = struct {
     /// One byte, or null at end -- without latching `exhausted`. For data
     /// injection, where running short of input is not the end of the run.
     pub fn nextByteSoft(self: *InputStream) ?u8 {
+        return self.nextByteSoftAs(.device);
+    }
+
+    /// `nextByteSoft`, saying who takes it (`watch`).
+    pub fn nextByteSoftAs(self: *InputStream, by: Consumer) ?u8 {
         if (self.pos >= self.data.len) self.poll();
         if (self.pos >= self.data.len) return null;
+        if (self.watch) |w| w.took(w.ctx, .{ .pos = self.pos, .len = 1, .by = by });
         defer self.pos += 1;
         return self.data[self.pos];
     }
@@ -797,6 +853,21 @@ pub const AddressSpace = struct {
         try hub.hooks.append(hub.gpa, hook);
     }
 
+    /// Remove the hooks `addHook` was given with this `ctx` and `func`.
+    pub fn removeHook(self: *AddressSpace, ctx: ?*anyopaque, func: *const fn (ctx: ?*anyopaque, access: Access) ?u64) void {
+        const hub = self.hubOf();
+        var i: usize = 0;
+        while (i < hub.hooks.items.len) {
+            const h = hub.hooks.items[i];
+            if (h.ctx == ctx and h.func == func) {
+                _ = hub.hooks.orderedRemove(i);
+            } else i += 1;
+        }
+        // Pages a hook kept off the fast path may go back on it.
+        hub.tlb.flush();
+        if (hub.mt) |m| for (0..m.n) |c| m.request(@intCast(c), mt.Req.tlb_flush);
+    }
+
     /// The region containing `addr`, with aliases followed. Returns the
     /// region and the address translated into it.
     pub fn resolve(self: *AddressSpace, addr: u64) ?struct { *Region, u64 } {
@@ -997,6 +1068,12 @@ pub const AddressSpace = struct {
             const target = target_base + bit_word / 8;
             const aligned = target & ~@as(u64, size - 1);
             const bit: u6 = @intCast((target - aligned) * 8 + bit_word % 8);
+            // Input the target's read takes is the window's, not the
+            // guest access's value (a concolic run's `InputStream.watch`).
+            const in = &self.hubOf().input;
+            const was = in.derived;
+            if (in.watch != null) in.derived = true;
+            defer in.derived = was;
             var word = try self.accessRaw(.read, aligned, size, endian, 0, pc);
             if (kind == .write) {
                 if (value & 1 != 0) word |= (@as(u64, 1) << bit) else word &= ~(@as(u64, 1) << bit);
@@ -1074,7 +1151,7 @@ pub const AddressSpace = struct {
                 }
                 if (kind == .write) return 0;
                 sh.stats.fuzz_bytes += size;
-                return sh.input.take(size);
+                return sh.input.takeAs(size, .access, .none);
             },
         }
     }
