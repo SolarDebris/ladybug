@@ -267,6 +267,10 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
     var prng = std.Random.DefaultPrng.init(opts.seed);
     const rand = prng.random();
     var buf: [MAX_INPUT]u8 = undefined;
+    // A typed queue entry is mutated record by record, by kind (PLAN.md M33
+    // FT-5); a plain one by `mutate`, as it always was.
+    const typed = try gpa.create(ladybug.emu.streams.Mutator);
+    defer gpa.destroy(typed);
 
     var saved: u64 = 0;
     var crashes: u64 = 0;
@@ -305,7 +309,7 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
         }
         const input: []const u8 = if (step) |st| st.input else blk: {
             const seed = queue.items[rand.intRangeLessThan(usize, 0, queue.items.len)];
-            break :blk mutate(rand, seed, &buf);
+            break :blk typed.mutate(rand, seed, &buf, mutate);
         };
         const logged = step != null and step.?.kind == .log;
         const r = (if (logged) fz.execCmpLog(input) else fz.exec(input)) catch |e| return execFailed(err, fz, e);

@@ -649,7 +649,7 @@ export fn lb_open(opts_in: ?*const OpenOptions, out: ?**Machine) Status {
             cleanup(m);
             return .nomem;
         };
-        m.s.sys.space.input.reset(bytes);
+        m.s.sys.space.input.setFuzz(bytes);
     }
     if (opts.console_in) |p| {
         const bytes = a.dupe(u8, @as([*]const u8, @ptrCast(p))[0..opts.console_in_len]) catch {

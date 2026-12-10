@@ -394,9 +394,13 @@ function i2c.create(dev, args)
               transactions = 0, nacks = 0 }
   for i, spec in ipairs(args.devices or {}) do s.devices[i] = busdev.new(spec, dev) end
   i2c.reset(s, dev)
+  busdev.start(s.devices, dev)
   return s
 end
+-- A device's interrupt pin (busdev's "int", PLAN.md M33 FT-5): its timer.
+function i2c.tick(self, dev, key, now) busdev.tick(self.devices, dev, key, now) end
 function i2c.reset(self, dev, kind)
+  if kind then busdev.start(self.devices, dev) end -- a machine reset cleared the timers
   self.r = {}
   self.cur = nil       -- index of the addressed device
   self.read = false

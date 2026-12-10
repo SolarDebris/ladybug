@@ -563,6 +563,16 @@ pub const Instance = struct {
         return self.host.input.data.len > 0;
     }
 
+    /// A typed fuzz input's record named `name` (PLAN.md M33 FT-5): its
+    /// bytes; empty when an input is given but has no such record (or is
+    /// plain); null while no input is given at all (the boot to a fuzzing
+    /// start point), so a device knows not to settle on "none" yet.
+    pub fn fuzzStream(self: *Instance, name: []const u8) ?[]const u8 {
+        const in = self.host.input;
+        if (!in.given()) return null;
+        return if (in.named(name)) |r| r.data else &.{};
+    }
+
     pub fn fuzzInput(self: *Instance, n: u64) ?u64 {
         if (n == 0 or n > 8) return null;
         return self.host.input.take(@intCast(n)) catch null;

@@ -27,6 +27,17 @@
 --   SPI: busdev.spi_select(d, dev, on);  busdev.spi_xfer(d, dev, byte, dc) -> byte
 --        (dc: the D/C pin's level, for a display on SPI)
 --
+-- Typed fuzzing (PLAN.md M33 FT-5, docs/devices.md): a spec's "fuzz": true
+-- (or a name) gives the device a stream of the fuzz input's own, named
+-- <controller>.<spec name or type> (fuzz/streams.zig: a typed input's
+-- records). A sensor reads register-addressed replies from it, an at24c or
+-- spinor patches over its contents; a sensor's "int": {"line": L, "every":
+-- N} pulses the controller's irq line L every N instructions, the gaps
+-- from the stream <name>.int while it lasts. With no such record, or once
+-- it is used up, the device answers as its model does. The controller calls
+-- busdev.start(devices, dev) from its create and reset, and forwards its
+-- timer ticks (keys 8 to 15) to busdev.tick(devices, dev, key, now).
+--
 -- What each covers and leaves out: docs/devices.md.
 
 local M = {}
@@ -46,6 +57,69 @@ local function num(v)
 end
 M.num = num
 
+-- ---------------- typed fuzz streams ----------------
+-- A stream's bytes for this exec: nil while no fuzz input is given (the
+-- boot to the start point: nothing is settled then), "" for none. Kept in
+-- the device's state, so restored with it before every exec.
+local function fz_stream(d, dev, key, name)
+  local s = d[key]
+  if s ~= nil then return s end
+  s = dev:fuzz_stream(name)
+  if s ~= nil then d[key] = s end
+  return s
+end
+
+local function u16le(s, i) return s:byte(i) | (s:byte(i + 1) << 8) end
+local function u32le(s, i) return u16le(s, i) | (u16le(s, i + 2) << 16) end
+
+-- A sensor's replies: entries (u8 register, u8 n, n bytes), queued per
+-- register in order; d.fzq[reg] = { next = 1, {bytes...}, ... }.
+local function fz_replies(d, dev)
+  if not d.fz then return nil end
+  if d.fzq then return d.fzq end
+  local s = fz_stream(d, dev, "fzs", d.fz)
+  if s == nil then return nil end
+  local q, i = {}, 1
+  while i + 1 <= #s do
+    local reg, n = s:byte(i), s:byte(i + 1)
+    local bytes = {}
+    for k = 1, math.min(n, #s - i - 1) do bytes[k] = s:byte(i + 1 + k) end
+    local l = q[reg]
+    if not l then l = { next = 1 }; q[reg] = l end
+    l[#l + 1] = bytes
+    i = i + 2 + n
+  end
+  d.fzq = q
+  return q
+end
+
+-- The next unused reply queued for register `reg`, or nil (the model).
+local function fz_reply(d, dev, reg)
+  local q = fz_replies(d, dev)
+  local l = q and q[reg]
+  if not l or l.next > #l then return nil end
+  local r = l[l.next]
+  l.next = l.next + 1
+  return r
+end
+
+-- A storage's patches (u32le offset, u16le n, n bytes) as an overlay,
+-- d.fzmem[offset] = byte, applied at the exec's first access.
+local function fz_overlay(d, dev)
+  if not d.fz then return nil end
+  if d.fzmem then return d.fzmem end
+  local s = fz_stream(d, dev, "fzs", d.fz)
+  if s == nil then return nil end
+  local m, i = {}, 1
+  while i + 5 <= #s do
+    local off, n = u32le(s, i), u16le(s, i + 4)
+    for k = 0, math.min(n, #s - i - 5) - 1 do m[(off + k) % d.size] = s:byte(i + 6 + k) end
+    i = i + 6 + n
+  end
+  d.fzmem = m
+  return m
+end
+
 -- ---------------- storage: a host file, or a sparse table ----------------
 local function st_read(d, dev, off)
   if d.file then
@@ -55,6 +129,7 @@ local function st_read(d, dev, off)
   return d.mem[off] or d.blank
 end
 local function st_write(d, dev, off, byte)
+  if d.fzmem then d.fzmem[off] = nil end -- written: the overlay's byte is gone
   if d.file then
     if d.file_rw then dev:file_write(d.file, off, string.char(byte))
     else d.mem[off] = byte end -- a read-only image: the run's own copy
@@ -64,6 +139,11 @@ local function st_write(d, dev, off, byte)
 end
 -- A read-only file with run-local changes: the change wins.
 local function st_get(d, dev, off)
+  local fm = fz_overlay(d, dev)
+  if fm then
+    local v = fm[off]
+    if v then return v end
+  end
   if d.file and not d.file_rw then
     local v = d.mem[off]
     if v then return v end
@@ -71,6 +151,9 @@ local function st_get(d, dev, off)
   return st_read(d, dev, off)
 end
 local function st_fill(d, dev, off, len, byte)
+  if d.fzmem then
+    for a in pairs(d.fzmem) do if a >= off and a < off + len then d.fzmem[a] = nil end end
+  end
   if d.file and d.file_rw then
     dev:file_write(d.file, off, string.rep(string.char(byte), len))
   else
@@ -160,7 +243,45 @@ function M.new(spec, dev)
   else
     error("busdev: unknown device type '" .. tostring(t) .. "' (at24c, spinor, sensor, ssd1306)")
   end
+  if spec.fuzz then
+    d.fz = type(spec.fuzz) == "string" and spec.fuzz or (dev.name .. "." .. (spec.name or d.type))
+  end
+  if spec.int then
+    if d.type ~= "sensor" then error("busdev: \"int\" is a sensor's (its data-ready pin)") end
+    d.int = { line = num(spec.int.line) or 0, every = num(spec.int.every) or 100000 }
+    if d.int.every < 1 then error("busdev: a sensor's int.every must be at least 1") end
+  end
   return d
+end
+
+-- ---------------- interrupts ----------------
+-- Timer key 8 + i - 1 is device i's (the controller keeps 0 to 7).
+function M.start(devices, dev)
+  for i, d in ipairs(devices) do
+    if d.int then
+      if i > 8 then error("busdev: a device with \"int\" must be among a controller's first 8") end
+      dev:schedule(7 + i, dev:icount() + d.int.every)
+    end
+  end
+end
+
+function M.tick(devices, dev, key, now)
+  local d = devices[key - 7]
+  if not (d and d.int) then return end
+  -- A pulse: the NVIC latches the edge as pending.
+  dev:irq(d.int.line, true)
+  dev:irq(d.int.line, false)
+  d.int.count = (d.int.count or 0) + 1
+  local gap = d.int.every
+  if d.fz then
+    local s = fz_stream(d, dev, "fzi", d.fz .. ".int")
+    local p = d.fzip or 1
+    if s and p + 3 <= #s then
+      gap = math.max(u32le(s, p), 1)
+      d.fzip = p + 4
+    end
+  end
+  dev:schedule(key, now + gap)
 end
 
 -- ---------------- I2C ----------------
@@ -176,7 +297,10 @@ function M.i2c_start(d, dev, read, a)
     if d.span > 1 then d.block = (a - d.addr) end
     if read then d.phase = "read" else d.phase = "addr"; d.abuf = 0; d.an = 0; d.pagebuf = nil end
   elseif d.type == "sensor" then
-    if read then d.phase = "read"; d.byte_i = 0 else d.phase = "reg"; d.rn = 0; d.rv = 0 end
+    if read then
+      d.phase = "read"; d.byte_i = 0
+      d.reply, d.reply_i = fz_reply(d, dev, d.ptr), 0
+    else d.phase = "reg"; d.rn = 0; d.rv = 0 end
   elseif d.type == "ssd1306" then
     if read then d.phase = "status" else d.phase = "control" end
   end
@@ -320,6 +444,12 @@ function M.i2c_read(d, dev)
     local v = (d.cur >> sh) & 0xff
     d.byte_i = i + 1
     if d.byte_i == d.width then d.byte_i = 0; d.ptr = d.ptr + 1 end
+    -- A typed fuzz reply for this transaction, byte by byte, then the model.
+    local r = d.reply
+    if r and d.reply_i < #r then
+      d.reply_i = d.reply_i + 1
+      v = r[d.reply_i]
+    end
     return v
   elseif d.type == "ssd1306" then
     return d.on and 0x00 or 0x40 -- status: bit 6 display off
@@ -520,6 +650,8 @@ function M.spi_xfer(d, dev, b, dc)
       d.count = d.count + 1
       d.spi_read = (b & 0x80) ~= 0
       d.ptr = b & 0x7f; d.byte_i = 0
+      d.reply, d.reply_i = nil, 0
+      if d.spi_read then d.reply = fz_reply(d, dev, d.ptr) end
       return 0xff
     end
     if d.spi_read then return M.i2c_read(d, dev) end

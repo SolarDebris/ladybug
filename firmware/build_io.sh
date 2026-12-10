@@ -30,13 +30,19 @@
 #   io/nrf52840-usb/app.elf   IO-3 on Nordic's USBD: a CDC-ACM echo on an
 #                             nRF52840 through TinyUSB's dcd_nrf5x, on nrfx
 #                             3.4.0's MDK (BSD-3-Clause).
+#   io/stm32g474-busfuzz/app.elf  M33 FT-5: the IO-2 board's HAL with three bugs
+#                             planted where a bus device's reply reaches the
+#                             code (a SPI flash config header's length, a
+#                             sensor's data-ready interrupt, its FIFO count),
+#                             a task each for fuzz_bus_check.py. Sources in
+#                             firmware/io/stm32g474-busfuzz/.
 #   io/nrf52840-bus/app.elf   M29 CV-2: nrfx 3.4.0's TWIM and SPIM drivers on
 #                             a 24C32, a sensor and a W25Q32 (sources in
 #                             firmware/io/nrf52-bus/).
 #
 #   firmware/build_io.sh            build all (a few minutes)
 #   firmware/build_io.sh --verify   only check what is present
-#   firmware/build_io.sh g474bus | an385net | f407net | f407usb | f407tusb | n52usb | n52bus
+#   firmware/build_io.sh g474bus | g474busfuzz | an385net | f407net | f407usb | f407tusb | n52usb | n52bus
 #                        | n52spim3
 #
 # Inputs are pinned by SHA-256 (GitHub tarballs by commit); the Arm GNU
@@ -84,6 +90,7 @@ F407USB_SHA=758040d694e2379faed1206320ac974cdf66b47aa0496d4a3ceef4815bb1afa7
 F407TUSB_SHA=40bfa82c6b97e2ade670f2a25d0928a03aa3425aad9cc94dc1071a0fef9fbfe2
 N52USB_SHA=13635fd21c9fafd042b9ae08d07da14f04256ba0a633d3bd3a596befbddab419
 N52BUS_SHA=aa08c8acbf45ed53364706d4efd21cb45a636d591ac27e56bd48f73544718294
+G474BUSFUZZ_SHA=0d2796be785d4e5970bb668144d2280bd1b58f13b9183ea6350a489a9f0fe1c8
 N52SPIM3_SHA=dc369611ceec7d7a84739214bb6c274dbd6563c95168f19d040fa46be3af10cf
 
 say() { printf '==> %s\n' "$*" >&2; }
@@ -134,6 +141,7 @@ verify() {
     if [[ -f "$DEST/stm32f407-tinyusb/app.elf" || -n "$F407TUSB_SHA" ]]; then check "$F407TUSB_SHA" "$DEST/stm32f407-tinyusb/app.elf"; fi
     if [[ -f "$DEST/nrf52840-usb/app.elf" || -n "$N52USB_SHA" ]]; then check "$N52USB_SHA" "$DEST/nrf52840-usb/app.elf"; fi
     if [[ -f "$DEST/nrf52840-bus/app.elf" || -n "$N52BUS_SHA" ]]; then check "$N52BUS_SHA" "$DEST/nrf52840-bus/app.elf"; fi
+    if [[ -f "$DEST/stm32g474-busfuzz/app.elf" || -n "$G474BUSFUZZ_SHA" ]]; then check "$G474BUSFUZZ_SHA" "$DEST/stm32g474-busfuzz/app.elf"; fi
     if [[ -f "$DEST/nrf52840-spim3/app.elf" || -n "$N52SPIM3_SHA" ]]; then check "$N52SPIM3_SHA" "$DEST/nrf52840-spim3/app.elf"; fi
 }
 
@@ -150,6 +158,41 @@ arm_toolchain() {
         tar -xf "$DL/armgcc/arm-gnu-toolchain-$ARMGCC_VER-x86_64-arm-none-eabi.tar.xz" -C "$WORK/tools"
     fi
     echo "$t/bin"
+}
+
+build_g474busfuzz() {
+    local bin; bin="$(arm_toolchain)"
+    local hal dev core
+    hal="$(gh STMicroelectronics/stm32g4xx_hal_driver "$G4HAL_COMMIT" "$G4HAL_SHA" g4hal)"
+    dev="$(gh STMicroelectronics/cmsis_device_g4 "$G4DEV_COMMIT" "$G4DEV_SHA" g4dev)"
+    core="$(gh STMicroelectronics/cmsis_core "$CORE_COMMIT" "$CORE_SHA" core)"
+    local b="$WORK/build/stm32g474-busfuzz"
+    rm -rf "$b"; mkdir -p "$b"
+    sed -E -e 's#^(\#define HAL_[A-Z0-9]+_MODULE_ENABLED)#// \1#' \
+        -e 's#^// (\#define HAL_((CORTEX|DMA|EXTI|FLASH|GPIO|PWR|RCC|UART|I2C|SPI)_)?MODULE_ENABLED)#\1#' \
+        "$hal/Inc/stm32g4xx_hal_conf_template.h" > "$b/stm32g4xx_hal_conf.h"
+    local cflags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -Os -g
+        -ffunction-sections -fdata-sections -Wall -DUSE_HAL_DRIVER -DSTM32G474xx
+        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=.
+        -I"$b" -I"$hal/Inc" -I"$dev/Include" -I"$core/Include")
+    local objs=() f
+    for f in hal hal_cortex hal_dma hal_dma_ex hal_exti hal_flash hal_flash_ex hal_flash_ramfunc \
+             hal_gpio hal_pwr hal_pwr_ex hal_rcc hal_rcc_ex hal_uart hal_uart_ex hal_i2c hal_i2c_ex \
+             hal_spi hal_spi_ex; do
+        "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$hal/Src/stm32g4xx_$f.c" -o "$b/$f.o"
+        objs+=("$b/$f.o")
+    done
+    "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$dev/Source/Templates/system_stm32g4xx.c" -o "$b/system.o"
+    "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$dev/Source/Templates/gcc/startup_stm32g474xx.s" -o "$b/startup.o"
+    "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$SRCDIR/stm32g474-busfuzz/main.c" -o "$b/main.o"
+    objs+=("$b/system.o" "$b/startup.o" "$b/main.o")
+    "$bin/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
+        -T "$HERE/agent-trial/stm32g474/stm32g474re.ld" --specs=nano.specs --specs=nosys.specs \
+        -Wl,--gc-sections -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-Map="$b/app.map" "${objs[@]}" -o "$b/app.elf"
+    mkdir -p "$DEST/stm32g474-busfuzz"
+    cp "$b/app.elf" "$DEST/stm32g474-busfuzz/app.elf"
+    "$bin/arm-none-eabi-size" "$DEST/stm32g474-busfuzz/app.elf"
+    check "$G474BUSFUZZ_SHA" "$DEST/stm32g474-busfuzz/app.elf"
 }
 
 build_g474bus() {
@@ -442,7 +485,7 @@ build_n52spim3() {
 
 case "${1:-}" in
     --verify) verify ;;
-    "") build_g474bus; build_an385net; build_f407net; build_f407usb; build_f407tusb; build_n52usb; build_n52bus; build_n52spim3; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_g474bus; build_g474busfuzz; build_an385net; build_f407net; build_f407usb; build_f407tusb; build_n52usb; build_n52bus; build_n52spim3; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     f407net) build_f407net ;;
     f407usb) build_f407usb ;;
     f407tusb) build_f407tusb ;;
@@ -453,6 +496,7 @@ case "${1:-}" in
         gh STMicroelectronics/stm32f4xx_hal_driver "$F4HAL_COMMIT" "$F4HAL_SHA" f4hal
         gh STMicroelectronics/cmsis_device_f4 "$F4DEV_COMMIT" "$F4DEV_SHA" f4dev ;;
     g474bus) build_g474bus ;;
+    g474busfuzz) build_g474busfuzz ;;
     an385net) build_an385net ;;
-    *) echo "usage: $0 [--verify|g474bus|an385net|f407net|f407usb|f407tusb|n52usb|n52bus|n52spim3]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--verify|g474bus|g474busfuzz|an385net|f407net|f407usb|f407tusb|n52usb|n52bus|n52spim3]" >&2; exit 2 ;;
 esac

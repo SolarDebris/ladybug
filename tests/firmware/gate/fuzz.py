@@ -28,6 +28,15 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  RV32 with --sanitize --cmplog --json: its overflow,
                  use-after-free and double free as the recorded buckets,
                  twice, each minimised input clean without the sanitizer
+  fuzz-bus       fuzz_bus_check.py: fuzzing through the bus devices, typed
+                 (PLAN.md M33 FT-5) -- firmware/io/stm32g474-busfuzz's three
+                 planted bugs (a SPI flash header's length, a sensor's
+                 data-ready interrupt timing, its FIFO count) each found
+                 from a typed seed of its device's stream at the recorded
+                 exec, twice, the crash replaying alone to the same stop
+                 and instruction count; beside it plain "unmapped": "fuzz"
+                 on the same budget, as measured (skipped without
+                 firmware/build_io.sh g474busfuzz's image)
 """
 
 from . import C, HERE
@@ -36,6 +45,7 @@ CHECKS = [
     C("fuzz", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}"], cpu=6, est=60),
     C("fuzz-boot", [f"{HERE}/fuzz_boot_check.py", "--ladybug", "{lb}"], mem=1, est=100),
     C("fuzz-bugs", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}", "--m28"], cpu=6, est=60),
+    C("fuzz-bus", [f"{HERE}/fuzz_bus_check.py", "--ladybug", "{lb}"], est=30),
 ]
 
 QUICK_TIER = ()
