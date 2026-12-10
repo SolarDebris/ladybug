@@ -1567,8 +1567,13 @@ pub fn Hart(comptime xlen: u8) type {
             /// FINISHER_FAIL 0x3333 exit, FINISHER_RESET 0x7777 resets).
             fn testWrite(ctx: *anyopaque, off: u64, size: u8, value: u64) void {
                 _ = size;
-                const self: *Cpu = @ptrCast(@alignCast(ctx));
+                const hart0: *Cpu = @ptrCast(@alignCast(ctx));
                 if (off != 0) return;
+                // Under threads the hart that wrote it stops, at its own pc,
+                // on its own thread -- not hart 0, whose pc another thread
+                // is moving (PLAN.md M32 SP-6 item 3's follow-up). The exact
+                // schedules keep what they did.
+                const self = if (hart0.space.mt != null) hart0.running() else hart0;
                 switch (value & 0xffff) {
                     0x5555, 0x3333 => self.deferred_stop = .{ .halt = self.state.pc },
                     0x7777 => self.deferred_stop = .{ .reset_request = self.state.pc },

@@ -16,7 +16,13 @@ The same files at another path are the same machine.
 A machine running `"schedule": "threads"` (each core on its own host
 thread, docs/machine-file.md) neither takes nor restores a snapshot. Its
 cores do not stop at one instant, and no run from a restore could be
-the run that followed the capture.
+the run that followed the capture. The refusal says so wherever it is
+met: `a snapshot is not available with "schedule": "threads" (not
+exact)` from `emu` (exit 3), and from the C API (`LB_ERR_UNSUPPORTED`),
+Python (`Unsupported`) and `ladybug mcp` as `lb_snapshot_save: a
+snapshot is not available ...`; `Session.capture` returns
+`error.NotExact`, not the `Unsavable` of a peripheral that cannot save
+its state.
 
 The image's *path*, on the other hand, is recorded exactly as it was
 typed, and `emu --restore FILE` without an image argument resolves it

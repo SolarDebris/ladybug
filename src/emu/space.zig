@@ -475,7 +475,15 @@ pub const AddressSpace = struct {
     /// the cores' shared state and the machine lock, on the machine's space
     /// (the hub, the devices') and on each core's view of it (`makeView`).
     /// Null on every exact schedule: nothing below that tests it runs.
+    /// A view's `hooks`, `policy`, `log_out`, `models`, `input`,
+    /// `console_in` and `stats` are not its own: they are the hub's,
+    /// reached through `hubOf` (PLAN.md M32 SP-6 item 3's follow-up).
     mt: ?*mt.Shared = null,
+    /// Under threads, a RISC-V AMO's read of something not RAM (a device):
+    /// the machine lock is held from that read to the AMO's store, which
+    /// is then made without reading again (`memLoad`, `memCmpxchg`). The
+    /// address read; null when no such hold is in flight.
+    rmw_hold: ?u64 = null,
     /// Set (when not null) by every write to a code page: an architecture
     /// whose code is written as it runs (x86, which has no flush
     /// instruction) points it at its exit request, so the running block
@@ -510,6 +518,16 @@ pub const AddressSpace = struct {
 
     pub fn init(gpa: Allocator) AddressSpace {
         return .{ .gpa = gpa };
+    }
+
+    /// The space that owns what every core shares: this one, or under
+    /// threads the hub this view was made from. The hooks, the unmapped
+    /// policy and its log, the MMIO models, the input streams and the
+    /// counters live there only, so a hook added after the views were
+    /// made is seen by them, and an unmapped access by any core is counted
+    /// once, on the machine's space.
+    pub inline fn hubOf(self: *AddressSpace) *AddressSpace {
+        return if (self.mt) |m| m.hub else self;
     }
 
     /// Does an access's guest address name its physical address -- no MMU,
@@ -549,7 +567,7 @@ pub const AddressSpace = struct {
         }
         // A hook watching any of this page must see every access to it,
         // by the address the guest named or where it lands.
-        for (self.hooks.items) |h| {
+        for (self.hubOf().hooks.items) |h| {
             if (h.overlaps(va_page, va_page + interp.Tlb.page_size)) return null;
             if (h.overlaps(page_base, page_base + interp.Tlb.page_size)) return null;
         }
@@ -741,8 +759,11 @@ pub const AddressSpace = struct {
     }
 
     pub fn addHook(self: *AddressSpace, hook: Hook) Allocator.Error!void {
-        self.tlb.flush(); // the pages it watches must leave the fast path
-        try self.hooks.append(self.gpa, hook);
+        const hub = self.hubOf();
+        hub.tlb.flush(); // the pages it watches must leave the fast path
+        // ... in every core's view too, at its next boundary.
+        if (hub.mt) |m| for (0..m.n) |c| m.request(@intCast(c), mt.Req.tlb_flush);
+        try hub.hooks.append(hub.gpa, hook);
     }
 
     /// The region containing `addr`, with aliases followed. Returns the
@@ -787,7 +808,11 @@ pub const AddressSpace = struct {
         // Nothing is listening: do the access and nothing else. This is
         // where an MMIO-heavy guest spends its time, so it pays for no
         // hook that is not there.
-        if (self.hooks.items.len == 0) return self.accessPlain(kind, addr, size, value, info);
+        const hooks = &self.hubOf().hooks;
+        if (hooks.items.len == 0) return self.accessPlain(kind, addr, size, value, info);
+        // Under threads a hook is the machine's: one thread at a time.
+        if (self.mt) |m| m.lock();
+        defer if (self.mt) |m| m.unlock();
         // Where the access lands: a watchpoint on a byte must fire however
         // the guest reached it (through a RAM alias, through a bit-band
         // window), so the hooks are told the resolved address as well as
@@ -807,7 +832,7 @@ pub const AddressSpace = struct {
             .aliased = land.pa != addr,
         };
         var override: ?u64 = null;
-        for (self.hooks.items) |h| {
+        for (hooks.items) |h| {
             if (!h.covers(a)) continue;
             if (h.func(h.ctx, a)) |v| {
                 if (kind == .read) override = v & sizeMask(size);
@@ -828,7 +853,7 @@ pub const AddressSpace = struct {
             // word the guest wrote: report the byte as it now stands, so
             // a watchpoint on it sees what happened.
             if (land.bitband and kind == .write) a.value = self.peek(land.pa, 1);
-            for (self.hooks.items) |h| {
+            for (hooks.items) |h| {
                 if (!h.covers(a)) continue;
                 _ = h.func(h.ctx, a);
             }
@@ -988,23 +1013,25 @@ pub const AddressSpace = struct {
     fn unmapped(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, pc: u64, value: u64) AccessError!u64 {
         if (self.mt) |m| m.lock();
         defer if (self.mt) |m| m.unlock();
-        if (kind == .write) self.stats.unmapped_writes += 1 else self.stats.unmapped_reads += 1;
+        // The machine's counters, policy and input, not a view's copy.
+        const sh = self.hubOf();
+        if (kind == .write) sh.stats.unmapped_writes += 1 else sh.stats.unmapped_reads += 1;
         // Fetching from nowhere is never survivable: there is no instruction to
         // run, and inventing one would send the guest somewhere meaningless.
         if (kind == .fetch) return AccessError.Unmapped;
         // x86's port window: a port nothing claims reads all ones and
         // drops writes, whatever the policy (QEMU's unassigned ports).
         if (addr >= io_base and addr - io_base < 0x1_0000) return if (kind == .write) 0 else sizeMask(size);
-        switch (self.policy) {
+        switch (sh.policy) {
             .fault => return AccessError.Unmapped,
             .log => {
-                if (self.log_out) |w| {
+                if (sh.log_out) |w| {
                     w.print("unmapped {s} {d} bytes at 0x{x:0>8}\n", .{ kind.name(), size, addr }) catch {};
                 }
                 return 0;
             },
             .fuzz => {
-                if (self.models) |m| {
+                if (sh.models) |m| {
                     // Per-site model: the value depends on where the code read
                     // it, and consumption is the model's width, not the access
                     // width -- so a mutation stays local to one register.
@@ -1012,11 +1039,11 @@ pub const AddressSpace = struct {
                         m.write(pc, addr, value);
                         return 0;
                     }
-                    return m.read(pc, addr, size, &self.input);
+                    return m.read(pc, addr, size, &sh.input);
                 }
                 if (kind == .write) return 0;
-                self.stats.fuzz_bytes += size;
-                return self.input.take(size);
+                sh.stats.fuzz_bytes += size;
+                return sh.input.take(size);
             },
         }
     }
@@ -1345,7 +1372,15 @@ pub const AddressSpace = struct {
         const self: *AddressSpace = @ptrCast(@alignCast(ctx));
         const size = info.mem.size.bytes();
         const mask = sizeMask(size);
-        if (size <= 8 and addr % size == 0 and self.hooks.items.len == 0) host: {
+        // The store half of an AMO whose read took the lock (`memLoad`):
+        // what was read is what the AMO computed from, so it stores
+        // without reading the device again.
+        if (info.rmw) if (self.rmw_hold) |held| if (held == addr) {
+            defer self.releaseRmw();
+            try memStore(ctx, addr, info, new);
+            return expected & mask;
+        };
+        if (size <= 8 and addr % size == 0 and self.hubOf().hooks.items.len == 0) host: {
             const pa = self.translate(.write, addr, info.mem.unpriv) catch |e| {
                 self.last_fault = .{ .kind = .write, .va = addr, .pa = null, .err = e };
                 return e;
@@ -1386,6 +1421,24 @@ pub const AddressSpace = struct {
         return old;
     }
 
+    /// Is `va` RAM as the core would reach it now? Asked through the
+    /// MMU's probe (`debugPa`), which records no fault and touches no
+    /// page-table bit; a page it cannot say is taken as not RAM, and the
+    /// access then goes the locked way, faulting as it would.
+    fn isRam(self: *AddressSpace, va: u64) bool {
+        const pa = self.debugPa(va) orelse return false;
+        const found = self.resolve(pa) orelse return false;
+        return found[0].kind == .ram;
+    }
+
+    /// The lock an AMO's read took (`memLoad`), let go: after its store,
+    /// or by the engine after a block that never reached it.
+    pub fn releaseRmw(self: *AddressSpace) void {
+        if (self.rmw_hold == null) return;
+        self.rmw_hold = null;
+        self.mt.?.unlock();
+    }
+
     /// A 128-bit host compare-and-swap at virtual `addr` (16-byte aligned,
     /// little-endian RAM): AArch64's STXP under `"schedule": "threads"`.
     /// True if it stored, false if memory held something else, null if it
@@ -1393,7 +1446,7 @@ pub const AddressSpace = struct {
     /// the caller then takes the ordinary path, which raises what is due.
     pub fn cmpxchg128(self: *AddressSpace, addr: u64, expected: u128, new: u128) ?bool {
         if (comptime !host_cas128) return null;
-        if (addr % 16 != 0 or self.hooks.items.len != 0) return null;
+        if (addr % 16 != 0 or self.hubOf().hooks.items.len != 0) return null;
         const pa = self.translate(.write, addr, false) catch return null;
         if (self.mmu) |m| if (m.check) |c| c(m.ctx, pa, 16, .write, false) catch return null;
         const found = self.resolve(pa) orelse return null;
@@ -1421,6 +1474,25 @@ pub const AddressSpace = struct {
 
     fn memLoad(ctx: *anyopaque, addr: u64, info: interp.AccessInfo) AccessError!u64 {
         const self: *AddressSpace = @ptrCast(@alignCast(ctx));
+        // An AMO's read under threads, of something not RAM: the machine
+        // lock stays held until its store (`memCmpxchg`), so a device is
+        // read once and written once with no other core between, as QEMU's
+        // MTTCG does an atomic it cannot do on host memory (with every
+        // other vCPU stopped). RAM takes the host compare-and-swap loop.
+        if (info.rmw) if (self.mt) |m| if (!self.isRam(addr)) {
+            m.lock();
+            const v = self.access(.read, addr, info.mem.size.bytes(), 0, .{
+                .endian = info.mem.endian,
+                .pc = info.pc,
+                .signed = info.mem.signed,
+                .unpriv = info.mem.unpriv,
+            }) catch |e| {
+                m.unlock();
+                return e;
+            };
+            self.rmw_hold = addr;
+            return v;
+        };
         return self.access(.read, addr, info.mem.size.bytes(), 0, .{
             .endian = info.mem.endian,
             .pc = info.pc,
@@ -1491,7 +1563,13 @@ pub const AddressSpace = struct {
         v.in_access_pc = null;
         v.last_phys = null;
         v.tlb = .{ .fill = tlbFill, .ctx = v, .recheck = tlbRecheck };
+        // What every core shares is the hub's, reached through `hubOf`,
+        // not copied: a copy of the hook list would miss the hooks added
+        // after this, and point at freed memory once the hub's list grew;
+        // a copy of the counters would count where nobody reads.
+        v.hooks = .empty;
         v.stats = .{};
+        v.rmw_hold = null;
         return v;
     }
 
@@ -1639,7 +1717,8 @@ pub const AddressSpace = struct {
     }
 
     fn notifyHost(self: *AddressSpace, addr: u64, len: u64) void {
-        if (self.hooks.items.len == 0 or len == 0) return;
+        const hooks = &self.hubOf().hooks;
+        if (hooks.items.len == 0 or len == 0) return;
         const land = self.landing(addr, 1);
         const a = Access{
             .kind = .write,
@@ -1658,7 +1737,7 @@ pub const AddressSpace = struct {
             .host = true,
             .aliased = land.pa != addr,
         };
-        for (self.hooks.items) |h| {
+        for (hooks.items) |h| {
             if (!h.covers(a)) continue;
             _ = h.func(h.ctx, a);
         }
@@ -2300,6 +2379,99 @@ test "threads: a page fetched as code stops taking stores through another core's
     try testing.expect(!v1.tlb.slot(0x1000).write);
     try testing.expect(v1.tlb.slot(0x1000).read);
     try testing.expect(v1.tlb.slot(0x2000).write);
+}
+
+test "threads: the views share the hub's hooks and counters, a hook added after them included (PLAN.md M32 SP-6 item 3)" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x4000);
+    s.cores = 2;
+    s.policy = .log;
+    var sh = mt.Shared.init(testing.io, testing.allocator, 2, &s);
+    defer sh.deinit();
+    s.materializeAll();
+    s.mt = &sh;
+    defer s.mt = null;
+    const v0 = try s.makeView(testing.allocator, 0);
+    defer v0.destroyView(testing.allocator);
+    const v1 = try s.makeView(testing.allocator, 1);
+    defer v1.destroyView(testing.allocator);
+    sh.views[0] = v0;
+    sh.views[1] = v1;
+    // Enough hooks that the hub's list moves: a view holding a copy of it
+    // would call through freed memory, and would never see these.
+    const Count = struct {
+        fn f(ctx: ?*anyopaque, a: Access) ?u64 {
+            if (a.phase == .before) @as(*u32, @ptrCast(@alignCast(ctx.?))).* += 1;
+            return null;
+        }
+    };
+    var calls: [9]u32 = @splat(0);
+    for (&calls) |*c| try s.addHook(.{ .ctx = c, .func = Count.f });
+    // Every view was asked to drop its fast-path entries.
+    try testing.expect(sh.takeRequests(1) & mt.Req.tlb_flush != 0);
+    _ = try v1.load(0x100, 4, .little);
+    for (calls) |c| try testing.expectEqual(1, c);
+    // An unmapped access by either core counts on the hub, the
+    // machine's counters.
+    _ = try v0.load(0x9000, 4, .little);
+    try v1.store(0x9000, 4, .little, 1);
+    try testing.expectEqual(1, s.stats.unmapped_reads);
+    try testing.expectEqual(1, s.stats.unmapped_writes);
+    try testing.expect(!mt.Shared.held());
+}
+
+test "threads: an AMO's read of a device is its one read, and its store follows under the same hold (PLAN.md M32 SP-6 item 3)" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0, 0x1000);
+    const Dev = struct {
+        reads: u32 = 0,
+        writes: u32 = 0,
+        last: u64 = 0,
+        fn read(ctx: *anyopaque, _: u64, _: u8) u64 {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            d.reads += 1;
+            // A FIFO: each read pops, and the next reads another value.
+            return d.reads * 10;
+        }
+        fn write(ctx: *anyopaque, _: u64, _: u8, v: u64) void {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            d.writes += 1;
+            d.last = v;
+        }
+    };
+    var dev = Dev{};
+    try s.addMmio("fifo", 0x2000, 0x100, .{ .ctx = &dev, .read = Dev.read, .write = Dev.write });
+    s.cores = 2;
+    var sh = mt.Shared.init(testing.io, testing.allocator, 2, &s);
+    defer sh.deinit();
+    s.materializeAll();
+    s.mt = &sh;
+    defer s.mt = null;
+    const v = try s.makeView(testing.allocator, 0);
+    defer v.destroyView(testing.allocator);
+    sh.views[0] = v;
+    const mem = v.memory();
+    const info = interp.AccessInfo{ .pc = 0, .mem = .{ .size = .l }, .rmw = true };
+    // The lifted AMO: read, add 1, compare-and-swap what was read.
+    const old = try mem.load(mem.ctx, 0x2000, info);
+    try testing.expect(mt.Shared.held());
+    const got = try mem.cmpxchg.?(mem.ctx, 0x2000, info, old, old + 1);
+    try testing.expectEqual(old, got);
+    try testing.expectEqual(1, dev.reads);
+    try testing.expectEqual(1, dev.writes);
+    try testing.expectEqual(11, dev.last);
+    try testing.expect(!mt.Shared.held());
+    try testing.expectEqual(null, v.rmw_hold);
+    // On RAM it is the host compare-and-swap, with no hold.
+    try s.writeBytes(0x100, &.{ 5, 0, 0, 0 });
+    const r = try mem.load(mem.ctx, 0x100, info);
+    try testing.expect(!mt.Shared.held());
+    try testing.expectEqual(5, try mem.cmpxchg.?(mem.ctx, 0x100, info, r, r + 1));
+    var b: [4]u8 = undefined;
+    try s.readBytes(0x100, &b);
+    try testing.expectEqual(6, b[0]);
 }
 
 test "threads: STXP's 128-bit compare-and-swap stores both doublewords or neither" {

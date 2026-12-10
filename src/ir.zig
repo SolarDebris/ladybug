@@ -39,6 +39,7 @@ pub const Inst = op.Inst;
 pub const Type = op.Type;
 pub const Cond = op.Cond;
 pub const MemOp = op.MemOp;
+pub const rmw_imm = op.rmw_imm;
 pub const Field = op.Field;
 pub const Vece = op.Vece;
 pub const TempRef = op.TempRef;

@@ -1624,6 +1624,124 @@ pub fn explain(err: ParseError) []const u8 {
     };
 }
 
+// -- what a "schedule": "threads" run takes -----------------------------------
+
+/// The `emu` options a `"schedule": "threads"` run takes (PLAN.md M32 SP-6
+/// item 3), by `EmuOptions` field: the image and machine, the budget, the
+/// console in and out (and its markers), the plugins, the image's loading,
+/// `--json`, and the engine's tuning. Any other option given is refused
+/// (`threadsRefusedOption`), so one added to `EmuOptions` later is refused
+/// too until it is shown to work with a host thread per core and listed
+/// here. Refused, and why: a trace, the debuggers, snapshots, the input
+/// log, the state hash and coverage promise one order of events, which the
+/// cores on their own threads do not have; scripts and `--hle` run inside
+/// blocks with no lock, on every core at once; the MMIO tools, the
+/// sanitizer, taint and the start points hook the address space or the
+/// engine in ways only one core at a time was built for.
+pub const threads_options = [_][]const u8{
+    "image",       "machine",        "max_insns",      "semihosting",   "stop_on_fault",
+    "vector_table", "console_in",    "deliver_faults", "stop_on_reset", "markers",
+    "plugin_len",  "base",           "entry",          "format",        "json",
+    "names",       "schedule",       "no_opt",         "no_chain",      "no_trace_opt",
+    "engine_stats", "trace_warmup",  "no_compact",     "jit",           "jit_after",
+    "jit_cache_mib", "no_jit_chain", "no_fast_mem",    "opt_after",     "defer_after",
+    "no_exit_live", "do_defer",      "opt_promote",
+};
+
+/// The first option given that a threads run refuses, as the user spells
+/// it (`--trace`), or null: none is.
+pub fn threadsRefusedOption(o: *const EmuOptions) ?[]const u8 {
+    inline for (@typeInfo(EmuOptions).@"struct".fields) |f| {
+        if (comptime std.mem.endsWith(u8, f.name, "_buf")) continue;
+        if (comptime threadsTakes(f.name)) continue;
+        const v = @field(o, f.name);
+        const given = switch (@typeInfo(f.type)) {
+            .bool => v != f.defaultValue().?,
+            .optional => v != null,
+            .int => v != 0, // the length of a list (`script_len`)
+            .pointer => v.len != 0, // a path
+            .@"struct" => v.len != 0, // `markers`
+            else => @compileError("EmuOptions." ++ f.name ++ ": say in threadsRefusedOption how to tell it was given"),
+        };
+        if (given) return comptime optionName(f.name);
+    }
+    return null;
+}
+
+fn threadsTakes(comptime name: []const u8) bool {
+    @setEvalBranchQuota(20_000);
+    for (threads_options) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+/// An `EmuOptions` field's option: its name with dashes (a list's without
+/// `_len`), but for the few spelt otherwise.
+fn optionName(comptime field: []const u8) []const u8 {
+    @setEvalBranchQuota(20_000);
+    const special = .{
+        .{ "dump_op", "-d op" },                     .{ "dump_op_opt", "-d op_opt" },
+        .{ "do_defer", "--defer" },                  .{ "jit_cache_mib", "--jit-cache" },
+        .{ "stop_on_unmodelled", "--stop-on unmodelled" }, .{ "markers", "--crash-output" },
+        .{ "jit", "--jit" },
+    };
+    inline for (special) |p| if (comptime std.mem.eql(u8, p[0], field)) return p[1];
+    const base = if (comptime std.mem.endsWith(u8, field, "_len")) field[0 .. field.len - 4] else field;
+    comptime var out: [base.len + 2]u8 = undefined;
+    out[0] = '-';
+    out[1] = '-';
+    inline for (base, 0..) |c, i| out[i + 2] = if (c == '_') '-' else c;
+    const final = out;
+    return &final;
+}
+
+test "every option a threads run refuses is named as the user spells it, and the allowlist names fields" {
+    inline for (threads_options) |n| try testing.expect(@hasField(EmuOptions, n));
+    inline for (@typeInfo(EmuOptions).@"struct".fields) |f| {
+        if (comptime std.mem.endsWith(u8, f.name, "_buf") or threadsTakes(f.name)) continue;
+        const name = comptime optionName(f.name);
+        const flag = if (std.mem.indexOfScalar(u8, name, ' ')) |sp| name[0..sp] else name;
+        var found = false;
+        for (emu_table) |row| for (row.names) |n| {
+            if (std.mem.eql(u8, n, flag)) found = true;
+        };
+        if (!found) std.debug.print("\n    EmuOptions.{s}: no option '{s}'\n", .{ f.name, flag });
+        try testing.expect(found);
+    }
+}
+
+test "a threads run refuses every option off its allowlist, the ones a proofreader found among them (PLAN.md M32 SP-6 item 3)" {
+    var diag = Diagnostic{};
+    const base = [_][]const u8{ "--machine", "m", "--schedule", "threads" };
+    // Taken: nothing refused.
+    const ok = try parseEmu(&(base ++ [_][]const u8{ "--json", "--max-insns", "5", "--end-output", "login:", "--console-in", "x", "--plugin", "p.lua", "--no-jit", "fw" }), &diag);
+    try testing.expectEqual(null, threadsRefusedOption(&ok));
+    const cases = .{
+        .{ "--trace", &[_][]const u8{"--trace"} },
+        .{ "--script", &[_][]const u8{ "--script", "count.lua" } },
+        .{ "--hle", &[_][]const u8{ "--hle", "h.lua" } },
+        .{ "--mmio-stats", &[_][]const u8{"--mmio-stats"} },
+        .{ "--mmio-log", &[_][]const u8{ "--mmio-log", "l.txt" } },
+        .{ "--mmio-report", &[_][]const u8{ "--mmio-report", "r.json" } },
+        .{ "--stop-on unmodelled", &[_][]const u8{ "--stop-on", "unmodelled" } },
+        .{ "--state-hash", &[_][]const u8{"--state-hash"} },
+        .{ "--coverage", &[_][]const u8{ "--coverage", "c.out" } },
+        .{ "--record-input", &[_][]const u8{ "--record-input", "r.bin" } },
+        .{ "--taint", &[_][]const u8{ "--taint", "console" } },
+        .{ "--dataflow", &[_][]const u8{ "--dataflow", "d.json" } },
+        .{ "--triage", &[_][]const u8{"--triage"} },
+        .{ "--sanitize", &[_][]const u8{"--sanitize"} },
+        .{ "--profile", &[_][]const u8{"--profile"} },
+        .{ "--restore", &[_][]const u8{ "--restore", "s.snap" } },
+        .{ "--break", &[_][]const u8{ "--break", "0x100" } },
+    };
+    inline for (cases) |c| {
+        const o = try parseEmu(&(base ++ c[1].* ++ [_][]const u8{"fw"}), &diag);
+        const got = threadsRefusedOption(&o) orelse "(none)";
+        if (!std.mem.eql(u8, c[0], got)) std.debug.print("\n    {s}: refused as '{s}'\n", .{ c[0], got });
+        try testing.expectEqualStrings(c[0], got);
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;

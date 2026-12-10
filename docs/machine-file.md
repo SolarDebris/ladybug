@@ -194,12 +194,43 @@ ladybug knows needs a policy here, not a change to a core.
   exact` on stderr, and `"exact": false, "schedule": "threads"` in the
   `--json` object. **Snapshots are refused** (capture and restore):
   the cores' states are not of one instant, so a restore could not
-  continue the run it was taken from. Traces and the debuggers are
-  refused too. `--max-insns` counts every core's instructions together.
-  The cores claim the budget 65,536 instructions at a time, and the
-  run stops once all of it is claimed, so it may end short by up to one
-  claim per other core. `--schedule threads` asks for it without
-  editing the file.
+  continue the run it was taken from. `--max-insns` counts every core's
+  instructions together. The cores claim the budget 65,536 instructions
+  at a time, and the run stops once all of it is claimed, so it may end
+  short by up to one claim per other core. `--schedule threads` asks for
+  it without editing the file.
+
+  **What it takes is an allowlist**; everything else is refused, and
+  whatever ladybug gains later is refused with it until it is shown to
+  work with a host thread per core. `emu` takes the image and machine,
+  `--max-insns`, `--plugin`, `--console-in`, `--crash-output` and
+  `--end-output`, `--semihosting`, `--stop-on-fault`, `--deliver-faults`,
+  `--stop-on-reset`, `--vector-table`, `--base`, `--entry`, `--format`,
+  `--json`, `--names`, `--schedule` and the engine's tuning (`--no-opt`,
+  `--jit`, `--no-jit`, `--jit-after`, `--jit-cache`, `--no-chain`, ...:
+  the list is `threads_options` in src/frontend/cli.zig). Any other
+  option -- a trace, `--debug`, `--gdb`, `--break`, snapshots,
+  `--record-input` and `--replay-input`, `--state-hash`,
+  `--state-dump`, `--coverage`, `--profile`, `--script`, `--hle`,
+  `--mmio-stats`, `--mmio-log`, `--mmio-report`, `--stop-on
+  unmodelled`, `--mmio-models`, `--sanitize`, `--triage`, `--taint`,
+  `--dataflow`, `--input`, `--start` -- ends the run before it starts
+  with `ladybug: OPTION is not available with "schedule": "threads" (not
+  exact)` and exit status 3. So does a machine file's `"hle"` or
+  `"injections"` (an instruction hook, or a stop at a pc). The C API
+  (and so Python and `ladybug mcp`) takes opening, `lb_run`,
+  registers and memory between runs, the console, `lb_stop_on_output`,
+  the symbols and the stop's JSON (`threads_allowed` in
+  src/frontend/capi.zig); every other call returns
+  `LB_ERR_UNSUPPORTED` (Python's `Unsupported`) with the same words. Why:
+  a trace, a snapshot, the input log, a breakpoint, a step, the state
+  hash and coverage promise one order of events the cores on their own
+  threads do not have; a script's or `--hle`'s instruction hooks run
+  inside blocks, without the lock, on every core at once (one Lua state
+  entered by two threads); the MMIO tools, the sanitizer and taint hook
+  the address space or the engine in ways built for one core at a time.
+  The run itself refuses to start, as a setup error, if anything else
+  is attached (`Session.threadsRefusal`).
 
 Without the key: one core `single`; `"cpu": "esp32"` `esp-fork-kick-one`;
 `"esp32s3"` `esp-fork`; any other `qemu-rr-icount` with a `timebase`,

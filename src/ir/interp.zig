@@ -67,6 +67,8 @@ pub const AccessKind = enum {
 pub const AccessInfo = struct {
     pc: u64,
     mem: op.MemOp,
+    /// A half of one atomic read-modify-write (`op.rmw_imm`).
+    rmw: bool = false,
 };
 
 /// Guest memory, as the interpreter sees it. `load` returns the value
@@ -568,7 +570,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
         } else {
             const addr = try get(block, env, scratch, inst.args[0]);
             const size = inst.mem.size.bytes();
-            const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+            const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem, .rmw = inst.imm == op.rmw_imm };
             const raw = access: {
                 if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
                 break :access env.memory.load(env.memory.ctx, addr, info);
@@ -651,7 +653,7 @@ pub inline fn exec(block: *const Block, env: *Env, scratch: []u64, inst: *const 
             const expected = (try get(block, env, scratch, inst.args[1])) & inst.ty.mask();
             const new = try get(block, env, scratch, inst.args[2]);
             const size = inst.mem.size.bytes();
-            const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem };
+            const info = AccessInfo{ .pc = cur.pc, .mem = inst.mem, .rmw = inst.imm == op.rmw_imm };
             if (env.parallel) if (env.memory.cmpxchg) |cx| {
                 const old = (access: {
                     if (misaligned(inst.mem, env, addr, size)) break :access MemError.Unaligned;
