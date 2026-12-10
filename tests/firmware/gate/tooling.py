@@ -124,9 +124,11 @@ M31 ST-6).
                  link's target: cpio -i, Python's zipfile, imgtool, esptool
                  image-info and gen_esp32part.py on the ESP32-C3 flash
                  images, uf2conv.py on MicroPython's Pico UF2, binwalk on
-                 TRX/TP-Link/SEAMA, Python's gzip/lzma; hostile archives
-                 write nothing outside DIR (skipped without the images, the
-                 tools or .tmp/unpack-venv; ~20 s)
+                 TRX/TP-Link/SEAMA, Python's gzip/lzma, ESP-IDF's otatool
+                 for the OTA slot; hostile archives write nothing outside
+                 DIR; a 4 MiB adversarial blob per format within a time
+                 and memory bound (skipped without the images, the tools
+                 or .tmp/unpack-venv; ~45 s)
 """
 
 from . import C, HERE, TOOLS
@@ -154,7 +156,7 @@ CHECKS = [
     # PLAN.md M31 RE-1.
     C("ci", [f"{HERE}/ci_check.py", "--ladybug", "{lb}"], est=80),
     # PLAN.md M33 FT-1.
-    C("unpack", [f"{HERE}/unpack_check.py", "--ladybug", "{lb}"], est=20),
+    C("unpack", [f"{HERE}/unpack_check.py", "--ladybug", "{lb}"], est=45),
 ]
 
 QUICK_TIER = ()

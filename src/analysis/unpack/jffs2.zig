@@ -80,6 +80,8 @@ pub fn parse(ctx: *Ctx, blob: []const u8, at: u64) Error!Found {
         nodes += 1;
         if (nodes > 1 << 22) return Error.TooLarge;
         end = pos + totlen;
+        // A broken log is not searched again for a node inside it.
+        ctx.reach(end);
         pos = std.mem.alignForward(u64, end, 4);
         if (ntype & node_accurate == 0) {
             obsolete += 1;
@@ -223,6 +225,11 @@ fn pathOf(ctx: *Ctx, parent: *std.AutoHashMapUnmanaged(u32, Dirent), d: Dirent) 
         n += 1;
         p = up.pino;
     }
+    var len: usize = n - 1;
+    for (parts[0..n]) |part| len += part.len;
+    // PATH_MAX; and a path is built for every name, so it is charged.
+    if (len > max_path) return null;
+    try ctx.budget.take(len);
     var out: std.ArrayList(u8) = .empty;
     var i = n;
     while (i > 0) {
@@ -233,25 +240,45 @@ fn pathOf(ctx: *Ctx, parent: *std.AutoHashMapUnmanaged(u32, Dirent), d: Dirent) 
     return out.items;
 }
 
+const max_path = 4096;
+const max_node = 1 << 20;
+
+/// A file's bytes from its nodes. Its size is charged, and each node's
+/// decompressed size: a 68-byte node may say 1 MiB of zeros, so 1500 of
+/// them are 1.5 GiB of work (and were 1.5 GiB of memory, a buffer each,
+/// before the proofreading of PLAN.md M33 FT-1). One buffer serves every
+/// node.
 fn contents(ctx: *Ctx, nodes: []const Inode, size: u32) Error!struct { data: []const u8, bad: ?[]const u8 } {
     try ctx.budget.take(size);
     const out = try ctx.arena.alloc(u8, size);
     @memset(out, 0);
     var bad: ?[]const u8 = null;
+    var page_buf: []u8 = &.{};
+    defer ctx.gpa.free(page_buf);
     for (nodes) |n| {
         if (n.dsize == 0) continue;
-        if (n.dsize > 1 << 20) return .{ .data = "", .bad = "node larger than 1 MiB" };
+        if (n.dsize > max_node) return .{ .data = "", .bad = "node larger than 1 MiB" };
         if (!n.crc_ok) bad = "data CRC";
-        const page = try ctx.arena.alloc(u8, n.dsize);
+        // What lands in the file: the node's bytes up to its end.
+        const k: usize = if (n.offset >= size) 0 else @min(n.dsize, size - n.offset);
+        if (n.compr == 1) {
+            // Zeros: no buffer, only the bytes they cover.
+            if (bad != null) break;
+            try ctx.budget.take(k);
+            if (k > 0) @memset(out[n.offset..][0..k], 0);
+            continue;
+        }
+        if (n.compr != 0) try ctx.budget.take(n.dsize);
+        if (page_buf.len == 0) page_buf = try ctx.gpa.alloc(u8, max_node);
+        const page = page_buf[0..n.dsize];
         switch (n.compr) {
             0 => if (n.data.len < n.dsize) {
                 bad = "short node";
             } else @memcpy(page, n.data[0..n.dsize]),
-            1 => @memset(page, 0),
             2 => decomp.rtime(n.data, page) catch {
                 bad = "rtime stream corrupt";
             },
-            6 => _ = decomp.block(ctx.arena, .zlib, n.data, page, false) catch |e| switch (e) {
+            6 => _ = decomp.block(ctx.gpa, .zlib, n.data, page, false) catch |e| switch (e) {
                 error.OutOfMemory => return e,
                 else => bad = "zlib stream corrupt",
             },
@@ -261,9 +288,7 @@ fn contents(ctx: *Ctx, nodes: []const Inode, size: u32) Error!struct { data: []c
             else => bad = "a compressor not read here (rubin, lzma)",
         }
         if (bad != null) break;
-        if (n.offset >= size) continue;
-        const k = @min(page.len, size - n.offset);
-        @memcpy(out[n.offset..][0..k], page[0..k]);
+        if (k > 0) @memcpy(out[n.offset..][0..k], page[0..k]);
     }
     return .{ .data = if (bad == null) out else "", .bad = bad };
 }
@@ -274,7 +299,7 @@ test "JFFS2, both endians: versions, deletion, a link, a device, compressors" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var budget = types.Budget{ .left = 1 << 30 };
-    var ctx = Ctx{ .arena = arena.allocator(), .budget = &budget };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
     for ([_][]const u8{ @embedFile("testdata/fs-le.jffs2"), @embedFile("testdata/fs-be.jffs2") }) |img| {
         const f = try parse(&ctx, img, 0);
         var seen: usize = 0;
@@ -304,6 +329,130 @@ test "JFFS2, both endians: versions, deletion, a link, a device, compressors" {
         }
         try testing.expectEqual(5, seen);
     }
+}
+
+/// Every node's header and node CRCs (and a dirent's name CRC) made good
+/// again, so a field set by the sweep reaches the parser.
+fn fixCrcs(img: []u8) void {
+    if (img.len < 2) return;
+    const endian: std.builtin.Endian = if (img[0] == 0x85) .little else .big;
+    var p: usize = 0;
+    while (p + 12 <= img.len) {
+        if (std.mem.readInt(u16, img[p..][0..2], endian) != 0x1985) {
+            p += 4;
+            continue;
+        }
+        const ntype = std.mem.readInt(u16, img[p + 2 ..][0..2], endian);
+        const totlen = std.mem.readInt(u32, img[p + 4 ..][0..4], endian);
+        var check: [8]u8 = img[p..][0..8].*;
+        std.mem.writeInt(u16, check[2..4], ntype | node_accurate, endian);
+        std.mem.writeInt(u32, img[p + 8 ..][0..4], crc(&check), endian);
+        const t = ntype | node_accurate;
+        if (t == type_dirent and p + 40 <= img.len) {
+            std.mem.writeInt(u32, img[p + 32 ..][0..4], crc(img[p..][0..32]), endian);
+            const nsize = img[p + 28];
+            if (p + 40 + nsize <= img.len) std.mem.writeInt(u32, img[p + 36 ..][0..4], crc(img[p + 40 ..][0..nsize]), endian);
+        } else if (t == type_inode and p + 68 <= img.len) {
+            std.mem.writeInt(u32, img[p + 64 ..][0..4], crc(img[p..][0..64]), endian);
+        }
+        p += if (totlen >= 12 and totlen <= img.len - p) std.mem.alignForward(usize, totlen, 4) else 4;
+    }
+}
+
+test "JFFS2: every node's declared length, numbers, sizes and offsets at their extremes" {
+    const a = testing.allocator;
+    for ([_][]const u8{ @embedFile("testdata/fs-le.jffs2"), @embedFile("testdata/fs-be.jffs2") }) |img| {
+        const endian: std.builtin.Endian = if (img[0] == 0x85) .little else .big;
+        var fields: std.ArrayList(types.Field) = .empty;
+        defer fields.deinit(a);
+        var p: usize = 0;
+        var seen_d: usize = 0;
+        var seen_i: usize = 0;
+        while (p + 12 <= img.len) {
+            if (std.mem.readInt(u16, img[p..][0..2], endian) != 0x1985) {
+                p += 4;
+                continue;
+            }
+            const ntype = std.mem.readInt(u16, img[p + 2 ..][0..2], endian);
+            const totlen = std.mem.readInt(u32, img[p + 4 ..][0..4], endian);
+            // The first few of each kind of node.
+            if (ntype == type_dirent and seen_d < 4) {
+                seen_d += 1;
+                try fields.append(a, .{ .off = p + 4, .width = 4, .endian = endian });
+                for ([_]usize{ 12, 16, 20 }) |o| try fields.append(a, .{ .off = p + o, .width = 4, .endian = endian });
+                try fields.append(a, .{ .off = p + 28, .width = 1 });
+                try fields.append(a, .{ .off = p + 29, .width = 1 });
+            } else if (ntype == type_inode and seen_i < 6) {
+                seen_i += 1;
+                try fields.append(a, .{ .off = p + 4, .width = 4, .endian = endian });
+                for ([_]usize{ 12, 16, 20, 28, 44, 48, 52 }) |o| try fields.append(a, .{ .off = p + o, .width = 4, .endian = endian });
+                try fields.append(a, .{ .off = p + 56, .width = 1 });
+            }
+            p += std.mem.alignForward(usize, totlen, 4);
+        }
+        try testing.expect(seen_d >= 3 and seen_i >= 3);
+        try types.sweep(parse, img, fields.items, fixCrcs);
+    }
+}
+
+/// A file of `n` 68-byte inode nodes, each saying 1 MiB of zeros (or of
+/// rtime) for a 16-byte file: poc/bomb.jffs2.
+fn bomb(a: std.mem.Allocator, n: usize, compr: u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var d = [_]u8{0} ** 44;
+    std.mem.writeInt(u16, d[0..2], 0x1985, .little);
+    std.mem.writeInt(u16, d[2..4], type_dirent, .little);
+    std.mem.writeInt(u32, d[4..8], 41, .little);
+    std.mem.writeInt(u32, d[12..16], root_ino, .little);
+    std.mem.writeInt(u32, d[16..20], 1, .little);
+    std.mem.writeInt(u32, d[20..24], 2, .little);
+    d[28] = 1;
+    d[29] = 8;
+    d[40] = 'f';
+    try out.appendSlice(a, &d);
+    for (0..n) |i| {
+        var x = [_]u8{0} ** 68;
+        std.mem.writeInt(u16, x[0..2], 0x1985, .little);
+        std.mem.writeInt(u16, x[2..4], type_inode, .little);
+        std.mem.writeInt(u32, x[4..8], 68, .little);
+        std.mem.writeInt(u32, x[12..16], 2, .little);
+        std.mem.writeInt(u32, x[16..20], @intCast(i + 1), .little);
+        std.mem.writeInt(u32, x[20..24], 0o100644, .little);
+        std.mem.writeInt(u32, x[28..32], 16, .little);
+        std.mem.writeInt(u32, x[52..56], 1 << 20, .little);
+        x[56] = compr;
+        try out.appendSlice(a, &x);
+    }
+    fixCrcs(out.items);
+    return out.toOwnedSlice(a);
+}
+
+test "JFFS2: a node's declared 1 MiB is charged and its buffer shared (poc/bomb.jffs2)" {
+    for ([_]u8{ 1, 2 }) |compr| {
+        const img = try bomb(testing.allocator, 200, compr);
+        defer testing.allocator.free(img);
+        var peak = types.Meter{ .child = testing.allocator };
+        var arena = std.heap.ArenaAllocator.init(peak.allocator());
+        defer arena.deinit();
+        var budget = types.Budget{ .left = 1 << 30 };
+        var ctx = Ctx{ .arena = arena.allocator(), .gpa = peak.allocator(), .budget = &budget };
+        const f = parse(&ctx, img, 0) catch |e| return e;
+        try testing.expectEqual(1, f.entries.len);
+        // 200 MiB said, a few MiB held: one 1 MiB buffer, not one a node.
+        try testing.expect(peak.peak < 4 << 20);
+        // Zeros cost what they cover (16 bytes a node); a stream its size.
+        const spent = (1 << 30) - budget.left;
+        if (compr == 1) try testing.expect(spent < 1 << 16) else try testing.expect(spent >= 1 << 20);
+    }
+    // Under a small --max-bytes the rtime bomb stops at the budget.
+    const img = try bomb(testing.allocator, 200, 2);
+    defer testing.allocator.free(img);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var budget = types.Budget{ .left = 4096 };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
+    try testing.expectError(Error.TooLarge, parse(&ctx, img, 0));
 }
 
 test "mutated JFFS2: an error or a tree, never a panic" {

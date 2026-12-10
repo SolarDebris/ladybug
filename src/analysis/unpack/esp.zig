@@ -160,7 +160,10 @@ pub fn partitions(ctx: *Ctx, blob: []const u8, at: u64) Error!Found {
         const data = blob[off..][0..@intCast(have)];
         end = @max(end, std.math.sub(u64, off + have, at) catch 0);
         if (ty == 1 and sub == 0) otadata = data;
-        const erased = std.mem.allEqual(u8, data, 0xff);
+        // From the blob's index of erased runs when there is one: a table
+        // every 4 KiB of a flash, each naming its whole erased half, was
+        // a scan of it per table (PLAN.md M33 FT-1's proofreading).
+        const erased = if (ctx.indexFor(blob)) |ix| try ix.erased(ctx.gpa, off, have) else std.mem.allEqual(u8, data, 0xff);
         try b.add(.{
             .path = try b.print("{s}.bin", .{name}),
             .data = data,
@@ -203,7 +206,7 @@ fn ota(b: *Builder, d: []const u8, slots: u32) Error!void {
 const testing = std.testing;
 
 fn ctxFor(arena: *std.heap.ArenaAllocator, budget: *types.Budget) Ctx {
-    return .{ .arena = arena.allocator(), .budget = budget };
+    return .{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = budget };
 }
 
 fn factOf(f: Found, key: []const u8) ?types.Value {
@@ -252,4 +255,35 @@ test "mutated ESP images and tables: an error or parts, never a panic" {
     const flash = @embedFile("testdata/flash.esp");
     try types.mutate(partitions, flash[0x8000..], 1000, 42);
     try types.mutate(partitionsAt8000, flash, 300, 43);
+}
+
+test "ESP: the image's segment count, lengths and flags, the table's offsets and sizes, at their extremes" {
+    const a = testing.allocator;
+    {
+        const img = @embedFile("testdata/app.esp");
+        var fields: std.ArrayList(types.Field) = .empty;
+        defer fields.deinit(a);
+        for ([_]types.Field{ .{ .off = 1, .width = 1 }, .{ .off = 2, .width = 1 }, .{ .off = 12, .width = 2 }, .{ .off = 23, .width = 1 } }) |f| try fields.append(a, f);
+        var p: usize = 24;
+        for (0..img[1]) |_| {
+            try fields.append(a, .{ .off = p + 4, .width = 4 });
+            p += 8 + std.mem.readInt(u32, img[p + 4 ..][0..4], .little);
+        }
+        try types.sweep(image, img, fields.items, null);
+    }
+    {
+        // The table given at 0 (the flash's 0x8000), each entry's type,
+        // subtype, offset and size; and the flash whole, so the offsets
+        // reach its partitions and otadata's sequence numbers.
+        const flash = @embedFile("testdata/flash.esp");
+        var fields: std.ArrayList(types.Field) = .empty;
+        defer fields.deinit(a);
+        var n: usize = 0;
+        while (std.mem.eql(u8, flash[0x8000 + n * 32 ..][0..2], table_magic)) : (n += 1) {
+            for ([_]types.Field{ .{ .off = 2, .width = 1 }, .{ .off = 3, .width = 1 }, .{ .off = 4, .width = 4 }, .{ .off = 8, .width = 4 } }) |f|
+                try fields.append(a, .{ .off = 0x8000 + n * 32 + f.off, .width = f.width });
+        }
+        try testing.expect(n >= 4);
+        try types.sweep(partitionsAt8000, flash[0..0x12000], fields.items, null);
+    }
 }

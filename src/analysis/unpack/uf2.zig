@@ -66,38 +66,55 @@ pub fn parse(ctx: *Ctx, blob: []const u8, at: u64) Error!Found {
     var b = types.Builder{ .ctx = ctx };
     // The run of blocks from `at`.
     var n: u64 = 0;
-    const Span = struct { family: ?u32, lo: u64, hi: u64 };
+    const Span = struct { family: ?u32, lo: u64, hi: u64, img: []u8 = &.{} };
     var spans: std.ArrayList(Span) = .empty;
+    // Each family's span by its id (null as a key past any u32): a list
+    // searched per block was O(blocks x families), and 20,000 blocks of
+    // as many families took (PLAN.md M33 FT-1's proofreading).
+    var by_family: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    defer by_family.deinit(ctx.gpa);
+    const key = struct {
+        fn f(fam: ?u32) u64 {
+            return if (fam) |x| x else 1 << 32;
+        }
+    }.f;
     var skipped: u64 = 0;
     while (try block(c, n * 512)) |blk| : (n += 1) {
+        // A broken run is not searched again for a block inside it.
+        ctx.reach((n + 1) * 512);
         if (blk.flags & (flag_not_main_flash | flag_file_container) != 0) {
             skipped += 1;
             continue;
         }
-        const s = for (spans.items) |*s| {
-            if (s.family == blk.family) break s;
-        } else blk: {
+        const gop = try by_family.getOrPut(ctx.gpa, key(blk.family));
+        if (!gop.found_existing) {
+            gop.value_ptr.* = spans.items.len;
             try spans.append(ctx.arena, .{ .family = blk.family, .lo = blk.addr, .hi = blk.addr });
-            break :blk &spans.items[spans.items.len - 1];
-        };
+        }
+        const s = &spans.items[gop.value_ptr.*];
         s.lo = @min(s.lo, blk.addr);
         s.hi = @max(s.hi, @as(u64, blk.addr) + blk.len);
     }
     if (n == 0) return Error.NotThis;
     try b.fact("blocks", .{ .int = n });
     if (skipped > 0) try b.fact("blocks_skipped", .{ .int = skipped });
-    for (spans.items) |s| {
+    for (spans.items) |*s| {
         const span = s.hi - s.lo;
         if (span > max_span) return Error.TooLarge;
         try ctx.budget.take(span);
-        const img = try ctx.arena.alloc(u8, @intCast(span));
-        @memset(img, 0);
-        var i: u64 = 0;
-        while (i < n) : (i += 1) {
-            const blk = (try block(c, i * 512)).?;
-            if (blk.flags & (flag_not_main_flash | flag_file_container) != 0 or blk.family != s.family) continue;
-            @memcpy(img[@intCast(blk.addr - s.lo)..][0..blk.len], blk.data);
-        }
+        s.img = try ctx.arena.alloc(u8, @intCast(span));
+        @memset(s.img, 0);
+    }
+    // One pass over the blocks puts each in its family's image.
+    var i: u64 = 0;
+    while (i < n) : (i += 1) {
+        const blk = (try block(c, i * 512)).?;
+        if (blk.flags & (flag_not_main_flash | flag_file_container) != 0) continue;
+        const s = &spans.items[by_family.get(key(blk.family)).?];
+        @memcpy(s.img[@intCast(blk.addr - s.lo)..][0..blk.len], blk.data);
+    }
+    for (spans.items) |s| {
+        const img = s.img;
         const fam = s.family orelse 0;
         try b.add(.{
             .path = if (s.family) |f|
@@ -119,7 +136,7 @@ test "UF2: one family's blocks, gaps zero-filled, at its lowest address" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var budget = types.Budget{ .left = 1 << 30 };
-    var ctx = Ctx{ .arena = arena.allocator(), .budget = &budget };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
     const img = @embedFile("testdata/fw.uf2");
     const f = try parse(&ctx, img, 0);
     try testing.expectEqual(img.len, f.size);
@@ -132,4 +149,38 @@ test "UF2: one family's blocks, gaps zero-filled, at its lowest address" {
 
 test "mutated UF2: an error or images, never a panic" {
     try types.mutate(parse, @embedFile("testdata/fw.uf2"), 1000, 21);
+}
+
+test "UF2: every block's flags, address, length, numbers and family at their extremes" {
+    const img = @embedFile("testdata/fw.uf2");
+    var fields: std.ArrayList(types.Field) = .empty;
+    defer fields.deinit(testing.allocator);
+    var p: usize = 0;
+    while (p + 512 <= img.len) : (p += 512) {
+        for ([_]usize{ 8, 12, 16, 20, 24, 28 }) |o| try fields.append(testing.allocator, .{ .off = p + o, .width = 4 });
+    }
+    try types.sweep(parse, img, fields.items, null);
+}
+
+test "UF2: blocks of many families, each its own image, in one pass" {
+    const img = @embedFile("testdata/fw.uf2");
+    const n = img.len / 512;
+    const copy = try testing.allocator.dupe(u8, img);
+    defer testing.allocator.free(copy);
+    // Each block its own family.
+    for (0..n) |i| {
+        const blk = copy[i * 512 ..][0..512];
+        std.mem.writeInt(u32, blk[8..12], flag_family, .little);
+        std.mem.writeInt(u32, blk[28..32], @intCast(0x1000 + i), .little);
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var budget = types.Budget{ .left = 1 << 30 };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
+    const f = try parse(&ctx, copy, 0);
+    try testing.expectEqual(n, f.entries.len);
+    for (f.entries, 0..) |e, i| {
+        const blk = img[i * 512 ..][0..512];
+        try testing.expectEqualSlices(u8, blk[32..][0..std.mem.readInt(u32, blk[16..20], .little)], e.data);
+    }
 }

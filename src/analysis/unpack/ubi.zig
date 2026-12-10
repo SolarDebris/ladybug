@@ -79,6 +79,8 @@ pub fn parse(ctx: *Ctx, blob: []const u8, at: u64) Error!Found {
         if (ec.vid_off != ec0.vid_off or ec.data_off != ec0.data_off) return Error.Corrupt;
         if (vidHeader(c, base + ec.vid_off, pebs)) |v| try vids.append(ctx.arena, v);
         if (pebs > 1 << 20) return Error.TooLarge;
+        // A broken image is not searched again for a header inside it.
+        ctx.reach(base + peb_size);
     }
     var b = types.Builder{ .ctx = ctx };
     try b.fact("peb_size", .{ .int = peb_size });
@@ -113,11 +115,13 @@ pub fn parse(ctx: *Ctx, blob: []const u8, at: u64) Error!Found {
 fn volume(ctx: *Ctx, b: *types.Builder, c: Cur, vids: []const Vid, id: u32, name: []const u8, static: bool, peb_size: u64, data_off: u64, leb_size: u64) Error!void {
     // Each LEB's newest copy.
     var newest: std.AutoHashMapUnmanaged(u32, Vid) = .empty;
-    var top: u32 = 0;
+    // The LEB count from a declared LEB number: in u64, as lnum may be
+    // 2^32 - 1 (poc/lnum.ubi of PLAN.md M33 FT-1's proofreading).
+    var top: u64 = 0;
     for (vids) |v| if (v.vol_id == id) {
         const gop = try newest.getOrPut(ctx.arena, v.lnum);
         if (!gop.found_existing or gop.value_ptr.sqnum < v.sqnum) gop.value_ptr.* = v;
-        top = @max(top, v.lnum + 1);
+        top = @max(top, @as(u64, v.lnum) + 1);
     };
     if (top > 1 << 20) return Error.TooLarge;
     var size: u64 = 0;
@@ -159,7 +163,7 @@ test "UBI: the volumes by the table, the newest copy of a LEB" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var budget = types.Budget{ .left = 1 << 30 };
-    var ctx = Ctx{ .arena = arena.allocator(), .budget = &budget };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
     const img = @embedFile("testdata/fs.ubi");
     const f = try parse(&ctx, img, 0);
     try testing.expectEqual(img.len, f.size);
@@ -175,4 +179,89 @@ test "UBI: the volumes by the table, the newest copy of a LEB" {
 
 test "mutated UBI: an error or volumes, never a panic" {
     try types.mutate(parse, @embedFile("testdata/fs.ubi"), 1000, 101);
+}
+
+/// Every header's and volume table record's CRC made good again, so a
+/// field set by the sweep reaches the parser.
+fn fixCrcs(img: []u8) void {
+    var p: usize = 0;
+    while (p + 2048 <= img.len) : (p += 2048) {
+        for ([_]usize{ 0, 64, 2048 - 64 }) |o| {
+            if (p + o + 64 > img.len) continue;
+            const h = img[p + o ..][0..64];
+            if (std.mem.eql(u8, h[0..4], magic) or std.mem.eql(u8, h[0..4], vid_magic))
+                std.mem.writeInt(u32, h[60..64], crc(h[0..60]), .big);
+        }
+    }
+}
+
+fn fixCrcsAndTable(img: []u8) void {
+    fixCrcs(img);
+    // The fixture's volume table: PEBs 0 and 1 (8 KiB, data at 128).
+    for (0..2) |peb| for (0..max_volumes) |i| {
+        const at = peb * 8192 + 128 + i * vtbl_rec;
+        if (at + vtbl_rec > img.len) break;
+        const r = img[at..][0..vtbl_rec];
+        std.mem.writeInt(u32, r[168..172], crc(r[0..168]), .big);
+    };
+}
+
+test "UBI: a LEB number of 2^32 - 1 is an error, not an overflow (poc/lnum.ubi)" {
+    var img = [_]u8{0xff} ** 4096;
+    for (0..2) |peb| {
+        const p = img[peb * 2048 ..];
+        @memset(p[0..64], 0);
+        @memcpy(p[0..4], magic);
+        p[4] = 1;
+        std.mem.writeInt(u32, p[16..20], 64, .big);
+        std.mem.writeInt(u32, p[20..24], 128, .big);
+        std.mem.writeInt(u32, p[24..28], 1, .big);
+        const v = p[64..128];
+        @memset(v, 0);
+        @memcpy(v[0..4], vid_magic);
+        v[4] = 1;
+        v[5] = 1;
+        std.mem.writeInt(u32, v[8..12], if (peb == 0) layout_vol else 0, .big);
+        std.mem.writeInt(u32, v[12..16], if (peb == 0) 0 else 0xffffffff, .big);
+        std.mem.writeInt(u64, v[40..48], 1, .big);
+    }
+    // Volume 0, "v", in the table.
+    const r = img[128..][0..vtbl_rec];
+    @memset(r, 0);
+    std.mem.writeInt(u32, r[0..4], 1, .big);
+    std.mem.writeInt(u32, r[4..8], 1, .big);
+    r[12] = 1;
+    std.mem.writeInt(u16, r[14..16], 1, .big);
+    r[16] = 'v';
+    std.mem.writeInt(u32, r[168..172], crc(r[0..168]), .big);
+    fixCrcs(&img);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var budget = types.Budget{ .left = 1 << 30 };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
+    try testing.expectError(Error.TooLarge, parse(&ctx, &img, 0));
+}
+
+test "UBI: every declared offset, size, number and count at its extremes" {
+    const img = @embedFile("testdata/fs.ubi");
+    var fields: std.ArrayList(types.Field) = .empty;
+    defer fields.deinit(testing.allocator);
+    const a = testing.allocator;
+    // Each PEB's EC header (VID and data offsets, image sequence) and VID
+    // header (type, volume, LEB, data size, padding, sequence number).
+    var p: usize = 0;
+    while (p + 8192 <= img.len) : (p += 8192) {
+        for ([_]usize{ 16, 20 }) |o| try fields.append(a, .{ .off = p + o, .width = 4, .endian = .big });
+        try fields.append(a, .{ .off = p + 64 + 5, .width = 1 });
+        for ([_]usize{ 8, 12, 20, 28 }) |o| try fields.append(a, .{ .off = p + 64 + o, .width = 4, .endian = .big });
+        try fields.append(a, .{ .off = p + 64 + 40, .width = 8, .endian = .big });
+    }
+    // The first volume table records: reserved PEBs, type, name length.
+    for (0..3) |i| {
+        const r = 128 + i * vtbl_rec;
+        try fields.append(a, .{ .off = r, .width = 4, .endian = .big });
+        try fields.append(a, .{ .off = r + 12, .width = 1 });
+        try fields.append(a, .{ .off = r + 14, .width = 2, .endian = .big });
+    }
+    try types.sweep(parse, img, fields.items, fixCrcsAndTable);
 }

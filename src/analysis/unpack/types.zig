@@ -79,8 +79,12 @@ pub const Found = struct {
     entries: []const Entry = &.{},
 };
 
-/// The bytes a parse may make (decompressed contents), shared by the
-/// whole run so nested images cannot multiply it.
+/// The bytes a parse may make, shared by the whole run so nested images
+/// cannot multiply it (`--max-bytes`): every byte a decompressor makes,
+/// whether or not its stream turns out good, and every buffer a parser
+/// allocates for contents, names or metadata it builds (a file's bytes, a
+/// filesystem's metadata blocks, a path). Never given back: what a parse
+/// spent stays spent when it fails.
 pub const Budget = struct {
     left: u64,
 
@@ -88,14 +92,107 @@ pub const Budget = struct {
         if (n > b.left) return Error.TooLarge;
         b.left -= n;
     }
+
+    /// As much of `n` as is left (work already done: a failed stream).
+    pub fn spend(b: *Budget, n: u64) void {
+        b.left -= @min(b.left, n);
+    }
+};
+
+/// What the walk knows about the whole blob a parser is given, built once
+/// per blob when a parser first asks (so a search over the blob stays
+/// linear): unpack.zig fills it; a parser called without one (the unit
+/// tests) scans for itself.
+pub const Index = struct {
+    blob: []const u8,
+    /// Zip: the start of each zip an end-of-central-directory record
+    /// names (its offset less its directory's offset and size), to the
+    /// first such record.
+    eocd: ?std.AutoHashMapUnmanaged(u64, u64) = null,
+    /// Runs of 0xff at least `ff_min` long, in order: erased flash.
+    ff: ?[]const [2]u64 = null,
+
+    pub const ff_min = 4096;
+
+    pub fn zipEnd(ix: *Index, gpa: Allocator, start: u64) Allocator.Error!?u64 {
+        if (ix.eocd == null) {
+            var m: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+            errdefer m.deinit(gpa);
+            var from: usize = 0;
+            while (std.mem.indexOfPos(u8, ix.blob, from, "PK\x05\x06")) |i| : (from = i + 1) {
+                if (ix.blob.len - i < 22) break;
+                const e = ix.blob[i..][0..22];
+                const dir = @as(u64, std.mem.readInt(u32, e[12..16], .little)) + std.mem.readInt(u32, e[16..20], .little);
+                if (dir > i) continue;
+                const gop = try m.getOrPut(gpa, i - dir);
+                if (!gop.found_existing) gop.value_ptr.* = i;
+            }
+            ix.eocd = m;
+        }
+        return ix.eocd.?.get(start);
+    }
+
+    /// Whether blob[off..][0..len] is all 0xff.
+    pub fn erased(ix: *Index, gpa: Allocator, off: u64, len: u64) Allocator.Error!bool {
+        const s = ix.blob[@intCast(off)..][0..@intCast(len)];
+        if (len < ff_min) return std.mem.allEqual(u8, s, 0xff);
+        if (ix.ff == null) {
+            var runs: std.ArrayList([2]u64) = .empty;
+            errdefer runs.deinit(gpa);
+            var i: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, ix.blob, i, 0xff)) |a| {
+                const b = std.mem.indexOfNonePos(u8, ix.blob, a, "\xff") orelse ix.blob.len;
+                if (b - a >= ff_min) try runs.append(gpa, .{ a, b });
+                i = b;
+            }
+            ix.ff = try runs.toOwnedSlice(gpa);
+        }
+        const runs = ix.ff.?;
+        // The last run starting at or before `off`.
+        var lo: usize = 0;
+        var hi: usize = runs.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (runs[mid][0] <= off) lo = mid + 1 else hi = mid;
+        }
+        return lo > 0 and runs[lo - 1][1] >= off + len;
+    }
+
+    pub fn deinit(ix: *Index, gpa: Allocator) void {
+        if (ix.eocd) |*m| m.deinit(gpa);
+        if (ix.ff) |r| gpa.free(r);
+        ix.* = undefined;
+    }
 };
 
 pub const Ctx = struct {
     /// Everything a parse returns lives here.
     arena: Allocator,
+    /// Scratch that is freed (a decompressor's window): not the arena,
+    /// where a free that is not the last allocation is lost.
+    gpa: Allocator,
     budget: *Budget,
     /// Entries per image.
     max_entries: usize = 1 << 20,
+    /// The blob's index (see Index), when the walk has one.
+    index: ?*Index = null,
+    /// How far from its offset a parse has read its image's own
+    /// structures (headers, nodes, the size its superblock declares). On
+    /// failure the walk does not try this format again before there: a
+    /// later start inside a broken image would read the same structures to
+    /// the same end (cpio's headers to a missing trailer, JFFS2's nodes,
+    /// UBI's erase blocks), and doing that from every one is quadratic.
+    extent: u64 = 0,
+
+    pub fn reach(ctx: *Ctx, n: u64) void {
+        ctx.extent = @max(ctx.extent, n);
+    }
+
+    /// The index, when it is `blob`'s.
+    pub fn indexFor(ctx: *Ctx, blob: []const u8) ?*Index {
+        const ix = ctx.index orelse return null;
+        return if (ix.blob.ptr == blob.ptr and ix.blob.len == blob.len) ix else null;
+    }
 };
 
 /// A growing list of entries and facts, in the arena.
@@ -168,10 +265,114 @@ pub fn mutate(comptime f: anytype, seed_bytes: []const u8, rounds: usize, rng_se
             };
         };
         const len = if (round % 3 == 0) rand.uintLessThan(usize, copy.len + 1) else copy.len;
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        var budget = Budget{ .left = 64 << 20 };
-        var ctx = Ctx{ .arena = arena.allocator(), .budget = &budget, .max_entries = 4096 };
-        _ = f(&ctx, copy[0..len], 0) catch {};
+        try runOnce(f, copy[0..len]);
+    }
+}
+
+/// `f` over `bytes` with a fresh arena and a 64 MiB budget: an error or a
+/// result, never a panic, and no scratch leaked (the testing allocator).
+pub fn runOnce(comptime f: anytype, bytes: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var budget = Budget{ .left = 64 << 20 };
+    var ix = Index{ .blob = bytes };
+    defer ix.deinit(gpa);
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = gpa, .budget = &budget, .max_entries = 4096, .index = &ix };
+    _ = f(&ctx, bytes, 0) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => {},
+    };
+}
+
+/// An allocator over `child` that remembers the most it held at once and
+/// refuses to hold more than `quota` (`hit` then set): a decompressor's
+/// memory, which its output limit does not bound (std's xz decodes a
+/// whole xz block into its own buffer whatever is asked of it), and the
+/// memory tests' measure. What it allocates is `child`'s: freed there.
+pub const Meter = struct {
+    child: Allocator,
+    quota: usize = std.math.maxInt(usize),
+    now: usize = 0,
+    peak: usize = 0,
+    hit: bool = false,
+
+    pub fn allocator(p: *Meter) Allocator {
+        return .{ .ptr = p, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn fits(p: *Meter, old: usize, new: usize) bool {
+        if (new > old and new - old > p.quota - p.now) {
+            p.hit = true;
+            return false;
+        }
+        return true;
+    }
+    fn grew(p: *Meter, old: usize, new: usize) void {
+        p.now = p.now - old + new;
+        p.peak = @max(p.peak, p.now);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const p: *Meter = @ptrCast(@alignCast(ctx));
+        if (!p.fits(0, len)) return null;
+        const r = p.child.rawAlloc(len, al, ra) orelse return null;
+        p.grew(0, len);
+        return r;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) bool {
+        const p: *Meter = @ptrCast(@alignCast(ctx));
+        if (!p.fits(m.len, len)) return false;
+        if (!p.child.rawResize(m, al, len, ra)) return false;
+        p.grew(m.len, len);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const p: *Meter = @ptrCast(@alignCast(ctx));
+        if (!p.fits(m.len, len)) return null;
+        const r = p.child.rawRemap(m, al, len, ra) orelse return null;
+        p.grew(m.len, len);
+        return r;
+    }
+    fn free(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        const p: *Meter = @ptrCast(@alignCast(ctx));
+        p.child.rawFree(m, al, ra);
+        p.grew(m.len, 0);
+    }
+};
+
+/// A declared number in a header: `width` bytes at `off`.
+pub const Field = struct { off: usize, width: u8, endian: std.builtin.Endian = .little };
+
+/// Every field of `fields` set in turn to the values that break
+/// arithmetic on it -- 0, 1, the largest and one less, half, the blob's
+/// length and one either side, past the blob from the field, the original
+/// one either side -- with `fixup` (a header CRC's recomputation) run after
+/// each, and `f` run on the result: an error or a result, never a panic.
+/// Where a mutation test flips bits at random, this reaches the extremes
+/// of each declared size, offset, count and index.
+pub fn sweep(comptime f: anytype, seed: []const u8, fields: []const Field, comptime fixup: ?fn ([]u8) void) !void {
+    const gpa = std.testing.allocator;
+    const copy = try gpa.dupe(u8, seed);
+    defer gpa.free(copy);
+    for (fields) |fd| {
+        std.debug.assert(fd.off + fd.width <= seed.len);
+        const bits: u7 = @intCast(@as(u32, fd.width) * 8);
+        const max: u64 = if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+        var orig: u64 = 0;
+        for (0..fd.width) |i| {
+            const k = if (fd.endian == .little) i else fd.width - 1 - i;
+            orig |= @as(u64, seed[fd.off + k]) << @intCast(8 * i);
+        }
+        const n: u64 = seed.len;
+        const values = [_]u64{ 0, 1, 2, max, max - 1, max / 2, max / 2 + 1, n - 1, n, n + 1, n - fd.off, n - fd.off + 1, orig +% 1, orig -% 1, orig *% 2, orig +% n };
+        for (values) |v0| {
+            const v = v0 & max;
+            @memcpy(copy, seed);
+            for (0..fd.width) |i| {
+                const k = if (fd.endian == .little) i else fd.width - 1 - i;
+                copy[fd.off + k] = @truncate(v >> @intCast(8 * i));
+            }
+            if (fixup) |fx| fx(copy);
+            try runOnce(f, copy);
+        }
     }
 }

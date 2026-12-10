@@ -66,12 +66,22 @@ pub fn inflate(gpa: Allocator, data: []const u8, container: flate.Container, lim
 /// (trailer included): a stream found inside a larger blob ends there
 /// (`ladybug unpack`, PLAN.md M33 FT-1).
 pub fn inflateUsed(gpa: Allocator, data: []const u8, container: flate.Container, limit: Limit, used: *usize) Error![]u8 {
+    var made: usize = 0;
+    return inflateMade(gpa, data, container, limit, used, &made);
+}
+
+/// `inflateUsed`, also saying how many bytes it made, whether or not the
+/// stream turned out good: the work a corrupt stream cost (`ladybug
+/// unpack` charges it to --max-bytes, PLAN.md M33 FT-1).
+pub fn inflateMade(gpa: Allocator, data: []const u8, container: flate.Container, limit: Limit, used: *usize, made: *usize) Error![]u8 {
     var in_buf: [16 << 10]u8 = undefined;
     var src = Padded.init(data, &in_buf);
+    made.* = 0;
     switch (limit) {
         // Into a window, then out of it: the direct mode would stall on a
         // match longer than what is left to take.
         .exactly => |n| {
+            made.* = n;
             const out = try gpa.alloc(u8, n);
             errdefer gpa.free(out);
             const window = try std.heap.page_allocator.alloc(u8, flate.max_window_len);
@@ -89,6 +99,9 @@ pub fn inflateUsed(gpa: Allocator, data: []const u8, container: flate.Container,
             errdefer aw.deinit();
             var d: flate.Decompress = .init(&src.reader, container, &.{});
             while (true) {
+                // (A limit smaller than a match stalls the direct mode: a
+                // MiB at a time, so what is made is at most `max` + 1 MiB.)
+                defer made.* = aw.written().len;
                 _ = d.reader.stream(&aw.writer, .limited(1 << 20)) catch |e| switch (e) {
                     error.EndOfStream => break,
                     error.ReadFailed => return Error.Corrupt,
