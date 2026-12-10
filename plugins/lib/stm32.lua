@@ -1071,6 +1071,10 @@ function dma.write(self, dev, offset, size, value)
       local t = self.st[first + i - 1]
       t.flags = t.flags & ~((v >> sh) & 0x3d)
     end
+    -- Clearing flags moves no data (a circular stream would otherwise send
+    -- its buffer again on its own ISR's clear: PLAN.md M33 FT-7).
+    dma_irq(self, dev)
+    return
   elseif w >= 0x10 and w < 0x10 + 8 * 0x18 then
     local t, r = self.st[(w - 0x10) // 0x18], (w - 0x10) % 0x18
     if r == 0x00 then

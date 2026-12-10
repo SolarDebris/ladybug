@@ -129,7 +129,10 @@ image's own memory seen uncached, or (other images) anything outside the
 image's own segments. Cortex-M, RISC-V, MIPS32 and the A profile (A32 and
 AArch64) are walked; Xtensa and x86 get the facts and a `note`. On the A
 profile a store outside the image counts as a device access: a boot that
-copies its vectors to 0 shows them as one (PLAN.md M33 FT-7).
+copies its vectors to 0 shows them as one (PLAN.md M33 FT-7). On MIPS32
+the same holds for KSEG1: RAM the image does not carry but uses
+uncached (a PIC32-style link's data and stack at 0xa000xxxx, a boot ROM's
+stack) shows as device registers beside the real ones.
 
 What it cannot see: an address from what is not a constant there -- a
 pointer read from the heap, a context a caller built at run time, a table

@@ -27,9 +27,10 @@
 #                                where both cores start
 #
 # And the STM32H7's (PLAN.md M33 FT-7): STM32CubeH7 v1.13.1's examples
-# built unchanged as their STM32CubeIDE projects list them (the Release
+# built as their STM32CubeIDE projects list them (the Release
 # configuration: -Os, the project's sources, defines, startup file and
-# linker script). QEMU has no H7 board either:
+# linker script), unchanged but for UART_HyperTerminal_DMA's RAM, relinked
+# from SRAM4 (its script says 128K; the H743 has 64K) into the AXI SRAM. QEMU has no H7 board either:
 #
 #   stm32h7/uart_printf.elf      STM32H743I-EVAL UART/UART_Printf: printf
 #                                on USART1 after the 400 MHz clock tree
@@ -170,7 +171,7 @@ arm_toolchain() {
 }
 
 build_rp2040() {
-    local tc; tc="$(arm_toolchain)"
+    local tc; tc="$(arm_toolchain)" || exit 1
     fetch "https://github.com/raspberrypi/pico-sdk/archive/refs/tags/$PICO_TAG.tar.gz" "$PICO_SHA" "$BENCH_DL/pico-sdk-$PICO_TAG.tar.gz"
     fetch "https://github.com/raspberrypi/pico-examples/archive/refs/tags/$EXAMPLES_TAG.tar.gz" "$EXAMPLES_SHA" "$DL/pico-examples-$EXAMPLES_TAG.tar.gz"
     fetch "https://github.com/raspberrypi/pico-bootrom-rp2040/releases/download/b2/b2.elf" "$BOOTROM_SHA" "$BENCH_DL/rp2040-bootrom-b2.elf"
@@ -265,8 +266,10 @@ build_h7_example() {
 }
 
 build_stm32h7() {
-    local tc; tc="$(arm_toolchain)"
-    local t; t="$(cubeh7_tree)"
+    # `|| exit`: bash drops -e inside $(...), so a failed sha256 check
+    # there would not stop the build.
+    local tc; tc="$(arm_toolchain)" || exit 1
+    local t; t="$(cubeh7_tree)" || exit 1
     mkdir -p "$DEST/stm32h7"
     local hal=Drivers/STM32H7xx_HAL_Driver/Src/stm32h7xx_hal
     local core=("$hal.c" "${hal}_adc.c" "${hal}_adc_ex.c" "${hal}_cortex.c" "${hal}_dma.c")

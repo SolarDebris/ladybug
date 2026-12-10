@@ -8293,6 +8293,20 @@ and are kept, so they have gaps.
   block's end), so the call detection needs its own rule; and a
   triage_check line for MIPS and the A profile with a run to compare
   against.
+  *Proofreading and merge gate (2026-12-10, 20ae784 against 0f3020e's
+  ReleaseFast: 0 failed, 0 skipped):* the FLASH rewrite register-for-
+  register as before on F1/F4/L4/G4 (dumps byte-identical, old and new
+  plugins' FLASH --mmio-log windows identical), the H7 models as RM0433
+  where the HAL waits, the three ELFs rebuilt to their pins. Fixed by the
+  orchestrator: a DMA flag clear (LIFCR/HIFCR) ran the streams, so a
+  circular stream re-sent its buffer on its own ISR's clear (now it only
+  updates the interrupt lines; any other DMA register write still runs a
+  circular stream once more -- left); `$(arm_toolchain)`/`$(cubeh7_tree)`
+  went on past a failed sha256 (bash drops -e in a substitution); the
+  build script's "unchanged" now names the one relink. Recorded: triage's
+  `mips` layout takes uncached RAM the image does not carry (a PIC32-style
+  link's data and stack in KSEG1) for device registers, as the A
+  profile's vector copy (docs/static-analysis.md says so now).
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several
