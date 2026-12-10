@@ -43,7 +43,11 @@ const usage =
     \\                  what an image is: its format (ELF, Intel HEX,
     \\                  S-records, uImage, FIT, Android boot, raw), segments,
     \\                  entry, and for a raw image the base finder's guesses
-    \\  mcp             an MCP server on stdio: one machine per session, to
+    \\  unpack FILE -o DIR [--json]
+    \\                  what an update file or flash image holds (vendor
+    \\                  headers, partitions, archives, filesystems), written
+    \\                  into DIR, recursively (`ladybug unpack --help`)
+    \\  mcp            an MCP server on stdio: one machine per session, to
     \\                  open, run, inspect, model and diff (docs/mcp.md)
     \\  identify IMAGE [--json]
     \\                  name a stripped image's library functions (newlib,
@@ -202,6 +206,7 @@ fn dispatch(
         .scaffold => ladybug.scaffold.run(gpa, io, rest, out, err),
         .identify => ladybug.identify.run(gpa, io, rest, out, err),
         .triage => ladybug.triage.run(gpa, io, rest, out, err),
+        .unpack => ladybug.unpack.run(gpa, io, rest, out, err),
         .kvmcheck => if (ladybug.host.is_linux) ladybug.kvm_cli.cmdKvmcheck(gpa, io, rest, out, err) else ladybug.kvm_cli.kvmOnly(err),
         // Python over the C API (src/frontend/pylaunch.zig): an MCP server on stdio,
         // and the first divergence from a reference.

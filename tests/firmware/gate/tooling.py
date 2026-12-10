@@ -119,6 +119,14 @@ M31 ST-6).
                  summary, the dry-run comment and a local stand-in for the
                  GitHub API (created, then edited) (skipped without zig,
                  git or qemu-system-riscv32; ~80 s)
+  unpack         unpack_check.py: `ladybug unpack` (PLAN.md M33 FT-1) against
+                 reference extractors -- every extracted file's sha256 and
+                 link's target: cpio -i, Python's zipfile, imgtool, esptool
+                 image-info and gen_esp32part.py on the ESP32-C3 flash
+                 images, uf2conv.py on MicroPython's Pico UF2, binwalk on
+                 TRX/TP-Link/SEAMA, Python's gzip/lzma; hostile archives
+                 write nothing outside DIR (skipped without the images, the
+                 tools or .tmp/unpack-venv; ~20 s)
 """
 
 from . import C, HERE, TOOLS
@@ -145,6 +153,8 @@ CHECKS = [
     C("python-harness", [f"{HERE}/python_harness_check.py", "--ladybug", "{lb}"], est=60),
     # PLAN.md M31 RE-1.
     C("ci", [f"{HERE}/ci_check.py", "--ladybug", "{lb}"], est=80),
+    # PLAN.md M33 FT-1.
+    C("unpack", [f"{HERE}/unpack_check.py", "--ladybug", "{lb}"], est=20),
 ]
 
 QUICK_TIER = ()

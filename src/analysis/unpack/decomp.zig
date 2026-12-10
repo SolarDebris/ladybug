@@ -1,0 +1,442 @@
+//! Every decompressor `ladybug unpack` uses, behind one error set
+//! (PLAN.md M33 FT-1): a corrupt or cut stream is `error.Corrupt`, more
+//! output than allowed `error.TooLarge`, never a panic. Deflate goes
+//! through core/inflate.zig (which works around Zig 0.16's flate bug);
+//! xz, lzma and zstd are Zig's std; LZO1X, LZ4 blocks and JFFS2's rtime
+//! are small decoders here, every index checked.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const inflate_mod = @import("../../core/inflate.zig");
+const types = @import("types.zig");
+const Error = types.Error;
+
+pub const Method = enum {
+    gzip,
+    zlib,
+    /// Raw deflate.
+    deflate,
+    xz,
+    /// The .lzma ("alone") format: 13-byte header.
+    lzma,
+    zstd,
+    lzo,
+    lz4,
+
+    pub fn name(m: Method) []const u8 {
+        return @tagName(m);
+    }
+};
+
+/// A whole stream, up to `max` bytes out. `used`, when given, is set to the
+/// stream's length in `data` (for gzip, xz, zstd and the deflates; for the
+/// others `data.len`).
+pub fn stream(gpa: Allocator, m: Method, data: []const u8, max: usize, used: ?*usize) Error![]u8 {
+    var u: usize = data.len;
+    defer if (used) |p| {
+        p.* = u;
+    };
+    return switch (m) {
+        .gzip, .zlib, .deflate => inflate_mod.inflateUsed(gpa, data, switch (m) {
+            .gzip => .gzip,
+            .zlib => .zlib,
+            else => .raw,
+        }, .{ .at_most = max }, &u) catch |e| switch (e) {
+            error.Corrupt => Error.Corrupt,
+            error.TooLarge => Error.TooLarge,
+            error.OutOfMemory => Error.OutOfMemory,
+        },
+        .xz => xz(gpa, data, max, &u),
+        .lzma => lzma(gpa, data, max, null),
+        .zstd => zstd(gpa, data, max, &u),
+        // Block formats: the output size is the caller's (`block`).
+        .lzo, .lz4 => Error.Unsupported,
+    };
+}
+
+/// A block of a known output size `out.len` (a filesystem block):
+/// `out` filled exactly, or an error. Returns the bytes written for the
+/// formats that may end short (`at_most`).
+pub fn block(gpa: Allocator, m: Method, data: []const u8, out: []u8, at_most: bool) Error!usize {
+    switch (m) {
+        .lzo => return lzo1x(data, out, at_most),
+        .lz4 => return lz4Block(data, out, at_most),
+        else => {
+            const got = try stream(gpa, m, data, out.len, null);
+            defer gpa.free(got);
+            if (got.len > out.len or (!at_most and got.len != out.len)) return Error.Corrupt;
+            @memcpy(out[0..got.len], got);
+            return got.len;
+        },
+    }
+}
+
+fn xz(gpa: Allocator, data: []const u8, max: usize, used: *usize) Error![]u8 {
+    var r = Io.Reader.fixed(data);
+    const buf = try gpa.alloc(u8, 1 << 16);
+    var d = std.compress.xz.Decompress.init(&r, gpa, buf) catch {
+        gpa.free(buf);
+        return Error.Corrupt;
+    };
+    defer d.deinit();
+    const out = d.reader.allocRemaining(gpa, .limited(max)) catch |e| return switch (e) {
+        error.StreamTooLong => Error.TooLarge,
+        error.OutOfMemory => Error.OutOfMemory,
+        error.ReadFailed => if (d.err) |de| switch (de) {
+            error.OutOfMemory => Error.OutOfMemory,
+            error.Unsupported => Error.Unsupported,
+            else => Error.Corrupt,
+        } else Error.Corrupt,
+    };
+    used.* = r.seek;
+    return out;
+}
+
+/// The .lzma format, or with `size` the raw stream after a 5-byte
+/// properties header whose size is the caller's (squashfs's lzma has the
+/// 13-byte header itself).
+fn lzma(gpa: Allocator, data: []const u8, max: usize, size: ?u64) Error![]u8 {
+    const L = std.compress.lzma;
+    var r = Io.Reader.fixed(data);
+    const params = L.Decode.Params.readHeader(&r, if (size) |s| .{ .unpacked_size = .{ .use_provided = s } } else .{}) catch return Error.Corrupt;
+    if (params.unpacked_size) |s| if (s > max) return Error.TooLarge;
+    // The dictionary is allocated as it fills: bounded by the output.
+    const buf = try gpa.alloc(u8, 1 << 16);
+    var d = L.Decompress.initParams(&r, gpa, buf, params, std.math.maxInt(usize)) catch |e| {
+        gpa.free(buf);
+        return switch (e) {
+            error.OutOfMemory => Error.OutOfMemory,
+            else => Error.Corrupt,
+        };
+    };
+    defer d.deinit();
+    return d.reader.allocRemaining(gpa, .limited(max)) catch |e| switch (e) {
+        error.StreamTooLong => Error.TooLarge,
+        error.OutOfMemory => Error.OutOfMemory,
+        error.ReadFailed => if (d.err) |de| switch (de) {
+            error.OutOfMemory => Error.OutOfMemory,
+            else => Error.Corrupt,
+        } else Error.Corrupt,
+    };
+}
+
+/// The length of the zstd frame at the start of `data`, from its block
+/// headers: std's decoder reads on into whatever follows a frame.
+pub fn zstdFrameLen(data: []const u8) Error!usize {
+    if (data.len < 6 or !std.mem.eql(u8, data[0..4], "\x28\xb5\x2f\xfd")) return Error.Corrupt;
+    const fhd = data[4];
+    const fcs_flag = fhd >> 6;
+    const single = (fhd >> 5) & 1 == 1;
+    if ((fhd >> 3) & 1 == 1) return Error.Corrupt;
+    const did: usize = switch (fhd & 3) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        else => 4,
+    };
+    const fcs: usize = switch (fcs_flag) {
+        0 => if (single) 1 else 0,
+        1 => 2,
+        2 => 4,
+        else => 8,
+    };
+    var p: usize = 5 + @as(usize, if (single) 0 else 1) + did + fcs;
+    while (true) {
+        if (data.len < 3 or p > data.len - 3) return Error.Corrupt;
+        const h: u32 = std.mem.readInt(u24, data[p..][0..3], .little);
+        p += 3;
+        const size: usize = h >> 3;
+        const body: usize = switch ((h >> 1) & 3) {
+            0, 2 => size,
+            1 => 1,
+            else => return Error.Corrupt,
+        };
+        if (body > data.len - p) return Error.Corrupt;
+        p += body;
+        if (h & 1 == 1) break;
+    }
+    if ((fhd >> 2) & 1 == 1) {
+        if (data.len - p < 4) return Error.Corrupt;
+        p += 4;
+    }
+    return p;
+}
+
+fn zstd(gpa: Allocator, all: []const u8, max: usize, used: *usize) Error![]u8 {
+    const Z = std.compress.zstd;
+    const data = all[0..try zstdFrameLen(all)];
+    var r = Io.Reader.fixed(data);
+    const window = Z.default_window_len;
+    const buf = try gpa.alloc(u8, window + Z.block_size_max);
+    defer gpa.free(buf);
+    var d = Z.Decompress.init(&r, buf, .{ .window_len = window });
+    const out = d.reader.allocRemaining(gpa, .limited(max)) catch |e| return switch (e) {
+        error.StreamTooLong => Error.TooLarge,
+        error.OutOfMemory => Error.OutOfMemory,
+        error.ReadFailed => Error.Corrupt,
+    };
+    used.* = r.seek;
+    return out;
+}
+
+/// LZO1X (lzo1x_decompress_safe, the classic bitstream): `out` filled
+/// exactly unless `at_most`.
+pub fn lzo1x(in: []const u8, out: []u8, at_most: bool) Error!usize {
+    var ip: usize = 0;
+    var op: usize = 0;
+    const L = struct {
+        fn byte(src: []const u8, i: *usize) Error!usize {
+            if (i.* >= src.len) return Error.Corrupt;
+            i.* += 1;
+            return src[i.* - 1];
+        }
+        /// A run length: `base` plus 255 per zero byte plus the next.
+        fn run(src: []const u8, i: *usize, base: usize) Error!usize {
+            var t: usize = 0;
+            while (true) {
+                const b = try byte(src, i);
+                if (b != 0) return t + base + b;
+                t += 255;
+                if (t > 1 << 30) return Error.Corrupt;
+            }
+        }
+        fn lits(src: []const u8, i: *usize, dst: []u8, o: *usize, n: usize) Error!void {
+            if (n > src.len - i.* or n > dst.len - o.*) return Error.Corrupt;
+            @memcpy(dst[o.*..][0..n], src[i.*..][0..n]);
+            i.* += n;
+            o.* += n;
+        }
+        fn copy(dst: []u8, o: *usize, back: usize, n: usize) Error!void {
+            if (back == 0 or back > o.* or n > dst.len - o.*) return Error.Corrupt;
+            var s = o.* - back;
+            for (0..n) |_| {
+                dst[o.*] = dst[s];
+                o.* += 1;
+                s += 1;
+            }
+        }
+    };
+    if (in.len < 3) return Error.Corrupt;
+    var t: usize = 0;
+    // The state machine of lzo1x_d.ch; `state` is where the goto went.
+    var state: enum { loop, first_literal_run, match, match_next } = .loop;
+    if (in[0] > 17) {
+        ip = 1;
+        t = in[0] - 17;
+        if (t < 4) {
+            state = .match_next;
+        } else {
+            try L.lits(in, &ip, out, &op, t);
+            state = .first_literal_run;
+        }
+    }
+    while (true) switch (state) {
+        .loop => {
+            t = try L.byte(in, &ip);
+            if (t >= 16) {
+                state = .match;
+                continue;
+            }
+            if (t == 0) t = try L.run(in, &ip, 15);
+            try L.lits(in, &ip, out, &op, t + 3);
+            state = .first_literal_run;
+        },
+        .first_literal_run => {
+            t = try L.byte(in, &ip);
+            if (t >= 16) {
+                state = .match;
+                continue;
+            }
+            const b = try L.byte(in, &ip);
+            try L.copy(out, &op, 1 + 0x0800 + (t >> 2) + (b << 2), 3);
+            t = in[ip - 2] & 3;
+            if (t == 0) state = .loop else state = .match_next;
+        },
+        .match_next => {
+            try L.lits(in, &ip, out, &op, t);
+            t = try L.byte(in, &ip);
+            state = .match;
+        },
+        .match => {
+            if (t >= 64) {
+                const b = try L.byte(in, &ip);
+                try L.copy(out, &op, 1 + ((t >> 2) & 7) + (b << 3), (t >> 5) - 1 + 2);
+            } else if (t >= 32) {
+                t &= 31;
+                if (t == 0) t = try L.run(in, &ip, 31);
+                const b0 = try L.byte(in, &ip);
+                const b1 = try L.byte(in, &ip);
+                try L.copy(out, &op, 1 + (b0 >> 2) + (b1 << 6), t + 2);
+            } else if (t >= 16) {
+                var back: usize = (t & 8) << 11;
+                t &= 7;
+                if (t == 0) t = try L.run(in, &ip, 7);
+                const b0 = try L.byte(in, &ip);
+                const b1 = try L.byte(in, &ip);
+                back += (b0 >> 2) + (b1 << 6);
+                if (back == 0) {
+                    // End of stream (with t == 1).
+                    if (t != 1) return Error.Corrupt;
+                    if (!at_most and op != out.len) return Error.Corrupt;
+                    return op;
+                }
+                try L.copy(out, &op, back + 0x4000, t + 2);
+            } else {
+                const b = try L.byte(in, &ip);
+                try L.copy(out, &op, 1 + (t >> 2) + (b << 2), 2);
+            }
+            t = in[ip - 2] & 3;
+            state = if (t == 0) .loop else .match_next;
+        },
+    };
+}
+
+/// An LZ4 block (LZ4_decompress_safe): `out` filled exactly unless
+/// `at_most`.
+pub fn lz4Block(in: []const u8, out: []u8, at_most: bool) Error!usize {
+    var ip: usize = 0;
+    var op: usize = 0;
+    while (true) {
+        if (ip >= in.len) return Error.Corrupt;
+        const token = in[ip];
+        ip += 1;
+        var lit: usize = token >> 4;
+        if (lit == 15) while (true) {
+            if (ip >= in.len) return Error.Corrupt;
+            lit += in[ip];
+            ip += 1;
+            if (in[ip - 1] != 255) break;
+        };
+        if (lit > in.len - ip or lit > out.len - op) return Error.Corrupt;
+        @memcpy(out[op..][0..lit], in[ip..][0..lit]);
+        ip += lit;
+        op += lit;
+        if (ip == in.len) break;
+        if (in.len - ip < 2) return Error.Corrupt;
+        const back: usize = std.mem.readInt(u16, in[ip..][0..2], .little);
+        ip += 2;
+        var n: usize = (token & 15) + 4;
+        if ((token & 15) == 15) while (true) {
+            if (ip >= in.len) return Error.Corrupt;
+            n += in[ip];
+            ip += 1;
+            if (in[ip - 1] != 255) break;
+        };
+        if (back == 0 or back > op or n > out.len - op) return Error.Corrupt;
+        for (0..n) |_| {
+            out[op] = out[op - back];
+            op += 1;
+        }
+    }
+    if (!at_most and op != out.len) return Error.Corrupt;
+    return op;
+}
+
+/// JFFS2's rtime: `out` filled exactly.
+pub fn rtime(in: []const u8, out: []u8) Error!void {
+    var positions = [_]usize{0} ** 256;
+    var ip: usize = 0;
+    var op: usize = 0;
+    while (op < out.len) {
+        if (in.len - ip < 2) return Error.Corrupt;
+        const value = in[ip];
+        var repeat: usize = in[ip + 1];
+        ip += 2;
+        out[op] = value;
+        op += 1;
+        var back = positions[value];
+        positions[value] = op;
+        if (repeat > out.len - op) return Error.Corrupt;
+        while (repeat > 0) : (repeat -= 1) {
+            out[op] = out[back];
+            op += 1;
+            back += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "lzo1x: literals only, a match, the end marker" {
+    // 0x11 0 0 is the end; a first byte > 17 is a literal run.
+    var out: [8]u8 = undefined;
+    // 21-17 = 4 literals "abcd", then end.
+    try testing.expectEqual(4, try lzo1x("\x15abcd\x11\x00\x00", out[0..4], false));
+    try testing.expectEqualStrings("abcd", out[0..4]);
+    try testing.expectError(Error.Corrupt, lzo1x("\x15abcd\x11\x00\x00", out[0..5], false));
+    try testing.expectError(Error.Corrupt, lzo1x("\x15abc", out[0..4], false));
+}
+
+test "lz4 block: literals and an overlapping match" {
+    var out: [12]u8 = undefined;
+    // token 0x24: 2 literals "ab", match len 4+4=8 at offset 2; then a
+    // last token of 2 literals.
+    const n = try lz4Block("\x24ab\x02\x00\x20xy", &out, false);
+    try testing.expectEqual(12, n);
+    try testing.expectEqualStrings("ababababab" ++ "xy", &out);
+    try testing.expectError(Error.Corrupt, lz4Block("\x24ab\x03\x00\x20xy", &out, false));
+}
+
+test "rtime: a run copies from the last place of the byte" {
+    var out: [6]u8 = undefined;
+    try rtime("a\x00b\x00a\x02", &out[0..5].*);
+    try testing.expectEqualStrings("ababa", out[0..5]);
+}
+
+fn mutateBlock(m: Method, seed: []const u8, n: usize) !void {
+    var prng = std.Random.DefaultPrng.init(0x10a4 + @as(u64, @intFromEnum(m)));
+    const rand = prng.random();
+    const copy = try testing.allocator.dupe(u8, seed);
+    defer testing.allocator.free(copy);
+    var out: [32768]u8 = undefined;
+    for (0..600) |round| {
+        @memcpy(copy, seed);
+        for (0..1 + rand.uintLessThan(usize, 3)) |_| {
+            const i = rand.uintLessThan(usize, copy.len);
+            copy[i] = if (rand.boolean()) rand.int(u8) else copy[i] ^ (@as(u8, 1) << rand.int(u3));
+        }
+        const len = if (round % 2 == 0) rand.uintLessThan(usize, copy.len + 1) else copy.len;
+        _ = block(testing.allocator, m, copy[0..len], out[0..n], round % 4 == 0) catch {};
+        if (stream(testing.allocator, m, copy[0..len], 1 << 16, null)) |o| testing.allocator.free(o) else |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => {},
+        }
+        rtime(copy[0..len], out[0..n]) catch {};
+    }
+}
+
+test "mutated streams of every method: an error or bytes, never a panic" {
+    // Streams made by the system's tools from the same text
+    // (testdata/README says how).
+    const text = @embedFile("testdata/text.txt");
+    try mutateBlock(.lzo, @embedFile("testdata/text.lzo1x"), text.len);
+    try mutateBlock(.lz4, @embedFile("testdata/text.lz4b"), text.len);
+    try mutateBlock(.xz, @embedFile("testdata/text.xz"), text.len);
+    try mutateBlock(.lzma, @embedFile("testdata/text.lzma"), text.len);
+    try mutateBlock(.zstd, @embedFile("testdata/text.zst"), text.len);
+    try mutateBlock(.gzip, @embedFile("testdata/text.gz"), text.len);
+}
+
+test "the tools' streams decode to the text" {
+    const gpa = testing.allocator;
+    const text = @embedFile("testdata/text.txt");
+    var out: [text.len]u8 = undefined;
+    try testing.expectEqual(text.len, try lzo1x(@embedFile("testdata/text.lzo1x"), &out, false));
+    try testing.expectEqualStrings(text, &out);
+    try testing.expectEqual(text.len, try lz4Block(@embedFile("testdata/text.lz4b"), &out, false));
+    try testing.expectEqualStrings(text, &out);
+    inline for (.{ .{ Method.xz, "testdata/text.xz" }, .{ Method.lzma, "testdata/text.lzma" }, .{ Method.zstd, "testdata/text.zst" }, .{ Method.gzip, "testdata/text.gz" } }) |c| {
+        const z = @embedFile(c[1]);
+        const more = try std.mem.concat(gpa, u8, &.{ z, "after" });
+        defer gpa.free(more);
+        var used: usize = 0;
+        const o = try stream(gpa, c[0], more, 1 << 20, &used);
+        defer gpa.free(o);
+        try testing.expectEqualStrings(text, o);
+        if (c[0] != .lzma) try testing.expectEqual(z.len, used);
+        try testing.expectError(Error.TooLarge, stream(gpa, c[0], z, 100, null));
+    }
+}

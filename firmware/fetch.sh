@@ -4,6 +4,8 @@
 #   firmware/fetch.sh            Cortex-M corpus (default)
 #   firmware/fetch.sh --linux    also the MIPS32 / ARM A32 Linux images
 #   firmware/fetch.sh --products fetch the product-device firmware
+#   firmware/fetch.sh --unpack   the update files `ladybug unpack` is checked
+#                                on (with --linux and --products: M33 FT-1)
 #   firmware/fetch.sh --verify   only re-check hashes of what is present
 #
 # Everything lands in firmware/images/, which is git-ignored: these are
@@ -25,13 +27,15 @@ mkdir -p "$DL" "$SRC" "$CM"
 
 WANT_LINUX=0
 WANT_PRODUCTS=0
+WANT_UNPACK=0
 VERIFY_ONLY=0
 for a in "$@"; do
     case "$a" in
         --linux) WANT_LINUX=1 ;;
         --products) WANT_PRODUCTS=1 ;;
+        --unpack) WANT_UNPACK=1 ;;
         --verify) VERIFY_ONLY=1 ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
         *) echo "unknown option $a" >&2; exit 2 ;;
     esac
 done
@@ -160,6 +164,24 @@ if [[ $WANT_PRODUCTS == 1 ]]; then
         mkelf --base 0x00004000 "$PD/ubertooth-2020-12-R1/ubertooth-one-firmware-bin/bluetooth_rxtx.bin" \
               "$IMG/products/ubertooth-btrxtx.elf"
     fi
+fi
+
+# The unpack check's references (PLAN.md M33 FT-1): a public UF2, and
+# Microsoft's uf2conv.py (MIT) at a commit to convert it.
+if [[ $WANT_UNPACK == 1 ]]; then
+    UP="$DL/unpack"
+    mkdir -p "$UP"
+    # MicroPython v1.24.1 for the Raspberry Pi Pico (MIT).
+    fetch https://micropython.org/resources/firmware/RPI_PICO-20241129-v1.24.1.uf2 \
+          a41b7dbadfe4f399a10bd344002b365427ad033de993cf372c29c884b33a4cdf \
+          "$UP/RPI_PICO-20241129-v1.24.1.uf2"
+    UF2_COMMIT=70fdee51cf15a487526e88ada2d52346596f80af
+    fetch "https://raw.githubusercontent.com/microsoft/uf2/$UF2_COMMIT/utils/uf2conv.py" \
+          ad36ba2d61fb2ea371832262392088281eee474c609df4142adbee4ea3c20f26 \
+          "$UP/uf2conv.py"
+    fetch "https://raw.githubusercontent.com/microsoft/uf2/$UF2_COMMIT/utils/uf2families.json" \
+          fde2af2deed903f67efedd06c7658cf3af1b2feb3a39ad20b4dbd9efaec52903 \
+          "$UP/uf2families.json"
 fi
 
 say "done: $(find "$IMG" -maxdepth 2 -type f \( -name '*.elf' -o -name '*.bin' -o -name '*.hex' \) | wc -l) image files under $IMG"

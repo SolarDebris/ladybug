@@ -1,0 +1,28 @@
+# The unpack check's reference tools (PLAN.md M33 FT-1), pinned: esptool, imgtool,
+# jefferson, ubi_reader, and lzo/lz4 for mkfixtures.py. Install with
+#   python3 -m venv .tmp/unpack-venv && .tmp/unpack-venv/bin/pip install -r tests/firmware/unpack/requirements.txt
+cbor2==6.3.0
+cffi==2.1.1
+click==8.5.1
+cryptography==50.0.2
+dissect.cstruct==4.7
+esp-pylib==1.2.1
+esptool==5.7.0
+imgtool==2.5.2
+intelhex==2.3.0
+jefferson==0.4.8
+lz4==4.4.5
+lzallright==0.2.6
+markdown-it-py==4.3.0
+mdurl==0.1.2
+pycparser==3.12
+Pygments==2.21.0
+pyserial==3.5
+python-lzo==1.15
+PyYAML==6.0.4
+reedsolo==1.7.0
+rich==15.0.0
+rich-click==1.9.9
+ubi-reader==0.8.16
+websockets==17.4
+zstandard==0.25.0

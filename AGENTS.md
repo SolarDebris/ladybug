@@ -115,6 +115,11 @@ worktree needs, before its first run:
   every trace run);
 - `LADYBUG_PYTHON` set to a Python with the bindings' requirements (the
   repository's `.venv`) for the python check.
+- for the `unpack` check: the reference extractors' venv, `python3 -m
+  venv .tmp/unpack-venv && .tmp/unpack-venv/bin/pip install -r
+  tests/firmware/unpack/requirements.txt` (or `LADYBUG_UNPACK_VENV`),
+  `firmware/fetch.sh --linux --products --unpack`, the ESP32-C3 images,
+  and mksquashfs, unsquashfs, cpio, binwalk and zstd on the PATH.
 
 Run every ladybug and QEMU process under `timeout -s KILL N`: a guest that
 spins forever is an ordinary outcome. `emu --json` writes its one object

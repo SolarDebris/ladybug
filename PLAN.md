@@ -8202,10 +8202,10 @@ and are kept, so they have gaps.
   scanned); a container's parts and compressed streams are searched
   whole. Bounded: depth (8), total bytes written (`--max-bytes`, 1 GiB),
   entries per filesystem, each decompression by its declared size.
-  **Safety.** Every name from an archive is split into components; an
-  empty, `.` or `..` component, a NUL, or one over 255 bytes refuses the
-  entry (listed with `refused`, nothing written); a leading `/` is
-  dropped. Directories are made one component at a time and opened
+  **Safety.** Every name from an archive is split into components; a
+  `..` component, a NUL, or one over 255 bytes refuses the entry (listed
+  with `refused`, nothing written); empty and `.` components (a leading
+  `/`, cpio's `./`) are dropped. Directories are made one component at a time and opened
   without following links; files are created exclusively (a second file
   of the same name is refused, never overwrites). Symlinks, device
   nodes, fifos and sockets are never made on disk: listed with their

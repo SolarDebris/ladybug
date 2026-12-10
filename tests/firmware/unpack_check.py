@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+"""`ladybug unpack` against reference extractors (PLAN.md M33 FT-1).
+
+  unpack_check.py --ladybug L [--only NAME,...] [--keep DIR]
+
+Each case builds or takes an image, runs `ladybug unpack --json` on it and
+compares what it wrote -- every regular file's sha256, every link's target,
+the directories -- with what a reference tool extracts from the same image:
+
+  cpio-*       GNU cpio -o (newc, crc, odc) / cpio -idm
+  hostile-*    archives naming ../, absolute paths, a duplicate, a file
+               through a symlink, a device: nothing outside DIR, nothing
+               linked or made a device, the refusals listed
+  dfu-*        InfiniTime's nRF DFU zip (firmware/fetch.sh --products):
+               Python's zipfile; its MCUboot image: imgtool dumpinfo/verify
+  mcuboot      imgtool sign (an unsigned image, hash TLV): payload, version
+  esp-*        the ESP32-C3 flash images (firmware/build_esp32c3.sh):
+               esptool image-info for each app/bootloader image, ESP-IDF's
+               gen_esp32part.py for the partition table
+  uf2          MicroPython's Pico UF2 (fetch.sh --unpack): uf2conv.py
+  trx          a TRX of a gzip kernel and a squashfs: binwalk -e
+  tplink       the OpenWrt Archer C7 sysupgrade (fetch.sh --linux): binwalk's
+               offsets, Python's lzma for the kernel
+  seama        a crafted SEAMA in junk: binwalk's offset and size
+  streams      gzip, xz and zstd streams in junk: Python's gzip/lzma, zstd
+  bcmtag       a crafted BCM63xx tag: no reference tool exists here, so a
+               round trip of the writer in unpack/images.py only
+
+The Python tools come from a venv (LADYBUG_UNPACK_VENV, default
+.tmp/unpack-venv; tests/firmware/unpack/requirements.txt). Exit 77
+(skipped) when a prerequisite is missing, saying which.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import lzma
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
+IMG = os.path.join(ROOT, "firmware", "images")
+sys.path.insert(0, os.path.join(HERE, "unpack"))
+import images  # noqa: E402
+
+SKIP = 77
+OPENWRT = os.path.join(IMG, "linux", "openwrt-23.05.5-ath79-generic-tplink_archer-c7-v2-squashfs-sysupgrade.bin")
+DFU = os.path.join(IMG, "dl", "products", "pinetime-mcuboot-app-dfu-1.16.1.zip")
+UF2 = os.path.join(IMG, "dl", "unpack", "RPI_PICO-20241129-v1.24.1.uf2")
+UF2CONV = os.path.join(IMG, "dl", "unpack", "uf2conv.py")
+ESP32C3 = os.path.join(IMG, "esp32c3")
+GEN_PART = os.path.join(IMG, "_tools", "esp-idf-v5.5.6", "components", "partition_table", "gen_esp32part.py")
+
+
+def sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def sha_file(p: str) -> str:
+    with open(p, "rb") as f:
+        return sha(f.read())
+
+
+class Check:
+    def __init__(self, lb: str, work: str, venv: str):
+        self.lb, self.work, self.venv = lb, work, venv
+        self.failed: list[str] = []
+        self.passed = 0
+
+    def tool(self, name: str) -> str:
+        return os.path.join(self.venv, "bin", name)
+
+    def ok(self, name: str, cond: bool, why: str = "") -> bool:
+        if cond:
+            self.passed += 1
+        else:
+            self.failed.append(f"{name}: {why}")
+            print(f"FAIL {name}: {why}")
+        return cond
+
+    def dir(self, name: str) -> str:
+        d = os.path.join(self.work, name)
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        return d
+
+    def unpack(self, path: str, out: str, *extra: str) -> dict:
+        r = subprocess.run(["timeout", "-s", "KILL", "300", self.lb, "unpack", path, "-o", out, "--json", *extra],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            j = json.loads(r.stdout)
+        except ValueError:
+            raise RuntimeError(f"unpack {path}: exit {r.returncode}, no JSON: {r.stderr.decode()[-500:]}")
+        j["_exit"] = r.returncode
+        return j
+
+
+def nodes(found, depth=0):
+    """Every node of a ladybug.unpack/1 tree, with its parent file record."""
+    for n in found:
+        yield n
+        for f in n["files"]:
+            yield from nodes(f.get("found", []), depth + 1)
+
+
+def first(j: dict, fmt: str) -> dict | None:
+    for n in nodes(j["found"]):
+        if n["format"] == fmt:
+            return n
+    return None
+
+
+def ref_tree(d: str) -> dict:
+    """{relpath: ("file", sha) | ("link", target) | ("dir",)} of an extraction."""
+    out = {}
+    for base, dirs, files in os.walk(d):
+        for n in dirs + files:
+            p = os.path.join(base, n)
+            rel = os.path.relpath(p, d)
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("link", os.readlink(p))
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ("dir",)
+            elif stat.S_ISREG(st.st_mode):
+                out[rel] = ("file", sha_file(p))
+            else:
+                out[rel] = ("node",)
+    return out
+
+
+def norm(p: str) -> str:
+    return "/".join(c for c in p.split("/") if c not in ("", "."))
+
+
+def our_tree(node: dict, out: str) -> tuple[dict, list]:
+    """The same map from a node's files, each written file's bytes read back
+    from disk; and the records that disagree with their own sha256."""
+    t, bad = {}, []
+    for f in node["files"]:
+        rel = norm(f["path"])
+        if f["kind"] == "file":
+            if f.get("out") is None:
+                t[rel] = ("unwritten", f.get("refused") or f.get("bad"))
+                continue
+            got = sha_file(os.path.join(out, f["out"]))
+            if got != f["sha256"]:
+                bad.append(rel)
+            t[rel] = ("file", got)
+        elif f["kind"] == "symlink":
+            t[rel] = ("link", f["target"])
+        elif f["kind"] == "dir":
+            t[rel] = ("dir",)
+        else:
+            t[rel] = ("node",)
+    # Directories implied by a file's path.
+    for rel in list(t):
+        parts = rel.split("/")
+        for i in range(1, len(parts)):
+            t.setdefault("/".join(parts[:i]), ("dir",))
+    return t, bad
+
+
+def compare_tree(c: Check, name: str, node: dict | None, out: str, ref: dict, nodes_ok: bool = True) -> None:
+    if not c.ok(name, node is not None, "nothing found"):
+        return
+    ours, bad = our_tree(node, out)
+    c.ok(f"{name} sha256 fields", not bad, f"{bad[:5]}")
+    if not nodes_ok:
+        ref = {k: v for k, v in ref.items() if v != ("node",)}
+        ours = {k: v for k, v in ours.items() if v != ("node",)}
+    missing = sorted(k for k in ref if k not in ours)
+    extra = sorted(k for k in ours if k not in ref)
+    diff = sorted(k for k in ref if k in ours and ours[k] != ref[k])
+    c.ok(f"{name} tree", not missing and not extra and not diff,
+         f"missing {missing[:5]} extra {extra[:5]} differ {[(k, ours[k], ref[k]) for k in diff[:3]]}")
+    nfiles = sum(1 for v in ref.values() if v[0] == "file")
+    print(f"  {name}: {nfiles} files, {len(ref)} names against the reference")
+
+
+def source_tree(d: str) -> None:
+    """Files of awkward sizes, nested directories, links, a hard link pair,
+    an empty directory."""
+    os.makedirs(os.path.join(d, "bin"))
+    os.makedirs(os.path.join(d, "etc", "init.d"))
+    os.makedirs(os.path.join(d, "empty"))
+    os.makedirs(os.path.join(d, "usr", "lib", "deep", "er"))
+    for i, n in enumerate([0, 1, 3, 4095, 4096, 4097, 70000, 300000]):
+        with open(os.path.join(d, "usr", "lib", f"f{n}"), "wb") as f:
+            f.write(images.payload(n, i + 100))
+    with open(os.path.join(d, "bin", "busybox"), "wb") as f:
+        f.write(images.payload(150000, 7))
+    with open(os.path.join(d, "etc", "init.d", "rcS"), "w") as f:
+        f.write("#!/bin/sh\necho hello\n")
+    with open(os.path.join(d, "usr", "lib", "deep", "er", "x"), "w") as f:
+        f.write("deep")
+    os.symlink("busybox", os.path.join(d, "bin", "sh"))
+    os.symlink("/bin/busybox", os.path.join(d, "bin", "ls"))
+    os.symlink("../../etc/init.d/rcS", os.path.join(d, "usr", "lib", "rc"))
+    os.link(os.path.join(d, "bin", "busybox"), os.path.join(d, "bin", "hard"))
+
+
+# --- cases ---------------------------------------------------------------------
+
+def case_cpio(c: Check) -> None:
+    d = c.dir("cpio")
+    src = os.path.join(d, "src")
+    os.makedirs(src)
+    source_tree(src)
+    names = subprocess.run(["find", "."], cwd=src, stdout=subprocess.PIPE, check=True).stdout
+    names = b"\n".join(sorted(names.split(b"\n"))[1:]) + b"\n"
+    for fmt in ("newc", "crc", "odc"):
+        arc = os.path.join(d, f"a.{fmt}.cpio")
+        with open(arc, "wb") as f:
+            subprocess.run(["cpio", "-o", "--quiet", "-H", fmt], cwd=src, input=names, stdout=f, check=True)
+        ref = os.path.join(d, f"ref-{fmt}")
+        os.makedirs(ref)
+        with open(arc, "rb") as f:
+            subprocess.run(["cpio", "-idm", "--quiet", "--no-absolute-filenames"], cwd=ref, stdin=f, check=True)
+        out = os.path.join(d, f"out-{fmt}")
+        j = c.unpack(arc, out)
+        compare_tree(c, f"cpio-{fmt}", first(j, "cpio"), out, ref_tree(ref))
+
+
+def no_escape(c: Check, name: str, parent: str, out: str) -> None:
+    c.ok(f"{name} nothing beside DIR", sorted(os.listdir(parent)) == ["out"], f"{os.listdir(parent)}")
+    for base, dirs, files in os.walk(out):
+        for n in dirs + files:
+            st = os.lstat(os.path.join(base, n))
+            c.ok(f"{name} {n} is a plain file or directory",
+                 stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode), oct(st.st_mode))
+
+
+def case_hostile(c: Check) -> None:
+    d = c.dir("hostile")
+    for kind, data in [("cpio", images.hostile_cpio()),
+                       ("zip", images.zip_named([("../zipescape", b"x"), ("/abs/zip", b"abs"), ("ok/file", b"ok"),
+                                                 ("ok/../../zipescape2", b"y"), ("ok/file", b"again")]))]:
+        arc = os.path.join(d, f"h.{kind}")
+        with open(arc, "wb") as f:
+            f.write(data)
+        parent = os.path.join(d, f"p-{kind}")
+        os.makedirs(parent)
+        out = os.path.join(parent, "out")
+        j = c.unpack(arc, out)
+        n = first(j, kind)
+        if not c.ok(f"hostile-{kind}", n is not None, "nothing found"):
+            continue
+        no_escape(c, f"hostile-{kind}", parent, out)
+        refused = [f["path"] for f in n["files"] if f.get("refused")]
+        want = 3
+        c.ok(f"hostile-{kind} refusals", len(refused) == want, f"{refused}")
+        written = [f["out"] for f in n["files"] if f.get("out") and f["kind"] == "file"]
+        c.ok(f"hostile-{kind} the rest inside", all(os.path.isfile(os.path.join(out, w)) for w in written)
+             and len(written) >= 2, f"{written}")
+
+
+def case_dfu(c: Check) -> None:
+    if not os.path.exists(DFU):
+        c.ok("dfu", False, f"{DFU} missing (firmware/fetch.sh --products)")
+        return
+    d = c.dir("dfu")
+    out = os.path.join(d, "out")
+    j = c.unpack(DFU, out)
+    z = first(j, "zip")
+    ref = os.path.join(d, "ref")
+    with zipfile.ZipFile(DFU) as zf:
+        zf.extractall(ref)
+    compare_tree(c, "dfu-zip", z, out, ref_tree(ref))
+    c.ok("dfu-manifest", z is not None and z["facts"].get("nrf_dfu") is True, "not seen as a DFU package")
+    m = first(j, "mcuboot")
+    app = os.path.join(ref, "pinetime-mcuboot-app-image-1.16.1.bin")
+    mcuboot_against_imgtool(c, "dfu-mcuboot", m, out, app)
+
+
+def mcuboot_against_imgtool(c: Check, name: str, m: dict | None, out: str, img: str) -> None:
+    if not c.ok(name, m is not None, "no mcuboot found"):
+        return
+    info = subprocess.run([c.tool("imgtool"), "dumpinfo", img], stdout=subprocess.PIPE, text=True).stdout
+    hdr = int(re.search(r"hdr_size:\s+(0x[0-9a-f]+)", info).group(1), 16)
+    size = int(re.search(r"img_size:\s+(0x[0-9a-f]+)", info).group(1), 16)
+    ver = re.search(r"version:\s+(\S+)", info).group(1)
+    with open(img, "rb") as f:
+        raw = f.read()
+    body = [f for f in m["files"] if f["path"] == "image.bin"][0]
+    c.ok(f"{name} payload", body["sha256"] == sha(raw[hdr:hdr + size]) and body["offset"] == hdr,
+         f"offset {body['offset']} vs {hdr}")
+    c.ok(f"{name} version", m["facts"]["version"] == ver, f"{m['facts']['version']} vs {ver}")
+    v = subprocess.run([c.tool("imgtool"), "verify", img], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+    c.ok(f"{name} hash", m["facts"].get("sha256_ok") == ("correctly validated" in v), v[-200:])
+
+
+def case_mcuboot(c: Check) -> None:
+    d = c.dir("mcuboot")
+    body = os.path.join(d, "body.bin")
+    with open(body, "wb") as f:
+        f.write(images.payload(40000, 3))
+    img = os.path.join(d, "signed.bin")
+    subprocess.run([c.tool("imgtool"), "sign", "--header-size", "0x200", "--pad-header", "--align", "4",
+                    "--version", "1.2.3+5", "--slot-size", "0x20000", body, img], check=True,
+                   stdout=subprocess.DEVNULL)
+    out = os.path.join(d, "out")
+    j = c.unpack(img, out)
+    mcuboot_against_imgtool(c, "mcuboot", first(j, "mcuboot"), out, img)
+
+
+def node_bytes(path: str, n: dict) -> bytes:
+    with open(path, "rb") as f:
+        f.seek(n["offset"])
+        return f.read(n["size"])
+
+
+def esp_against_esptool(c: Check, name: str, n: dict, data: bytes) -> None:
+    d = c.dir(name)
+    p = os.path.join(d, "img.bin")
+    with open(p, "wb") as f:
+        f.write(data)
+    info = subprocess.run([c.tool("esptool"), "image-info", p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True).stdout
+    segs = [(int(m.group(1)), int(m.group(2), 16), int(m.group(3), 16), int(m.group(4), 16))
+            for m in re.finditer(r"^\s+(\d+)\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)", info, re.M)]
+    ours = [f for f in n["files"] if f["path"].startswith("segment")]
+    good = len(segs) == len(ours) and len(segs) > 0
+    for (i, ln, addr, off), f in zip(segs, ours):
+        good = good and f["path"] == f"segment{i}-0x{addr:08x}.bin" and f["size"] == ln and \
+            f["offset"] == off + 8 and f["sha256"] == sha(data[off + 8:off + 8 + ln])
+    c.ok(f"{name} segments", good, f"esptool {segs[:3]} ours {[(f['path'], f['size'], f['offset']) for f in ours[:3]]}")
+    c.ok(f"{name} checksum", n["facts"]["checksum_ok"] == ("(valid)" in info.split("Checksum:")[1].split("\n")[0]),
+         info[-300:])
+    if "Validation hash" in info:
+        c.ok(f"{name} hash", n["facts"].get("sha256_ok") == ("(valid)" in info.split("Validation hash:")[1].split("\n")[0]),
+             "")
+    m = re.search(r"Project name: (\S+)", info)
+    if m:
+        c.ok(f"{name} project", n["facts"].get("project") == m.group(1), f"{n['facts'].get('project')}")
+
+
+def case_esp(c: Check) -> None:
+    flashes = sorted(os.path.join(ESP32C3, d, "flash.bin") for d in os.listdir(ESP32C3)) if os.path.isdir(ESP32C3) else []
+    flashes = [f for f in flashes if os.path.exists(f)]
+    if not c.ok("esp", flashes != [], f"no {ESP32C3}/*/flash.bin (firmware/build_esp32c3.sh)"):
+        return
+    for fl in flashes[:3]:
+        app = os.path.basename(os.path.dirname(fl))
+        d = c.dir(f"esp-{app}")
+        out = os.path.join(d, "out")
+        j = c.unpack(fl, out)
+        boot = [n for n in j["found"] if n["format"] == "esp-image"]
+        if c.ok(f"esp-{app} bootloader", len(boot) == 1 and boot[0]["offset"] == 0, "no image at 0"):
+            esp_against_esptool(c, f"esp-{app}-boot", boot[0], node_bytes(fl, boot[0]))
+        pt = [n for n in j["found"] if n["format"] == "esp-partitions"]
+        if not c.ok(f"esp-{app} table", len(pt) == 1 and pt[0]["offset"] == 0x8000, "no table at 0x8000"):
+            continue
+        csv = subprocess.run([sys.executable, "-I", GEN_PART, "-q", os.path.join(os.path.dirname(fl), "partition-table.bin")],
+                             stdout=subprocess.PIPE, text=True).stdout
+        rows = [l.split(",") for l in csv.splitlines() if l and not l.startswith("#")]
+        facts = pt[0]["facts"]
+        for r in rows:
+            fact = facts.get(f"partition {r[0]}", "")
+            c.ok(f"esp-{app} partition {r[0]}", f" {int(r[3], 16):#010x} " in f" {fact.split(' ')[1]} ", f"{fact} vs {r}")
+        with open(fl, "rb") as f:
+            flash = f.read()
+        for f in pt[0]["files"]:
+            if f.get("bad"):
+                continue
+            c.ok(f"esp-{app} {f['path']} bytes", f["sha256"] == sha(flash[f["offset"]:f["offset"] + f["size"]]), "")
+            for sub in f.get("found", []):
+                if sub["format"] == "esp-image":
+                    with open(os.path.join(out, f["out"]), "rb") as fh:
+                        fh.seek(sub["offset"])
+                        esp_against_esptool(c, f"esp-{app}-{f['path']}", sub, fh.read(sub["size"]))
+
+
+def case_uf2(c: Check) -> None:
+    if not c.ok("uf2", os.path.exists(UF2) and os.path.exists(UF2CONV), "firmware/fetch.sh --unpack not run"):
+        return
+    d = c.dir("uf2")
+    ref = os.path.join(d, "ref.bin")
+    subprocess.run([c.tool("python"), "-I", UF2CONV, UF2, "-o", ref], check=True, stdout=subprocess.DEVNULL)
+    out = os.path.join(d, "out")
+    j = c.unpack(UF2, out)
+    n = first(j, "uf2")
+    if c.ok("uf2 found", n is not None and len(n["files"]) == 1, "no uf2"):
+        c.ok("uf2 image", n["files"][0]["sha256"] == sha_file(ref), n["files"][0]["path"])
+
+
+def case_trx(c: Check) -> None:
+    d = c.dir("trx")
+    kernel = gzip.compress(images.payload(60000, 5), mtime=0)
+    rootfs = images.payload(30000, 6)
+    loader = images.payload(1000, 7)
+    p = os.path.join(d, "fw.trx")
+    with open(p, "wb") as f:
+        f.write(images.trx([loader, kernel, rootfs]))
+    subprocess.run(["timeout", "-s", "KILL", "120", "binwalk", "-q", "-e", "-C", os.path.join(d, "bw"), p],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ref = {}
+    for base, _, files in os.walk(os.path.join(d, "bw")):
+        for n in files:
+            m = re.match(r"partition_(\d+)\.bin", n)
+            if m:
+                ref[int(m.group(1))] = sha_file(os.path.join(base, n))
+    out = os.path.join(d, "out")
+    j = c.unpack(p, out)
+    t = first(j, "trx")
+    ours = {int(f["path"][len("partition"):]): f["sha256"] for f in t["files"]} if t else {}
+    c.ok("trx parts", ours == ref and len(ref) == 3, f"ours {ours} binwalk {ref}")
+    c.ok("trx crc", t is not None and t["facts"]["crc_ok"] is True, "")
+    gz = first(j, "gzip")
+    c.ok("trx kernel gunzipped", gz is not None and gz["files"][0]["sha256"] == sha(gzip.decompress(kernel)), "")
+
+
+def case_tplink(c: Check) -> None:
+    if not c.ok("tplink", os.path.exists(OPENWRT), f"{OPENWRT} missing (firmware/fetch.sh --linux)"):
+        return
+    d = c.dir("tplink")
+    scan = subprocess.run(["timeout", "-s", "KILL", "120", "binwalk", OPENWRT], stdout=subprocess.PIPE, text=True).stdout
+    hits = {m.group(2).split(",")[0].strip(): int(m.group(1)) for m in re.finditer(r"^(\d+)\s+0x[0-9A-F]+\s+(.*)$", scan, re.M)}
+    out = os.path.join(d, "out")
+    j = c.unpack(OPENWRT, out)
+    t = first(j, "tplink")
+    if not c.ok("tplink header", t is not None and t["offset"] == 0, "no TP-Link header at 0"):
+        return
+    parts = {f["path"]: f for f in t["files"]}
+    c.ok("tplink kernel at binwalk's LZMA", parts["kernel"]["offset"] == hits.get("LZMA compressed data"),
+         f"{parts['kernel']['offset']} vs {hits}")
+    c.ok("tplink rootfs at binwalk's SquashFS", parts["rootfs"]["offset"] == hits.get("SquashFS file system"),
+         f"{parts['rootfs']['offset']} vs {hits}")
+    with open(OPENWRT, "rb") as f:
+        raw = f.read()
+    k = parts["kernel"]
+    ref = lzma.decompress(raw[k["offset"]:k["offset"] + k["size"]], format=lzma.FORMAT_ALONE)
+    lz = first(j, "lzma")
+    c.ok("tplink kernel unlzma'd", lz is not None and lz["files"][0]["sha256"] == sha(ref), "")
+
+
+def case_seama(c: Check) -> None:
+    d = c.dir("seama")
+    image = images.payload(9000, 8)
+    p = os.path.join(d, "fw.bin")
+    with open(p, "wb") as f:
+        f.write(b"\xff" * 256 + images.seama(image, ["dev=/dev/mtdblock/1", "type=firmware"]) + b"\0" * 64)
+    scan = subprocess.run(["timeout", "-s", "KILL", "120", "binwalk", p], stdout=subprocess.PIPE, text=True).stdout
+    m = re.search(r"^(\d+)\s+\S+\s+SEAMA firmware header, header size: (\d+) bytes, data size: (\d+)", scan, re.M)
+    j = c.unpack(p, os.path.join(d, "out"))
+    s = first(j, "seama")
+    if c.ok("seama found", s is not None and m is not None, f"ours {s is not None}, binwalk {scan[-300:]}"):
+        img = s["files"][0]
+        c.ok("seama at binwalk's offset and size", s["offset"] == int(m.group(1)) and
+             img["offset"] == int(m.group(2)) and img["size"] == int(m.group(3)) and img["sha256"] == sha(image),
+             f"{s['offset']} {img['offset']} {img['size']} vs {m.groups()}")
+        c.ok("seama md5", s["facts"]["md5_ok"] is True, "")
+
+
+def case_streams(c: Check) -> None:
+    d = c.dir("streams")
+    data = images.payload(100000, 9)
+    zst = subprocess.run(["zstd", "-q", "-c"], input=data, stdout=subprocess.PIPE, check=True).stdout
+    blob = (b"\0" * 100 + gzip.compress(data, mtime=0) + b"\xee" * 33 + lzma.compress(data) + b"\x11" * 7 + zst + b"\0" * 9)
+    p = os.path.join(d, "s.bin")
+    with open(p, "wb") as f:
+        f.write(blob)
+    j = c.unpack(p, os.path.join(d, "out"))
+    got = sorted((n["format"], n["files"][0]["sha256"]) for n in j["found"])
+    want = sorted([("gzip", sha(gzip.decompress(gzip.compress(data)))), ("xz", sha(lzma.decompress(lzma.compress(data)))),
+                   ("zstd", sha(data))])
+    c.ok("streams", got == want, f"{got}")
+
+
+def case_bcmtag(c: Check) -> None:
+    print("  bcmtag: no reference tool here (binwalk has no BCM63xx tag); a round trip of the writer only")
+    d = c.dir("bcmtag")
+    rootfs, kernel = images.payload(5000, 10), images.payload(3000, 11)
+    p = os.path.join(d, "fw.bin")
+    with open(p, "wb") as f:
+        f.write(images.bcmtag(rootfs, kernel))
+    j = c.unpack(p, os.path.join(d, "out"))
+    t = first(j, "bcmtag")
+    got = {f["path"]: f["sha256"] for f in t["files"]} if t else {}
+    c.ok("bcmtag", got == {"rootfs": sha(rootfs), "kernel": sha(kernel)} and t["facts"]["header_crc_ok"], f"{got}")
+
+
+CASES = {
+    "cpio": case_cpio, "hostile": case_hostile, "dfu": case_dfu, "mcuboot": case_mcuboot, "esp": case_esp,
+    "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams,
+    "bcmtag": case_bcmtag,
+}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ladybug", required=True)
+    ap.add_argument("--only", default="")
+    ap.add_argument("--keep", default="")
+    a = ap.parse_args()
+    venv = os.environ.get("LADYBUG_UNPACK_VENV", os.path.join(ROOT, ".tmp", "unpack-venv"))
+    missing = [t for t in ("cpio", "binwalk", "zstd", "mksquashfs", "unsquashfs") if not shutil.which(t)]
+    if missing:
+        print(f"unpack_check: skipped: {', '.join(missing)} not installed")
+        return SKIP
+    if subprocess.run([os.path.join(venv, "bin", "python"), "-c", "import esptool, imgtool, jefferson, ubireader"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode if os.path.exists(
+            os.path.join(venv, "bin", "python")) else True:
+        print(f"unpack_check: skipped: no reference venv at {venv} (python3 -m venv {venv} && "
+              f"{venv}/bin/pip install -r tests/firmware/unpack/requirements.txt)")
+        return SKIP
+    for need, what in [(OPENWRT, "firmware/fetch.sh --linux"), (DFU, "firmware/fetch.sh --products"),
+                       (UF2, "firmware/fetch.sh --unpack"), (GEN_PART, "firmware/build_esp32c3.sh"),
+                       (os.path.join(ESP32C3, "hello_world", "flash.bin"), "firmware/build_esp32c3.sh")]:
+        if not os.path.exists(need):
+            print(f"unpack_check: skipped: {need} missing ({what})")
+            return SKIP
+    work = a.keep or tempfile.mkdtemp(prefix="unpack-check-")
+    os.makedirs(work, exist_ok=True)
+    c = Check(os.path.abspath(a.ladybug), work, venv)
+    only = [x for x in a.only.split(",") if x]
+    try:
+        for name, f in CASES.items():
+            if only and name not in only:
+                continue
+            try:
+                f(c)
+            except Exception as e:  # a case that cannot run is a failure, said
+                c.ok(name, False, f"{type(e).__name__}: {e}")
+    finally:
+        if not a.keep:
+            shutil.rmtree(work, ignore_errors=True)
+    print(f"unpack_check: {c.passed} passed, {len(c.failed)} failed")
+    return 1 if c.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
