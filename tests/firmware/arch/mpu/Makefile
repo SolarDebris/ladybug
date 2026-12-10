@@ -24,16 +24,30 @@ BOARD_m55 := -DUART_BASE=0x59303000u -DPMSA8 -DPMSA81
 CC := clang
 CFLAGS := --target=$(TARGET_$(CPU)) -mcpu=cortex-$(CPU) -mfloat-abi=soft -mthumb -O1 -g \
           -ffreestanding -fno-builtin -nostdlib -Wall -Wextra -Wno-unused-parameter $(BOARD_$(CPU))
-TESTS_v7 := t_pmsa7 t_task
-TESTS_v8 := t_pmsa8 t_task
+# The FP tests (tail-chaining with lazy and immediate FP stacking, MLSPERR)
+# on the cores with an FPU in their QEMU board, built for it (softfp: the
+# runtime stays soft). Not t_lsperr on the M55: QEMU's MVE LTPSIZE, which
+# ladybug does not have, faults its LE after the FP frame (PLAN.md M33 FT-2).
+FPU_m4 := fpv4-sp-d16
+FPU_m7 := fpv5-d16
+FPU_m33 := fpv5-sp-d16
+FPU_m55 := fpv5-sp-d16
+FP_TESTS_m4 := t_tailfp t_lsperr
+FP_TESTS_m7 := t_tailfp t_lsperr
+FP_TESTS_m33 := t_tailfp t_lsperr
+FP_TESTS_m55 := t_tailfp
+FP_TESTS := $(FP_TESTS_$(CPU))
+TESTS_v7 := t_pmsa7 t_task t_unstk
+TESTS_v8 := t_pmsa8 t_task t_unstk
 TESTS_m3 := $(TESTS_v7)
 TESTS_m4 := $(TESTS_v7)
 TESTS_m7 := $(TESTS_v7)
 TESTS_m33 := $(TESTS_v8)
 TESTS_m55 := $(TESTS_v8)
-TESTS := $(TESTS_$(CPU))
+TESTS := $(TESTS_$(CPU)) $(FP_TESTS)
 OUT := build/$(CPU)
 all: $(TESTS:%=$(OUT)/%.elf)
+$(FP_TESTS:%=$(OUT)/%.o): CFLAGS += -mfloat-abi=softfp -mfpu=$(FPU_$(CPU))
 $(OUT)/%.o: src/%.c src/rt.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -c -o $@ $<

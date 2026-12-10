@@ -122,6 +122,23 @@ pub const FPCCR_RESET: u32 = 0xc000_0000;
 pub const FPCCR_ASPEN: u32 = 1 << 31;
 pub const FPCCR_LSPEN: u32 = 1 << 30;
 pub const FPCCR_LSPACT: u32 = 1 << 0;
+// Who a lazily reserved FP context belongs to, and which faults it could
+// take (UpdateFPCCR): USER, S, THREAD, and the RDY bits.
+pub const FPCCR_USER: u32 = 1 << 1;
+pub const FPCCR_S: u32 = 1 << 2;
+pub const FPCCR_THREAD: u32 = 1 << 3;
+pub const FPCCR_HFRDY: u32 = 1 << 4;
+pub const FPCCR_MMRDY: u32 = 1 << 5;
+pub const FPCCR_BFRDY: u32 = 1 << 6;
+pub const FPCCR_SFRDY: u32 = 1 << 7;
+pub const FPCCR_MONRDY: u32 = 1 << 8;
+pub const FPCCR_UFRDY: u32 = 1 << 10;
+/// The bits of FPCCR a write sets (QEMU's nvic_writel): ARMv7-M's; ARMv8-M's
+/// from Secure state, all but RES0 (25:11); and without the Security
+/// Extension, where S, SFRDY, TS, CLRONRETS and LSPENS are RAZ/WI.
+pub const FPCCR_V7_BITS: u32 = 0xc000_017b;
+pub const FPCCR_V8_BITS: u32 = 0xfc00_07ff;
+pub const FPCCR_V8_NS_BITS: u32 = 0xd000_077b;
 
 /// ARMv6-M's CCR is read-only: STKALIGN and UNALIGN_TRP read as one.
 pub const V6M_CCR: u32 = (1 << 9) | (1 << 3);
@@ -495,6 +512,14 @@ pub const Nvic = struct {
 
     pub fn canPreempt(self: *const Nvic, id: u32, primask: u32, faultmask: u32, basepri: u32) bool {
         return self.canPreemptM(id, .single(primask, faultmask, basepri));
+    }
+
+    /// Could exception `id` be taken at execution priority `running` --
+    /// enabled and more urgent? HardFault only against -1 (QEMU's
+    /// armv7m_nvic_get_ready_status, for FPCCR's RDY bits).
+    pub fn ready(self: *const Nvic, id: u32, running: i16) bool {
+        if (id == HARDFAULT) return running > -1;
+        return self.isEnabled(id) and self.faultEnabled(id) and self.groupOf(id) < running;
     }
 
     /// Is anything pending and enabled, even if masked? WFI wakes on that.
@@ -879,7 +904,7 @@ pub const Nvic = struct {
             0xde8 => if (secure) {
                 self.sfar = (self.sfar & ~mask) | v;
             },
-            0xf34 => self.fpccr = ((self.fpccr & ~mask) | v) & 0xc000_017b,
+            0xf34 => self.fpccr = ((self.fpccr & ~mask) | v) & (if (!self.v8m) FPCCR_V7_BITS else if (self.security) FPCCR_V8_BITS else FPCCR_V8_NS_BITS),
             0xf38 => self.fpcar = ((self.fpcar & ~mask) | v) & 0xffff_fff8,
             0xf3c => self.fpdscr = ((self.fpdscr & ~mask) | v) & 0x07c0_0000,
             0xf00 => {
