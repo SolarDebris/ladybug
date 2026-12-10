@@ -1,0 +1,34 @@
+{
+  "name": "nucleo-g474re-busfuzz",
+  "description": "PLAN.md M33 FT-5: the IO-2 board (tests/firmware/io/g474-bus.json) for firmware/io/stm32g474-busfuzz, its bus devices fed from typed fuzz streams: I2C1's sensor at 0x48 (a FIFO count at 0x3a, the FIFO from 0x3b; its data-ready pin on EXTI0, IRQ 6, the controller's third line) and SPI1's W25Q32 (flash.img beside this file, read-only, holding the config). fuzz_bus_check.py copies it into its scratch directory with the flash file.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x08000000", "size": "512K" },
+    { "name": "flash_alias", "kind": "alias", "base": "0x00000000", "size": "512K", "target": "0x08000000" },
+    { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "128K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x08000000",
+  "peripherals": [
+    { "name": "rcc", "plugin": "../../../plugins/lib/stm32.lua", "model": "rcc", "base": "0x40021000", "size": "0x400", "args": { "family": "g4" } },
+    { "name": "flash_if", "plugin": "../../../plugins/lib/stm32.lua", "model": "flash", "base": "0x40022000", "size": "0x400", "args": { "family": "l4" } },
+    { "name": "pwr", "plugin": "../../../plugins/lib/stm32.lua", "model": "pwr", "base": "0x40007000", "size": "0x400", "args": { "family": "l4" } },
+    { "name": "syscfg", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x40010000", "size": "0x400" },
+    { "name": "lpuart1", "plugin": "../../../plugins/lib/stm32.lua", "model": "usart", "base": "0x40008000", "size": "0x400", "irq": 91, "args": { "layout": "v2" } },
+    { "name": "gpioa", "plugin": "../../../plugins/lib/stm32.lua", "model": "gpio", "base": "0x48000000", "size": "0x400", "args": { "layout": "v2", "moder": "0xabffffff", "pupdr": "0x64000000" } },
+    { "name": "gpiob", "plugin": "../../../plugins/lib/stm32.lua", "model": "gpio", "base": "0x48000400", "size": "0x400", "args": { "layout": "v2", "moder": "0xffffebff", "pupdr": "0x00000100" } },
+    { "name": "i2c1", "plugin": "../../../plugins/lib/stm32.lua", "model": "i2c", "base": "0x40005400", "size": "0x400", "irqs": [31, 32, 6],
+      "args": { "layout": "v2", "devices": [
+        { "type": "sensor", "addr": "0x48", "width": 1, "fuzz": true,
+          "regs": { "0x3a": 4, "0x3b": "0x11", "0x3c": "0x22", "0x3d": "0x33", "0x3e": "0x44" },
+          "int": { "line": 2, "every": 4000 } } ] } },
+    { "name": "spi1", "plugin": "../../../plugins/lib/stm32.lua", "model": "spi", "base": "0x40013000", "size": "0x400", "irq": 35,
+      "files": { "flash": { "path": "flash.img" } },
+      "args": { "layout": "v2", "devices": [
+        { "type": "spinor", "cs": "PA4", "size": "4M", "jedec": "0xef4016", "file": "flash", "fuzz": true } ] } }
+  ],
+  "nvic_irqs": 102,
+  "nvic_prio_bits": 4,
+  "unmapped": "log"
+}

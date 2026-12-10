@@ -197,6 +197,7 @@ unary not) are all a register model needs. Mask what you store:
 | `dev:net_send(frame)`, `dev:net_recv()`, `dev:net_pending()` | the Ethernet port the machine file's `"net"` gives it: a frame out, the next frame in (or nil), is one waiting (false with no port) (docs/devices.md) |
 | `dev:usb_next()`, `dev:usb_done(id, status, data \| actual)`, `dev:usb_pending()` | the USB port the machine file's `"usb"` gives a device controller: the host's next event (`"reset"`; `"urb", id, ep, is_in, setup, data, length, flags`; `"unlink", id`; or nil), an URB's result (status 0 or a negative errno, IN data or the OUT count), is an event waiting (false with no port) (docs/devices.md) |
 | `dev:fuzz_active()` | has this run been given a fuzz input (a fuzzer's exec, `emu --input`)? False during the boot to a fuzzing start point, where the input is still empty: a device that feeds the guest from the input (the ESP32-C3 UART's `"rx": "fuzz"`) stays quiet until then. Consumes nothing |
+| `dev:fuzz_stream(name)` | a typed fuzz input's record `name` (PLAN.md M33 FT-5; docs/devices.md's "Fuzzing through the bus devices") as a string -- `""` when the input has none or is plain, `nil` while no input is given at all (so a device does not settle on "none" during the boot to the start point). The device keeps its own position in it, in its state. `fuzz_input` and `fuzz_active` read the typed input's default record |
 
 ## Timers
 

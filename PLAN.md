@@ -8610,6 +8610,45 @@ and are kept, so they have gaps.
   replay; unit tests); the mutators (unit tests: each kind's mutation
   keeps the container parseable, non-container inputs mutate as
   before); the app, its bugs and the check with the comparison.
+
+  *Done (2026-12-10).* As designed, in four commits. src/fuzz/streams.zig
+  (format, `Mutator`); `InputStream.setFuzz/given/named` (space.zig), used
+  by the fuzzer's exec (console-input mode too: the console takes the
+  default record), `emu --input` and the C API; `dev:fuzz_stream` (device
+  and lua_plugin); busdev.lua's `"fuzz"` and `"int"`, `busdev.start` and
+  `busdev.tick`, stm32.lua's `i2c.tick` and two `busdev.start` calls (no
+  device has `"int"` in any existing machine, so nothing existing
+  schedules anything new; io's bus check passes unchanged). The app is
+  firmware/io/stm32g474-busfuzz (build_io.sh `g474busfuzz`, pinned
+  0d2796be..., two builds the same bytes), the machine
+  tests/firmware/io/g474-busfuzz.json, the check `fuzz-bus`
+  (tests/firmware/fuzz_bus_check.py, gate/fuzz.py). Each bus is set up
+  by the task that uses it, so a machine without that controller boots
+  to the task's start with nothing read, and each task's "done" line is
+  printed by main after it returns (a smashed frame faults before it:
+  the first version printed it inside the task, and the FIFO overflow
+  ended the exec as ok). *Measured, Debug build, 4000 execs, seed 1,
+  400k instructions an exec:* typed streams find the flash header's
+  length (patched to 258) at exec 240, the data-ready timing (a burst of
+  small gaps, nine pulses in one drain) at exec 5 and the FIFO count (63)
+  at exec 32, each twice the same and replayed alone in a fresh
+  directory to the fuzzer's stop and instruction count (`--snapshot-at
+  pc=<task>` gives the boot's count to subtract). Plain `"unmapped":
+  "fuzz"` with the controller taken out finds none of them in the same
+  4000 -- nor in 40000 (config 112 edges, sensor 50 against the typed
+  run's 282; sample cannot: nothing raises the pin). Typed runs ~650
+  execs/s against plain's ~2000 in Debug (the Lua devices). *Tests:*
+  streams.zig's four (format, malformed input, havoc's random numbers
+  unchanged for a plain input, each kind's mutation keeping the records
+  and reaching the planted values), space.zig's typed default stream,
+  lua_plugin.zig's busdev test through the STM32 I2C v2 model (replies,
+  the pin's gaps, an EEPROM patch replaced by a write, the default stream
+  untouched); the gate's `fuzz-bus`, with `fuzz`, `fuzz-bugs`,
+  `fuzz-boot`, `io-net` and `io-usb` unchanged. *Not done:* `ladybug
+  fuzz --replay` (the existing `emu --input` path replays, tested);
+  `"int"` on the nRF TWIM/SPIM and ESP controllers (their tick needs the
+  same one line); AFL's custom mutator for the container; typed streams
+  for `"net"`/`"usb"`; cmplog's input-to-state across records.
 - **FT-7. The model library wider** (M a family). 69 models over
   STM32F1/F2/F4/F7/L4/G4, nRF51/52, the RP2040, ESP32-C3/S3 and the
   FE310. Next by what devices in the field carry: STM32H7 (the I2C and
