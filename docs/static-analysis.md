@@ -124,9 +124,12 @@ the ESP32-C3's SYSTIMER, stored by `systimer_hal_init(&hal)` as
 found.
 
 Device space is the Cortex-M peripheral and system regions, the ESP32-C3's
-peripheral window, or (other images) anything outside the image's own
-segments. Cortex-M and RISC-V are walked; other architectures get the facts
-and a `note`.
+peripheral window, MIPS32's KSEG1 (0xa0000000-0xbfffffff) less the
+image's own memory seen uncached, or (other images) anything outside the
+image's own segments. Cortex-M, RISC-V, MIPS32 and the A profile (A32 and
+AArch64) are walked; Xtensa and x86 get the facts and a `note`. On the A
+profile a store outside the image counts as a device access: a boot that
+copies its vectors to 0 shows them as one (PLAN.md M33 FT-7).
 
 What it cannot see: an address from what is not a constant there -- a
 pointer read from the heap, a context a caller built at run time, a table

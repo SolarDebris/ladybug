@@ -8271,6 +8271,28 @@ and are kept, so they have gaps.
   said the SPI v2 model covered the H7, which it cannot (the H7's SPI has
   CFG1/CFG2 and TXDR/RXDR at 0x20/0x30): the manifest never wired it
   there, the comment is fixed.
+
+  *Done, triage's device map for MIPS32 and the A profile (2026-12-10);
+  Xtensa left.* `regsFor` knows arm-a (A32, lr), arm-a64 (x30) and mips32
+  (r31: JAL's link is the address past its delay slot, which ends the
+  block, so a call is found as on the others); `machineText` gives each
+  its walk machine (MIPS at the physical address of its KSEG0 image); a
+  MIPS image's devices are KSEG1 less its own memory (layout `mips`); the
+  A profile keeps `outside_image`. Unit test: a lifted MIPS function's
+  UART store, poll and JAL (triage.zig). Measured on the gate's test
+  firmware: the MIPS t_alu.elf (EL) maps its Malta UART (THR 0xb80003f8
+  written in 4 functions, LSR read in 6; 39 functions, no lift failures),
+  the AArch64 t_alu.elf the virt PL011 (DR, FR), the A32 v5te t_hello.elf
+  the Versatile PL011's FR -- and, since `outside_image` counts any store
+  outside the image, its vector copy to 0 as 16 device writes; that is
+  the A profile's open edge (a RAM map from the machine would fix it).
+  triage_check.py as it stands has no MIPS or A-profile image and still
+  passes (17/17; its ESP32 line still reads the Xtensa note). Not done:
+  Xtensa, whose windowed CALLn writes the return address into the
+  callee's a0 with the window bits in its top two bits (not equal to the
+  block's end), so the call detection needs its own rule; and a
+  triage_check line for MIPS and the A profile with a run to compare
+  against.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several
