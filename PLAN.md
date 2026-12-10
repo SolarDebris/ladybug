@@ -9657,6 +9657,14 @@ and are kept, so they have gaps.
     solve.zig did (`fuzz_seen`: every byte since the last hooked read),
     so a bit-band window's or an interrupt trigger's bytes taint the
     next load; `InputStream.watch` is the fix there too.
+  *The fixes' merge gate (2026-12-10, Debug of 617872d -- FT-12's and
+  FT-13's proofreading fixes -- against de4eae3's ReleaseFast, z3 on
+  PATH):* every check passed but unit: the solver-timeout test's wrapper
+  did not write its pid, or its child was not reaped, within 2 s on the
+  loaded host. 4f3254e retries a wrapper that never started with a long
+  timeout and waits up to 10 s for the child; unit and fmt rerun: 0
+  failed, 0 skipped. sym 58, sym-z3 61, sym-p2im and -z3 38 each,
+  link-uart all passed.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
