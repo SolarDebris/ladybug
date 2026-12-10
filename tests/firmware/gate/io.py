@@ -58,7 +58,9 @@ M31 ST-6).
                  and four slices; each member replayed alone from its
                  link log; refusals; the consoles and each side's frames
                  against two qemu-system-arm -M mps2-an385 over -netdev
-                 stream (skipped without the two images)
+                 stream; the client against the server on an STM32F407,
+                 deterministic and replayed alike (skipped without the
+                 images)
 """
 
 from . import C, HERE

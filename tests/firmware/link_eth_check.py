@@ -33,9 +33,16 @@ the server's FIN -- and exits by semihosting. Then:
              ARPs left out of what was received (one sent before the peer
              connects reaches no QEMU peer: host time); timestamps are not
              compared (QEMU links in host time: content, not timing)
+  f407       the AN385's client against the same server on an STM32F407
+             (io/stm32f407-net: ST's HAL ETH on stm32_eth.lua, its MAC
+             from the I2C EEPROM, `hz` 168 MHz): the client's console and
+             frames as against the AN385, the server's console; traces,
+             logs, pcap, clocks and states identical across runs, member
+             order and two more slices; each member replayed alone (no
+             QEMU has the F407's Ethernet)
 
-Exits 77 (skip) without qemu-system-arm or the two images
-(firmware/build_io.sh an385net an385netc).
+Exits 77 (skip) without qemu-system-arm or the three images
+(firmware/build_io.sh an385net an385netc f407net).
 """
 from __future__ import annotations
 
@@ -60,6 +67,11 @@ MAC = {"a": "52:54:00:12:34:56", "b": "52:54:00:12:34:57"}
 IMG = os.path.join(REPO, "firmware", "images", "io")
 SERVER = os.path.join(IMG, "an385-net", "app.elf")
 CLIENT = os.path.join(IMG, "an385-net-client", "app.elf")
+F407 = os.path.join(IMG, "stm32f407-net", "app.elf")
+F407_MACHINE = os.path.join(HERE, "io", "f407-net.json")
+# The F407 application's clock: 168 MHz from the HSI through the PLL.
+F407_HZ = 168_000_000
+F407_END = "30ms"
 # QEMU's mps2-an385 SYSCLK, which the firmware's SysTick (1 ms) assumes.
 HZ = 25_000_000
 # Past the client's exit (about 5.7 ms): every run ends here, whatever the
@@ -101,9 +113,9 @@ def link_file(path: str, order=("a", "b"), pcap="wire.pcap", **kw) -> str:
     return path
 
 
-def link_run(lb, lf, work, tag, *extra, timeout=600):
-    """`ladybug link --json` to END, its traces and logs under work/tag, the
-    link's pcap there too."""
+def link_run(lb, lf, work, tag, *extra, timeout=600, end=END):
+    """`ladybug link --json` to `end`, its traces and logs under work/tag,
+    the link's pcap there too."""
     d = os.path.join(work, tag)
     os.makedirs(d, exist_ok=True)
     with open(lf) as f:
@@ -113,7 +125,7 @@ def link_run(lb, lf, work, tag, *extra, timeout=600):
     with open(mine, "w") as f:
         json.dump(spec, f, indent=1)
     td, ld = os.path.join(d, "trace"), os.path.join(d, "logs")
-    r = run([lb, "link", mine, "--json", "--state-hash", "--max-time", END, "--trace-dir", td, "--link-log", ld, *extra],
+    r = run([lb, "link", mine, "--json", "--state-hash", "--max-time", end, "--trace-dir", td, "--link-log", ld, *extra],
             timeout)
     try:
         js = json.loads(r.stdout)
@@ -327,6 +339,80 @@ def part_qemu(work, first):
               f"{'' if same else ': ' + str([describe(f) for f in q_in]) + ' vs ' + str([describe(f) for f in lb_in])}")
 
 
+def f407_machine(work: str) -> str:
+    """tests/firmware/io/f407-net.json as a link's end: its packet port with
+    no source, its plugin paths absolute, the I2C EEPROM holding a's MAC
+    address (52:54:00:12:34:56, where the firmware reads it, 0xfa)."""
+    d = os.path.join(work, "f407")
+    os.makedirs(d, exist_ok=True)
+    with open(F407_MACHINE) as f:
+        m = json.load(f)
+    for p in m["peripherals"]:
+        if p["plugin"].endswith(".lua") and not os.path.isabs(p["plugin"]):
+            p["plugin"] = os.path.normpath(os.path.join(os.path.dirname(F407_MACHINE), p["plugin"]))
+        if p["name"] == "eth":
+            p["net"] = {}
+    ee = bytearray(b"\xff" * 256)
+    ee[0xfa:0x100] = mac_bytes("a")
+    with open(os.path.join(d, "eeprom.bin"), "wb") as f:
+        f.write(ee)
+    path = os.path.join(d, "f407-eth.json")
+    with open(path, "w") as f:
+        json.dump(m, f, indent=1)
+    return path
+
+
+def part_f407(lb, work, first):
+    """The AN385's client against the io apps' server on an STM32F407 (ST's
+    HAL ETH on stm32_eth.lua, 168 MHz): two MACs, two clocks, one link."""
+    print("f407")
+    mach = f407_machine(work)
+    mem1 = {m["name"]: m for m in first["members"]}
+    lf = os.path.join(work, "f407.json")
+    for tag, order, extra in (("f407-1", ("a", "b"), ()), ("f407-2", ("a", "b"), ()), ("f407-swap", ("b", "a"), ()),
+                              ("f407-half", ("a", "b"), ("--quantum", "3360")), ("f407-odd", ("a", "b"), ("--quantum", "4999"))):
+        members = {"a": {"machine": mach, "image": F407, "hz": F407_HZ}, "b": {"machine": MACHINE["b"], "image": CLIENT, "hz": HZ}}
+        with open(lf, "w") as f:
+            json.dump({"link": 1, "members": {k: members[k] for k in order},
+                       "links": [{"kind": "ethernet", "ends": ["a:eth", "b:eth"], "pcap": "wire.pcap"}], "stop": "all"}, f)
+        r, js, d = link_run(lb, lf, work, tag, *extra, timeout=900, end=F407_END)
+        if not check(r.returncode == 0 and js is not None, f"{tag}: runs (exit {r.returncode}): {r.stderr.decode()[-300:]}"):
+            return
+        mem = {m["name"]: m for m in js["members"]}
+        res = {f: digest(os.path.join(d, f)) for f in ("trace/a.trace", "trace/b.trace", "logs/a.eth.lbinput",
+                                                       "logs/b.eth.lbinput", "wire.pcap")}
+        res.update({f"{m}.{k}": mem[m][k] for m in "ab" for k in ("state_hash", "clock")})
+        if tag == "f407-1":
+            want, base = res, (js, d)
+            port = client_port(mem["b"]["emu"]["console"])
+            ca = mem["a"]["emu"]["console"]
+            check(mem["b"]["emu"]["console"] == mem1["b"]["emu"]["console"] and mem["b"]["emu"]["exit_code"] == 0,
+                  f"the client's console as against the AN385 server, its exit 0: {mem['b']['emu']['console']!r}")
+            check("eeprom: mac 52:54:00:12:34:56" in ca and ca.endswith(
+                f"tcp: connection from 192.168.7.3:{port}\n" + "tcp: echoed 8 bytes\n" * 4 + "tcp: closed\n"),
+                f"the F407 server's console: its MAC, the connection, four echoes, the close: {ca[-260:]!r}")
+            sent_here = split(pcap_frames(os.path.join(d, "wire.pcap")), "b")[0]
+            sent_an385 = split(pcap_frames(os.path.join(work, "pair1", "wire.pcap")), "b")[0]
+            check(sent_here == sent_an385, f"the client sent the {len(sent_an385)} frames it sends to the AN385 server "
+                  f"({len(sent_here)}: {[describe(x) for x in sent_here]})")
+            continue
+        diff = [k for k in want if res[k] != want[k]]
+        check(not diff, f"{tag}: traces, link logs, the pcap, clocks and states as the first run's"
+              f"{(' -- differ: ' + ', '.join(diff)) if diff else ''}")
+    js, d = base
+    for m in "ab":
+        td = os.path.join(work, f"f407-replay-{m}")
+        r = run([lb, "link", os.path.join(d, "link.json"), "--json", "--state-hash", "--replay-member", m, "--link-log",
+                 os.path.join(d, "logs"), "--trace-dir", td], 600)
+        try:
+            x = json.loads(r.stdout)["members"][0]
+        except (ValueError, IndexError, KeyError):
+            x = None
+        ok = x is not None and digest(os.path.join(td, f"{m}.trace")) == want[f"trace/{m}.trace"] and \
+            x["state_hash"] == want[f"{m}.state_hash"] and x["clock"] == want[f"{m}.clock"]
+        check(ok, f"f407: {m} alone from its link log: its trace, clock and state in the set (exit {r.returncode})")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
@@ -336,9 +422,9 @@ def main() -> int:
     if not shutil.which("qemu-system-arm"):
         print("link_eth_check: qemu-system-arm is not installed")
         return 77
-    for img in (SERVER, CLIENT):
+    for img in (SERVER, CLIENT, F407):
         if not os.path.exists(img):
-            print(f"link_eth_check: {os.path.relpath(img, REPO)} is not built (firmware/build_io.sh an385net an385netc)")
+            print(f"link_eth_check: {os.path.relpath(img, REPO)} is not built (firmware/build_io.sh an385net an385netc f407net)")
             return 77
     work = os.path.abspath(a.work) if a.work else tempfile.mkdtemp(prefix="link-eth-check-")
     os.makedirs(work, exist_ok=True)
@@ -348,6 +434,7 @@ def main() -> int:
         part_replay(lb, work, first)
         part_refused(lb, work)
         part_qemu(work, first)
+        part_f407(lb, work, first)
     if lc.failures:
         print(f"link-eth: {len(lc.failures)} FAILED")
         return 1
