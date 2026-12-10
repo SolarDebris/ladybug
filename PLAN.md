@@ -8371,6 +8371,19 @@ and are kept, so they have gaps.
   MPU lookup replaces the walk (the M side's mpu.zig PMSAv7 lookup
   carries over with DRBAR/DRSR/DRACR in place of RBAR/RASR), and its
   `setFaultRegs` the PMSA fault codes.
+  *Merge gate (2026-12-10, Debug of 96d8115 -- FT-1, FT-2 stage 1, FT-7
+  merged -- against 4abc113's ReleaseFast):* every check passed but trace,
+  trace-opt1, trace-defer and jit-a64, each differing on upy-c and upy-lua
+  alone (the tail-chain fix); against 96d8115's own ReleaseFast all four
+  126 identical; 0 failed, 0 skipped. Arch mpu-m3/m4/m7/m33/m55 2/2 each.
+  *Proofreading:* the tail-chain and FAULTMASK change is QEMU's on every
+  variant QEMU has (a v6-M t_tail on microbit shows the old behaviour
+  wrong; t_tailfp on M4/M33/M55 lazy and eager); the MPU lookup as
+  get_phys_addr_pmsav7/pmsav8_mpu_lookup; the SAU unchanged in cost.
+  Found, a fix in hand: every M3/M4/M7 restore flushes the block cache
+  (mpu regions default 8), fuzzing ~2.5x slower; a lazy-FP save the MPU
+  refuses becomes a SecureFault (QEMU: MemManage MLSPERR); v8-M
+  unstacking the MPU refuses locks up (QEMU: MUNSTKERR).
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
