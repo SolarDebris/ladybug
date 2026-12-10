@@ -23,6 +23,9 @@ the directories -- with what a reference tool extracts from the same image:
                offsets, Python's lzma for the kernel
   seama        a crafted SEAMA in junk: binwalk's offset and size
   streams      gzip, xz and zstd streams in junk: Python's gzip/lzma, zstd
+  squashfs-*   mksquashfs with each compressor (and without fragments, with
+               small blocks and fragments always, uncompressed tables), and
+               the OpenWrt rootfs: unsquashfs -d, its listing's devices
   bcmtag       a crafted BCM63xx tag: no reference tool exists here, so a
                round trip of the writer in unpack/images.py only
 
@@ -396,7 +399,13 @@ def case_uf2(c: Check) -> None:
 def case_trx(c: Check) -> None:
     d = c.dir("trx")
     kernel = gzip.compress(images.payload(60000, 5), mtime=0)
-    rootfs = images.payload(30000, 6)
+    src = os.path.join(d, "src")
+    os.makedirs(src)
+    source_tree(src)
+    subprocess.run(["mksquashfs", src, os.path.join(d, "root.sqfs"), "-comp", "xz", "-noappend", "-quiet",
+                    "-no-progress"], check=True, stdout=subprocess.DEVNULL)
+    with open(os.path.join(d, "root.sqfs"), "rb") as f:
+        rootfs = f.read()
     loader = images.payload(1000, 7)
     p = os.path.join(d, "fw.trx")
     with open(p, "wb") as f:
@@ -417,6 +426,8 @@ def case_trx(c: Check) -> None:
     c.ok("trx crc", t is not None and t["facts"]["crc_ok"] is True, "")
     gz = first(j, "gzip")
     c.ok("trx kernel gunzipped", gz is not None and gz["files"][0]["sha256"] == sha(gzip.decompress(kernel)), "")
+    os.makedirs(os.path.join(d, "sq"))
+    compare_squash(c, "trx rootfs", first(j, "squashfs"), out, os.path.join(d, "root.sqfs"), os.path.join(d, "sq"))
 
 
 def case_tplink(c: Check) -> None:
@@ -489,10 +500,74 @@ def case_bcmtag(c: Check) -> None:
     c.ok("bcmtag", got == {"rootfs": sha(rootfs), "kernel": sha(kernel)} and t["facts"]["header_crc_ok"], f"{got}")
 
 
+def unsquash(c: Check, img: str, ref: str) -> dict:
+    """unsquashfs's tree (devices it cannot make as a user are left out of
+    both sides), and its listing's device numbers."""
+    subprocess.run(["timeout", "-s", "KILL", "300", "unsquashfs", "-q", "-n", "-no-xattrs", "-d", ref, img],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return ref_tree(ref)
+
+
+def squash_devices(img: str) -> dict:
+    out = subprocess.run(["unsquashfs", "-lls", "-d", "", img], stdout=subprocess.PIPE, text=True).stdout
+    devs = {}
+    for m in re.finditer(r"^([cb])\S+\s+\S+\s+(\d+),\s+(\d+)\s+\S+\s+\S+\s+/?(.*)$", out, re.M):
+        devs[norm(m.group(4))] = ("chardev" if m.group(1) == "c" else "blockdev", int(m.group(2)), int(m.group(3)))
+    return devs
+
+
+def compare_squash(c: Check, name: str, node: dict | None, out: str, img: str, d: str) -> None:
+    compare_tree(c, name, node, out, unsquash(c, img, os.path.join(d, "ref")), nodes_ok=False)
+    if node is None:
+        return
+    ours = {norm(f["path"]): (f["kind"], f.get("major"), f.get("minor")) for f in node["files"]
+            if f["kind"] in ("chardev", "blockdev")}
+    c.ok(f"{name} devices", ours == squash_devices(img), f"{ours} vs {squash_devices(img)}")
+
+
+def case_squashfs(c: Check) -> None:
+    d = c.dir("squashfs")
+    src = os.path.join(d, "src")
+    os.makedirs(src)
+    source_tree(src)
+    with open(os.path.join(src, "usr", "lib", "sparse"), "wb") as f:
+        f.write(b"\0" * 400000 + b"tail")
+    pseudo = ["-p", "dev d 755 0 0", "-p", "dev/console c 600 0 0 5 1", "-p", "dev/sda b 660 0 0 8 0"]
+    variants = [(comp, comp, []) for comp in ("gzip", "lzo", "lz4", "xz", "zstd", "lzma")]
+    variants += [("gzip-nofrag", "gzip", ["-no-fragments"]),
+                 ("xz-4k-allfrag", "xz", ["-always-use-fragments", "-b", "4096"]),
+                 ("zstd-uncompressed", "zstd", ["-noI", "-noD", "-noF"])]
+    for tag, comp, extra in variants:
+        img = os.path.join(d, f"{tag}.sqfs")
+        subprocess.run(["mksquashfs", src, img, "-comp", comp, "-noappend", "-quiet", "-no-progress", *pseudo, *extra],
+                       check=True, stdout=subprocess.DEVNULL)
+        sub = os.path.join(d, tag)
+        os.makedirs(sub)
+        out = os.path.join(sub, "out")
+        j = c.unpack(img, out)
+        compare_squash(c, f"squashfs-{tag}", first(j, "squashfs"), out, img, sub)
+    # The OpenWrt rootfs, found inside the TP-Link file.
+    if os.path.exists(OPENWRT):
+        out = os.path.join(d, "ow-out")
+        j = c.unpack(OPENWRT, out)
+        t = first(j, "tplink")
+        sq = first(j, "squashfs")
+        if c.ok("squashfs-openwrt found", t is not None and sq is not None, "no squashfs in the rootfs"):
+            rootfs = [f for f in t["files"] if f["path"] == "rootfs"][0]
+            img = os.path.join(d, "ow.sqfs")
+            with open(OPENWRT, "rb") as f:
+                f.seek(rootfs["offset"] + sq["offset"])
+                data = f.read(sq["size"])
+            with open(img, "wb") as f:
+                f.write(data)
+            os.makedirs(os.path.join(d, "ow"))
+            compare_squash(c, "squashfs-openwrt", sq, out, img, os.path.join(d, "ow"))
+
+
 CASES = {
     "cpio": case_cpio, "hostile": case_hostile, "dfu": case_dfu, "mcuboot": case_mcuboot, "esp": case_esp,
     "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams,
-    "bcmtag": case_bcmtag,
+    "bcmtag": case_bcmtag, "squashfs": case_squashfs,
 }
 
 

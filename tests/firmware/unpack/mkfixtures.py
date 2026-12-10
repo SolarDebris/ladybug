@@ -63,6 +63,29 @@ def main() -> int:
 
     for name, data in images.fixtures().items():
         put(name, data)
+
+    # SquashFS with each compressor: blocks of 4 KiB so a small tree has
+    # whole blocks, a sparse block, fragments, a link and a device.
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "src")
+        os.makedirs(os.path.join(src, "bin"))
+        os.makedirs(os.path.join(src, "etc", "init.d"))
+        with open(os.path.join(src, "bin", "busybox"), "wb") as f:
+            f.write(images.payload(9000, 1))
+        with open(os.path.join(src, "etc", "init.d", "rcS"), "w") as f:
+            f.write("#!/bin/sh\necho hi\n")
+        with open(os.path.join(src, "etc", "zeros"), "wb") as f:
+            f.write(b"\0" * 8192 + b"end")
+        open(os.path.join(src, "etc", "empty"), "wb").close()
+        os.symlink("busybox", os.path.join(src, "bin", "sh"))
+        for comp in ("gzip", "lzo", "lz4", "xz", "zstd", "lzma"):
+            out = os.path.join(d, f"fs-{comp}.sqfs")
+            run(["mksquashfs", src, out, "-comp", comp, "-b", "4096", "-noappend", "-all-root",
+                 "-mkfs-time", "0", "-all-time", "0", "-quiet", "-no-progress",
+                 "-p", "dev d 755 0 0", "-p", "dev/console c 600 0 0 5 1"])
+            with open(out, "rb") as f:
+                put(f"fs-{comp}.sqfs", f.read())
     return 0
 
 
