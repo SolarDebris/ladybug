@@ -31,6 +31,7 @@ const esp = @import("unpack/esp.zig");
 const mcuboot = @import("unpack/mcuboot.zig");
 const zip = @import("unpack/zip.zig");
 const squashfs = @import("unpack/squashfs.zig");
+const jffs2 = @import("unpack/jffs2.zig");
 const loader = @import("../core/loader.zig");
 
 pub const Error = types.Error;
@@ -47,6 +48,7 @@ pub const Format = enum {
     mcuboot,
     zip,
     squashfs,
+    jffs2,
     gzip,
     xz,
     zstd,
@@ -82,6 +84,8 @@ const specs = [_]Spec{
     .{ .format = .mcuboot, .magic = mcuboot.magic, .alignment = 4, .parse = mcuboot.parse },
     .{ .format = .zip, .magic = zip.magic, .parse = zip.parse },
     .{ .format = .squashfs, .magic = squashfs.magic, .parse = squashfs.parse },
+    .{ .format = .jffs2, .magic = jffs2.magic_le, .alignment = 4, .parse = jffs2.parse },
+    .{ .format = .jffs2, .magic = jffs2.magic_be, .alignment = 4, .parse = jffs2.parse },
     .{ .format = .esp_partitions, .magic = esp.table_magic, .alignment = 0x1000, .parse = esp.partitions },
     .{ .format = .gzip, .magic = "\x1f\x8b\x08", .parse = gzip },
     .{ .format = .xz, .magic = "\xfd7zXZ\x00", .parse = xz },
@@ -383,8 +387,8 @@ const usage =
     \\  must not exist, or be empty), recursing into what it wrote: TRX and
     \\  the TP-Link, D-Link SEAMA and Broadcom BCM63xx headers, UF2, CPIO,
     \\  ESP partition tables and app images, MCUboot, zip and nRF DFU
-    \\  packages, SquashFS (every compressor), gzip, xz, lzma and zstd
-    \\  streams.
+    \\  packages, SquashFS (every compressor), JFFS2, gzip, xz, lzma and
+    \\  zstd streams.
     \\
     \\  Names that would leave DIR are refused; links, device nodes, fifos
     \\  and sockets are listed, not made.
@@ -697,6 +701,7 @@ test {
     _ = mcuboot;
     _ = zip;
     _ = squashfs;
+    _ = jffs2;
 }
 
 test "safePath: inside, or null" {

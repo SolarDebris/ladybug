@@ -26,6 +26,10 @@ the directories -- with what a reference tool extracts from the same image:
   squashfs-*   mksquashfs with each compressor (and without fragments, with
                small blocks and fragments always, uncompressed tables), and
                the OpenWrt rootfs: unsquashfs -d, its listing's devices
+  jffs2-*      JFFS2 images of the same tree, both endians, each compressor
+               (zlib, rtime, lzo, none; unpack/images.py's writer: no
+               mkfs.jffs2 here) and a small one with versions, a deletion,
+               a device: jefferson -d
   bcmtag       a crafted BCM63xx tag: no reference tool exists here, so a
                round trip of the writer in unpack/images.py only
 
@@ -564,10 +568,40 @@ def case_squashfs(c: Check) -> None:
             compare_squash(c, "squashfs-openwrt", sq, out, img, os.path.join(d, "ow"))
 
 
+def case_jffs2(c: Check) -> None:
+    d = c.dir("jffs2")
+    src = os.path.join(d, "src")
+    os.makedirs(src)
+    source_tree(src)
+    imgs = []
+    for endian, tag in (("<", "le"), (">", "be")):
+        for compr in ("zlib", "rtime", "lzo", "none"):
+            j = images.Jffs2(endian)
+            j.add_tree(src, compr)
+            imgs.append((f"{tag}-{compr}", j.image(), set()))
+        # jefferson extracts a deleted name ("gone": a later dirent of
+        # inode 0); the kernel does not, nor does unpack. Left out.
+        imgs.append((f"{tag}-small", images.jffs2_small(endian), {"gone"}))
+    for tag, data, skip in imgs:
+        p = os.path.join(d, f"{tag}.jffs2")
+        with open(p, "wb") as f:
+            f.write(data)
+        ref = os.path.join(d, f"ref-{tag}")
+        subprocess.run(["timeout", "-s", "KILL", "120", c.tool("jefferson"), "-d", ref, p],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        out = os.path.join(d, f"out-{tag}")
+        j = c.unpack(p, out)
+        node = first(j, "jffs2")
+        r = {k: v for k, v in ref_tree(ref).items() if k not in skip}
+        compare_tree(c, f"jffs2-{tag}", node, out, r, nodes_ok=False)
+        if node is not None and tag.endswith("small"):
+            c.ok(f"jffs2-{tag} deleted", all(norm(f["path"]) != "gone" for f in node["files"]), "gone listed")
+
+
 CASES = {
     "cpio": case_cpio, "hostile": case_hostile, "dfu": case_dfu, "mcuboot": case_mcuboot, "esp": case_esp,
     "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams,
-    "bcmtag": case_bcmtag, "squashfs": case_squashfs,
+    "bcmtag": case_bcmtag, "squashfs": case_squashfs, "jffs2": case_jffs2,
 }
 
 
@@ -582,12 +616,15 @@ def main() -> int:
     if missing:
         print(f"unpack_check: skipped: {', '.join(missing)} not installed")
         return SKIP
-    if subprocess.run([os.path.join(venv, "bin", "python"), "-c", "import esptool, imgtool, jefferson, ubireader"],
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode if os.path.exists(
-            os.path.join(venv, "bin", "python")) else True:
+    vpy = os.path.join(venv, "bin", "python")
+    if subprocess.run([vpy, "-c", "import esptool, imgtool, jefferson, ubireader, lzo"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode if os.path.exists(vpy) else True:
         print(f"unpack_check: skipped: no reference venv at {venv} (python3 -m venv {venv} && "
               f"{venv}/bin/pip install -r tests/firmware/unpack/requirements.txt)")
         return SKIP
+    # The writers (images.py) use the venv's lzo: run under it.
+    if os.path.realpath(sys.prefix) != os.path.realpath(venv):
+        os.execv(vpy, [vpy, os.path.abspath(__file__), *sys.argv[1:]])
     for need, what in [(OPENWRT, "firmware/fetch.sh --linux"), (DFU, "firmware/fetch.sh --products"),
                        (UF2, "firmware/fetch.sh --unpack"), (GEN_PART, "firmware/build_esp32c3.sh"),
                        (os.path.join(ESP32C3, "hello_world", "flash.bin"), "firmware/build_esp32c3.sh")]:

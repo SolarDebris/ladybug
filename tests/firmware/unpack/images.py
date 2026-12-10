@@ -228,6 +228,156 @@ def cpio(entries: list, fmt: str = "newc") -> bytes:
     return out + b"\0" * (-len(out) % 512)
 
 
+# --- JFFS2 (the kernel's jffs2.h; mkfs.jffs2's layout) -------------------------
+
+def jffs2_crc(b: bytes) -> int:
+    """The kernel's crc32(0, ...): no pre- or post-inversion."""
+    return binascii.crc32(b, 0xFFFFFFFF) ^ 0xFFFFFFFF
+
+
+def rtime_compress(data: bytes) -> bytes:
+    """JFFS2's rtime (fs/jffs2/compr_rtime.c's compressor)."""
+    positions = [0] * 256
+    out, pos = bytearray(), 0
+    while pos < len(data):
+        value = data[pos]
+        out.append(value)
+        pos += 1
+        back = positions[value]
+        positions[value] = pos
+        run = 0
+        while back + run < pos and pos + run < len(data) and data[pos + run] == data[back + run] and run < 255:
+            run += 1
+        out.append(run)
+        pos += run
+    return bytes(out)
+
+
+class Jffs2:
+    """A JFFS2 image: nodes in order, 4-byte aligned, the erase blocks
+    padded with 0xff. `endian` '<' or '>'."""
+
+    def __init__(self, endian: str = "<", erase: int = 0x10000):
+        self.e, self.erase = endian, erase
+        self.nodes: list[bytes] = []
+        self.ino = 1
+        self.version = 0
+
+    def _hdr(self, ntype: int, totlen: int) -> bytes:
+        h = struct.pack(self.e + "HHI", 0x1985, ntype, totlen)
+        return h + struct.pack(self.e + "I", jffs2_crc(h))
+
+    def dirent(self, pino: int, ino: int, name: str, dtype: int) -> None:
+        self.version += 1
+        nm = name.encode()
+        body = struct.pack(self.e + "IIIIBBH", pino, self.version, ino, 0, len(nm), dtype, 0)
+        hdr = self._hdr(0xE001, 40 + len(nm))
+        node = hdr + body
+        node += struct.pack(self.e + "II", jffs2_crc(node), jffs2_crc(nm)) + nm
+        self.nodes.append(node)
+
+    def inode(self, ino: int, mode: int, isize: int, offset: int, data: bytes, compr: str = "none") -> None:
+        self.version += 1
+        if compr == "zlib":
+            import zlib
+            c, ctype = zlib.compress(data), 6
+        elif compr == "rtime":
+            c, ctype = rtime_compress(data), 2
+        elif compr == "lzo":
+            import lzo
+            c, ctype = lzo.compress(data, 1, False), 7
+        elif compr == "zero":
+            c, ctype = b"", 1
+        else:
+            c, ctype = data, 0
+        if ctype != 0 and ctype != 1 and len(c) >= len(data):
+            c, ctype = data, 0
+        body = struct.pack(self.e + "IIIHHIIIIIIIBBH", ino, self.version, mode, 0, 0, isize, 0, 0, 0,
+                           offset, len(c), len(data), ctype, 0, 0)
+        hdr = self._hdr(0xE002, 68 + len(c))
+        node = hdr + body + struct.pack(self.e + "I", jffs2_crc(c))
+        node += struct.pack(self.e + "I", jffs2_crc(node)) + c
+        self.nodes.append(node)
+
+    def new_ino(self) -> int:
+        self.ino += 1
+        return self.ino
+
+    def add_tree(self, src: str, compr: str = "zlib", page: int = 4096) -> None:
+        """Everything under `src` (mkfs.jffs2 -r's walk): directories,
+        files in page-sized nodes, symlinks."""
+        import os
+        import stat as st
+
+        def walk(path: str, pino: int) -> None:
+            for name in sorted(os.listdir(path)):
+                p = os.path.join(path, name)
+                s = os.lstat(p)
+                ino = self.new_ino()
+                if st.S_ISDIR(s.st_mode):
+                    self.dirent(pino, ino, name, 4)
+                    self.inode(ino, s.st_mode, 0, 0, b"")
+                    walk(p, ino)
+                elif st.S_ISLNK(s.st_mode):
+                    t = os.readlink(p).encode()
+                    self.dirent(pino, ino, name, 10)
+                    self.inode(ino, s.st_mode, len(t), 0, t)
+                elif st.S_ISREG(s.st_mode):
+                    with open(p, "rb") as f:
+                        data = f.read()
+                    self.dirent(pino, ino, name, 8)
+                    if not data:
+                        self.inode(ino, s.st_mode, 0, 0, b"")
+                    for off in range(0, len(data), page):
+                        self.inode(ino, s.st_mode, len(data), off, data[off:off + page], compr)
+
+        walk(src, 1)
+
+    def image(self) -> bytes:
+        out = bytearray()
+        for n in self.nodes:
+            n = n + b"\xff" * (-len(n) % 4)
+            # A node does not cross an erase block.
+            if len(out) // self.erase != (len(out) + len(n) - 1) // self.erase:
+                out += b"\xff" * (-len(out) % self.erase)
+            out += n
+        out += b"\xff" * (-len(out) % self.erase)
+        return bytes(out)
+
+
+def jffs2_small(endian: str = "<") -> bytes:
+    """A small JFFS2: a directory, a file in two nodes (zlib and rtime), a
+    file rewritten by a later version, a symlink, a device, a deleted
+    file."""
+    j = Jffs2(endian, erase=0x2000)
+    d = j.new_ino()
+    j.dirent(1, d, "etc", 4)
+    j.inode(d, 0o40755, 0, 0, b"")
+    f = j.new_ino()
+    data = payload(6000, 20)
+    j.dirent(d, f, "init", 8)
+    j.inode(f, 0o100755, len(data), 0, data[:4096], "zlib")
+    j.inode(f, 0o100755, len(data), 4096, data[4096:], "rtime")
+    g = j.new_ino()
+    j.dirent(1, g, "version", 8)
+    j.inode(g, 0o100644, 3, 0, b"old")
+    j.inode(g, 0o100644, 3, 0, b"new")
+    s = j.new_ino()
+    j.dirent(d, s, "rc", 10)
+    j.inode(s, 0o120777, 4, 0, b"init")
+    n = j.new_ino()
+    j.dirent(1, n, "console", 2)
+    j.inode(n, 0o20600, 2, 0, struct.pack(endian + "H", (5 << 8) | 1))
+    x = j.new_ino()
+    j.dirent(1, x, "gone", 8)
+    j.inode(x, 0o100644, 4, 0, b"gone")
+    j.dirent(1, 0, "gone", 8)
+    z = j.new_ino()
+    j.dirent(1, z, "zeros", 8)
+    j.inode(z, 0o100644, 4096, 0, b"\0" * 4096, "zero")
+    return j.image()
+
+
 def fixtures() -> dict:
     p = payload
     k, r = p(700, 1), p(1500, 2)
@@ -254,6 +404,8 @@ def fixtures() -> dict:
         "fs.odc.cpio": cpio([("x", 0o100644, p(77, 13), 1, 1, 0, 0)], fmt="odc"),
         "fs.crc.cpio": cpio([("y", 0o100644, p(78, 14), 1, 1, 0, 0)], fmt="crc"),
         "hostile.cpio": hostile_cpio(),
+        "fs-le.jffs2": jffs2_small("<"),
+        "fs-be.jffs2": jffs2_small(">"),
     }
 
 
