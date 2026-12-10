@@ -8530,6 +8530,86 @@ and are kept, so they have gaps.
   Reference: planted bugs in the firmware/io apps found within a fixed
   budget and seed, as the lwIP overflow is. After BUG-5's sanitizer and
   netdev fixes: a crash has to replay alone.
+
+  *Design (2026-12-10).* **The input file's structure.** Today every
+  consumer (`"unmapped": "fuzz"`, the MMIO models, `"net"`/`"usb"` with
+  `"fuzz": true`, injections, a Lua model's `dev:fuzz_input`) takes the
+  next bytes of one stream, so a mutation meant for one device shifts
+  what every later reader sees. A *typed* input is a container: the
+  magic `LBS1`, then records `u8 name length, name, u8 kind, u16le data
+  length, data` to the end (a record that runs past the end is cut
+  there). The record with the empty name is the default stream -- what
+  all of today's consumers read, unchanged; every other record is a
+  named stream, read only by the device that names it. An input without
+  the magic is all default stream, so every existing campaign, seed,
+  crash file and recorded exec number stays as it is (the havoc mutator
+  is not touched for them, and takes the same random numbers). Kinds,
+  which are what the mutator knows of a stream: `0` bytes; `1` replies
+  (entries `u8 register, u8 n, n bytes`: register-addressed replies);
+  `2` deltas (`u32le` instruction counts: an interrupt's timing); `3`
+  patches (entries `u32le offset, u16le n, n bytes`: a storage's
+  contents overlaid). **Where.** src/fuzz/streams.zig: the format
+  (parse, build, the default stream's slice; a malformed container is
+  read as far as it parses, never an error), and the structure-aware
+  mutator. AddressSpace keeps the current input's named records beside
+  `input` (`setFuzzInput` parses and sets both; the fuzzer's exec, `emu
+  --input` and the C API's input go through it), and a Lua model gets
+  `dev:fuzz_stream(name)` -- the record's bytes as a string, or nil --
+  with `dev:fuzz_active()` true for any input given, typed or not.
+  Positions within a named stream are the device's own state (in its
+  Lua table, so snapshotted and restored per exec with the model), so
+  the space keeps no cursor for them. **busdev.lua.** A device spec's
+  `"fuzz": true` (or a name) gives it a stream named
+  `<controller>.<device name or type>`; while the input has no such
+  record, or once its stream is used up, the device answers as its model
+  does, so an empty typed seed is the modelled run. A `sensor` reads
+  replies (kind 1): a read transaction starting at register R takes the
+  next unused entry for R, byte by byte, the model after its n bytes. A
+  `spinor` or `at24c` reads patches (kind 3), applied over its contents
+  at the exec's first access (into the run-local overlay, never the host
+  file). A sensor's `"int": {"line": L, "every": N}` is its interrupt
+  pin, a pulse on the controller's irq line L every N instructions from
+  the model, and from `<stream>.int` (kind 2) each next gap while it
+  lasts; stm32.lua's `i2c` forwards its timer ticks to busdev (keys 8 to
+  15, one per device: the one line added in the model library).
+  **Mutation** (fuzz_cli.zig's standalone loop; AFL keeps its own): a
+  queue entry that is a container is parsed, one record is picked and
+  mutated by its kind -- replies: an entry's length, its bytes set to
+  boundary values (0, 1, 0x7f, 0x80, 0xff, n+-1), an entry duplicated,
+  dropped or re-addressed; deltas: halved, doubled, set small, a burst of
+  small gaps inserted; patches: a length-like 1/2/4-byte window at a
+  patch set to boundary values, its offset nudged, a patch grown or
+  split -- or, one time in three, by the byte-level havoc on its data;
+  then rebuilt. **Replay alone.** A crash file is the whole input:
+  `emu --machine M --input CRASH --start pc=...` parses it as the fuzzer
+  did and reaches the same stop at the same instruction count in a fresh
+  process, nothing else carried (the machine's storage files read-only,
+  so a run cannot leave state behind). **The reference.** A new
+  firmware/io app, `stm32g474-busfuzz` (ST's G4 HAL, build_io.sh's pins,
+  the bus app's board), with three planted bugs where a bus device's
+  reply reaches the code: a sensor's FIFO count trusted (I2C, a 16-byte
+  stack buffer), a SPI flash config header's length trusted (a 64-byte
+  buffer after a `CFG1` magic), and a data-ready interrupt's ISR
+  appending to an 8-entry array with no bound (overflowing into a
+  function pointer when DRDY comes faster than the main loop drains it).
+  Each task starts its own campaign (`--start pc=<task>`, `--end-output
+  "<task> done"`) from a typed seed holding only its device's stream,
+  with a fixed seed and budget; each must crash at the recorded exec,
+  twice, and the crash file replay alone to the same stop and
+  instruction count. The comparison: the same tasks, budget and seed
+  with the bus controllers taken out of the machine and `"unmapped":
+  "fuzz"` feeding their registers (what there was before), recorded
+  beside -- found or not, at which exec. The check is `fuzz-bus` in
+  gate/fuzz.py (fuzz_bus_check.py). **Out of scope:** the nRF TWIM/SPIM
+  and ESP controllers' tick forwarding (busdev's streams work on them;
+  the interrupt needs the one line each), AFL's custom mutator for the
+  container, typed streams for `"net"`/`"usb"` (they keep the default
+  stream), cmplog's input-to-state across records (it runs on the bytes
+  and may break a record; the next parse cuts it). **Stages:** this
+  design; the streams (container, space, `dev:fuzz_stream`, busdev,
+  replay; unit tests); the mutators (unit tests: each kind's mutation
+  keeps the container parseable, non-container inputs mutate as
+  before); the app, its bugs and the check with the comparison.
 - **FT-7. The model library wider** (M a family). 69 models over
   STM32F1/F2/F4/F7/L4/G4, nRF51/52, the RP2040, ESP32-C3/S3 and the
   FE310. Next by what devices in the field carry: STM32H7 (the I2C and
