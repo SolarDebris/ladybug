@@ -201,7 +201,7 @@ pub fn writeHeader(w: *Io.Writer, id: Identity, start: u64) Io.Writer.Error!void
     try w.writeInt(u64, start, .little);
 }
 
-fn writeRecord(w: *Io.Writer, tag: u8, key: Key, bytes: ?[]const u8) Io.Writer.Error!void {
+pub fn writeRecord(w: *Io.Writer, tag: u8, key: Key, bytes: ?[]const u8) Io.Writer.Error!void {
     var head: [17]u8 = undefined;
     head[0] = tag;
     std.mem.writeInt(u64, head[1..9], key.at, .little);
@@ -248,6 +248,10 @@ pub const Timeline = struct {
     /// Set to end the run at the next block boundary (the engine's
     /// `stop_requested`).
     stop: ?*bool = null,
+    /// A link's end (PLAN.md M33 FT-12, src/core/linkset.zig): its
+    /// arrivals are put in by the set at its boundaries (`arrive`), or
+    /// replayed from its link log, and more can always come.
+    link: bool = false,
 
     /// A timeline of a replay: `log`'s arrivals, its end, and its data
     /// as `s`'s (borrowed: the log must outlive the run).
@@ -307,10 +311,30 @@ pub const Timeline = struct {
     /// end, or bytes not yet arrived, are ahead; from a live source: it is
     /// open.
     pub fn awaiting(self: *const Timeline, s: *const InputStream) bool {
+        if (self.link) return true;
         if (self.ended) return false;
         if (self.replaying) return self.end != null or self.seen() < s.data.len;
         const l = s.live orelse return false;
         return !l.eof;
+    }
+
+    /// A link's bytes arrive at `at`, the receiving machine's clock
+    /// (PLAN.md M33 FT-12): appended to `data`, the stream's backing (which
+    /// `s` is pointed at again), at a key after every query so far and
+    /// every arrival -- so no query already answered would answer
+    /// otherwise, and a replay of the key (the link log's record) sees
+    /// what this run saw. The key used.
+    pub fn arrive(self: *Timeline, s: *InputStream, data: *std.ArrayList(u8), at: u64, bytes: []const u8) Allocator.Error!Key {
+        var key: Key = .{ .at = at, .ord = 0 };
+        if (self.high) |h| if (key.order(h) != .gt) {
+            key = .{ .at = h.at, .ord = h.ord +| 1 };
+        };
+        const a = self.arrivals.items;
+        if (a.len > 0 and key.order(a[a.len - 1].key) == .lt) key = a[a.len - 1].key;
+        try data.appendSlice(self.gpa, bytes);
+        s.data = data.items;
+        try self.arrivals.append(self.gpa, .{ .key = key, .end = data.items.len });
+        return key;
     }
 
     fn finish(self: *Timeline) void {
@@ -571,4 +595,47 @@ test "behind the frontier, live input is answered from the timeline" {
     try testing.expectEqual(@as(?u8, 'x'), t.read(&s, 20));
     try testing.expectEqual(@as(?u8, 'y'), t.read(&s, 25));
     try testing.expectEqual(2, t.arrivals.items.len);
+}
+
+test "a link's arrivals: at their time, never before a query already answered, replayed alike (PLAN.md M33 FT-12)" {
+    const gpa = testing.allocator;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(gpa);
+    var s: InputStream = .{};
+    var t: Timeline = .{ .gpa = gpa, .link = true };
+    defer t.deinit();
+    try testing.expect(t.awaiting(&s));
+    // Bytes due at 50, put in at a boundary before: unseen until 50.
+    try testing.expectEqual(Key{ .at = 50, .ord = 0 }, try t.arrive(&s, &data, 50, "ab"));
+    try testing.expect(!t.pending(&s, 49));
+    try testing.expectEqual(@as(?u8, 'a'), t.read(&s, 50));
+    // The guest asked at 60 (twice); bytes due at 55, put in only now,
+    // come after the queries that did not see them.
+    try testing.expectEqual(@as(?u8, 'b'), t.read(&s, 60));
+    try testing.expectEqual(@as(?u8, null), t.read(&s, 60));
+    const k = try t.arrive(&s, &data, 55, "c");
+    try testing.expectEqual(Key{ .at = 60, .ord = 2 }, k);
+    try testing.expectEqual(@as(?u8, 'c'), t.read(&s, 60));
+    try testing.expect(t.awaiting(&s));
+
+    // The link log of those arrivals, replayed alone: the same answers.
+    var buf: Io.Writer.Allocating = .init(gpa);
+    defer buf.deinit();
+    try writeHeader(&buf.writer, test_id, 0);
+    for (t.arrivals.items, 0..) |a, i| {
+        const from = if (i == 0) 0 else t.arrivals.items[i - 1].end;
+        try writeRecord(&buf.writer, 'A', a.key, data.items[from..a.end]);
+    }
+    var d: Diagnostic = .{};
+    var log = try parse(gpa, buf.written(), &d);
+    defer log.deinit(gpa);
+    var s2: InputStream = .{};
+    var r = try Timeline.replay(gpa, &s2, &log);
+    defer r.deinit();
+    r.link = true;
+    try testing.expect(!r.pending(&s2, 49));
+    try testing.expectEqual(@as(?u8, 'a'), r.read(&s2, 50));
+    try testing.expectEqual(@as(?u8, 'b'), r.read(&s2, 60));
+    try testing.expectEqual(@as(?u8, null), r.read(&s2, 60));
+    try testing.expectEqual(@as(?u8, 'c'), r.read(&s2, 60));
 }

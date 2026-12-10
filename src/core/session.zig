@@ -317,6 +317,9 @@ pub const Session = struct {
     search_buf: [3][]const u8 = undefined,
     /// The default plugin search directories, when this session made them.
     owned_dirs: [2][]u8 = .{ &.{}, &.{} },
+    /// The machine clock `runUntil` may not pass, while one runs (several
+    /// cores: `runSmp` and `roundTop` stop there). Null otherwise.
+    time_limit: ?u64 = null,
 
     /// How many cores the machine has.
     pub fn coreCount(self: *const Session) usize {
@@ -1599,6 +1602,57 @@ pub const Session = struct {
         };
     }
 
+    /// The machine clock: instructions retired plus the time skipped while
+    /// asleep (every core's, with several), in the machine's ticks.
+    pub fn machineClock(self: *Session) u64 {
+        if (self.smp) |sm| return sm.clock;
+        return switch (self.core) {
+            inline else => |*c| c.engine.env.retired +% c.engine.sleep_offset,
+        };
+    }
+
+    /// Run until the machine clock reaches `limit` (`.max_insns`), or
+    /// something stops the guest first (PLAN.md M33 FT-12: a linked set's
+    /// slice). A cut the guest cannot see, as `run(max_insns)`'s: a core
+    /// awake runs the instructions to the limit; one asleep skips ahead to
+    /// it at most, the rest of its sleep the next run's (`Engine.time_limit`);
+    /// with several cores the turn under way is cut there and the all-idle
+    /// skip at the top of the loop stops there (`roundTop`). A run in
+    /// slices is the run in one, its trace too (the held line stays held
+    /// across each cut; `releaseTraces` at the end). Not with one host
+    /// thread per core (`threads`), which is refused before it gets here.
+    /// A clock already past `limit` (an instruction's extra ticks ran over
+    /// the last one) runs nothing.
+    pub fn runUntil(self: *Session, limit: u64) RunError!Stop {
+        std.debug.assert(self.threads == null);
+        if (self.smp != null) {
+            self.time_limit = limit;
+            defer self.time_limit = null;
+            return self.runSmp(null);
+        }
+        switch (self.core) {
+            inline else => |*c| {
+                c.engine.time_limit = limit;
+                defer c.engine.time_limit = null;
+                while (true) {
+                    const now = c.engine.env.retired +% c.engine.sleep_offset;
+                    if (now >= limit) return .max_insns;
+                    const ret0 = c.engine.env.retired;
+                    const st = try c.engine.run(limit - now);
+                    if (st != .max_insns) {
+                        // A stop: the held line goes, as the solo run's
+                        // return there let it.
+                        if (!c.engine.hold_trace) c.engine.releaseHeldTrace();
+                        return st;
+                    }
+                    // No progress at all would spin (a sleep cut at the
+                    // limit leaves the clock there, and returns above).
+                    if (c.engine.env.retired == ret0 and c.engine.env.retired +% c.engine.sleep_offset == now) return .max_insns;
+                }
+            },
+        }
+    }
+
     // -- several cores (PLAN.md M19) ---------------------------------------------
 
     /// How the cores take turns: QEMU 11's round-robin TCG under -icount
@@ -1998,6 +2052,20 @@ pub const Session = struct {
             // Every core idle: a reset asked for waits for the warp (the
             // core that asked has work once the clock has moved).
             sm.reset_req = false;
+            // A run bounded by time (`runUntil`): the warp stops at the
+            // limit, and the next run's top goes on from there -- what is
+            // due comes after it, so nothing fires at the cut.
+            if (self.time_limit) |lim| if (self.soonest(false)) |d| if (d > lim) {
+                if (lim > sm.clock) {
+                    const by = lim - sm.clock;
+                    sm.clock = lim;
+                    sm.warped +%= by;
+                    for (0..self.coreCount()) |i| switch (self.coreAt(i).*) {
+                        inline else => |c| if (comptime @hasDecl(@TypeOf(c.cpu.*), "onWarp")) c.cpu.onWarp(lim, by),
+                    };
+                }
+                return .max_insns;
+            };
             const d = self.soonest(false) orelse {
                 // A reset some core asked for (QEMU's qemu_system_reset_request
                 // stops it) is carried out with nothing to warp to first.
@@ -2145,8 +2213,12 @@ pub const Session = struct {
         var left = max_insns;
         while (true) {
             if (left) |l| if (l == 0) return .max_insns;
+            if (self.time_limit) |lim| if (sm.clock >= lim) return .max_insns;
             if (sm.slice_left == null) {
                 if (!sm.in_round) if (self.roundTop()) |s| return s;
+                // The top's warp reached the limit: the turn starts in
+                // the next run.
+                if (self.time_limit) |lim| if (sm.clock >= lim) return .max_insns;
                 const i = sm.next.?;
                 // A core with work queued (a PSCI CPU_ON), or one the kick
                 // timer asked to exit, ends the round here; the next starts
@@ -2202,7 +2274,15 @@ pub const Session = struct {
             const i = sm.next.?;
             if (sm.bound != i) self.bindCore(i);
             self.focus = i;
-            const want = if (left) |l| @min(l, sm.slice_left.?) else sm.slice_left.?;
+            var want = if (left) |l| @min(l, sm.slice_left.?) else sm.slice_left.?;
+            // A run bounded by time cuts the turn at the limit, as a budget
+            // does; the core keeps its held trace line across that cut
+            // alone (`Engine.time_limit`), as the uncut turn would.
+            var cut_by_time = false;
+            if (self.time_limit) |lim| if (lim - sm.clock < want) {
+                want = lim - sm.clock;
+                cut_by_time = true;
+            };
             var stop: Stop = undefined;
             var ran: u64 = 0;
             var used: u64 = 0;
@@ -2211,12 +2291,19 @@ pub const Session = struct {
                 inline else => |*c| {
                     const ret0 = c.engine.env.retired;
                     c.engine.sleep_offset = sm.clock -% ret0;
+                    c.engine.time_limit = if (cut_by_time) self.time_limit else null;
+                    defer c.engine.time_limit = null;
                     stop = try c.engine.run(want);
                     const now = c.engine.env.retired +% c.engine.sleep_offset;
                     used = now -% sm.clock;
                     sm.clock = now;
                     ran = c.engine.env.retired - ret0;
                     over = c.engine.turn_over;
+                    // Held only across the cut itself: a turn that ended
+                    // first (asleep, kicked, a stop) lets its line go, as
+                    // the uncut run's return there did.
+                    const at_cut = stop == .max_insns and !over and (c.engine.env.budget orelse 1) == 0;
+                    if (cut_by_time and !at_cut and !c.engine.hold_trace) c.engine.releaseHeldTrace();
                 },
             }
             if (left) |*l| l.* -|= ran;

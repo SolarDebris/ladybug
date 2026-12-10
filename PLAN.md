@@ -9191,6 +9191,54 @@ and are kept, so they have gaps.
   other open questions take the design's recommendations: one process
   for the set, a `ladybug link` command, BabbleSim content agreement as
   the radio's reference, fuzzing a member against a stand-in only.
+  *Stage 1's details (2026-12-10).* `hz` is required without a timebase
+  and refused with one. The slice's cut: `Engine.time_limit` (one core:
+  the WFI skip goes to the limit at most and returns `.max_insns`, a
+  shorter skip takes its length off the budget, and every return keeps
+  the trace's held line, which the uncut run held across) and
+  `Session.time_limit` (several: `roundTop`'s all-idle warp stops at the
+  limit, `runSmp` cuts the turn there as `max_insns` does, the core's
+  held line kept only across that cut). A UART end: the device's
+  `Host.console` becomes the link's writer (the byte's time is the
+  device's `icount`) and its `console_in` a stream whose timeline
+  (`input_log.Timeline`, `link: true`) gets the arrivals at boundaries by
+  `Timeline.arrive`: at the receiver's first tick at or after the
+  arrival, and after every query already answered, so the link log
+  (that key, an `A` record) replays the same answers. A byte leaves at
+  max(sender's time, line free) and arrives a character time (10 bits)
+  plus `delay_ns` later; `"quantum": "auto"` is the least such latency.
+  The receiving UART needs `"rx": "console"` (uart.lua polls every
+  100000 ticks, so a test machine file, tests/firmware/link/, turns it
+  on): no model changes. An arrival arms no deadline, so in stage 1
+  nothing kicks a core and even a several-core member's turns do not
+  depend on Q (checked: t_smp with the slice halved); the dependence the
+  user accepted comes with the first link that arms one. One link log
+  per end, `<member>.<device>.lbinput`, its header the member's machine
+  and image hashes (so `emu --replay-input` takes it too).
+  *Done, stage 1 (2026-12-10).* src/core/linkset.zig (the link file,
+  member clocks, UART links, the set's slices and stop rule, link logs and
+  replay), `Session.runUntil`/`machineClock`, the engine's and
+  `runSmp`/`roundTop`'s time limit, `Timeline.arrive`/`link`,
+  src/frontend/link_cli.zig (`ladybug link FILE [--json] [--max-time T]
+  [--quantum NS] [--trace-dir D] [--link-log D] [--replay-member M]
+  [--state-hash]`, `ladybug.link/1`), docs/link.md. Tests: unit tests for
+  `runUntil` in slices against one run (a SysTick sleeper: clock, state,
+  RAM), the clock conversions, the link file, the wire's timing and
+  `arrive` with its replay; the gate check `link-uart`
+  (tests/firmware/link_check.py, gate/io.py): link/link_uart.c's two
+  LM3S6965EVBs ping-ponging over UART1 -- traces, link logs, consoles,
+  clocks and states byte-identical across runs, member order, the slice
+  halved and at 1 us; each member replayed alone (`--replay-member`, and
+  `emu --replay-input` of its log) to the same trace and state hash; nine
+  corpus runs and t_smp (two cores, qemu-rr-icount) linked in pairs over
+  their UARTs trace exactly as solo; a two-core member (t_smp on
+  virt-a15-smp2 with UART0 receiving) deterministic across runs, order
+  and the slice; refusals (no `hz`, a slice past a latency, no such
+  device); the consoles equal two qemu-system-arm -M lm3s6965evb over a
+  `-chardev socket`. Not done in stage 1: Ethernet (the next kind, below),
+  `LBLINK` snapshots, the Lua peer, MCP (stage 2), a measure of the
+  boundaries' cost at small slices (the ping-pong at Q = 1 us runs in
+  well under a second in a Debug build).
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values

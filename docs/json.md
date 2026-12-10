@@ -21,6 +21,7 @@ output is the default and does not change.
 | `triage IMAGE --json` | what the image is, and its static device map | `ladybug.triage/1` |
 | `bdiff -M M OLD NEW` | where two versions' behaviour parts (docs/bdiff.md) | `ladybug.bdiff/1` |
 | `ci [--base OLD]` | a firmware project's checks and bdiff against its base (docs/ci.md); written to `--out`/result.json, stdout with `--json` | `ladybug.ci/1` |
+| `link FILE --json` | a linked set's run: the set time, each member's `ladybug.emu/1`, each link's counts (docs/link.md) | `ladybug.link/1` |
 | `model --from-log REC --json` | a draft model drafted from a recording (docs/hw-trace.md) | `ladybug.model-draft/1` |
 | C API `lb_stop_json` | the last run (`console` empty) | `ladybug.emu/1` |
 
@@ -321,6 +322,30 @@ not tried again inside what that parse read of its own image, and zip's
 end records and erased flash are indexed once per blob. The text output
 escapes control characters, bidirectional overrides and bytes that are
 not UTF-8 in names and facts as `\xNN`, and a backslash as `\\`.
+
+## `ladybug.link/1`
+
+`ladybug link FILE --json` (PLAN.md M33 FT-12; docs/link.md): one object
+when the set stops.
+
+```json
+{"schema":"ladybug.link/1","exit_code":0,"ended":"stopped","time_ns":16058925,"quantum_ns":86805,
+ "members":[{"name":"a","stopped":true,"stop_ns":16058925,"clock":800487,"member_time_ns":16009740,
+             "state_hash":"13eac73dcfa29971","emu":{"schema":"ladybug.emu/1",...}}],
+ "links":[{"kind":"uart","ends":["a:uart1","b:uart1"],"baud":115200,"latency_ns":86805,"bytes":[28,28]}]}
+```
+
+`ended` is `stopped` (the file's `"stop"` rule held at a boundary) or
+`max_time` (`--max-time`); `time_ns` the set time of the last boundary;
+`quantum_ns` the slice. Each member (in the file's order; with
+`--replay-member` the one replayed): `stopped`, the boundary it stopped
+at (`stop_ns`), its machine clock (`clock`, ticks) and that as set time
+(`member_time_ns`), `state_hash` with `--state-hash` (emu's), and `emu`,
+its `ladybug.emu/1` object (a member still running has the stop
+`max-insns`, exit code 0). Each link: `kind`, its `ends`
+(`member:device`), `baud`, `latency_ns` (the character time plus the
+delay) and `bytes`, the bytes sent from each end. `exit_code` is the
+first stopped member's, as emu's, or 0.
 
 ## `ladybug.disas/1`
 

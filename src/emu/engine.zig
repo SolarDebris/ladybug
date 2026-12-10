@@ -614,6 +614,16 @@ pub fn Engine(comptime Arch: type) type {
         /// Set by `requestStop` (e.g. from a memory hook): `run` stops at the
         /// next block boundary, before running it.
         stop_requested: bool = false,
+        /// A run bounded by time as well (a linked set's slice, PLAN.md M33
+        /// FT-12; `Session.runUntil`): the machine clock the run may not
+        /// pass. A sleeping core's skip ahead stops there, and the run
+        /// returns `.max_insns` with the rest of the sleep left to the next
+        /// run; the caller's budget is the instructions to it, and a skip
+        /// that stays short of it takes its length off the budget. Each
+        /// return keeps the trace's held line, which a solo run would have
+        /// held across the cut (`Session.releaseTraces` writes it at the
+        /// end). Null on every other run.
+        time_limit: ?u64 = null,
         /// The longest block the frontend is asked for.
         max_block_insns: u32 = 64,
         /// One of several cores taking turns (PLAN.md M19, the session's
@@ -1430,7 +1440,7 @@ pub fn Engine(comptime Arch: type) type {
                 } else |_| {}
             }
             defer if (self.tracing()) {
-                if (!self.hold_trace) {
+                if (!self.hold_trace and self.time_limit == null) {
                     const held = self.trace_held != null;
                     self.traceRelease();
                     if (held) if (self.trace_rec) |r| r.release();
@@ -1577,6 +1587,19 @@ pub fn Engine(comptime Arch: type) type {
                         if (idle_wakes >= (1 << 20)) {
                             if (!self.space.hubOf().console_in.awaiting()) return self.arch.sleepStop();
                             idle_wakes = 0;
+                        }
+                        // A run bounded by time: a skip past the limit
+                        // goes to it and the run ends there, the rest of
+                        // the sleep the next run's; one short of it uses
+                        // up its length of the budget (`time_limit`).
+                        if (self.time_limit) |lim| {
+                            if (w > lim) {
+                                if (lim > self.clock) self.sleep_offset +%= lim - self.clock;
+                                return .max_insns;
+                            }
+                            if (w > self.clock) if (self.env.budget) |*b| {
+                                b.* -|= w - self.clock;
+                            };
                         }
                         if (w > self.clock) self.sleep_offset +%= w - self.clock;
                         idle_wakes += 1;

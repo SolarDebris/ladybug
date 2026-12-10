@@ -41,6 +41,13 @@ M31 ST-6).
   esp32-emac     emac_check.py: ESP-IDF's esp_eth on the ESP32's EMAC
                  (esp32_emac.lua) answering io/netpeer.py's ARP, pings, TCP
                  echo and UDP (the fast build)
+  link-uart      link_check.py (PLAN.md M33 FT-12): `ladybug link` -- two
+                 LM3S6965EVBs ping-ponging over UART1 (link/link_uart.c),
+                 traces and link logs identical across runs, member order
+                 and the slice; each member replayed alone from its link
+                 log (and by emu --replay-input); corpus runs linked over
+                 their UARTs trace as they do solo; a two-core member; the
+                 consoles against two qemu-system-arm over a socket
 """
 
 from . import C, HERE
@@ -65,6 +72,11 @@ CHECKS = [
     # ... and the ESP32's EMAC under ESP-IDF's esp_eth and lwIP, answering
     # io/netpeer.py (no QEMU has it); skipped without the image.
     C("esp32-emac", [f"{HERE}/emac_check.py", "--ladybug", "{fast}"], mem=1, est=40),
+    # PLAN.md M33 FT-12 stage 1: machines linked over a UART on one clock --
+    # two LM3S6965EVBs ping-ponging, deterministic in every order and slice,
+    # each replayed alone from its link log, corpus runs linked as they run
+    # solo, a two-core member, and the consoles of a QEMU pair.
+    C("link-uart", [f"{HERE}/link_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=75),
 ]
 
 QUICK_TIER = ()
