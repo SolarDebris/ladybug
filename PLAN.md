@@ -8521,6 +8521,64 @@ and are kept, so they have gaps.
   parser.json (M3, seed 1, 20000 iters) 28,062-28,601 exec/s against
   pre-FT-2's (4abc113) 28,295-28,596 -- no gap; the coder's figure was
   its own build on a loaded host. Nothing left of the regression.
+
+  *Design, stages 2 and 3 (2026-12-10).* The reference is QEMU 11.1.1
+  again (target/arm/ptw.c get_phys_addr_pmsav7 and pmsav8_mpu_lookup,
+  helper.c's cp15 tables for a PMSA core, tcg/cpu32.c's cortex_r5_initfn,
+  cortex_r5f_initfn and cortex_r52_initfn), compared instruction for
+  instruction by an arch suite under tests/firmware/arch/ as stage 1's.
+  (2) *Cortex-R5/R5F* stays in the A-profile frontend: a `Model` with
+  `pmsa` (its MPU regions, 16 as QEMU's pmsav7_dregion) is a PMSAv7 core;
+  every A-profile model has 0 and takes none of the new paths (its traces
+  identical to the reference). A new src/arch/arm/a/pmsa.zig holds the
+  regions (DRBAR, DRSR, DRACR, RGNR -- stored as written, as QEMU's
+  pmsav7_write) and get_phys_addr_pmsav7's A/R-profile lookup: the
+  default map (0-0x7fffffff RWX, 0x80000000-0xefffffff RW, 0xf0000000 up
+  RW, X only with SCTLR.V), the background region for PL1 with SCTLR.BR,
+  the highest enabled region wins, eight subregions from 256 bytes,
+  misaligned or zero-size regions skipped, AP 7 reserved (no access). A
+  PMSA core always has the space's `Mmu` hook (identity): QEMU looks every
+  access up, MPU off or on (the default map's execute-never), so a fetch
+  above 0x80000000 aborts with SCTLR.V clear. A refusal is
+  `error.Translation` with the fault as QEMU's arm_fi_to_sfsc writes it
+  (permission 0x0d, background 0x00) in DFSR/IFSR, the address in
+  DFAR/IFAR, through the existing onMemFault/setFaultRegs. `probe` caches
+  a data page only where no region edge or disabled subregion falls in
+  it; an MPU or SCTLR write flushes the TLB and the block cache (fetch
+  permission is decided at lift; blocks are keyed by privilege already).
+  CP15 as QEMU's R5 has it: the c0 MIDR space (unlisted op2 read the
+  MIDR, CTR and TCMTR 0), MPIDR with the U bit, the ID registers
+  QEMU's, no ACTLR (UNDEFINED), no TTBR/TTBCR/DACR/PAR/ATS (UNDEFINED),
+  ATCM/BTCM region registers RAZ/WI (QEMU models no TCM memory), SCTLR
+  resetting to 0 (V from the machine) and kept as written, alignment
+  faults only with SCTLR.A (aprofile_require_alignment for PMSA); the
+  R5F's VFPv3-D16 with QEMU's FPSID, MVFR0 and MVFR1. Board:
+  tests/firmware/machines/zcu102-rpu.json, QEMU's xlnx-zcu102 booted on
+  its first RPU core (`qemu-system-aarch64 -M xlnx-zcu102 -smp 6
+  -global xlnx-zynqmp.boot-cpu=rpu-cpu[0] -kernel`: the A53s stay
+  powered off, the R5F starts at the ELF's entry in SVC mode with
+  SCTLR.V): DDR at 0, the OCM at 0xfffc0000, the Cadence UART0 at
+  0xff000000 (a transmit-side model, plugins/cadence_uart.lua). The
+  oracle (oracle_a32.py) gains the QEMU binary and its extra arguments;
+  the suite tests/firmware/arch/r5 (`arch-r5`) has the decoder's
+  basics on the R5F, its CP15, and the MPU: faults and their status
+  registers, regions and subregions, overlap, the background region,
+  unprivileged access, XN, the default map, and an RTOS-style switch
+  between two unprivileged tasks with their regions reprogrammed in the
+  SVC handler.
+  (3) *Cortex-R52* (ARMv8-R AArch32) on qemu-system-arm -M mps3-an536:
+  reset in Hyp mode (QEMU's EL2-without-EL3 reset), Hyp's exception
+  model (HVBAR, HSR, ELR_hyp, SPSR_hyp, ERET, HVC), PMSAv8-32 at EL1
+  (PRSELR, PRBAR/PRLAR and the PRBARn/PRLARn aliases, MAIR0/1, MPUIR) and
+  at EL2 (HPRSELR, HPRBAR/HPRLAR, HPRENR, HMAIR, HMPUIR) with EL2's as a
+  second stage for EL1&0 under HCR.VM, the generic timer and the GICv3's
+  distributor, redistributor and AArch32 system-register CPU interface,
+  the CMSDK UART; a machine file and a suite against QEMU. A frontend
+  of its own in all but the decoder, so it is staged after (2) and only
+  if (2) leaves the room; what is not done is written here.
+  Out of scope: the RPU's GIC and timers (no suite test takes an
+  interrupt on the R5), lockstep and split clusters beyond one core,
+  ECC and the TCMs' contents (QEMU has neither).
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
