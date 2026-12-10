@@ -279,8 +279,11 @@ local FLASH = {
   -- OPTLOCK 2) -- the "cr"; PEKEYR 0x0c, PRGKEYR 0x10 and OPTKEYR 0x14
   -- each clear their lock after their two keys (`keys`: the register, the
   -- keys, the bit, the lock that must be clear first); SR 0x18 reads
-  -- READY (3) and ENDHV (2), never BSY (`sr_read`).
-  l0 = { sr = 0x18, cr = 0x04, cr_reset = 0x7, sr_read = 0x0c,
+  -- READY (3) and ENDHV (2), never BSY (`sr_read`). RM0377 3.3.4: PECR
+  -- is not writable while PELOCK is set (`pelock`), its three locks are
+  -- set by a write but cleared only by their keys (`rs`), and a wrong key
+  -- keeps the lock until reset (`sticky`).
+  l0 = { sr = 0x18, cr = 0x04, cr_reset = 0x7, sr_read = 0x0c, pelock = 1, rs = 0x7, sticky = true,
          keys = { { 0x0c, 0x89abcdef, 0x02030405, 1 }, { 0x10, 0x8c9daebf, 0x13141516, 2, 1 },
                   { 0x14, 0xfbead9c8, 0x24252627, 4, 1 } } },
 }
@@ -317,12 +320,13 @@ function flash.read(self, dev, offset, size)
   return extract(self.regs[w] or 0, offset, size)
 end
 -- A key sequence: `first` then `second` clears `bit` of the register at
--- `reg`; anything else starts it over.
-local function flash_key(self, slot, value, first, second, reg, bit)
-  if value == first then self.keys[slot] = 1
+-- `reg`; anything else starts it over -- or, `sticky`, ends it until reset.
+local function flash_key(self, slot, value, first, second, reg, bit, sticky)
+  if sticky and self.keys[slot] == "locked" then return end
+  if value == first and not (sticky and self.keys[slot] == 1) then self.keys[slot] = 1
   elseif value == second and self.keys[slot] == 1 then
     self.regs[reg] = (self.regs[reg] or 0) & ~bit; self.keys[slot] = nil
-  else self.keys[slot] = nil end
+  else self.keys[slot] = sticky and "locked" or nil end
 end
 function flash.write(self, dev, offset, size, value)
   local w = offset & ~3
@@ -331,9 +335,15 @@ function flash.write(self, dev, offset, size, value)
   local b, r = flash_bank(self, w)
   for _, k in ipairs(lay.keys or {}) do
     if w == k[1] then
-      if not k[5] or ((self.regs[lay.cr] or 0) & k[5]) == 0 then flash_key(self, w, value, k[2], k[3], lay.cr, k[4]) end
+      if not k[5] or ((self.regs[lay.cr] or 0) & k[5]) == 0 then flash_key(self, w, value, k[2], k[3], lay.cr, k[4], lay.sticky) end
       return
     end
+  end
+  if lay.pelock and w == lay.cr then
+    local old = self.regs[w] or 0
+    if (old & lay.pelock) ~= 0 then return end
+    self.regs[w] = merge(old, offset, size, value) | (old & lay.rs)
+    return
   end
   if r == lay.keyr then flash_key(self, b, value, 0x45670123, 0xcdef89ab, b + lay.cr, lay.lock); return end
   if lay.optkeyr and w == lay.optkeyr then flash_key(self, "opt", value, 0x08192a3b, 0x4c5d6e7f, lay.optcr, 1); return end
@@ -445,7 +455,7 @@ local i2c = {}
 function i2c.create(dev, args)
   local s = { v2 = (args.layout or "v1") == "v2", devices = {}, log = args.log and true or false,
               transactions = 0, nacks = 0 }
-  for i, spec in ipairs(args.devices or {}) do s.devices[i] = busdev.new(spec, dev) end
+  s.devices = busdev.devices(args.devices, dev, { ticks = true })
   i2c.reset(s, dev)
   busdev.start(s.devices, dev)
   return s
@@ -753,9 +763,8 @@ local SPI_DEV = {} -- spi self -> its dev, for the chip-select watcher
 function spi.create(dev, args)
   local s = { v2 = (args.layout or "v1") == "v2", devices = {}, log = args.log and true or false,
               frames = 0 }
+  s.devices = busdev.devices(args.devices, dev)
   for i, spec in ipairs(args.devices or {}) do
-    local d = busdev.new(spec, dev)
-    s.devices[i] = d
     local letter = pin_ref(spec.cs)
     if letter then
       CS_WATCH[letter] = CS_WATCH[letter] or {}

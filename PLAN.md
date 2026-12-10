@@ -8614,7 +8614,8 @@ and are kept, so they have gaps.
   *Done (2026-12-10).* As designed, in four commits. src/fuzz/streams.zig
   (format, `Mutator`); `InputStream.setFuzz/given/named` (space.zig), used
   by the fuzzer's exec (console-input mode too: the console takes the
-  default record), `emu --input` and the C API; `dev:fuzz_stream` (device
+  default record; its replay, `emu --console-in`, only since the fixes
+  below), `emu --input` and the C API; `dev:fuzz_stream` (device
   and lua_plugin); busdev.lua's `"fuzz"` and `"int"`, `busdev.start` and
   `busdev.tick`, stm32.lua's `i2c.tick` and two `busdev.start` calls (no
   device has `"int"` in any existing machine, so nothing existing
@@ -8649,6 +8650,37 @@ and are kept, so they have gaps.
   `"int"` on the nRF TWIM/SPIM and ESP controllers (their tick needs the
   same one line); AFL's custom mutator for the container; typed streams
   for `"net"`/`"usb"`; cmplog's input-to-state across records.
+
+  *Done, the proofreading fixes (2026-12-10).* Four defects, each with a
+  test that failed first. (1) A `--console-input` campaign's typed crash
+  did not replay: `emu --console-in` gave the console the whole file, LBS1
+  header and all, and no device its stream. emu_run.zig now gives the
+  console a typed file's default record (from the boot, as a plain file)
+  and, with no `--input`, the devices its named records at the start point
+  (`feedInput`, where `--input` is fed). Test: fuzz_bus_check.py's console
+  case (the sample task with `--console-input`, crash at exec 5, replayed
+  alone with `--console-in` to the fuzzer's stop and 11536 instructions;
+  before the fix the replay ran to max-insns). (2) busdev.lua built the
+  patch overlay only at the first read, so an at24c page write or a spinor
+  sector/chip erase before it was hidden by the patch later: `st_write`
+  and `st_fill` now build the overlay before clearing it (lua_plugin.zig:
+  a write and both erases before any read). (3) streams.zig's mutator
+  dropped records past the 32nd, reply/patch entries past the 256th and
+  partial tails, and could mutate a duplicate name's later record, which
+  `find` never reads. It now picks only the first record of a name among
+  the first 32 and copies everything else through byte for byte (the
+  picked record is spliced in); replies/patches/deltas keep their
+  unreachable entries and partial tails. Two streams.zig tests; the
+  fuzz-bus recorded execs and crash files are unchanged (no seed has
+  duplicates or >32 records). (4) `"int"` is now refused, naming the
+  controller, unless the controller forwards its ticks (`busdev.new(spec,
+  dev, {ticks = true})`: the STM32 I2C only) -- wiring the nRF and ESP
+  controllers is not one line (nRF's common.tick dispatches by kind, the
+  ESP I2C's tick is its peer's key 0, and neither restarts busdev's timers
+  on reset), so refusal; and `busdev.devices` refuses two devices of one
+  controller on the same stream (two unnamed sensors), asking for a
+  `"name"`. lua_plugin.zig test; docs/devices.md says both, and the
+  console replay and what the mutator keeps.
 - **FT-7. The model library wider** (M a family). 69 models over
   STM32F1/F2/F4/F7/L4/G4, nRF51/52, the RP2040, ESP32-C3/S3 and the
   FE310. Next by what devices in the field carry: STM32H7 (the I2C and
@@ -8886,6 +8918,22 @@ and are kept, so they have gaps.
   lines, EXTI), and the shipped manifest's F0 and L0 in modellib.zig.
   Not done: everything the design puts out of scope; the F0's USART3/4
   and the L0's USART4/5 raise no DMA requests (no example uses them).
+
+  *Done, the proofreading fixes (2026-12-10).* (5) The L0 FLASH let PECR
+  be written while PELOCK was set (a write of 0 cleared PRGLOCK and
+  PELOCK without keys), and a wrong key restarted the sequence. Now
+  (RM0377 3.3.4) PECR ignores writes while PELOCK is set, its three lock
+  bits are set by a write but cleared only by their keys, and a wrong key
+  (a wrong value or order) in PEKEYR, PRGKEYR or OPTKEYR keeps that lock
+  until reset. The bus error the part raises on a wrong key is not
+  modelled (a write is never refused by the model). Only the L0 layout
+  has the new fields (`pelock`, `rs`, `sticky`); the other families' key
+  path is unchanged. Test: lua_plugin.zig's L0 FLASH test; the existing
+  F0/L0 test and the library check's L0 examples unchanged. (6)
+  cpuAlias's prefixes: STM32WB0x (`stm32wb0`, Cortex-M0+) and STM32WBA
+  (`stm32wba`, M33) matched `stm32wb` (M4), the LPC11U6x/E6x (`lpc11u6`,
+  `lpc11e6`, M0+) `lpc11` (M0); added, with a machine_file.zig test of
+  those names beside the WB55/WB15/LPC1114/LPC11U37 that keep theirs.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

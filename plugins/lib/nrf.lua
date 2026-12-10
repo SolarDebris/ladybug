@@ -454,7 +454,7 @@ end
 local function bus_new(dev, args, kind)
   local s = { kind = kind, regs = {}, inten = 0, devices = {}, log = args.log and true or false,
               transactions = 0, nacks = 0 }
-  for i, spec in ipairs(args.devices or {}) do s.devices[i] = busdev.new(spec, dev) end
+  s.devices = busdev.devices(args.devices, dev)
   for i = 0, NREGS - 1 do s.regs[i] = 0 end
   return s
 end

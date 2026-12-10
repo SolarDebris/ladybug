@@ -26,6 +26,11 @@ pc=<task>_task --stop-on-fault --json` in a fresh directory holding only
 the machine, the read-only flash file and the crash -- to the fuzzer's
 stop and instruction count.
 
+With the sample task, a console-input campaign (`fuzz --console-input`,
+the default record to the console, the named ones to the devices) from
+the same seed must crash at the recorded exec (CONSOLE) and its crash
+replay alone with `emu --console-in CRASH` to the same stop and count.
+
 The comparison, recorded as measured (PLAIN): the same tasks, budget and
 seed with the task's bus controller taken out of the machine and
 "unmapped": "fuzz" in its place -- plain MMIO fuzzing, what there was
@@ -114,6 +119,9 @@ PLAIN = {
     "sample": None,
     "sensor": None,
 }
+# A console-input campaign of this task: (first-crash exec, SHA-1 prefix).
+CONSOLE_TASK = "sample"
+CONSOLE = (5, "167db926eb23")
 
 results: list[tuple[bool, str]] = []
 
@@ -142,9 +150,10 @@ def machine(d: str, plain_without: str | None = None) -> str:
     return path
 
 
-def campaign(lb, d, task, seed: bytes | None, plain_without=None):
+def campaign(lb, d, task, seed: bytes | None, plain_without=None, console=False):
     """One campaign: (first-crash exec or None, instructions, stop text,
-    crash input or None, the output's tail)."""
+    crash input or None, the output's tail). `console`: --console-input,
+    the default record to the console, the named ones to their devices."""
     m = machine(d, plain_without)
     seeds = os.path.join(d, "seeds")
     os.makedirs(seeds, exist_ok=True)
@@ -153,7 +162,7 @@ def campaign(lb, d, task, seed: bytes | None, plain_without=None):
     out = os.path.join(d, "out")
     r = proc.run([lb, "fuzz", "--machine", m, "--corpus", seeds, "--out", out, "--start", f"pc={task}_task",
                   "--end-output", f"{task} done", "--iters", str(BUDGET), "--max-insns", str(MAX_INSNS),
-                  "--seed", str(SEED), "--stop-on-crash", APP], 900, text=True, errors="replace")
+                  "--seed", str(SEED), "--stop-on-crash"] + (["--console-input"] if console else []) + [APP], 900, text=True, errors="replace")
     text = r.stdout + r.stderr
     mm = re.search(r"first crash: exec (\d+), (\d+) instructions, stop: (.*)", text)
     crash = os.path.join(out, "crashes", "id-000001")
@@ -164,14 +173,15 @@ def campaign(lb, d, task, seed: bytes | None, plain_without=None):
     return int(mm.group(1)), int(mm.group(2)), mm.group(3).strip(), data, tail
 
 
-def replay_alone(lb, d, task, crash: bytes):
+def replay_alone(lb, d, task, crash: bytes, console=False):
     """The crash in a fresh directory with only the machine and its flash
     file: (stop text, instructions from the start point -- the run's less
-    the boot's to it, from `--snapshot-at pc=`)."""
+    the boot's to it, from `--snapshot-at pc=`). `console`: a console-input
+    campaign's crash, replayed with --console-in."""
     m = machine(d)
     path = os.path.join(d, "crash")
     open(path, "wb").write(crash)
-    r = proc.run([lb, "emu", "--machine", m, "--input", path, "--start", f"pc={task}_task", "--stop-on-fault",
+    r = proc.run([lb, "emu", "--machine", m, "--console-in" if console else "--input", path, "--start", f"pc={task}_task", "--stop-on-fault",
                   "--max-insns", "20000000", "--json", APP], 300, text=True, errors="replace")
     try:
         j = json.loads(r.stdout)
@@ -245,6 +255,28 @@ def task_check(lb, tmp, task, record_mode, rec):
           + ("" if record_mode or want == n else f"; recorded {want}"))
 
 
+def console_check(lb, tmp, record_mode, rec):
+    """A console-input campaign (`fuzz --console-input`) of the sample task:
+    its typed crash replays alone with `emu --console-in CRASH`, which
+    hands the console the default record and the devices their streams,
+    as the fuzzer did."""
+    task = CONSOLE_TASK
+    n, i, s, c, t = campaign(lb, os.path.join(tmp, f"{task}-console"), task, TASKS[task][1], console=True)
+    if n is None or c is None:
+        rec["console"] = None
+        check(False, f"{task}, --console-input: no crash in {BUDGET} execs (seed {SEED}): {t}")
+        return
+    sha = hashlib.sha1(c).hexdigest()[:12]
+    rec["console"] = (n, sha)
+    check(record_mode or CONSOLE == (n, sha),
+          f"{task}, --console-input: the planted bug at exec {n} ({sha})"
+          + ("" if record_mode or CONSOLE == (n, sha) else f"; recorded {CONSOLE}"))
+    stop, insns = replay_alone(lb, os.path.join(tmp, f"{task}-console-replay"), task, c, console=True)
+    check(stop == s and insns == i,
+          f"{task}, --console-input: the crash replays alone with --console-in: {stop} ({insns} instructions; "
+          f"the fuzzer's {s}, {i})")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ladybug", required=True)
@@ -267,6 +299,8 @@ def main() -> int:
     try:
         for t in tasks:
             task_check(lb, tmp, t, a.record, rec)
+        if CONSOLE_TASK in tasks:
+            console_check(lb, tmp, a.record, rec)
     finally:
         if not a.keep:
             shutil.rmtree(tmp, ignore_errors=True)

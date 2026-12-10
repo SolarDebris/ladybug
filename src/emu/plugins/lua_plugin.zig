@@ -3159,6 +3159,108 @@ test "busdev typed fuzz streams: a sensor's replies, its interrupt's gaps, an EE
     try testing.expectEqual(@as(usize, 1), ts.sys.space.input.remaining());
 }
 
+/// One SPI transaction on an STM32 SPI v1 at `base` whose device has no
+/// chip select (selected while SPE is set): `tx` out, what came back into
+/// `rx`.
+fn spiTxn(ts: *TestSys, base: u64, tx: []const u8, rx: []u8) !void {
+    try ts.store(base, 0x44); // CR1: SPE, MSTR
+    for (tx, 0..) |b, i| {
+        try ts.store(base + 0x0c, b);
+        const v: u8 = @intCast(try ts.load(base + 0x0c));
+        if (i < rx.len) rx[i] = v;
+    }
+    try ts.store(base, 0x04); // SPE off: deselected, the command ends
+}
+
+test "busdev typed fuzz streams: a write or erase before the first read replaces the patch (PLAN.md M33 FT-5)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "i2c1", "plugin": "lib-stm32", "model": "i2c", "base": "0x40005400", "size": "0x400",
+        \\      "irqs": [31, 32], "args": { "layout": "v2", "devices": [
+        \\        { "type": "at24c", "addr": "0x50", "size": 256, "fuzz": true } ] } },
+        \\    { "name": "spi1", "plugin": "lib-stm32", "model": "spi", "base": "0x40013000", "size": "0x400", "irq": 35,
+        \\      "args": { "devices": [ { "type": "spinor", "size": "64K", "fuzz": true } ] } },
+        \\    { "name": "spi2", "plugin": "lib-stm32", "model": "spi", "base": "0x40003800", "size": "0x400", "irq": 36,
+        \\      "args": { "devices": [ { "type": "spinor", "size": "64K", "fuzz": true } ] } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    try ts.store(0x4000_5400, 1); // I2C CR1.PE
+    const input = "LBS1" ++
+        "\x0ai2c1.at24c\x03\x08\x00\x02\x00\x00\x00\x02\x00\xaa\xbb" ++
+        "\x0bspi1.spinor\x03\x0a\x00\x10\x00\x00\x00\x04\x00\x00\x00\x00\x00" ++
+        "\x0bspi2.spinor\x03\x08\x00\x00\x20\x00\x00\x02\x00\x12\x34";
+    ts.sys.space.input.setFuzz(input);
+    var b: [8]u8 = undefined;
+    // The EEPROM: a page write of byte 2 before anything is read.
+    try ts.store(0x4000_5404, (0x50 << 1) | (2 << 16) | (1 << 13) | (1 << 25));
+    try ts.store(0x4000_5428, 2);
+    try ts.store(0x4000_5428, 0x55);
+    try i2cV2Read(ts, 0x50, 2, b[0..2]);
+    try testing.expectEqualSlices(u8, &.{ 0x55, 0xbb }, b[0..2]);
+    // spi1's flash: a sector erase over the patch before any read.
+    try spiTxn(ts, 0x4001_3000, &.{0x06}, &.{});
+    try spiTxn(ts, 0x4001_3000, &.{ 0x20, 0, 0, 0x10 }, &.{});
+    try spiTxn(ts, 0x4001_3000, &.{ 0x03, 0, 0, 0x10, 0, 0, 0, 0 }, b[0..8]);
+    try testing.expectEqualSlices(u8, &.{ 0xff, 0xff, 0xff, 0xff }, b[4..8]);
+    // spi2's flash: a chip erase.
+    try spiTxn(ts, 0x4000_3800, &.{0x06}, &.{});
+    try spiTxn(ts, 0x4000_3800, &.{0xc7}, &.{});
+    try spiTxn(ts, 0x4000_3800, &.{ 0x03, 0, 0x20, 0, 0, 0 }, b[0..6]);
+    try testing.expectEqualSlices(u8, &.{ 0xff, 0xff }, b[4..6]);
+}
+
+/// The setup error a machine's Lua models give, copied into `buf`.
+fn setupRefusal(json: []const u8, buf: []u8) ![]const u8 {
+    var mdiag = machine_file.Diagnostic{};
+    var desc = try machine_file.parse(testing.allocator, json, &mdiag);
+    defer desc.deinit();
+    var diag = system_mod.Diagnostic{};
+    var log_buf: [512]u8 = undefined;
+    var log = std.Io.Writer.fixed(&log_buf);
+    const sys = system_mod.System.create(testing.allocator, &desc, .{
+        .plugin_paths = &.{shippedPlugin("lib/stm32.lua")},
+        .io = testing.io,
+        .log_out = &log,
+        .console = &log,
+    }, &diag) catch {
+        const t = diag.lua.text();
+        const n = @min(t.len, buf.len);
+        @memcpy(buf[0..n], t[0..n]);
+        return buf[0..n];
+    };
+    sys.destroy();
+    return error.TestExpectedRefusal;
+}
+
+test "busdev: \"int\" where the controller never pulses it, and two devices on one stream, are refused (PLAN.md M33 FT-5)" {
+    var buf: [512]u8 = undefined;
+    // A sensor on SPI: the STM32 SPI forwards no timer ticks.
+    const a = try setupRefusal(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "spi1", "plugin": "lib-stm32", "model": "spi", "base": "0x40013000", "size": "0x400",
+        \\    "args": { "devices": [ { "type": "sensor", "int": { "line": 1, "every": 100 } } ] } } ] }
+    , &buf);
+    try testing.expect(std.mem.indexOf(u8, a, "spi1") != null);
+    try testing.expect(std.mem.indexOf(u8, a, "\"int\"") != null);
+    // Two unnamed sensors would both read i2c1.sensor.
+    const b = try setupRefusal(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "i2c1", "plugin": "lib-stm32", "model": "i2c", "base": "0x40005400", "size": "0x400",
+        \\    "args": { "layout": "v2", "devices": [ { "type": "sensor", "addr": "0x48", "fuzz": true },
+        \\                                          { "type": "sensor", "addr": "0x49", "fuzz": true } ] } } ] }
+    , &buf);
+    try testing.expect(std.mem.indexOf(u8, b, "i2c1.sensor") != null);
+    // Named apart, they are two streams.
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "i2c1", "plugin": "lib-stm32", "model": "i2c", "base": "0x40005400", "size": "0x400",
+        \\    "args": { "layout": "v2", "devices": [ { "type": "sensor", "name": "t", "addr": "0x48", "fuzz": true },
+        \\                                          { "type": "sensor", "name": "h", "addr": "0x49", "fuzz": true } ] } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    ts.deinit();
+}
+
 test "stm32 F0/L0 RCC, PWR and FLASH: the ready bits, MSI range, VOSF and PECR's keys the HAL waits on (M33 FT-7)" {
     const ts = try TestSys.init(
         \\{ "arch": "armv6m", "cpu": "cortex-m0", "memory": [],
@@ -3216,6 +3318,51 @@ test "stm32 F0/L0 RCC, PWR and FLASH: the ready bits, MSI range, VOSF and PECR's
     // The F0's FLASH: the F1's layout with RM0091's ACR reset.
     try testing.expectEqual(0x30, try ts.load(0x4003_2000));
     try testing.expectEqual(0x80, try ts.load(0x4003_2010));
+}
+
+test "stm32 L0 FLASH: PECR is read-only while PELOCK is set, its locks only set by a write, a wrong key locks until reset (RM0377 3.3.4)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv6m", "cpu": "cortex-m0+", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "fll", "plugin": "lib-stm32", "model": "flash", "base": "0x40022000", "size": "0x400", "args": { "family": "l0" } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    const pecr = 0x4002_2004;
+    const pekeyr = 0x4002_200c;
+    const prgkeyr = 0x4002_2010;
+    // PELOCK set: a PECR write changes nothing, its locks included.
+    try ts.store(pecr, 0);
+    try testing.expectEqual(7, try ts.load(pecr));
+    // Unlocked: the locks are set by a write, never cleared by one.
+    try ts.store(pekeyr, 0x89abcdef);
+    try ts.store(pekeyr, 0x02030405);
+    try testing.expectEqual(6, try ts.load(pecr));
+    try ts.store(pecr, 0x8); // PROG; PRGLOCK and OPTLOCK written 0
+    try testing.expectEqual(0xe, try ts.load(pecr));
+    try ts.store(prgkeyr, 0x8c9daebf);
+    try ts.store(prgkeyr, 0x13141516);
+    try testing.expectEqual(0xc, try ts.load(pecr));
+    try ts.store(pecr, 0xe); // HAL_FLASH_Lock: PRGLOCK, then PELOCK
+    try ts.store(pecr, 0xf);
+    try testing.expectEqual(0xf, try ts.load(pecr));
+    try ts.store(pecr, 0);
+    try testing.expectEqual(0xf, try ts.load(pecr));
+    // A wrong key: PELOCK stays set until reset, the right pair included.
+    try ts.store(pekeyr, 0x89abcdef);
+    try ts.store(pekeyr, 0x12345678);
+    try ts.store(pekeyr, 0x89abcdef);
+    try ts.store(pekeyr, 0x02030405);
+    try testing.expectEqual(0xf, try ts.load(pecr));
+    ts.sys.reset(.warm);
+    try testing.expectEqual(7, try ts.load(pecr));
+    try ts.store(pekeyr, 0x89abcdef);
+    try ts.store(pekeyr, 0x02030405);
+    try testing.expectEqual(6, try ts.load(pecr));
+    // The same for PRGKEYR: a wrong key keeps PRGLOCK until reset.
+    try ts.store(prgkeyr, 0x11111111);
+    try ts.store(prgkeyr, 0x8c9daebf);
+    try ts.store(prgkeyr, 0x13141516);
+    try testing.expectEqual(6, try ts.load(pecr));
 }
 
 test "stm32 channel DMA (F0/L0): a USART's TX on its channel, memory-to-memory, CSELR's choice, shared lines (M33 FT-7)" {

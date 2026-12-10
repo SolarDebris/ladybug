@@ -75,7 +75,7 @@ local OP_RSTART, OP_WRITE, OP_STOP, OP_READ, OP_END = 6, 1, 2, 3, 4
 function i2c.create(dev, args)
   local s = { devices = {}, log = args.log and true or false, transactions = 0, nacks = 0,
               date = busdev.num(args.date) or 0x20070201 }
-  for i, spec in ipairs(args.devices or {}) do s.devices[i] = busdev.new(spec, dev) end
+  s.devices = busdev.devices(args.devices, dev)
   if args.peer then
     local p = { addr = busdev.num(args.peer.addr) or 0, delay = busdev.num(args.peer.delay) or 2000, steps = {} }
     for i, st in ipairs(args.peer.steps or {}) do
@@ -332,11 +332,8 @@ local TRANS_DONE = 1 << 12
 function spi.create(dev, args)
   local s = { devices = {}, log = args.log and true or false, transactions = 0,
               date = busdev.num(args.date) or 0x2007220, dma_periph = busdev.num(args.dma_periph) or 0 }
-  for i, spec in ipairs(args.devices or {}) do
-    local d = busdev.new(spec, dev)
-    d.csn = busdev.num(spec.cs) or 0
-    s.devices[i] = d
-  end
+  s.devices = busdev.devices(args.devices, dev)
+  for i, spec in ipairs(args.devices or {}) do s.devices[i].csn = busdev.num(spec.cs) or 0 end
   spi.reset(s, dev)
   return s
 end

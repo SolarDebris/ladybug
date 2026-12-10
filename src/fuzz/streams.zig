@@ -167,21 +167,33 @@ pub const Mutator = struct {
     /// A mutation of `seed` into `buf`. A plain seed goes to `havoc` as it
     /// always did (the same random numbers, so a plain campaign is
     /// unchanged). A container has one record picked and mutated by its
-    /// kind -- or by `havoc` on its data, one time in three -- and is
-    /// rebuilt; a container with no records gets havoc on all of it.
+    /// kind -- or by `havoc` on its data, one time in three -- and the rest
+    /// copied through as they are; a container with no records gets havoc
+    /// on all of it. Only a record a device reads is picked -- the first of
+    /// its name (`find`, `defaultOf`), among the first `max_records` --
+    /// and what is not picked, a later record of the same name and every
+    /// record past those included, is kept byte for byte.
     pub fn mutate(self: *Mutator, rand: std.Random, seed: []const u8, buf: []u8, havoc: Havoc) []u8 {
         if (!isTyped(seed)) return havoc(rand, seed, buf);
-        var recs: [max_records]Record = undefined;
+        const Span = struct { rec: Record, start: usize, end: usize };
+        var names: [max_records][]const u8 = undefined;
+        var live: [max_records]Span = undefined;
         var n: usize = 0;
         var it = iterate(seed);
-        while (it.next()) |r| {
-            if (n == recs.len) break;
-            recs[n] = r;
+        for (0..max_records) |i| {
+            const start = it.pos;
+            const r = it.next() orelse break;
+            names[i] = r.name;
+            const first = for (names[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier, r.name)) break false;
+            } else true;
+            if (!first) continue;
+            live[n] = .{ .rec = r, .start = start, .end = it.pos };
             n += 1;
         }
         if (n == 0) return havoc(rand, seed, buf);
-        const pick = rand.intRangeLessThan(usize, 0, n);
-        const r = recs[pick];
+        const pick = live[rand.intRangeLessThan(usize, 0, n)];
+        const r = pick.rec;
         const structured = r.kind == .replies or r.kind == .deltas or r.kind == .patches;
         const new = if (!structured or rand.intRangeLessThan(u8, 0, 3) == 0)
             havoc(rand, r.data, &self.data)
@@ -191,8 +203,16 @@ pub const Mutator = struct {
             .patches => self.patches(rand, r.data),
             else => unreachable,
         };
-        recs[pick].data = new;
-        return build(recs[0..n], buf);
+        var o = Out{ .buf = buf };
+        o.put(seed[0..pick.start]);
+        o.byte(@intCast(r.name.len));
+        o.put(r.name);
+        o.byte(@intFromEnum(r.kind));
+        const len = @min(new.len, 0xffff);
+        o.int(u16, @intCast(len));
+        o.put(new[0..len]);
+        o.put(seed[pick.end..]);
+        return o.slice();
     }
 
     // replies: u8 register, u8 n, n bytes.
@@ -223,6 +243,7 @@ pub const Mutator = struct {
         var o = Out{ .buf = &self.data };
         if (k == 0) {
             o.put(&.{ rand.int(u8), 1, boundary8[rand.intRangeLessThan(usize, 0, boundary8.len)] });
+            o.put(data);
             return o.slice();
         }
         const e = rand.intRangeLessThan(usize, 0, k);
@@ -268,7 +289,17 @@ pub const Mutator = struct {
                 else => unreachable,
             }
         }
+        // What is past the entries it can reach (the 257th on, a partial
+        // entry) is kept as it is.
+        o.put(data[tailOf(2, list[0..k], data.len)..]);
         return o.slice();
+    }
+
+    /// Where the bytes after the listed entries start.
+    fn tailOf(comptime header: usize, list: []const Entry, len: usize) usize {
+        if (list.len == 0) return 0;
+        const last = list[list.len - 1];
+        return @min(last.at + header + last.n, len);
     }
 
     fn deltas(self: *Mutator, rand: std.Random, data: []const u8) []u8 {
@@ -276,6 +307,7 @@ pub const Mutator = struct {
         var o = Out{ .buf = &self.data };
         if (k == 0) {
             o.int(u32, rand.intRangeAtMost(u32, 1, 64));
+            o.put(data);
             return o.slice();
         }
         const e = rand.intRangeLessThan(usize, 0, k);
@@ -303,6 +335,7 @@ pub const Mutator = struct {
                 else => unreachable,
             }
         }
+        o.put(data[k * 4 ..]); // a partial gap, kept
         return o.slice();
     }
 
@@ -323,6 +356,7 @@ pub const Mutator = struct {
             o.int(u32, 0);
             o.int(u16, 4);
             o.int(u32, rand.int(u32));
+            o.put(data);
             return o.slice();
         }
         const e = rand.intRangeLessThan(usize, 0, k);
@@ -387,6 +421,7 @@ pub const Mutator = struct {
                 else => unreachable,
             }
         }
+        o.put(data[tailOf(6, list[0..k], data.len)..]);
         return o.slice();
     }
 };
@@ -510,4 +545,96 @@ test "the mutator: every kind keeps the container's records and names, and its e
     }
     for (changed) |c| try testing.expect(c);
     try testing.expect(long_reply and small_gap and len_window);
+}
+
+test "the mutator keeps what it cannot mutate: records past the 32nd, entries past the 256th, partial tails" {
+    const m = try testing.allocator.create(Mutator);
+    defer testing.allocator.destroy(m);
+    var prng = std.Random.DefaultPrng.init(3);
+    var buf: [1 << 16]u8 = undefined;
+
+    // 40 records, the last 8 out of reach, then a header that does not fit.
+    var recs: [40]Record = undefined;
+    var names: [40][3]u8 = undefined;
+    for (&recs, 0..) |*r, i| {
+        names[i] = .{ 'r', '0' + @as(u8, @intCast(i / 10)), '0' + @as(u8, @intCast(i % 10)) };
+        r.* = .{ .name = &names[i], .kind = .bytes, .data = "abcd" };
+    }
+    var seed_buf: [1024]u8 = undefined;
+    const body = build(&recs, &seed_buf);
+    const tail = "\x05ab";
+    @memcpy(seed_buf[body.len..][0..tail.len], tail);
+    const seed = seed_buf[0 .. body.len + tail.len];
+    var first32_changed = false;
+    for (0..300) |_| {
+        const out = m.mutate(prng.random(), seed, &buf, testHavoc);
+        var it = iterate(out);
+        var k: usize = 0;
+        while (it.next()) |r| : (k += 1) {
+            try testing.expectEqualStrings(&names[k], r.name);
+            if (k >= max_records) try testing.expectEqualStrings("abcd", r.data);
+            if (k < max_records and !std.mem.eql(u8, r.data, "abcd")) first32_changed = true;
+        }
+        try testing.expectEqual(@as(usize, 40), k);
+        try testing.expect(std.mem.endsWith(u8, out, tail));
+    }
+    try testing.expect(first32_changed);
+
+    // Entries: 300 replies (the last 44 out of reach) and a partial byte;
+    // 260 patches and a partial header; deltas and two odd bytes.
+    var data: [2048]u8 = undefined;
+    for (0..300) |i| {
+        data[i * 2] = @intCast(i % 256);
+        data[i * 2 + 1] = 0;
+    }
+    data[600] = 0x77;
+    const rep = data[0..601];
+    for (0..200) |_| {
+        const out = m.replies(prng.random(), rep);
+        try testing.expect(std.mem.endsWith(u8, out, rep[512..]));
+    }
+    var pdata: [2048]u8 = undefined;
+    for (0..260) |i| {
+        std.mem.writeInt(u32, pdata[i * 6 ..][0..4], @intCast(i * 8), .little);
+        std.mem.writeInt(u16, pdata[i * 6 + 4 ..][0..2], 0, .little);
+    }
+    @memcpy(pdata[1560..1563], "\x01\x02\x03");
+    const pat = pdata[0..1563];
+    for (0..200) |_| {
+        const out = m.patches(prng.random(), pat);
+        try testing.expect(std.mem.endsWith(u8, out, pat[256 * 6 ..]));
+    }
+    const del = "\x10\x00\x00\x00\x20\x00\x00\x00\xaa\xbb";
+    for (0..50) |_| {
+        const out = m.deltas(prng.random(), del);
+        try testing.expect(std.mem.endsWith(u8, out, "\xaa\xbb"));
+    }
+}
+
+test "the mutator mutates the record that is read: a duplicate name's later record is kept as it is" {
+    const m = try testing.allocator.create(Mutator);
+    defer testing.allocator.destroy(m);
+    var seed_buf: [256]u8 = undefined;
+    const seed = build(&.{
+        .{ .name = "", .kind = .bytes, .data = "d1" },
+        .{ .name = "a", .kind = .bytes, .data = "a1" },
+        .{ .name = "a", .kind = .bytes, .data = "a2" },
+        .{ .name = "", .kind = .bytes, .data = "d2" },
+    }, &seed_buf);
+    var prng = std.Random.DefaultPrng.init(5);
+    var buf: [1024]u8 = undefined;
+    var read_changed = [_]bool{ false, false };
+    for (0..200) |_| {
+        const out = m.mutate(prng.random(), seed, &buf, testHavoc);
+        var it = iterate(out);
+        var k: usize = 0;
+        while (it.next()) |r| : (k += 1) {
+            const want = [_][]const u8{ "d1", "a1", "a2", "d2" };
+            if (k >= 2) {
+                try testing.expectEqualStrings(want[k], r.data);
+            } else if (!std.mem.eql(u8, want[k], r.data)) read_changed[k] = true;
+        }
+        try testing.expectEqual(@as(usize, 4), k);
+    }
+    try testing.expect(read_changed[0] and read_changed[1]);
 }
