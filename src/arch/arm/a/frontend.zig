@@ -79,6 +79,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .psci = desc.psci,
         .linux_dtb = if (stub) null else dtb_at,
         .cpus = desc.cpus,
+        .affinity = desc.cpu_index,
     })) catch |e| {
         return b.fail("cannot create the {s} core: {t}", .{ cpu_name, e });
     };

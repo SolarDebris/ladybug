@@ -1,0 +1,17 @@
+{
+  "name": "zcu102-rpu",
+  "description": "QEMU's xlnx-zcu102 run on its first RPU core, a Cortex-R5F (ARMv7-R, PMSAv7 MPU), as qemu-system-aarch64 -M xlnx-zcu102 -smp 6 -global xlnx-zynqmp.boot-cpu=rpu-cpu[0] -m 256M boots it: the A53s stay powered off, the R5F starts at the ELF's entry in SVC mode with the high vectors (reset-hivecs), MPIDR's affinity its CPU index 4. 256 MiB of DDR at 0, the 256 KiB OCM at 0xfffc0000, the Cadence UART0 at 0xff000000. No RPU GIC or timers, no TCM memories (QEMU models none). For tests/firmware/arch/r5 (PLAN.md M33 FT-2); everything else reads as zero and is logged.",
+  "arch": "armv7a",
+  "cpu": "cortex-r5f",
+  "cpu_index": 4,
+  "high_vectors": true,
+  "memory": [
+    { "name": "ddr", "kind": "ram", "base": "0x00000000", "size": "256M" },
+    { "name": "ocm", "kind": "ram", "base": "0xfffc0000", "size": "256K" }
+  ],
+  "flash": "ddr",
+  "peripherals": [
+    { "name": "uart0", "plugin": "../../../plugins/cadence_uart.lua", "model": "cadence-uart", "base": "0xff000000", "size": "0x1000" }
+  ],
+  "unmapped": "log"
+}

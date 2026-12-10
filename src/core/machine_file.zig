@@ -286,6 +286,10 @@ pub const Machine = struct {
     /// How many cores ("cpus", PLAN.md M19): 1 to `max_cpus`, all of the
     /// frontend's kind, taking turns as QEMU's round-robin TCG does.
     cpus: u8 = 1,
+    /// A profile: QEMU's CPU index of the first core ("cpu_index"), where
+    /// the board has others before it -- MPIDR's affinity (xlnx-zcu102's
+    /// first RPU core is 4; PLAN.md M33 FT-2).
+    cpu_index: u8 = 0,
     /// MIPS: time to the instruction, as QEMU's icount keeps it (`{
     /// "tick_ns": 512, "count_hz": 160000000, "boot_ticks": 61 }`: each
     /// instruction 512 ns, Count at 160 MHz, 61 instructions of boot stub
@@ -554,7 +558,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
         "interrupt_controller", "boot",             "high_vectors", "dtb",            "psci",
         "bios",                 "test_device",      "timebase",     "cmdline",        "rngseed",
         "entry_state",          "exception_levels", "cpus",         "initrd",         "hle",
-        "schedule",
+        "schedule",             "cpu_index",
     };
     var kit = obj.iterator();
     while (kit.next()) |entry| {
@@ -677,6 +681,13 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             return Error.BadValue;
         }
         m.cpus = @intCast(n);
+    }
+    if (try optNumber(obj, "cpu_index", diag)) |n| {
+        if (n > 255) {
+            diag.set("cpu_index", .{});
+            return Error.BadValue;
+        }
+        m.cpu_index = @intCast(n);
     }
     if (try optNumber(obj, "exception_levels", diag)) |n| {
         if (n < 1 or n > 3) {

@@ -60,7 +60,9 @@ from . import C, HERE, TOOLS
 ARCHES = ("v6m", "dspvfp", "v8m", "v8m23", "v81m", "a32", "v7a", "v8a32", "a64", "mips", "mipsel", "riscv", "riscv64",
           "xtensa", "xtensa-lx106", "x86",
           # The M-profile MPU, one per core QEMU has (PLAN.md M33 FT-2).
-          "mpu-m3", "mpu-m4", "mpu-m7", "mpu-m33", "mpu-m55")
+          "mpu-m3", "mpu-m4", "mpu-m7", "mpu-m33", "mpu-m55",
+          # The R profile: the Cortex-R5F on xlnx-zcu102's RPU.
+          "r5")
 # ... and their seconds on a Debug build where it is more than a few.
 ARCH_EST = {"a64": 650, "v7a": 360, "riscv": 140, "riscv64": 200, "a32": 50, "dspvfp": 25, "mips": 20,
             "mipsel": 20, "xtensa": 60, "xtensa-lx106": 40}

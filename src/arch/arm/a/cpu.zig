@@ -25,6 +25,7 @@ const vic_mod = @import("vic.zig");
 const gic_mod = @import("gic.zig");
 const timer_mod = @import("timer.zig");
 const mmu_mod = @import("mmu.zig");
+const pmsa_mod = @import("pmsa.zig");
 
 pub const HelperId = lift.HelperId;
 
@@ -120,6 +121,12 @@ pub const Model = struct {
     /// (PLAN.md M30 EX-4, M32 EX-7). Null (the pre-v7 cores, which have
     /// none of them): ladybug's own description.
     ids: ?Ids = null,
+    /// A PMSAv7 core (the R profile, PLAN.md M33 FT-2): the regions of its
+    /// MPU, as QEMU's pmsav7_dregion, in place of the VMSA's MMU. Zero for
+    /// every A-profile core, which takes none of the MPU's paths.
+    pmsa: u8 = 0,
+    /// MPIDR.U: the core is a uniprocessor (QEMU's mp_is_up).
+    mp_is_up: bool = false,
 
     pub const Ids = struct {
         revidr: u32,
@@ -188,10 +195,34 @@ pub const Model = struct {
             .isar = .{ 0x0210_1110, 0x1311_2111, 0x2123_2042, 0x0111_2131, 0x0001_1142 },
             .ccsidr = .{ 0x700f_e01a, 0x201f_e012, 0x70ff_e07a },
         } };
+        // The Cortex-R5 and R5F (ARMv7-R) as QEMU's cortex_r5_initfn and
+        // cortex_r5f_initfn have them, read back by tests/firmware/arch/r5
+        // t_cp15 on xlnx-zcu102's RPU (PLAN.md M33 FT-2): SDIV/UDIV, a
+        // 16-region PMSAv7 MPU, no generic timer; the R5F's VFPv3-D16.
+        // QEMU's ID_DFR0 reads 0x400; no CTR, caches or REVIDR (the MIDR
+        // space's other words read the MIDR).
+        if (eql(name, "cortex-r5") or eql(name, "cortex-r5f")) {
+            var m: Model = .{ .arch = .v7a, .midr = 0x411f_c153, .idiv = true, .pmsa = 16, .mp_is_up = true, .ids = .{
+                .revidr = 0x411f_c153,
+                .pfr0 = 0x0000_0131,
+                .pfr1 = 0x0000_0001,
+                .dfr0 = 0x0000_0400,
+                .mmfr = .{ 0x0021_0030, 0x0000_0000, 0x0120_0000, 0x0000_0211 },
+                .isar = .{ 0x0210_1111, 0x1311_2111, 0x2123_2141, 0x0111_2131, 0x0001_0142 },
+                .ccsidr = .{ 0, 0, 0 },
+                .clidr = 0,
+            } };
+            if (eql(name, "cortex-r5f")) {
+                m.fpu = .{ .double = true };
+                m.mvfr0 = 0x1011_0221;
+                m.mvfr1 = 0x0000_0011;
+            }
+            return m;
+        }
         return null;
     }
 
-    pub const known = "arm7tdmi, arm926, arm946, cortex-a9, cortex-a15, max";
+    pub const known = "arm7tdmi, arm926, arm946, cortex-a9, cortex-a15, max, cortex-r5, cortex-r5f";
 };
 
 /// The CP15 system registers an ARMv7-A core keeps. Not part of `State`:
@@ -242,6 +273,8 @@ pub const Cp15 = extern struct {
     /// Linux's __v7_setup initialises.
     teecr: u32 = 0,
     teehbr: u32 = 0,
+    /// A PMSA core's MPU (c6: DRBAR, DRSR, DRACR, RGNR).
+    mpu: pmsa_mod.Mpu = .{},
 };
 
 pub const Config = struct {
@@ -264,6 +297,9 @@ pub const Config = struct {
     linux_dtb: ?u32 = null,
     /// This core's number (MPIDR's Aff0), of `cpus` (PLAN.md M25 MC-2).
     index: u8 = 0,
+    /// Added to it in MPIDR: QEMU's CPU index of the first core where the
+    /// board has others before it (xlnx-zcu102's RPU: 4).
+    affinity: u8 = 0,
     cpus: u8 = 1,
     /// The machine has a timebase (QEMU's -icount): the counter and the
     /// timer registers are read at the instruction's own count, and a
@@ -551,12 +587,17 @@ pub const Cpu = struct {
     /// cluster of up to eight; the U bit clear, as QEMU leaves it).
     fn mpidr(self: *const Cpu) u32 {
         if (!self.cfg.model.arch.atLeast(.v7a)) return 0;
-        return 0x8000_0000 | @as(u32, self.cfg.index);
+        const up: u32 = if (self.cfg.model.mp_is_up) 0x4000_0000 else 0;
+        return 0x8000_0000 | up | (@as(u32, self.cfg.index) +% self.cfg.affinity);
     }
 
     /// Its turn (several cores): the address space translates as this core
     /// does.
     pub fn bindSpace(self: *Cpu) void {
+        if (self.cfg.model.pmsa != 0) {
+            self.space.mmu = self.pmsaHook();
+            return;
+        }
         const on = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 != 0;
         self.space.mmu = if (on) .{ .ctx = self, .translate = mmuTranslate, .probe = mmuProbe } else null;
     }
@@ -696,7 +737,12 @@ pub const Cpu = struct {
         self.sctlr = if (self.cfg.high_vectors) 1 << 13 else 0;
         self.cp15 = .{};
         self.mmu_tlb.flush();
-        if (self.cfg.model.arch.atLeast(.v7a)) {
+        if (self.cfg.model.pmsa != 0) {
+            // QEMU's R5 resets SCTLR to zero but for V (reset_sctlr 0,
+            // reset-hivecs), and CPACR as cpacr_write(0) leaves it: ASEDIS
+            // and D32DIS read as one on an FPU without NEON or D16-D31.
+            if (self.cfg.model.fpu != null) self.cp15.cpacr = 0xc000_0000;
+        } else if (self.cfg.model.arch.atLeast(.v7a)) {
             // Out of reset an ARMv7-A core has the MMU and caches off and
             // unaligned access allowed (SCTLR.A clear); the read-as-one
             // bits are already one, which is the 0x00c50078 a guest reads
@@ -719,6 +765,8 @@ pub const Cpu = struct {
             self.state.r[2] = dtb;
         }
         self.syncUnalign();
+        // A PMSA core's every access is looked up, MPU on or off.
+        if (self.cfg.model.pmsa != 0) self.syncMmu();
     }
 
     // -- engine interface --------------------------------------------------
@@ -792,7 +840,9 @@ pub const Cpu = struct {
     /// Strongly-ordered memory, where an unaligned one faults whatever A
     /// says (DDI 0406C A3.5.1, B3.2.1). QEMU does the same.
     fn syncUnalign(self: *Cpu) void {
-        const mmu_off = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 == 0;
+        // PMSA: the default map is Normal memory, so only SCTLR.A
+        // (QEMU's aprofile_require_alignment).
+        const mmu_off = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 == 0 and self.cfg.model.pmsa == 0;
         self.unalign_trap = self.sctlr & 2 != 0 or mmu_off;
     }
 
@@ -981,6 +1031,9 @@ pub const Cpu = struct {
         s.spsr = old;
         s.r[14] = lr;
         s.ctl &= ~CTL_T;
+        // SCTLR.TE: exceptions are taken in Thumb state. On the PMSA cores
+        // only (the A profile's exceptions are ARM: PLAN.md M33 FT-2's notes).
+        if (self.cfg.model.pmsa != 0 and self.sctlr & (1 << 30) != 0) s.ctl |= CTL_T;
         s.ctl |= CTL_I;
         if (e == .fiq or e == .reset) s.ctl |= CTL_F;
         // Exceptions are taken in the endianness SCTLR.EE names.
@@ -1466,6 +1519,11 @@ pub const Cpu = struct {
             // User mode may read the two thread-ID registers meant for it
             // and nothing else; everything else is UNDEFINED there.
             const priv = self.curMode() != MODE_USR;
+            if (self.cfg.model.pmsa != 0) {
+                // TPIDRURO and TPIDRURW are User mode's; the rest PL1's.
+                if (!priv and !(op1 == 0 and crn == 13 and crm == 0 and (op2 == 2 or op2 == 3))) return self.undefAt(at);
+                return self.pmsaCpRead(op1, crn, crm, op2) orelse self.undefAt(at);
+            }
             if (!priv and !(op1 == 0 and crn == 13 and crm == 0 and op2 == 3) and
                 !(crn == 14 and self.pl0Timer(crm, op2, false))) return self.undefAt(at);
             return self.cp15Read(op1, crn, crm, op2);
@@ -1675,6 +1733,8 @@ pub const Cpu = struct {
     fn thumbEeReg(self: *Cpu, enc: u32, write: bool) ?*u32 {
         _ = write;
         if (!self.cfg.model.arch.atLeast(.v7a) or (enc >> 16) & 0xf != 14) return null;
+        // No ThumbEE on the R profile (ID_PFR0's State3 0).
+        if (self.cfg.model.pmsa != 0) return null;
         if ((enc >> 12) & 7 != 6 or (enc >> 4) & 0xf != 0 or enc & 7 != 0) return null;
         const user = self.curMode() == MODE_USR;
         return switch ((enc >> 8) & 0xf) {
@@ -1787,6 +1847,15 @@ pub const Cpu = struct {
         const crn = (enc >> 8) & 0xf;
         const crm = (enc >> 4) & 0xf;
         const op2 = enc & 7;
+        if (self.cfg.model.pmsa != 0) {
+            // User mode may write TPIDRURW, and the barriers (ISB, DSB,
+            // DMB) as v6 had them, alone.
+            const pl0 = op1 == 0 and ((crn == 13 and crm == 0 and op2 == 2) or
+                (crn == 7 and ((crm == 5 and op2 == 4) or (crm == 10 and (op2 == 4 or op2 == 5)))));
+            if (self.curMode() == MODE_USR and !pl0) return self.undefAt(at);
+            if (!self.pmsaCpWrite(op1, crn, crm, op2, v)) return self.undefAt(at);
+            return 0;
+        }
         if (self.cfg.model.arch.atLeast(.v7a)) {
             // Writing any of these from User mode is UNDEFINED, including
             // the thread-ID register User mode may read -- but for the
@@ -1981,6 +2050,13 @@ pub const Cpu = struct {
     /// address space translates nothing and keeps its fast path, which is
     /// what a bootloader (and every v4T/v5TE machine) runs with.
     fn syncMmu(self: *Cpu) void {
+        if (self.cfg.model.pmsa != 0) {
+            if (self.space.mmu == null) {
+                self.space.mmu = self.pmsaHook();
+                self.space.tlb.flush();
+            }
+            return;
+        }
         const want = self.cfg.model.arch.atLeast(.v7a) and self.sctlr & 1 != 0;
         const have = self.space.mmu != null;
         if (want == have) return;
@@ -2026,6 +2102,276 @@ pub const Cpu = struct {
         const priv = self.curMode() != MODE_USR and !unpriv;
         return mmu_mod.translate(self.space, &self.mmu_tlb, self.mmuRegs(), @truncate(va), kind, priv, &self.mmu_fault);
     }
+
+    // -- the R profile's MPU (PMSAv7; PLAN.md M33 FT-2) ------------------------
+
+    /// A PMSA core's access hook: every access looked up (`pmsa.zig`),
+    /// the address unchanged.
+    fn pmsaHook(self: *Cpu) emu.space.Mmu {
+        return .{ .ctx = self, .translate = pmsaTranslate, .probe = pmsaProbe, .identity = true };
+    }
+
+    fn pmsaNeed(kind: emu.space.AccessKind) u3 {
+        return switch (kind) {
+            .fetch => pmsa_mod.X,
+            .read => pmsa_mod.R,
+            .write => pmsa_mod.W,
+        };
+    }
+
+    /// `Mmu.translate`: the access allowed, or refused with the fault QEMU's
+    /// get_phys_addr_pmsav7 reports (a level-1 permission fault, or a
+    /// background fault) for DFSR/IFSR.
+    fn pmsaTranslate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        const priv = self.curMode() != MODE_USR and !unpriv;
+        const r = self.cp15.mpu.lookup(self.cfg.model.pmsa, @truncate(va), self.sctlr, priv);
+        if (r.prot & pmsaNeed(kind) != 0) return va;
+        self.mmu_fault = .{ .fs = @intCast(if (r.background_fault) pmsa_mod.FS_BACKGROUND else pmsa_mod.FS_PERMISSION) };
+        return error.Translation;
+    }
+
+    /// `Mmu.probe`: a data page every byte of which gets the same answer,
+    /// and that answer allows `kind` at the current privilege (the fast
+    /// path keeps a set of entries per privilege: `setMode`).
+    fn pmsaProbe(ctx: *anyopaque, page: u64, kind: emu.space.AccessKind) ?u64 {
+        const self: *Cpu = @ptrCast(@alignCast(ctx));
+        if (kind == .fetch) return null;
+        const regions = self.cfg.model.pmsa;
+        if (!self.cp15.mpu.uniform(regions, @truncate(page), self.sctlr)) return null;
+        const r = self.cp15.mpu.lookup(regions, @truncate(page), self.sctlr, self.curMode() != MODE_USR);
+        return if (r.prot & pmsaNeed(kind) != 0) page else null;
+    }
+
+    /// What the MPU answers may have changed (QEMU's tlb_flush): the fast
+    /// path and every block, whose fetches were checked when lifted.
+    fn pmsaChanged(self: *Cpu) void {
+        self.flushTranslations();
+        self.tb_flush = true;
+    }
+
+    /// ATS1CPR/CPW/CUR/CUW (c7, c8, 0-3): the lookup as the access would
+    /// make it, into PAR's short format as QEMU's do_ats_write -- the page
+    /// with NS (no Security Extensions), or the fault status and F.
+    fn pmsaAts(self: *Cpu, op2: u32, va: u32) void {
+        const priv = op2 < 2 and self.curMode() != MODE_USR;
+        const need: u3 = if (op2 & 1 != 0) pmsa_mod.W else pmsa_mod.R;
+        const r = self.cp15.mpu.lookup(self.cfg.model.pmsa, va, self.sctlr, priv);
+        if (r.prot & need != 0) {
+            self.cp15.par = (va & 0xffff_f000) | (1 << 9);
+        } else {
+            const fs = if (r.background_fault) pmsa_mod.FS_BACKGROUND else pmsa_mod.FS_PERMISSION;
+            self.cp15.par = ((fs & 0xf) << 1) | 1;
+        }
+    }
+
+    /// A PMSA core's CP15 read, as QEMU's tables for the Cortex-R5 have it
+    /// (null: no such register, UNDEFINED) -- read back by
+    /// tests/firmware/arch/r5 t_cp15.
+    fn pmsaCpRead(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32) ?u32 {
+        const c = &self.cp15;
+        const m = &self.cfg.model;
+        const ids = m.ids.?;
+        if (op1 != 0 and crn != 0) return null;
+        return switch (crn) {
+            0 => switch (op1) {
+                0 => switch (crm) {
+                    0 => switch (op2) {
+                        1 => m.ctr,
+                        2 => 0, // TCMTR
+                        4 => @as(u32, m.pmsa) << 8, // MPUIR: DREGION
+                        5 => self.mpidr(),
+                        else => m.midr, // the MIDR space's other words
+                    },
+                    1 => switch (op2) {
+                        0 => ids.pfr0,
+                        1 => ids.pfr1,
+                        2 => ids.dfr0,
+                        3 => 0, // ID_AFR0
+                        else => ids.mmfr[op2 - 4],
+                    },
+                    2 => if (op2 <= 4) ids.isar[op2] else 0,
+                    3...7 => 0,
+                    else => null,
+                },
+                1 => if (crm != 0) null else switch (op2) {
+                    0 => if (c.csselr < 3) ids.ccsidr[c.csselr] else 0, // CCSIDR
+                    1 => ids.clidr,
+                    7 => 0, // AIDR
+                    else => null,
+                },
+                2 => if (crm == 0 and op2 == 0) c.csselr else null,
+                else => null,
+            },
+            1 => if (crm != 0) null else switch (op2) {
+                0 => self.sctlr,
+                1 => 0, // ACTLR: a constant, as QEMU's
+                2 => c.cpacr,
+                else => null,
+            },
+            3 => if (crm == 0 and op2 == 0) c.dacr else null,
+            5 => switch (crm) {
+                0 => switch (op2) {
+                    0 => c.dfsr,
+                    1 => c.ifsr,
+                    else => null,
+                },
+                1 => if (op2 <= 1) 0 else null, // ADFSR, AIFSR: RAZ/WI
+                else => null,
+            },
+            6 => switch (crm) {
+                0 => switch (op2) {
+                    0 => c.dfar,
+                    1 => 0, // WFAR: RAZ/WI
+                    2 => c.ifar,
+                    else => null,
+                },
+                1 => switch (op2) {
+                    0, 2, 4 => c.mpu.readRegion(m.pmsa, op2),
+                    else => null,
+                },
+                2 => if (op2 == 0) c.mpu.rgnr else null,
+                else => null,
+            },
+            7 => if (crm == 4 and op2 == 0) @as(u32, @truncate(c.par)) else null,
+            9 => switch (crm) {
+                1 => if (op2 <= 1) 0 else null, // BTCM, ATCM region: RAZ/WI
+                // The performance monitors, as constants (PMCR as QEMU
+                // resets it): PLAN.md M33 FT-2's notes.
+                12 => if (op2 == 0) 0x4115_1800 else 0,
+                13, 14 => 0,
+                else => null,
+            },
+            10 => if (crm == 2 and op2 <= 1) (if (op2 == 0) c.prrr else c.nmrr) else null,
+            12 => if (crm == 0 and op2 == 0) c.vbar else null,
+            13 => if (crm != 0) null else switch (op2) {
+                0 => 0, // FCSEIDR
+                1 => c.contextidr,
+                2 => c.tpidrurw,
+                3 => c.tpidruro,
+                4 => c.tpidrprw,
+                else => null,
+            },
+            else => null,
+        };
+    }
+
+    /// The write side (false: UNDEFINED).
+    fn pmsaCpWrite(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32, v: u32) bool {
+        const c = &self.cp15;
+        const regions = self.cfg.model.pmsa;
+        if (op1 != 0 and !(crn == 0 and op1 == 2)) return false;
+        switch (crn) {
+            0 => {
+                if (op1 != 2 or crm != 0 or op2 != 0) return false;
+                c.csselr = v & 0xf;
+            },
+            1 => {
+                if (crm != 0) return false;
+                switch (op2) {
+                    0 => {
+                        // Kept as written, as QEMU's sctlr_write.
+                        const old = self.sctlr;
+                        self.sctlr = v;
+                        self.syncUnalign();
+                        const bits: u32 = pmsa_mod.SCTLR_M | (1 << 1) | pmsa_mod.SCTLR_V | pmsa_mod.SCTLR_BR | (1 << 25) | (1 << 30);
+                        if ((old ^ v) & bits != 0) self.pmsaChanged();
+                    },
+                    1 => {}, // ACTLR: a constant
+                    2 => c.cpacr = if (self.cfg.model.fpu != null) (v | 0xc000_0000) & 0xc0f0_0000 else 0,
+                    else => return false,
+                }
+            },
+            3 => {
+                if (crm != 0 or op2 != 0) return false;
+                c.dacr = v;
+            },
+            5 => switch (crm) {
+                0 => switch (op2) {
+                    0 => c.dfsr = v,
+                    1 => c.ifsr = v,
+                    else => return false,
+                },
+                1 => if (op2 > 1) return false,
+                else => return false,
+            },
+            6 => switch (crm) {
+                0 => switch (op2) {
+                    0 => c.dfar = v,
+                    1 => {},
+                    2 => c.ifar = v,
+                    else => return false,
+                },
+                1 => switch (op2) {
+                    0, 2, 4 => {
+                        c.mpu.writeRegion(regions, op2, v);
+                        self.pmsaChanged();
+                    },
+                    else => return false,
+                },
+                2 => {
+                    if (op2 != 0) return false;
+                    c.mpu.writeRgnr(regions, v);
+                },
+                else => return false,
+            },
+            7 => switch (crm) {
+                // The old WFI (a NOP on v7), the cache and branch
+                // predictor maintenance, and the barriers: nothing here.
+                0 => if (op2 != 4) return false,
+                1 => if (op2 != 0 and op2 != 6) return false,
+                5 => if (op2 != 0 and op2 != 1 and op2 != 4 and op2 != 6 and op2 != 7) return false,
+                6 => if (op2 != 1 and op2 != 2) return false,
+                10 => if (op2 != 1 and op2 != 2 and op2 != 4 and op2 != 5) return false,
+                11 => if (op2 != 1) return false,
+                13 => if (op2 != 1) return false,
+                14 => if (op2 != 1 and op2 != 2) return false,
+                4 => {
+                    if (op2 != 0) return false;
+                    c.par = v & 0xffff_f6ff;
+                },
+                8 => {
+                    if (op2 > 3) return false;
+                    self.pmsaAts(op2, v);
+                },
+                else => return false,
+            },
+            // TLB maintenance: no TLB to keep (the fast path follows the MPU).
+            8 => switch (crm) {
+                5, 6 => if (op2 > 2) return false,
+                7 => if (op2 > 3) return false,
+                else => return false,
+            },
+            9 => switch (crm) {
+                1 => if (op2 > 1) return false,
+                12, 13, 14 => {},
+                else => return false,
+            },
+            10 => {
+                if (crm != 2 or op2 > 1) return false;
+                if (op2 == 0) c.prrr = v else c.nmrr = v;
+            },
+            12 => {
+                if (crm != 0 or op2 != 0) return false;
+                c.vbar = v & ~@as(u32, 0x1f);
+            },
+            13 => {
+                if (crm != 0) return false;
+                switch (op2) {
+                    0 => {}, // FCSEIDR: PLAN.md M33 FT-2's notes
+                    1 => c.contextidr = v,
+                    2 => c.tpidrurw = v,
+                    3 => c.tpidruro = v,
+                    4 => c.tpidrprw = v,
+                    else => return false,
+                }
+            },
+            15 => if (crm != 5 or op2 != 0) return false, // DCACHE_INVAL
+            else => return false,
+        }
+        return true;
+    }
+
 
     fn undefAt(self: *Cpu, at: u32) interp.HelperError!u64 {
         self.state.r[15] = at;

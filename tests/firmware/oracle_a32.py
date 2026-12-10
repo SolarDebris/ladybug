@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import sys
 
 import qemu_oracle as Q
@@ -40,6 +41,7 @@ BOARD_UART = {
     "realview-pbx-a9": 0x10009000,
     "realview-pb-a8": 0x10009000,
     "virt": 0x09000000,
+    "xlnx-zcu102": 0xFF000000,
 }
 
 STATE_RE = re.compile(
@@ -63,12 +65,14 @@ def parse_states(text):
     return Q.states_of(text, STATE_RE, state, mask=0xFFFFFFFF)
 
 
-def run_qemu(machine, image, timeout, done_regex, trace, workdir, mem="128", cpu=None):
+def run_qemu(machine, image, timeout, done_regex, trace, workdir, mem="128", cpu=None,
+             qemu="qemu-system-arm", qemu_args=()):
     serial = os.path.join(workdir, "serial.txt")
     log = os.path.join(workdir, "qemu.log")
     Q.unlink(serial, log)
-    cmd = ["qemu-system-arm", "-M", machine, "-m", mem, "-display", "none",
+    cmd = [qemu, "-M", machine, "-m", mem, "-display", "none",
            "-monitor", "none", "-serial", f"file:{serial}", "-kernel", image]
+    cmd += list(qemu_args)
     if cpu:
         cmd += ["-cpu", cpu]
     if trace:
@@ -168,6 +172,11 @@ def main(argv=None):
     # The CPU, where not the board's default (`max`: ARMv8-A's AArch32,
     # PLAN.md M29 CV-1).
     ap.add_argument("--cpu")
+    # The QEMU and what else it needs: xlnx-zcu102's RPU is booted with
+    # qemu-system-aarch64 -smp 6 -global xlnx-zynqmp.boot-cpu=rpu-cpu[0]
+    # (PLAN.md M33 FT-2).
+    ap.add_argument("--qemu", default="qemu-system-arm")
+    ap.add_argument("--qemu-args", default="")
     ap.add_argument("image")
     a = ap.parse_args(argv)
     uart = a.uart if a.uart is not None else BOARD_UART.get(a.machine, 0x101F1000)
@@ -176,7 +185,7 @@ def main(argv=None):
         return 0
     wd = Q.workdir(a.workdir, "lb-a32-")
     text, log, reason = run_qemu(a.machine, a.image, a.timeout, a.done_regex,
-                                 bool(a.trace_file), wd, a.mem, a.cpu)
+                                 bool(a.trace_file), wd, a.mem, a.cpu, a.qemu, shlex.split(a.qemu_args))
     sys.stdout.write(text)
     if a.trace_file:
         with open(log, errors="replace") as f:
