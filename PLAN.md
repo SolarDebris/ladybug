@@ -8172,6 +8172,63 @@ and are kept, so they have gaps.
   Automotive, baseband and storage-controller firmware. Reference:
   QEMU's M-profile MPU and its cortex-r5f and r52, instruction for
   instruction.
+
+  *Design (2026-12-10).* Three stages, each verified and committed on
+  its own; the reference throughout is QEMU 11.1.1's (target/arm/ptw.c
+  get_phys_addr_pmsav7 / pmsav8_mpu_lookup, hw/intc/armv7m_nvic.c's MPU
+  registers, m_helper.c's MemManage and v7m_tt), compared by an arch
+  suite under tests/firmware/arch/ traced instruction for instruction by
+  run_arch.py against `oracle_qemu.py` / `oracle_a32.py`, as every other
+  suite is (and so in the gate's `arch` group).
+  (1) *The M-profile MPU*, in src/arch/arm/m: `mpu.zig` beside nvic.zig
+  holds the registers (banked by Security state: CTRL, RNR, the region
+  registers, MAIR0/1 on v8-M) and the lookup -- PMSAv7 (RBAR/RASR, the
+  region size and its eight subregions, highest region wins, the
+  background map under PRIVDEFENA, AP and XN, the system space always
+  XN) and PMSAv8 (RBAR/RLAR at a 32-byte granule, two hits a fault, the
+  v8.1-M PXN) -- and the SCS reads and writes of 0xd90-0xdc4 (and the
+  NS alias) go to it. Region counts as QEMU's: 8 on the M3/M4/M7, 16 on
+  the M33/M55, none on v6-M (MPU_TYPE reads 0, as now). The check is
+  the space's `Mmu` hook (identity, as the SAU's is): installed only
+  while an MPU is enabled or the SAU is there, so a core whose MPU is off
+  has no hook and runs exactly as today (the corpus identical against
+  the reference). `translate` refuses a data access or a fetch the
+  region does not allow (`error.Translation`, the Cpu remembering MPU
+  rather than SAU); the engine's data and fetch faults then become
+  MemManage DACCVIOL with MMFAR / IACCVIOL (banked by Security state on
+  v8-M), escalating as any fault does. HFNMIENA: at negative priority
+  (FAULTMASK, HardFault or NMI active) the MPU is off unless it is set.
+  `probe` keeps the fast path: a page is cached only if no region edge
+  falls inside it, and the TLB is flushed when anything it answered on
+  changes (an MPU write, privilege, negative priority, Security state).
+  Fetch permission is decided when a block is lifted, so an MPU write
+  flushes the block cache (`tb_flush`, as an SAU write does) and the
+  block key carries the privilege and the negative-priority bit while the
+  MPU is on. The vector table is read with no MPU check (QEMU's
+  arm_v7m_load_vector); ARMv8-M stacking faults become MSTKERR and
+  unstacking MUNSTKERR (v7m_stack_write/read), checked at the privilege
+  QEMU uses. TT reports MREGION/MRVALID and R/RW from the MPU.
+  Suite: tests/firmware/arch/mpu, one source tree built per core --
+  cortex-m3 (mps2-an385), m4 (an386), m7 (an500), m33 (an505, PMSAv8)
+  and m55 (an547) -- with faults and their status registers, region
+  overlap, subregions and background, unprivileged access, XN, HFNMIENA,
+  the v8 MAIR/TT reports and a FreeRTOS-MPU-style task switch (two
+  unprivileged tasks on PSP, the regions reprogrammed in PendSV).
+  (2) *Cortex-R5/R5F* (ARMv7-R): the A-profile frontend (src/arch/arm/a)
+  with a PMSAv7 MPU in place of the MMU (CP15 c6 DRBAR/DRSR/DRACR,
+  RGNR; SCTLR.M and .BR), the same A32/T32 decoder and lifter (ARMv7-R
+  is ARMv7-A's instruction set with SDIV/UDIV and without the MMU and
+  the Security Extensions), its aborts in DFSR/DFAR/IFSR/IFAR as QEMU's
+  PMSA short-descriptor codes. Board: QEMU's xlnx-zcu102 R5F (via
+  qemu-system-aarch64), or a bare memory map if that cannot be booted
+  alone. (3) *Cortex-R52* (ARMv8-R AArch32) on mps3-an536: the PMSAv8-32
+  MPU at EL1 (PRBAR/PRLAR, MAIR) and EL2 (HPRBAR/HPRLAR) as two stages,
+  Hyp mode, and the GICv3 the A-profile frontend already has. What
+  differs from the A profile is said in the stage's notes.
+  Out of scope: caches and MAIR's attributes beyond being stored (QEMU
+  stores them only), the Cortex-M0+'s optional MPU (QEMU has none), the
+  M-profile lazy-FP MLSPERR path beyond what QEMU reaches, and
+  multi-core R clusters (lockstep is one core to software).
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
