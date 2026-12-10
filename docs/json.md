@@ -888,15 +888,19 @@ below).
   `reached` when the branch went the other way (`diverged`: the first
   branch on the path that went otherwise than the answer predicted).
 - `search` (`--sym-target`, else null): SAGE's generational search. The
-  seed's run is expanded: each symbolic branch on its path whose other
-  outcome no run has taken and no query has asked for, and whose
-  `occurrence` is at most `loop_bound` (`--sym-loop-bound`, default 8),
-  is flipped (a query, `generation` its parent's plus one); each answer
+  seed's run is expanded: each symbolic branch on its path whose
+  iteration -- its runs at that pc since it last went the other way, so
+  a loop's every visit counts afresh -- is at most `loop_bound`
+  (`--sym-loop-bound`, default 8), is flipped, once per expansion for
+  each branch side (a query, `generation` its parent's plus one; a query
+  word for word as one asked before is not asked again); each answer
   is run at once from the start -- its replay, which must take the
   branch the other way (`replay.verdict` `missed` is a bug), its score
   (the branch outcomes it adds to the search's coverage) and the
   target's check (an instruction boundary at ADDR, inside a block or
-  not). The best-scoring input not yet expanded is expanded next (only
+  not; `sequence`: `--sym-target A,B,...,T`'s addresses, reached when
+  they run in that order, and a run's score is first how far along them
+  it got). The machine is left stopped on the target. The best-scoring input not yet expanded is expanded next (only
   past the branch its answer flipped). `stopped`: `reached`,
   `exhausted` (nothing left to flip) or `max-queries`
   (`--sym-max-queries`, default 1000). `by_query`: the index in
@@ -908,7 +912,7 @@ below).
   is reached too.
 
 ```json
-"search": { "target": "0x00000090", "symbol": "win_lin", "reached": true, "stopped": "reached",
+"search": { "target": "0x00000090", "symbol": "win_lin", "sequence": ["0x00000090"], "reached": true, "stopped": "reached",
             "by_query": 0, "generation": 1, "input": "DIR/target-input.bin", "console": null,
             "retired": 151, "runs": 7, "expanded": 1, "loop_bound": 8, "max_queries": 1000,
             "flips": { "sat_reached": 5, "sat_missed": 0, "unsat": 0, "unknown": 0, "timeout": 0,

@@ -64,7 +64,7 @@ them in their own `--help` and documents.
 | `--taint SPEC`, `--taint-branch ADDR`, `--dataflow FILE` | a data-flow query and its report (docs/json.md) |
 | `--stop-on unmodelled` | stop (exit 4) at the first access nothing claims |
 | `--sym SRC`, `--sym-flip ADDR[#N]`, `--solve DIR`, `--solver CMD\|none`, `--sym-timeout MS` (1 to 604800000) | a concolic run: SRC (`fuzz`, `console`, `mem:ADDR+LEN`) symbolic, the N-th run of the branch at ADDR flipped by a solver, the answer replayed; `DIR/solve.json` (docs/json.md), exit 5 when not answered |
-| `--sym-target ADDR`, `--sym-loop-bound K` (default 8), `--sym-max-queries N` (default 1000) | instead of `--sym-flip`: search (SAGE's generational way) for an input that reaches ADDR (a number or SYMBOL[+OFF]), each answer run and replayed, the run's branches past occurrence K not flipped, at most N queries; the reaching input in `DIR/target-input.bin`, exit 5 when none does |
+| `--sym-target ADDR[,ADDR...]`, `--sym-loop-bound K` (default 8), `--sym-max-queries N` (default 1000) | instead of `--sym-flip`: search (SAGE's generational way) for an input that reaches ADDR (a number or SYMBOL[+OFF]; a list: its addresses run in that order, the last the target), each answer run and replayed, a branch's runs past K in one visit of its loop not flipped, at most N queries; the reaching input in `DIR/target-input.bin`, exit 5 when none does |
 
 ## fuzz
 
