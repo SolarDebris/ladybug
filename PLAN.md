@@ -8624,6 +8624,17 @@ and are kept, so they have gaps.
   QEMU passes over it;
   (9) the R5's FCSEIDR reads 0 and ignores writes, while QEMU's is
   stored and offsets addresses below 32 MiB.
+  *Stage 2 merge gate (2026-12-10, Debug of 15f0d62 -- the R5, the
+  FT-5/FT-7 fixes -- against f559874's ReleaseFast):* 0 failed, 0
+  skipped. *Proofreading:* the A profile unchanged (every new branch
+  behind pmsa != 0; armv7 Linux 400M old 4.02-4.52 s, new 3.89-4.06 s);
+  the R5 lookup as get_phys_addr_pmsav7 line for line; VFPv3-D16 and
+  MVFR0/1 as cortex_r5f_initfn. Found, a fix in hand: an unaligned access
+  crossing a 1 KiB boundary into a protected region is not split (QEMU's
+  PMSA pagebits = 10: two lookups, DFAR the second part) -- the store
+  lands in a read-only region; Thumb `SUBS PC, LR, #imm8` (f3de 8fxx) is
+  UNDEFINED in the T32 decoder, so a Thumb handler under SCTLR.TE cannot
+  return (a gap on every A-profile Thumb-2 kernel too).
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
@@ -9173,6 +9184,13 @@ and are kept, so they have gaps.
   stub, `open_eth`, or both? (6) A fuzzed medium for pairs? (7) Is
   content agreement with BabbleSim enough for the radio, as no
   instruction-level reference exists?
+  *The user's decisions on the design (2026-12-10):* multi-core members
+  allowed, documented (their schedule depends on the slice length:
+  deterministic, but not their solo schedule); the ESP side gets both
+  open_eth (with the QEMU fork's reference) and then the Wi-Fi stub. The
+  other open questions take the design's recommendations: one process
+  for the set, a `ladybug link` command, BabbleSim content agreement as
+  the radio's reference, fuzzing a member against a stand-in only.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
@@ -9313,6 +9331,13 @@ and are kept, so they have gaps.
   best-effort (x86 and Xtensa lean on helpers, so on pins). (6) Is S5
   in FT-13 or later?
 
+  *The user's decisions on the design (2026-12-10):* both solver paths
+  in the gate -- the in-tree enumeration always, and z3 cases as a
+  separate check that requires z3 (a missing z3 skips, which fails the
+  gate); the angr reference decided later -- S1-S2 are checked against
+  Fuzzware's own targets, and angr (which needs Python 3.11/3.12, not
+  this host's 3.14) is revisited before the coverage stage. The other
+  open questions take the design's recommendations.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
