@@ -7904,6 +7904,12 @@ now an allowlist, in three places that refuse by default.
   by the orchestrator: `lb_open` took a fuzz input stream `emu --input`
   refuses (now refused at open); a refusal named the C call twice in
   Python's error.
+  *Merge gate (Debug of 71ff8ab's tree against 68a43e6's ReleaseFast):*
+  every check passed but two that read the live checkout: python (the
+  orchestrator's new tests, run before their fix was built) and fmt
+  (cli.zig, merged unformatted). On f82752a, with both fixes: unit, fmt,
+  python (161) pass; 0 failed, 0 skipped. With this, SP-6's three items
+  are done and M32 with them; what is left is in the findings above.
 
 **Exactness (EX-7), what EX-6 left.**
 - *The ESP32's second boot.* The fork's post-reset rounds have budgets
