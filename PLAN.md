@@ -9044,6 +9044,135 @@ and are kept, so they have gaps.
   or it cannot be replayed), UART and CAN links, the nRF RADIO, an ESP
   Wi-Fi stub. Reference: Zephyr's BLE and 802.15.4 samples to their
   consoles, the pcaps against Zephyr's own simulated boards.
+
+  *Design (2026-12-10, for review).* **A linked set.** One process, one
+  unchanged `Session` per member, and a coordinator (src/core/linkset.zig)
+  over them and the links. A member is a machine file and image, used as
+  they are (provenance and solo traces stay its own), or a scripted
+  peer. S1 audits per-process state (console, JIT buffer, Lua host
+  statics), though MCP's `machines open` already holds several.
+  **One clock.** Set time is ns: a member's machine clock
+  (instructions plus warps, all cores' under `Smp`) times its `tick_ns`,
+  or without a timebase its instructions at the link file's `hz` for it
+  (integer, floored). The set runs in quanta of Q ns: each member, in
+  link-file order, runs until its time reaches the quantum's end, then
+  the links move what was sent. Every link has a latency L (a UART's
+  character time, a CAN frame's bits, an Ethernet frame's wire time plus
+  a delay, a radio's ramp-up: TXEN to first bit is 40 or 140 us on the
+  nRF52) and Q <= min L (`"quantum": "auto"`). So nothing sent in a
+  quantum arrives before the next: no member sees another's present,
+  the order members run in cannot change the result, and they could run
+  on host threads in parallel and stay exact (later). This is
+  conservative discrete-event simulation with lookahead (SystemC's
+  quantum, BabbleSim's phy), not ST-3's round-robin: members share no
+  memory, so they have boundaries, not turns. Arrivals are armed at the
+  boundary as the receiving device's deadlines at their exact time
+  (waking a sleeping core as any `dev:schedule` does). **What touches
+  the schedule.** (1) `Session.run` bounded by time as well as by
+  instructions, and the all-idle warp (`Smp`'s top of the loop, the
+  one-core WFI jump) clamped at the quantum's end and resumed after: a
+  cut the guest cannot see, as `run(max_insns)`'s is (the timeline's
+  premise). Checked: over an idle link every member's trace is its solo
+  trace, for every policy and Q from 1 us to 1 ms. (2) An arrival armed
+  at a boundary kicks per the member's policy as any new device deadline
+  (`deadlineArmed`): a one-core member's stream (every MCU, every radio
+  target) does not depend on Q; a several-core member's turns do
+  (deterministic for a given link file; Q is in snapshots and logs).
+  `threads` is refused in a set. **Replayable** because each member is
+  deterministic given its inputs, arrivals are a function of the
+  senders' runs, and ties go by (time, sender's place, sequence). The
+  coordinator writes a link log (input_log's format, a member's arrivals
+  as records), so a member replays alone against it -- the debugger,
+  reverse and `diff` on one side without the other.
+  **Links, in order.** (1) UART: a peripheral named as an end has its
+  `dev:console_*` calls go to the link, so no UART model changes. (2)
+  Ethernet: the packet port's backend `"link"` beside socket, TAP and
+  pcap_in; MACs unchanged; several ends make a hub. (3) CAN: a frame
+  port as `"net"` (`dev:can_send/recv/pending`), bxCAN and FDCAN in
+  stm32.lua, arbitration by lowest ID among frames ready at a bit time,
+  ACK from any listener. (4) A 2.4 GHz medium (BLE 1M/2M, 802.15.4): a
+  transmission is announced at TXEN (frequency, mode, start, air time,
+  bytes) one ramp-up ahead, each receiving RADIO decides locally at sync
+  time whether it listened on that frequency and address, overlaps
+  collide, loss only from a seeded rate. The nRF RADIO (nrf.lua): states
+  with ramp-up times, PACKETPTR EasyDMA, PCNF0/1, addresses, CRC and
+  whitening computed (real packets in the pcap), SHORTS, TIFS, DAI/DAP,
+  BCC, RSSI, 802.15.4 CCA and ED; and what Zephyr's BT_LL_SW_SPLIT and
+  nrf_802154 need beside it: PPI's fixed channels 20-31, TIMER's PPI
+  tasks, CCM/AAR/ECB only for encryption. Nordic's nRF HW models
+  (BabbleSim's, Apache 2.0) are the timing reference. (5) ESP Wi-Fi: the
+  blobs drive an undocumented MAC, so a stub of high-level handlers
+  (plugins/hle) at `esp_wifi_init/start/connect`, `esp_wifi_internal_tx`
+  and the registered rx callback, posting the STA and IP events, frames
+  on an Ethernet link. The fork built here (9.2.2) has no Wi-Fi device,
+  only `open_eth`: a model of it (ESP-IDF's `CONFIG_ETH_USE_OPENETH`) is
+  the QEMU-comparable path. **A scripted peer** for a member: Lua in the
+  plugin sandbox (`on_recv(t, bytes)`, `send` no sooner than now + L,
+  `at(t, fn)`), snapshotted as a model is; or Python through the
+  bindings, which a set snapshot refuses unless it has save/restore.
+  **The link file** (machine files unchanged): `{"link": 1, "quantum":
+  "auto", "members": {"a": {"machine": "a.json", "image": "a.elf", "hz":
+  64000000}, "p": {"script": "peer.lua"}}, "links": [{"kind": "uart",
+  "ends": ["a:uart1", "b:uart1"], "baud": 115200}, {"kind": "radio",
+  "ends": ["a:RADIO", "b:RADIO"], "loss": 0, "seed": 1, "pcap":
+  "air.pcap"}], "stop": "any"}` (stop at the boundary after any member
+  stops, after all, or after a named one). **CLI.** `ladybug link FILE
+  [--json] [--max-time NS] [--trace-dir D] [--snapshot-out F] [--restore
+  F] [--replay-member M --link-log F]`, emu's run options per member in
+  the file. `--json`: one `ladybug.link/1`, the set time, each member's
+  `ladybug.emu` object, each link's counts; the exit status the stopping
+  member's. A trace per member in the usual format (the gate's tools
+  compare it with solo or QEMU runs), the link log, a pcap per link in
+  set time (Ethernet, CAN SOCKETCAN, BLE LE_LL_WITH_PHDR, 802.15.4).
+  **Snapshots** only at a boundary: `LBLINK`, the link file's hash, set
+  time, Q, each member's LBSNAP whole, each link's state (in flight, the
+  medium's seed, a Lua peer's table); restore is all or nothing. Reverse
+  on the set keyframes at boundaries, on one member over the link log.
+  **MCP.** `link` opens a set; its members become the Hub's machines
+  (`target`), `run` and snapshots act on the set, `fork` forks the
+  set's process, `compare` ranks forked sets. **Fuzzing.** A member
+  against a fuzz peer reading FT-5's records `link.<end>` (kind 0,
+  length-prefixed frames as `"net"`'s fuzz) and `link.<end>.at` (kind 2,
+  the gaps): a crash replays alone, one machine. Two members over a
+  fuzzed medium (drops, corruption, delays; each exec restoring the set)
+  only if asked.
+  **References.** QEMU links machines only across processes in host
+  time (`-chardev socket`, `-netdev stream/dgram` and hubs, `-object
+  can-bus` with `can-host-socketcan` for its PCI and Xilinx CAN), has no
+  BLE or 802.15.4 radio and no shared icount: a content reference, never
+  a timing one. A member is exact as today: its trace up to the first
+  arrival is its QEMU solo trace, and all of it is the member replayed
+  alone from the log. A set: two runs byte-identical (traces, logs,
+  pcaps); a mid-run snapshot restored gives the uncut run; Q halved
+  changes nothing for one-core members. Radios: Zephyr 3.7.1
+  (build_agent_bench.sh's pin) on nrf52840dk against the same samples
+  on `nrf52_bsim` under BabbleSim's 2G4 phy, its dumps made pcaps by the
+  phy's dump_post_process tools: `samples/bluetooth/beacon` +
+  `observer`, then `peripheral_hr` + `central_hr`;
+  `samples/net/sockets/echo_server` + `echo_client` with
+  `overlay-802154.conf` (bsim's `tests/bsim/net/sockets/echo_test`, to
+  confirm). Compared: consoles, and the pcaps' PDU sequence and payloads
+  with the random (addresses, access address, CRC init, advDelay) masked.
+  **Stages.** S1: coordinator, time-bounded runs, clamped warps, the
+  UART link and its log, `ladybug link --json`; two lm3s6965evb (PL011s)
+  ping-ponging over uart1, consoles on uart0; gate check `link-uart`
+  (idle-link solo equality, determinism, member replay, consoles against
+  a QEMU pair over `-chardev socket`). S2: `LBLINK`, the Lua peer, MCP.
+  S3: Ethernet (the io apps' lwIP echo, AN385 to F407; the AN385's pcap
+  against a QEMU pair), then CAN (bxCAN, ST's two-board CAN networking
+  example; no QEMU reference). S4: RADIO, PPI, TIMER; beacon/observer,
+  the HR pair. S5: 802.15.4. S6: ESP. S7: the fuzz peer. **Risks.**
+  Hidden per-process state; a stop every Q (a 40 us Q at 64 MHz is 2560
+  instructions: measured in S1); the RADIO is an L itself, and Zephyr's
+  controller wants tIFS within 2 us, so `hz` must be right; bsim agrees
+  only by content. **Open questions.** (1) One process (this) or one
+  per member with a coordinator (other builds, crash isolation, costlier
+  boundaries)? (2) `ladybug link` or `emu --link`? (3) `hz` required
+  without a timebase, or a default? (4) Several-core members, with their
+  Q-dependent turns, or one-core only until asked? (5) ESP: the Wi-Fi
+  stub, `open_eth`, or both? (6) A fuzzed medium for pairs? (7) Is
+  content agreement with BabbleSim enough for the radio, as no
+  instruction-level reference exists?
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
