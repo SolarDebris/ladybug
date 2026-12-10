@@ -108,6 +108,19 @@ ARMv8 instruction sets; their `"cpu"` `max` (the Cortex-A57 in AArch64,
 none of QEMU max's later AArch64 features and the A57's ID registers) runs
 max's AArch32 additions at EL0 too (`machines/virt-max64.json`).
 
+`cortex-r5` and `cortex-r5f` (`"arch": "armv7a"`) are the R profile
+(ARMv7-R) as QEMU has them: no MMU but a 16-region PMSAv7 MPU in CP15 c6
+(DRBAR/DRSR/DRACR, RGNR; subregions, the background region with SCTLR.BR,
+permission and background faults in DFSR/IFSR), looked up on every access
+with the MPU off too (the default map: execute-never from 0x80000000,
+0xf0000000 up executable only with SCTLR.V); SDIV/UDIV; the R5F's
+VFPv3-D16, without fused multiply-add or the half-precision conversions.
+`"cpu_index"` (default 0) is added to MPIDR's affinity: QEMU's CPU index
+of the first core where the board has others before it.
+`tests/firmware/machines/zcu102-rpu.json` is QEMU's xlnx-zcu102 booted on
+its first RPU core (`cpu_index` 4) with a Cadence UART
+(`plugins/cadence_uart.lua`).
+
 An `"armv8a"` machine's `interrupt_controller` of kind `"gicv3"` (`base`
 the distributor, `redist_base` the first redistributor) may name an ITS
 with `"its_base"` (QEMU's virt: `0x08080000`): every redistributor then has

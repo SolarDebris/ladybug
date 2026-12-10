@@ -1,0 +1,25 @@
+task0: yield 00000000
+task1: yield 00000100
+task0: yield 00000001
+task1: yield 00002001
+task0: yield 00000021
+task1: yield 0003e121
+task0: yield 00000402
+task1: yield 00784402
+task0: says deadbeef
+task0: says deadbeef
+task0: says 00000003
+task0: says 00000008
+task0: says 0000080d
+task0: exit 00000008
+task1: says deadbeef
+task1: says deadbeef
+task1: says 00000007
+task1: says 00000009
+task1: says 0000080d
+task1: exit 00000009
+kernel: switches 00000009
+kernel: dabts 00000008
+kernel: t0 00000003
+kernel: t1 00000103
+DONE 4b13c47e

@@ -39,7 +39,7 @@ void dabt_c(u32 *f);
 /* What the default hooks saw last: how many, and the fault registers. */
 extern volatile u32 n_undef, n_pabt, n_dabt;
 extern volatile u32 last_fsr, last_far;
-/* Where the default prefetch-abort hook goes on (an ARM address). */
+/* Where the default prefetch-abort hook goes on (bit 0: Thumb). */
 extern volatile u32 pabt_resume;
 
 static inline u32 rd_sctlr(void) { u32 v; __asm__ volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(v)); return v; }

@@ -8579,6 +8579,51 @@ and are kept, so they have gaps.
   Out of scope: the RPU's GIC and timers (no suite test takes an
   interrupt on the R5), lockstep and split clusters beyond one core,
   ECC and the TCMs' contents (QEMU has neither).
+
+  *Done, stage 2 (2026-12-10); stage 3 not started.* The Cortex-R5 and
+  R5F as designed, with what QEMU showed differently: t_cp15 reads and
+  writes every CP15 register on QEMU's R5F (PL1 and User), and the
+  table follows it. ACTLR reads 0 and ignores writes; DACR, PAR and
+  ATS1Cxx exist (ATS writes PAR's short format: the page with NS, or the
+  fault status and F); c7,c0,4 is a NOP, not WFI; TLBIALLIS UNDEFs;
+  VBAR's low five bits read 0; User mode reads TPIDRURO and reads and
+  writes TPIDRURW; SCTLR.TE takes exceptions in Thumb (PMSA cores
+  only). The R5F's VFPv3-D16 has no fused multiply-add and no VCVTB/T
+  half conversion (MVFR1's SIMDFMAC and FPHP are 0): a new decoder
+  feature, `vfpv3`, that only the R5F sets. MPIDR has QEMU's U bit and
+  CPU index; the machine-file key `"cpu_index"` (4 on zcu102-rpu.json)
+  supplies the index. The suite tests/firmware/arch/r5 (`arch-r5`) holds
+  t_cp15, the v7a suite's t_alu and t_mul, t_mpu (as ARM and as Thumb:
+  the default map with SCTLR.V, regions, overlap, subregions, AP 0/5/6/7,
+  XN, background faults with and without BR, disabled, misaligned and
+  zero-size regions, LDRT/STRT, User mode, alignment, ATS, and a region
+  changed under a cached page), t_task (two User tasks, the task region
+  switched in the SVC handler, each other's data aborting) and t_vfp.
+  All seven are equal to QEMU's trace instruction for instruction. Unit
+  tests are in pmsa.zig, cpu.zig ("the Cortex-R5F") and vfp.zig.
+  t_dflt was folded into t_mpu.
+  Left for stage 3, the Cortex-R52 on mps3-an536, none of it started:
+  Hyp mode and its exception model (HVBAR, HSR, ELR_hyp, ERET, HVC; the
+  A-profile frontend has no Hyp mode), PMSAv8-32 at EL1 and EL2 with
+  EL2's as a second stage, the GICv3's AArch32 system-register CPU
+  interface (ladybug's is AArch64 only), the generic timer on it, the
+  board's CMSDK UARTs at its addresses, and a suite.
+  Findings, not fixed (each would move an A-profile trace or is outside
+  the item):
+  (1) on the A profile, the VBAR read returns the low five bits as
+  written (QEMU masks them);
+  (2) User-mode TPIDRURW access UNDEFs (QEMU allows PL0 read and write);
+  (3) a PAR write (c7,c4,0) is ignored;
+  (4) c7,c0,4 is WFI on v7 (QEMU NOPs it);
+  (5) the Cortex-A15's SCTLR write is masked (QEMU stores it as written);
+  (6) SCTLR.TE is not honoured on the A profile;
+  (7) the Cortex-A9 executes VFMA, which QEMU UNDEFs (its MVFR1.SIMDFMAC
+  is 0);
+  (8) an A32 extra load/store with its SBZ bits set (seen: 0x00100ff4, a
+  condition-failed LDRSH with bits 11:8 = 0xf) UNDEFs in ladybug where
+  QEMU passes over it;
+  (9) the R5's FCSEIDR reads 0 and ignores writes, while QEMU's is
+  stored and offsets addresses below 32 MiB.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console

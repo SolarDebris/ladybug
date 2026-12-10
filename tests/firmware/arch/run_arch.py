@@ -474,7 +474,7 @@ def main(argv=None):
         d = os.path.join(HERE, a["dir"])
         mk = subprocess.run(a["make"], cwd=d, capture_output=True, text=True)
         elfs = sorted(glob.glob(os.path.join(d, a["elfs"])))
-        print(f"\n== {name}  (QEMU -M {a['board']} -cpu {a['cpu']}; trace: {a['trace']})")
+        print(f"\n== {name}  (QEMU -M {a['board']} {'-cpu ' + a['cpu'] if a['cpu'] else 'its own cores'}; trace: {a['trace']})")
         # Every test with an expected UART must have been built: a `make`
         # that failed, or built only some, would otherwise shrink the total
         # and still read N/N (PLAN.md M32 BUG-1).

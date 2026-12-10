@@ -213,7 +213,7 @@ pub const Model = struct {
                 .clidr = 0,
             } };
             if (eql(name, "cortex-r5f")) {
-                m.fpu = .{ .double = true };
+                m.fpu = .{ .double = true, .vfpv3 = true };
                 m.mvfr0 = 0x1011_0221;
                 m.mvfr1 = 0x0000_0011;
             }
@@ -2679,6 +2679,41 @@ test "the Cortex-A15's identification registers and ACTLR are QEMU's (PLAN.md M3
     try std.testing.expectEqual(@as(u64, 0x711f_e07a), c.cp15Read(1, 0, 0, 0)); // CCSIDR, L2
     c.cp15Write(0, 1, 0, 1, 0x40, 0); // ACTLR.SMP: ignored
     try std.testing.expectEqual(@as(u64, 0), c.cp15Read(0, 1, 0, 1));
+}
+
+test "the Cortex-R5F: QEMU's IDs and resets, and every access through its PMSAv7 MPU (PLAN.md M33 FT-2)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r5f").?, .high_vectors = true, .affinity = 4 });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x10_0000);
+    try std.testing.expectEqual(@as(?u32, 0xc000_0004), c.pmsaCpRead(0, 0, 0, 5)); // MPIDR: U, CPU index 4
+    try std.testing.expectEqual(@as(?u32, 0x1000), c.pmsaCpRead(0, 0, 0, 4)); // MPUIR: 16 regions
+    try std.testing.expectEqual(@as(?u32, 0x2000), c.pmsaCpRead(0, 1, 0, 0)); // SCTLR: V alone
+    try std.testing.expectEqual(@as(?u32, 0xc000_0000), c.pmsaCpRead(0, 1, 0, 2)); // CPACR
+    try std.testing.expectEqual(@as(?u32, null), c.pmsaCpRead(0, 2, 0, 0)); // no TTBR0
+    try std.testing.expect(!c.pmsaCpWrite(0, 0, 0, 4, 0)); // MPUIR is read-only
+    // MPU off: the default map; 0x80000000 up is execute-never.
+    const mmu = space.mmu.?;
+    try std.testing.expectEqual(@as(u64, 0x9000_0000), try mmu.translate(mmu.ctx, 0x9000_0000, .write, false));
+    try std.testing.expectError(error.Translation, mmu.translate(mmu.ctx, 0x9000_0000, .fetch, false));
+    try std.testing.expectEqual(@as(u6, pmsa_mod.FS_PERMISSION), c.mmu_fault.fs);
+    // Region 0, 4 KiB at 0x1000 privileged read-only; the MPU on, no BR:
+    // a background fault outside it, a permission fault on a write in it.
+    try std.testing.expect(c.pmsaCpWrite(0, 6, 2, 0, 0));
+    try std.testing.expect(c.pmsaCpWrite(0, 6, 1, 0, 0x1000));
+    try std.testing.expect(c.pmsaCpWrite(0, 6, 1, 4, 5 << 8));
+    try std.testing.expect(c.pmsaCpWrite(0, 6, 1, 2, (11 << 1) | 1));
+    try std.testing.expect(c.pmsaCpWrite(0, 1, 0, 0, 0x2001));
+    try std.testing.expectEqual(@as(u64, 0x1004), try mmu.translate(mmu.ctx, 0x1004, .read, false));
+    try std.testing.expectError(error.Translation, mmu.translate(mmu.ctx, 0x1004, .write, false));
+    try std.testing.expectEqual(@as(u6, pmsa_mod.FS_PERMISSION), c.mmu_fault.fs);
+    try std.testing.expectError(error.Translation, mmu.translate(mmu.ctx, 0x2000, .read, false));
+    try std.testing.expectEqual(@as(u6, pmsa_mod.FS_BACKGROUND), c.mmu_fault.fs);
+    // ATS1CPR into PAR: the page and NS.
+    try std.testing.expect(c.pmsaCpWrite(0, 7, 8, 0, 0x1234));
+    try std.testing.expectEqual(@as(?u32, 0x1200), c.pmsaCpRead(0, 7, 4, 0));
 }
 
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {

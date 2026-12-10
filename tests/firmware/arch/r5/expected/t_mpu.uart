@@ -1,0 +1,88 @@
+off ddr: ok 00000001
+off high: pabt fsr 0000000d
+off high: pabt far 80000000
+off ocm: pabt fsr 0000000d
+off ocm: pabt far fffc0000
+off ocmv: ok 00000001
+off rd: ok e3a00001
+mpu: sctlr 00000001
+ro4: ok 00000000
+ro4: dabt fsr 0000080d
+ro4: dabt far 00800010
+ro4: pabt fsr 0000000d
+ro4: pabt far 00800000
+ovl: ok 00000000
+ovl: ok 00000000
+ovl end: dabt fsr 0000080d
+ovl end: dabt far 00800900
+sub0: dabt fsr 0000080d
+sub0: dabt far 00804000
+sub1: ok 00000000
+sub2: ok 00000000
+sub3: dabt fsr 0000080d
+sub3: dabt far 00804c00
+sub3: ok 00000000
+xn: pabt fsr 0000000d
+xn: pabt far 00805000
+x: ok 00000001
+none: dabt fsr 0000000d
+none: dabt far 00806000
+none: dabt fsr 0000080d
+none: dabt far 00806004
+ap7: dabt fsr 0000000d
+ap7: dabt far 00807000
+off: ok 00000000
+misal: ok 00000000
+size0: ok 00000000
+bg: dabt fsr 00000000
+bg: dabt far 08000000
+bg: dabt fsr 00000800
+bg: dabt far 08000008
+bg: pabt fsr 00000000
+bg: pabt far 08000000
+bg high: pabt fsr 00000000
+bg high: pabt far 80000000
+br: ok e3a00001
+br: ok 00000000
+br: ok 00000001
+br high: pabt fsr 0000000d
+br high: pabt far 80000000
+br ocm: pabt fsr 0000000d
+br ocm: pabt far fffc0000
+ldrt ro4: dabt fsr 0000000d
+ldrt ro4: dabt far 00800010
+strt ovl: ok 00000000
+ldrt br: dabt fsr 00000000
+ldrt br: dabt far 08000000
+ats cpr: par 00800200
+ats cpw: par 0000001b
+ats cur: par 0000001b
+ats cuw: par 00800200
+ats bg: par 00000001
+usr ro4: dabt fsr 0000000d
+usr ro4: dabt far 00800000
+usr ovl: ok 00000000
+usr sub: ok 00000000
+usr sub: dabt fsr 0000080d
+usr sub: dabt far 00804000
+usr srd: ok 00000000
+usr bg: dabt fsr 00000000
+usr bg: dabt far 08000000
+usr xn: pabt fsr 0000000d
+usr xn: pabt far 00805000
+usr x: ok 00000001
+unal: ok 00005a5a
+align: dabt fsr 00000001
+align: dabt far 00800802
+align: dabt fsr 00000801
+align: dabt far 00804001
+align off: dabt fsr 00000001
+align off: dabt far 00800802
+again: ok 00000000
+again: dabt fsr 0000080d
+again: dabt far 00800800
+again: dabt fsr 0000080d
+again: dabt far 00800800
+mpu: dabts 00000013
+mpu: pabts 00000009
+DONE 1bf1b545

@@ -8,7 +8,7 @@ V7A := ../v7a/src
 CFLAGS := --target=armv7r-none-eabi -mcpu=cortex-r5 -marm -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -Wall -Wextra -Wno-unused-parameter -Wno-inline-asm -Isrc
 FP := -mfpu=vfpv3-d16 -mfloat-abi=softfp
-TESTS := t_cp15 t_alu t_mul
+TESTS := t_cp15 t_alu t_mul t_mpu t_mpu_t t_task t_vfp
 all: $(TESTS:%=build/%.elf)
 build/start.o: src/start.S
 	@mkdir -p build

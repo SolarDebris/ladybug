@@ -36,6 +36,11 @@ pub const Features = struct {
     /// and the Advanced SIMD forms), and the Advanced SIMD RDM, DotProd,
     /// FHM, FCMA and I8MM instructions; SB on the core. Needs `v8`.
     max: bool = false,
+    /// VFPv3 without the half-precision extension: MVFR1's SIMDFMAC and
+    /// FPHP zero, so VFMA/VFMS/VFNMA/VFNMS and VCVTB/VCVTT to or from a
+    /// half are UNDEFINED (QEMU's aa32_simdfmac and aa32_fp16_spconv). The
+    /// Cortex-R5F's (PLAN.md M33 FT-2); every other core has both.
+    vfpv3: bool = false,
 };
 
 pub const Op = enum {
@@ -269,8 +274,14 @@ fn decodeDpRaw(hw1: u32, hw2: u32, f: Features) ?Insn {
             if (op6 != 0) return null;
             i.op = .vdiv;
         },
-        0b1001 => i.op = if (op6 == 0) .vfnms else .vfnma,
-        0b1010 => i.op = if (op6 == 0) .vfma else .vfms,
+        0b1001 => {
+            if (f.vfpv3) return null;
+            i.op = if (op6 == 0) .vfnms else .vfnma;
+        },
+        0b1010 => {
+            if (f.vfpv3) return null;
+            i.op = if (op6 == 0) .vfma else .vfms;
+        },
         0b1011 => return other(hw1, hw2, i, f),
         else => return null,
     }
@@ -316,6 +327,7 @@ fn other(hw1: u32, hw2: u32, base: Insn, f: Features) ?Insn {
         0b0010, 0b0011 => {
             // VCVTB/VCVTT: half <-> single (or double, FPv5-DP).
             if (i.dp and !f.v8) return null;
+            if (f.vfpv3) return null;
             i.top = hi;
             if (opc2 == 0b0010) {
                 i.op = .vcvt_from_f16;
@@ -725,6 +737,21 @@ test "VFP data-processing decodes as the ARM ARM tables say" {
     try testing.expectEqual(0x3f80_0000, imm.imm64);
     // Double precision is UNDEFINED on FPv4-SP.
     try testing.expect(decodeDataProcessing(0xee22, 0x1b03, .{}) == null);
+}
+
+test "VFPv3 without the half-precision extension has no fused MACs or half conversions" {
+    const v3 = Features{ .double = true, .vfpv3 = true };
+    const v4 = Features{ .double = true };
+    // vfma.f32 s0, s1, s2 = eea0 0a81; vfnms.f32 s0, s1, s2 = ee90 0a81
+    try testing.expectEqual(Op.vfma, decodeDataProcessing(0xeea0, 0x0a81, v4).?.op);
+    try testing.expect(decodeDataProcessing(0xeea0, 0x0a81, v3) == null);
+    try testing.expect(decodeDataProcessing(0xee90, 0x0a81, v3) == null);
+    // vcvtb.f32.f16 s0, s1 = eeb2 0a60; vcvtb.f16.f32 s0, s1 = eeb3 0a60
+    try testing.expectEqual(Op.vcvt_from_f16, decodeDataProcessing(0xeeb2, 0x0a60, v4).?.op);
+    try testing.expect(decodeDataProcessing(0xeeb2, 0x0a60, v3) == null);
+    try testing.expect(decodeDataProcessing(0xeeb3, 0x0a60, v3) == null);
+    // The rest of VFPv3 stays: vadd.f32 s0, s1, s2.
+    try testing.expectEqual(Op.vadd, decodeDataProcessing(0xee30, 0x0a81, v3).?.op);
 }
 
 test "VFPExpandImm" {

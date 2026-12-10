@@ -31,16 +31,20 @@ void __attribute__((weak)) pabt_c(u32 *f) {
     __asm__ volatile("mrc p15, 0, %0, c5, c0, 1" : "=r"(v)); last_fsr = v;
     __asm__ volatile("mrc p15, 0, %0, c6, c0, 2" : "=r"(v)); last_far = v;
     n_pabt++;
-    /* Nowhere to go on: where the test said (an ARM address). */
-    f[F_PC] = pabt_resume;
-    f[F_SPSR] &= ~0x20u;
+    /* Nowhere to go on: where the test said (bit 0 Thumb). */
+    f[F_PC] = pabt_resume & ~1u;
+    f[F_SPSR] = (f[F_SPSR] & ~0x20u) | ((pabt_resume & 1u) << 5);
 }
 void __attribute__((weak)) dabt_c(u32 *f) {
     u32 v;
     __asm__ volatile("mrc p15, 0, %0, c5, c0, 0" : "=r"(v)); last_fsr = v;
     __asm__ volatile("mrc p15, 0, %0, c6, c0, 0" : "=r"(v)); last_far = v;
     n_dabt++;
-    f[F_PC] += (f[F_SPSR] & 0x20u) ? 2 : 4;
+    if (f[F_SPSR] & 0x20u) {
+        /* Thumb: a 32-bit instruction's first halfword is 0b11101 and up. */
+        u16 hw = *(volatile u16 *)f[F_PC];
+        f[F_PC] += (hw >> 11) >= 0x1d ? 4 : 2;
+    } else f[F_PC] += 4;
 }
 
 void exc_c(u32 *f, u32 n) {
