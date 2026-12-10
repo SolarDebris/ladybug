@@ -337,7 +337,9 @@ when the set stops.
 ```
 
 `ended` is `stopped` (the file's `"stop"` rule held at a boundary) or
-`max_time` (`--max-time`); `time_ns` the set time of the last boundary;
+`max_time` (`--max-time`) -- with `--replay-member`, the set's own
+reason when the replay reaches where its link log says the set ended;
+`time_ns` the set time of the last boundary;
 `quantum_ns` the slice. Each member (in the file's order; with
 `--replay-member` the one replayed): `stopped`, the boundary it stopped
 at (`stop_ns`), its machine clock (`clock`, ticks) and that as set time

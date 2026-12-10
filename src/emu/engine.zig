@@ -1519,6 +1519,14 @@ pub fn Engine(comptime Arch: type) type {
                 // with, or a device read in the rest of it would see time
                 // the uninterrupted run did not.
                 if (resume_at != .after_hooks) self.clock = self.env.retired +% self.sleep_offset;
+                // A run bounded by time that has reached its limit ends
+                // before the timers due there fire or an interrupt is
+                // taken: they are the next run's first work, after what
+                // the caller puts in at the limit (a linked set's arrivals
+                // at its boundary, which a deadline due on that tick must
+                // see; PLAN.md M33 FT-12). The uncut run does the same
+                // work at the same clock.
+                if (resume_at == .fresh) if (self.time_limit) |lim| if (self.clock >= lim) return .max_insns;
                 if (resume_at == .fresh) {
                     if (self.timer) |t| t.service(t.ctx, self.clock);
                     if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };

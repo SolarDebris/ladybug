@@ -153,6 +153,10 @@ pub const LinkFile = struct {
         const a = lf.arena.allocator();
         const root = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.DuplicateField => {
+                diag.set("a key is given twice in one object (a member named twice?)", .{});
+                return error.BadLinkFile;
+            },
             else => {
                 diag.set("not JSON ({t})", .{e});
                 return error.BadLinkFile;
@@ -251,6 +255,8 @@ pub const LinkFile = struct {
                     const m = lf.memberIndex(s[0..colon]) orelse return bad(diag, "link {d}: no member \"{s}\"", .{ li, s[0..colon] });
                     ends[k] = .{ .member = m, .device = s[colon + 1 ..] };
                 }
+                if (ends[0].member == ends[1].member and std.mem.eql(u8, ends[0].device, ends[1].device))
+                    return bad(diag, "link {d}: both ends are {s}:{s} -- a link joins a device to another, not to itself", .{ li, lf.members[ends[0].member].name, ends[0].device });
                 var l: Link = .{ .kind = kind, .ends = ends };
                 if (lo.get("baud")) |b| {
                     if (b != .integer or b.integer <= 0 or b.integer > 100_000_000) return bad(diag, "link {d}: \"baud\" is a positive number", .{li});
@@ -386,11 +392,16 @@ pub const End = struct {
         return n;
     }
 
-    /// Bytes the device wrote, at its clock now.
+    /// Bytes the device wrote, at the time of the instruction writing them:
+    /// the member's clock to the instruction (`Session.accessClock`), not
+    /// the block's start a device reads (`icount`) -- a block a slice's
+    /// boundary cut began in the slice before, and a byte stamped with it
+    /// could arrive before the boundary it is put in at (docs/link.md).
     fn send(self: *End, bytes: []const u8) Io.Writer.Error!void {
         if (bytes.len == 0) return;
-        const inst = self.inst orelse return;
-        const t = self.member.clock.ns(inst.icount());
+        if (self.inst == null) return;
+        const s = self.member.s orelse return;
+        const t = self.member.clock.ns(s.accessClock());
         self.link.depart(self.side, t, bytes) catch return error.WriteFailed;
     }
 };
@@ -462,6 +473,10 @@ pub const Set = struct {
     /// Set time: the last boundary.
     now_ns: u64 = 0,
     scratch: std.ArrayList(u8) = .empty,
+    /// A member replayed alone (`replayFrom`): the stop rule is its own
+    /// stop, or the set's end its link log recorded (`replay_end`).
+    replaying: bool = false,
+    replay_end: ?input_log.SetEnd = null,
 
     /// A set over `sessions` (the file's members, in its order; null for a
     /// member not built). Each end's device must exist on its member;
@@ -601,6 +616,14 @@ pub const Set = struct {
             diag.set("{s}", .{m});
             return error.BadSet;
         }
+        if (log.set_end) |se| {
+            if (self.replay_end) |had| if (!std.meta.eql(had, se)) {
+                diag.set("the member's link logs disagree on where the set ended ({d} ns and {d} ns)", .{ had.ns, se.ns });
+                return error.BadSet;
+            };
+            self.replay_end = se;
+        }
+        self.replaying = true;
         e.replay = log;
         e.timeline.deinit();
         e.timeline = try input_log.Timeline.replay(self.gpa, &e.rx, &e.replay.?);
@@ -626,18 +649,32 @@ pub const Set = struct {
         for (self.links) |l| try l.deliver(&self.scratch);
     }
 
-    pub const Ended = enum { stopped, max_time };
+    /// Why a set ended; the values are a link log's 'S' record's.
+    pub const Ended = enum(u32) { stopped = 0, max_time = 1 };
 
     /// Slices until the stop rule holds at a boundary, or set time reaches
-    /// `max_time` (ns).
+    /// `max_time` (ns). A member replayed alone stops on its own or where
+    /// the set ended (its link log's record), with the set's reason.
     pub fn run(self: *Set, max_time: ?u64) session_mod.RunError!Ended {
         while (true) {
             if (self.stopRuleMet()) return .stopped;
+            if (self.replay_end) |e| if (self.now_ns >= e.ns) return if (e.why == @intFromEnum(Ended.max_time)) .max_time else .stopped;
             if (max_time) |mt| if (self.now_ns >= mt) return .max_time;
             var until = self.now_ns +| self.quantum_ns;
             if (max_time) |mt| until = @min(until, mt);
+            if (self.replay_end) |e| until = @min(until, e.ns);
             try self.step(until);
         }
+    }
+
+    /// Each link log's last record: where and why the set ended, so a
+    /// member replayed alone stops there (`--replay-member`).
+    pub fn endLogs(self: *Set, ended: Ended) void {
+        for (self.ends) |e| if (e.log) |w| if (!e.log_failed) {
+            input_log.writeSetEnd(w, .{ .ns = self.now_ns, .why = @intFromEnum(ended) }) catch {
+                e.log_failed = true;
+            };
+        };
     }
 
     fn stopRuleMet(self: *Set) bool {
@@ -647,6 +684,10 @@ pub const Set = struct {
             if (m.s == null) continue;
             if (m.stop != null) any = true else all = false;
         }
+        // Replayed alone: the other members are not there, so no rule
+        // about them can be judged; the member stopping ends it, and the
+        // set's recorded end does (`run`).
+        if (self.replaying) return all;
         return switch (self.file.stop) {
             .any => any,
             .all => all,
@@ -720,6 +761,20 @@ test "a link file: members in order, ends, the quantum no longer than a link's l
         ,
     };
     for (refused) |t| try testing.expectError(error.BadLinkFile, LinkFile.parse(gpa, t, "", &d));
+
+    // Refusals that say what is wrong, not how the parser failed.
+    const said = [_]struct { []const u8, []const u8 }{
+        .{ \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}, "a": {"machine": "m", "image": "j"}}}
+        , "twice" },
+        .{ \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "uart", "ends": ["a:u0", "a:u0"]}]}
+        , "itself" },
+        .{ \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "uart", "ends": ["a:u0", "a:u1"], "baud": 0}]}
+        , "baud" },
+    };
+    for (said) |c| {
+        try testing.expectError(error.BadLinkFile, LinkFile.parse(gpa, c[0], "", &d));
+        try testing.expect(std.mem.indexOf(u8, d.message(), c[1]) != null);
+    }
 }
 
 test "a UART link: each byte leaves when the line is free, arrives a character later" {
@@ -810,4 +865,26 @@ test "a run bounded by time: the sleep's skip stops at the limit, and a run in s
     // SysTick fired every 1000 ticks: 25 times by 25437.
     try testing.expectEqual(@as(u32, 25), std.mem.readInt(u32, &a, .little));
     try testing.expectEqualSlices(u8, &a, &b);
+}
+
+test "a run bounded by time ends at its limit before what is due there: a deadline on the limit's tick is the next run's" {
+    // A linked set puts its arrivals in at the boundary; a timer due on
+    // that very tick must fire after them, so not in the run that ends
+    // there (PLAN.md M33 FT-12). The sleeper's SysTick is due every 1000
+    // ticks: a run ending on any tick never leaves the core in the
+    // exception it would take there -- at the handler's first instruction.
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try sleeperSession(gpa, &tmp);
+    defer s.destroy();
+    var t: u64 = 1;
+    while (t <= 3_100) : (t += 1) {
+        try testing.expectEqual(Stop.max_insns, try s.runUntil(t));
+        try testing.expectEqual(t, s.machineClock());
+        try testing.expect(s.programCounter() != 0x140);
+    }
+    var a: [4]u8 = undefined;
+    try s.sys.space.readBytes(0x2000_0000, &a);
+    try testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, &a, .little));
 }

@@ -45,7 +45,9 @@ M31 ST-6).
                  LM3S6965EVBs ping-ponging over UART1 (link/link_uart.c),
                  traces and link logs identical across runs, member order
                  and the slice; each member replayed alone from its link
-                 log (and by emu --replay-input); corpus runs linked over
+                 log (and by emu --replay-input), under every stop rule;
+                 a byte stored mid-block or on a boundary's tick seen
+                 alike at four slice lengths; corpus runs linked over
                  their UARTs trace as they do solo; a two-core member; the
                  consoles against two qemu-system-arm over a socket
 """

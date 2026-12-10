@@ -1619,6 +1619,25 @@ pub const Session = struct {
         };
     }
 
+    /// The machine clock at the instruction running now, to the
+    /// instruction even in the middle of a block (PLAN.md M33 FT-12: when a
+    /// byte a device writes leaves on a link). `machineClock` between runs;
+    /// inside one, the running core's retired count, which the engine keeps
+    /// exact at every device access, plus the time skipped asleep -- not
+    /// the clock a device reads (`icount`), which on a machine without
+    /// exact time is the block's start, and in a block a run was cut in
+    /// and resumed, a start before the cut. With several cores, the bound
+    /// core's count in its turn (which starts at the shared clock), and the
+    /// shared clock between turns (a warp moves it, not the core's count).
+    pub fn accessClock(self: *Session) u64 {
+        if (self.smp) |sm| return switch (self.coreAt(sm.bound orelse 0).*) {
+            inline else => |*x| @max(sm.clock, x.engine.env.retired +% x.engine.sleep_offset),
+        };
+        return switch (self.core) {
+            inline else => |*x| x.engine.env.retired +% x.engine.sleep_offset,
+        };
+    }
+
     /// Run until the machine clock reaches `limit` (`.max_insns`), or
     /// something stops the guest first (PLAN.md M33 FT-12: a linked set's
     /// slice). A cut the guest cannot see, as `run(max_insns)`'s: a core
@@ -2062,8 +2081,10 @@ pub const Session = struct {
             sm.reset_req = false;
             // A run bounded by time (`runUntil`): the warp stops at the
             // limit, and the next run's top goes on from there -- what is
-            // due comes after it, so nothing fires at the cut.
-            if (self.time_limit) |lim| if (self.soonest(false)) |d| if (d > lim) {
+            // due comes after it, so nothing fires at the cut, not even
+            // what is due at the limit itself: a linked set puts its
+            // arrivals in there first (PLAN.md M33 FT-12).
+            if (self.time_limit) |lim| if (self.soonest(false)) |d| if (d >= lim) {
                 if (lim > sm.clock) {
                     const by = lim - sm.clock;
                     sm.clock = lim;
