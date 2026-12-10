@@ -2372,7 +2372,6 @@ pub const Cpu = struct {
         return true;
     }
 
-
     fn undefAt(self: *Cpu, at: u32) interp.HelperError!u64 {
         self.state.r[15] = at;
         return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
