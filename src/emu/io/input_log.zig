@@ -24,7 +24,8 @@
 //!
 //! The file, little-endian:
 //!
-//!   header   magic "LBINPUT\0", u16 version, u16 0,
+//!   header   magic "LBINPUT\0", u16 version, u16 kind (0: console bytes,
+//!            1: Ethernet frames, a linked set's -- see below),
 //!            [32] SHA-256 of the machine file, [32] of the image (as a
 //!            snapshot's provenance has them), u64 instructions retired
 //!            when the recording began (0 from power-on; a snapshot's
@@ -40,6 +41,12 @@
 //! replayed alone stops where the set stopped. Nothing else reads it (`emu
 //! --replay-input` replays the arrivals and ignores it).
 //!
+//! A log of kind 1 is an Ethernet link end's (FT-12 stage 3): each 'A'
+//! record is one whole frame, its key the receiver's tick of arrival and
+//! its place among the frames at that tick, in the order the port gives
+//! them. Only `ladybug link --replay-member` replays it; `emu
+//! --replay-input` refuses it (its records are no console's bytes).
+//!
 //! Records are in key order and written whole as they happen, so a log of a
 //! recording that was killed is complete up to its last record. 'E' is
 //! written when the live source closes (EOF) after the guest has read
@@ -54,6 +61,15 @@ const InputStream = @import("../space.zig").InputStream;
 pub const magic = "LBINPUT\x00";
 pub const version: u16 = 1;
 pub const header_len = 8 + 2 + 2 + 32 + 32 + 8;
+
+/// What a log's records are (the header's kind).
+pub const Kind = enum(u16) {
+    /// Console input: bytes.
+    console = 0,
+    /// An Ethernet link end's arrivals: a frame a record.
+    frames = 1,
+    _,
+};
 
 /// When a query happened: the machine clock, and how many queries came
 /// before it at that clock.
@@ -109,6 +125,7 @@ pub const Log = struct {
     end: ?Key,
     /// A link log's: where and why the linked set ended ('S').
     set_end: ?SetEnd = null,
+    kind: Kind = .console,
 
     pub fn deinit(self: *Log, gpa: Allocator) void {
         gpa.free(self.data);
@@ -145,7 +162,7 @@ pub fn parse(gpa: Allocator, bytes: []const u8, diag: *Diagnostic) ParseError!Lo
         diag.set("input log version {d}; this ladybug reads version {d}", .{ v, version });
         return error.UnsupportedVersion;
     }
-    var log: Log = .{ .id = undefined, .start = std.mem.readInt(u64, bytes[76..84], .little), .data = &.{}, .arrivals = &.{}, .end = null };
+    var log: Log = .{ .id = undefined, .start = std.mem.readInt(u64, bytes[76..84], .little), .data = &.{}, .arrivals = &.{}, .end = null, .kind = @enumFromInt(std.mem.readInt(u16, bytes[10..12], .little)) };
     @memcpy(&log.id.machine, bytes[12..44]);
     @memcpy(&log.id.image, bytes[44..76]);
 
@@ -212,9 +229,13 @@ pub fn parse(gpa: Allocator, bytes: []const u8, diag: *Diagnostic) ParseError!Lo
 }
 
 pub fn writeHeader(w: *Io.Writer, id: Identity, start: u64) Io.Writer.Error!void {
+    return writeHeaderOf(w, .console, id, start);
+}
+
+pub fn writeHeaderOf(w: *Io.Writer, kind: Kind, id: Identity, start: u64) Io.Writer.Error!void {
     try w.writeAll(magic);
     try w.writeInt(u16, version, .little);
-    try w.writeInt(u16, 0, .little);
+    try w.writeInt(u16, @intFromEnum(kind), .little);
     try w.writeAll(&id.machine);
     try w.writeAll(&id.image);
     try w.writeInt(u64, start, .little);
@@ -534,6 +555,27 @@ test "records out of order or after the end are corrupt" {
     try writeRecord(&buf.writer, 'A', .{ .at = 6, .ord = 0 }, "b");
     try testing.expectError(error.Corrupt, parse(gpa, buf.written(), &d));
     try testing.expect(std.mem.indexOf(u8, d.message(), "end record") != null);
+}
+
+test "a log's kind: console by default, frames for an Ethernet link end, each record whole (PLAN.md M33 FT-12)" {
+    const gpa = testing.allocator;
+    var d: Diagnostic = .{};
+    var buf: Io.Writer.Allocating = .init(gpa);
+    defer buf.deinit();
+    try writeHeader(&buf.writer, test_id, 0);
+    var log = try parse(gpa, buf.written(), &d);
+    try testing.expectEqual(Kind.console, log.kind);
+    log.deinit(gpa);
+    buf.clearRetainingCapacity();
+    try writeHeaderOf(&buf.writer, .frames, test_id, 0);
+    try writeRecord(&buf.writer, 'A', .{ .at = 5, .ord = 0 }, "frame-1");
+    try writeRecord(&buf.writer, 'A', .{ .at = 5, .ord = 1 }, "f2");
+    log = try parse(gpa, buf.written(), &d);
+    defer log.deinit(gpa);
+    try testing.expectEqual(Kind.frames, log.kind);
+    try testing.expectEqual(@as(usize, 2), log.arrivals.len);
+    try testing.expectEqualStrings("frame-1", log.data[0..log.arrivals[0].end]);
+    try testing.expectEqualStrings("f2", log.data[log.arrivals[0].end..log.arrivals[1].end]);
 }
 
 test "a link log's set end: last, in set time, read back with why (PLAN.md M33 FT-12)" {

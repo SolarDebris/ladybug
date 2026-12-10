@@ -50,6 +50,17 @@ M31 ST-6).
                  alike at four slice lengths; corpus runs linked over
                  their UARTs trace as they do solo; a two-core member; the
                  consoles against two qemu-system-arm over a socket
+  link-eth       link_eth_check.py (PLAN.md M33 FT-12 stage 3): two
+                 MPS2-AN385s over an Ethernet link, the io apps' lwIP echo
+                 server and the echo client (io/an385-net-client) -- ARP,
+                 a ping, a TCP echo, the client's exit; traces, link logs
+                 and the link's pcap identical across runs, member order
+                 and four slices; each member replayed alone from its
+                 link log; refusals; the consoles and each side's frames
+                 against two qemu-system-arm -M mps2-an385 over -netdev
+                 stream; the client against the server on an STM32F407,
+                 deterministic and replayed alike (skipped without the
+                 images)
 """
 
 from . import C, HERE
@@ -79,6 +90,10 @@ CHECKS = [
     # each replayed alone from its link log, corpus runs linked as they run
     # solo, a two-core member, and the consoles of a QEMU pair.
     C("link-uart", [f"{HERE}/link_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=75),
+    # ... stage 3: two AN385s over Ethernet, an lwIP echo client and server,
+    # deterministic in every order and slice, replayed alone, and against a
+    # QEMU pair's consoles and frames.
+    C("link-eth", [f"{HERE}/link_eth_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=60),
 ]
 
 QUICK_TIER = ()

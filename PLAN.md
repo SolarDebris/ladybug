@@ -9364,6 +9364,109 @@ and are kept, so they have gaps.
   member's clock past a boundary (RISC-V WFI's TB tail, `takeExtraTicks`)
   still leaves an arrival before its new clock to its next query -- no
   linked check has a RISC-V receiver yet; noted in docs/link.md.
+  *Design, stage 3's Ethernet (2026-12-10).* Extends the design's link
+  (2) and stage 1's "Left". **The firmware first.** An lwIP echo client,
+  firmware/io/net/client.c, built by build_io.sh `an385netc` into
+  io/an385-net-client/app.elf (pinned by SHA-256 as the other io apps,
+  the same lwIP 2.2.1 and main_an385.c, client.c in app.c's place so the
+  server's pinned image does not move): 192.168.7.3, it pings 192.168.7.2
+  (raw ICMP; ARP first), connects to its TCP port 7, sends four lines in
+  lockstep (each from the receive callback of the last echo, so no
+  delayed ACK and no timer is on the wire), shuts its side, waits for the
+  server's FIN, prints `client: done` and exits by semihosting (SYS_EXIT),
+  so a set stops on it and a QEMU run ends. The server is the existing
+  io/an385-net/app.elf, unchanged. **The link.** `{"kind": "ethernet",
+  "ends": ["a:eth", "b:eth", ...], "rate": 100000000, "delay_ns": 0,
+  "pcap": "wire.pcap"}`: two or more ends (more make a hub: a frame goes to
+  every other end); an end is a peripheral whose machine file gives it a
+  packet port (`"net"`) with no source of its own (no socket, TAP,
+  pcap_in or fuzz; its own `"pcap"` is kept). Each end has its own
+  transmit line (full duplex): a frame leaves at max(the sender's time --
+  `Session.accessClock()` at the write that sent it, as a UART byte --
+  the line free), takes its wire time (preamble 8, the frame padded to
+  60, FCS 4, gap 12 bytes, at the rate, floored to the ns) and arrives
+  that plus `delay_ns` after it leaves. The latency, so the auto slice, is
+  the shortest frame's: 84 bytes, 6.72 us at 100 Mb/s. **Arrivals.**
+  netdev.zig's `Port` gets a linked mode: `send` hands the frame to the
+  set, and received frames come from a timed queue ordered by (the
+  receiver's first tick at or after the arrival, the arrival in ns, the
+  sender's end, its sequence); `pending`/`recv` give the head once the
+  device's clock (`icount`, what it reads today) reaches its tick. The set
+  inserts at each boundary what arrived; a frame put in at B arrives at
+  or after B and every frame the receiver took had its tick before B's,
+  so the order of the queue and what any query sees are the same for
+  every slice (docs/link.md's invariant). An arrival arms no deadline:
+  the MAC model finds it when it looks (lan9118.lua on a register read
+  and on its host poll), as with a socket, so no model changes. **Logs.**
+  `--link-log D` writes `D/<member>.<device>.lbinput` per end: an input
+  log (input_log.zig) whose header's reserved word says frames (kind 1),
+  an `A` record per frame (key: its tick and its place among the frames
+  at that tick; written once no later boundary can put a frame before it)
+  and the `S` record. `--replay-member` fills the member's queue from it;
+  what it sends goes nowhere. `emu --replay-input` refuses a frame log.
+  **A pcap per link** (`"pcap"`, relative to the link file): every frame
+  as it left, timestamped with its departure in set time (ns pcap), in
+  departure order (written once no later frame can leave before it).
+  `ladybug.link/1` gains, for an Ethernet link, `rate`, `frames` and
+  `bytes` per end. **The check** `link-eth` (tests/firmware/link_eth_check.py,
+  gate/io.py): the client and server on two AN385s (`hz` 25 MHz, QEMU's
+  SYSCLK and the firmware's SysTick) -- consoles, the client's exit;
+  traces, link logs, pcaps and JSON byte-identical across two runs,
+  member order, the slice halved, 1 us and an odd length (`slices`); each
+  member replayed alone from its link log to the same trace and state
+  hash; the AN385 pair on two `qemu-system-arm -M mps2-an385` over
+  `-netdev stream` with `filter-dump` pcaps (the server started first,
+  the client once it says `net: up`): the consoles equal, and per side
+  the frames it sent equal in content and order, and the frames it
+  received too after dropping gratuitous ARPs (an announcement at boot
+  reaches a QEMU peer only if it is already connected: host time); the
+  timestamps are not compared. Skips (77) only without qemu-system-arm,
+  or without the two images (build_io.sh an385net an385netc). **Out of
+  scope here:** collisions and half duplex, a frame's loss or corruption,
+  snapshots of a set (stage 2's `LBLINK`), CAN. **Staging.** (1) the
+  client image; (2) the link, its logs and pcap, unit tests; (3)
+  `link-eth` with the QEMU pair; (4) AN385 to F407 (the F407's ETH model
+  on the same link) if it fits.
+  *Done, stage 3's Ethernet (2026-12-10).* All four steps.
+  firmware/io/net/client.c and build_io.sh `an385netc`
+  (io/an385-net-client/app.elf, SHA-256 d9c6f681...; its working
+  directory and toolchain mapped out of the debug information, so two
+  builds in different places give these bytes); netdev.zig's linked mode
+  (`linkTo`, `arrive`, `hasSource`), linkset.zig's `EthLink`/`EthEnd`
+  (the link file's `ethernet` kind with `rate`, `delay_ns`, `pcap`, two
+  ends or more), input_log.zig's header kind (`frames`, refused by `emu
+  --replay-input`), link_cli.zig's logs, replay, pcaps, text and JSON
+  (`rate`, `frames`), docs/link.md and docs/json.md. Tests: netdev.zig's
+  linked port (sends to the hook; arrivals given in (tick, ns, ord)
+  order from their tick), input_log.zig's kind, linkset.zig's Ethernet
+  link file (a hub, 6.72 us at 100 Mb/s, the wire time of a full frame,
+  six refusals) and a three-end hub whose frame from one end, put in at
+  a later boundary, arrives before another's frame held behind a long
+  one: the receiver's order and its link log the same whether the two
+  boundaries are one or two (an append in place of the ordered insert
+  fails it); the gate check `link-eth` (tests/firmware/link_eth_check.py,
+  gate/io.py): the AN385 pair to --max-time 8 ms -- both consoles, the
+  client's SYS_EXIT 0, 19 frames, every one in the link's pcap; traces,
+  link logs, pcap, consoles, clocks and states byte-identical across two
+  runs, member order and the slice at 6720, 3360, 1000 and 4999 ns; each
+  member replayed alone; refusals (no packet port, a port with a source,
+  emu --replay-input of a frame log); two qemu-system-arm -M mps2-an385
+  over -netdev stream with filter-dump: the same consoles, each side's
+  sent frames equal in content and order and its received frames too
+  (gratuitous ARPs left out) -- 9 and 10 frames; and the client against
+  the server on an STM32F407 (stm32_eth.lua, `hz` 168 MHz): the client's
+  console and frames as against the AN385, deterministic across runs,
+  order and slices, each member replayed alone. Not done: collisions,
+  loss and corruption, snapshots of a set (stage 2), CAN (stage 3's
+  next); a hub of three members is unit-tested only (no three-board
+  firmware).
+  *Found, outside the item (2026-12-10):* the io images build_io.sh pins
+  (AN385NET_SHA and the others) are not reproducible elsewhere: their
+  debug information holds the build's working directory (here a
+  worktree's path) and the toolchain's place, which no prefix map covers
+  -- a rebuild of an385-net in another checkout gives 4da3a85d..., not
+  the pinned 58641593..., from the same sources. client.c's build maps
+  both; the others' pins would move if mapped the same.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values

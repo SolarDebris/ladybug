@@ -260,6 +260,8 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
     if (only) |k| {
         const has_end = for (set.ends) |e| {
             if (e.member == &set.members[k]) break true;
+        } else for (set.eth_ends) |e| {
+            if (e.member == &set.members[k]) break true;
         } else false;
         if (!has_end) {
             try err.print("ladybug link: --replay-member {s}: it is the end of no link, so no link log holds its run (it ran as `emu` runs it)\n", .{o.replay_member});
@@ -277,11 +279,16 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         }
         logs.deinit(gpa);
     }
-    if (o.link_log.len > 0) for (set.ends) |e| {
-        if (e.member.s == null) continue;
+    // UART ends, then Ethernet ends.
+    if (o.link_log.len > 0) for (0..set.ends.len + set.eth_ends.len) |ei| {
+        const uart: ?*linkset.End = if (ei < set.ends.len) set.ends[ei] else null;
+        const eth: ?*linkset.EthEnd = if (uart == null) set.eth_ends[ei - set.ends.len] else null;
+        const member = if (uart) |e| e.member else eth.?.member;
+        const device = if (uart) |e| e.device else eth.?.device;
+        if (member.s == null) continue;
         var name_buf: [512]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "{s}.{s}", .{ e.member.name, e.device }) catch {
-            try err.print("ladybug link: the end {s}:{s} has too long a name\n", .{ e.member.name, e.device });
+        const name = std.fmt.bufPrint(&name_buf, "{s}.{s}", .{ member.name, device }) catch {
+            try err.print("ladybug link: the end {s}:{s} has too long a name\n", .{ member.name, device });
             return EXIT_SETUP;
         };
         if (only != null) {
@@ -295,7 +302,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                 return EXIT_SETUP;
             };
             defer gpa.free(bytes);
-            set.replayFrom(e, bytes, &diag) catch |x| switch (x) {
+            (if (uart) |e| set.replayFrom(e, bytes, &diag) else set.replayEthFrom(eth.?, bytes, &diag)) catch |x| switch (x) {
                 error.OutOfMemory => return x,
                 else => {
                     try err.print("ladybug link: cannot replay '{s}': {s}\n", .{ path, diag.message() });
@@ -315,8 +322,32 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                 gpa.destroy(l);
                 return x;
             };
-            set.logTo(e, &l.fw.interface) catch {};
+            if (uart) |e| set.logTo(e, &l.fw.interface) catch {} else set.logEthTo(eth.?, &l.fw.interface) catch {};
         }
+    };
+
+    // Each Ethernet link's pcap, where the link file names one (not for a
+    // member replayed alone: the others' frames are not there).
+    if (only == null) for (set.eth_links) |l| {
+        const path = l.spec.pcap orelse continue;
+        const f = Io.Dir.cwd().createFile(io, path, .{}) catch |x| {
+            try err.print("ladybug link: cannot create the pcap '{s}': {t}\n", .{ path, x });
+            return EXIT_SETUP;
+        };
+        const p = gpa.create(LogOut) catch |x| {
+            f.close(io);
+            return x;
+        };
+        p.* = .{ .file = f };
+        p.fw = .init(f, io, &p.buf);
+        logs.append(gpa, p) catch |x| {
+            f.close(io);
+            gpa.destroy(p);
+            return x;
+        };
+        l.pcapTo(&p.fw.interface) catch {
+            l.pcap_failed = true;
+        };
     };
 
     const ended = set.run(o.max_time) catch |e| {
@@ -357,9 +388,16 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         for (set.links) |l| try out.print("link uart {s}:{s} <-> {s}:{s}: {d} and {d} byte(s) sent\n", .{
             l.ends[0].member.name, l.ends[0].device, l.ends[1].member.name, l.ends[1].device, l.sent[0], l.sent[1],
         });
+        for (set.eth_links) |l| {
+            try out.writeAll("link ethernet");
+            for (l.ends) |e| try out.print(" {s}:{s} ({d} frame(s), {d} bytes)", .{ e.member.name, e.device, e.frames, e.bytes });
+            try out.writeAll(" sent\n");
+        }
         try out.print("link: {s} at {d} ns (quantum {d} ns)\n", .{ @tagName(ended), set.now_ns, set.quantum_ns });
     }
     for (set.ends) |e| if (e.log_failed) try err.print("ladybug link: could not write all of {s}:{s}'s link log\n", .{ e.member.name, e.device });
+    for (set.eth_ends) |e| if (e.log_failed) try err.print("ladybug link: could not write all of {s}:{s}'s link log\n", .{ e.member.name, e.device });
+    for (set.eth_links) |l| if (l.pcap_failed) try err.print("ladybug link: could not write all of the pcap '{s}'\n", .{l.spec.pcap orelse ""});
     return code;
 }
 
@@ -444,6 +482,31 @@ fn writeJson(out: *Io.Writer, set: *linkset.Set, lf: *const linkset.LinkFile, pa
         try jw.write(l.spec.latencyNs());
         try jw.objectField("bytes");
         try jw.write(l.sent);
+        try jw.endObject();
+    }
+    for (set.eth_links) |l| {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(@tagName(l.spec.kind));
+        try jw.objectField("ends");
+        try jw.beginArray();
+        for (l.ends) |e| {
+            var nb: [256]u8 = undefined;
+            try jw.write(std.fmt.bufPrint(&nb, "{s}:{s}", .{ e.member.name, e.device }) catch e.device);
+        }
+        try jw.endArray();
+        try jw.objectField("rate");
+        try jw.write(l.spec.rate);
+        try jw.objectField("latency_ns");
+        try jw.write(l.spec.latencyNs());
+        try jw.objectField("frames");
+        try jw.beginArray();
+        for (l.ends) |e| try jw.write(e.frames);
+        try jw.endArray();
+        try jw.objectField("bytes");
+        try jw.beginArray();
+        for (l.ends) |e| try jw.write(e.bytes);
+        try jw.endArray();
         try jw.endObject();
     }
     try jw.endArray();

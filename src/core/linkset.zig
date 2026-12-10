@@ -23,6 +23,16 @@
 //! its time on, whatever the slice -- a UART whose `rx` is "console" (uart.lua)
 //! receives; no model changes.
 //!
+//! **An Ethernet link** (stage 3) joins two or more devices with packet
+//! ports (netdev.zig; more than two make a hub: a frame goes to every
+//! other end). A frame the device sends (`dev:net_send`) leaves its end's
+//! line at max(the sender's time, the line free), takes its wire time
+//! (preamble, the frame padded to 60 bytes, FCS and gap at the link's rate)
+//! and arrives that plus the delay after it leaves. At each boundary the
+//! frames on the wire go into the other ends' timed queues
+//! (`Port.arrive`) at the receiver's first tick at or after their arrival;
+//! the device takes each from that tick on (`dev:net_pending`/`net_recv`).
+//!
 //! **Replayable.** Each member is deterministic given its arrivals, and the
 //! arrivals follow from the senders' runs. The set writes, per end, a link
 //! log -- an input log (`LBINPUT`, the member's machine and image) of the
@@ -40,6 +50,7 @@ const Stop = session_mod.Stop;
 const input_log = emu.input_log;
 const InputStream = emu.space.InputStream;
 const Instance = emu.device.Instance;
+const netdev = emu.netdev;
 
 /// The ns a slice takes when no link sets it (`"quantum": "auto"` with no
 /// links).
@@ -86,15 +97,20 @@ pub const LinkFile = struct {
         hz: ?u64 = null,
     };
 
-    pub const Kind = enum { uart };
+    pub const Kind = enum { uart, ethernet };
 
     pub const EndSpec = struct { member: usize, device: []const u8 };
 
     pub const Link = struct {
         kind: Kind,
-        ends: [2]EndSpec,
+        /// Two for a UART; two or more for Ethernet (a hub).
+        ends: []const EndSpec,
         baud: u32 = 115200,
+        /// Ethernet's line rate, bits a second.
+        rate: u64 = 100_000_000,
         delay_ns: u64 = 0,
+        /// Ethernet: a pcap of every frame as it left, in set time.
+        pcap: ?[]const u8 = null,
 
         /// The time a character takes on the wire: a start bit, eight data
         /// bits and a stop bit at the baud (floored to the ns).
@@ -102,9 +118,21 @@ pub const LinkFile = struct {
             return 10 * std.time.ns_per_s / @as(u64, self.baud);
         }
 
-        /// The least time from a byte's sending to its arrival.
+        /// The time an Ethernet frame of `len` bytes (no FCS, as a MAC
+        /// model sends it) holds the line: preamble and SFD (8), the frame
+        /// padded to 60, the FCS (4) and the gap (12), at the rate (floored
+        /// to the ns).
+        pub fn wireNs(self: Link, len: usize) u64 {
+            const bits: u64 = (8 + @as(u64, @max(len, 60)) + 4 + 12) * 8;
+            return @intCast(@as(u128, bits) * std.time.ns_per_s / self.rate);
+        }
+
+        /// The least time from a byte's or a frame's sending to its arrival.
         pub fn latencyNs(self: Link) u64 {
-            return self.charNs() + self.delay_ns;
+            return switch (self.kind) {
+                .uart => self.charNs(),
+                .ethernet => self.wireNs(0),
+            } + self.delay_ns;
         }
     };
 
@@ -229,7 +257,7 @@ pub const LinkFile = struct {
                 };
                 var lk = lo.iterator();
                 while (lk.next()) |e| {
-                    const known = [_][]const u8{ "kind", "ends", "baud", "delay_ns" };
+                    const known = [_][]const u8{ "kind", "ends", "baud", "rate", "delay_ns", "pcap" };
                     for (known) |k| {
                         if (std.mem.eql(u8, k, e.key_ptr.*)) break;
                     } else return bad(diag, "link {d}: unknown key \"{s}\"", .{ li, e.key_ptr.* });
@@ -239,13 +267,22 @@ pub const LinkFile = struct {
                     else => return bad(diag, "link {d}: \"kind\" is a string", .{li}),
                 };
                 const kind = std.meta.stringToEnum(Kind, kind_s) orelse
-                    return bad(diag, "link {d}: kind \"{s}\" is not one this ladybug has (uart)", .{ li, kind_s });
+                    return bad(diag, "link {d}: kind \"{s}\" is not one this ladybug has (uart, ethernet)", .{ li, kind_s });
                 const ends_v = switch (lo.get("ends") orelse return bad(diag, "link {d}: no \"ends\"", .{li})) {
                     .array => |x| x.items,
                     else => return bad(diag, "link {d}: \"ends\" is an array", .{li}),
                 };
-                if (ends_v.len != 2) return bad(diag, "link {d}: a UART link has two ends", .{li});
-                var ends: [2]EndSpec = undefined;
+                switch (kind) {
+                    .uart => {
+                        if (ends_v.len != 2) return bad(diag, "link {d}: a UART link has two ends", .{li});
+                        if (lo.get("rate") != null or lo.get("pcap") != null) return bad(diag, "link {d}: \"rate\" and \"pcap\" are an Ethernet link's; a UART's speed is its \"baud\"", .{li});
+                    },
+                    .ethernet => {
+                        if (ends_v.len < 2) return bad(diag, "link {d}: an Ethernet link has two ends or more (a hub)", .{li});
+                        if (lo.get("baud") != null) return bad(diag, "link {d}: \"baud\" is a UART link's; an Ethernet link's speed is its \"rate\" (bits a second)", .{li});
+                    },
+                }
+                const ends = try a.alloc(EndSpec, ends_v.len);
                 for (ends_v, 0..) |ev, k| {
                     const s = switch (ev) {
                         .string => |x| x,
@@ -255,12 +292,26 @@ pub const LinkFile = struct {
                     const m = lf.memberIndex(s[0..colon]) orelse return bad(diag, "link {d}: no member \"{s}\"", .{ li, s[0..colon] });
                     ends[k] = .{ .member = m, .device = s[colon + 1 ..] };
                 }
-                if (ends[0].member == ends[1].member and std.mem.eql(u8, ends[0].device, ends[1].device))
-                    return bad(diag, "link {d}: both ends are {s}:{s} -- a link joins a device to another, not to itself", .{ li, lf.members[ends[0].member].name, ends[0].device });
+                for (ends, 0..) |x, k| for (ends[0..k]) |y| {
+                    if (x.member == y.member and std.mem.eql(u8, x.device, y.device))
+                        return bad(diag, "link {d}: two ends are {s}:{s} -- a link joins a device to another, not to itself", .{ li, lf.members[x.member].name, x.device });
+                };
                 var l: Link = .{ .kind = kind, .ends = ends };
                 if (lo.get("baud")) |b| {
                     if (b != .integer or b.integer <= 0 or b.integer > 100_000_000) return bad(diag, "link {d}: \"baud\" is a positive number", .{li});
                     l.baud = @intCast(b.integer);
+                }
+                if (lo.get("rate")) |r| {
+                    // At most 100 Gb/s: the shortest frame still takes a ns.
+                    if (r != .integer or r.integer <= 0 or r.integer > 100_000_000_000) return bad(diag, "link {d}: \"rate\" is a positive number of bits a second, at most 100 Gb/s", .{li});
+                    l.rate = @intCast(r.integer);
+                }
+                if (lo.get("pcap")) |p| {
+                    const s = switch (p) {
+                        .string => |x| x,
+                        else => return bad(diag, "link {d}: \"pcap\" is a path", .{li}),
+                    };
+                    l.pcap = try join(a, dir, s);
                 }
                 if (lo.get("delay_ns")) |d| {
                     if (d != .integer or d.integer < 0) return bad(diag, "link {d}: \"delay_ns\" is a number of ns", .{li});
@@ -457,6 +508,193 @@ pub const UartLink = struct {
     }
 };
 
+/// A frame on an Ethernet link: when it left and arrives (set time), the
+/// end that sent it and its place among that end's frames.
+const EthFrame = struct {
+    leave: u64,
+    at: u64,
+    from: u32,
+    seq: u64,
+    data: []u8,
+
+    /// The order frames are written to the link's pcap in.
+    fn leftBefore(_: void, a: EthFrame, b: EthFrame) bool {
+        if (a.leave != b.leave) return a.leave < b.leave;
+        if (a.from != b.from) return a.from < b.from;
+        return a.seq < b.seq;
+    }
+
+    /// The tie-break among frames arriving at one ns (`Port.Timed.ord`).
+    fn ord(self: EthFrame) u64 {
+        return (@as(u64, self.from) << 48) | (self.seq & 0xffff_ffff_ffff);
+    }
+};
+
+/// A frame that arrived at an end and is not yet in its link log.
+const Unlogged = struct { t: netdev.Timed, data: []u8 };
+
+/// One end of an Ethernet link: the device's packet port (netdev.zig),
+/// joined to the link (`Port.linkTo`). On the heap: the port holds it.
+pub const EthEnd = struct {
+    link: *EthLink,
+    /// Its place among the link's ends.
+    index: u32,
+    member: *Member,
+    device: []const u8,
+    port: ?*netdev.Port = null,
+    /// When its transmit line is next free (set time).
+    free_at: u64 = 0,
+    frames: u64 = 0,
+    bytes: u64 = 0,
+    /// The link log being written, if any, and what arrived and is not in
+    /// it yet (ordered as the port orders it).
+    log: ?*Io.Writer = null,
+    log_failed: bool = false,
+    unlogged: std.ArrayList(Unlogged) = .empty,
+    last_key: ?input_log.Key = null,
+    /// Its arrivals come from a link log (the member replayed alone).
+    replaying: bool = false,
+
+    /// `Port.send`'s hook: the frame leaves at the time of the instruction
+    /// whose write sent it (`Session.accessClock`), as a UART byte does.
+    fn hookSend(ctx: *anyopaque, frame: []const u8) void {
+        const self: *EthEnd = @ptrCast(@alignCast(ctx));
+        const s = self.member.s orelse return;
+        const t = self.member.clock.ns(s.accessClock());
+        self.link.depart(self, t, frame) catch {
+            self.link.failed = true;
+        };
+    }
+
+    /// Write the arrivals no later boundary can put a frame before: those
+    /// whose tick is before the first tick at or after `final_ns` (all
+    /// with null).
+    fn flushLog(self: *EthEnd, final_ns: ?u64) void {
+        const w = self.log orelse return;
+        const lim: ?u64 = if (final_ns) |f| self.member.clock.ticksFor(f) else null;
+        var n: usize = 0;
+        for (self.unlogged.items) |u| {
+            if (lim) |l| if (u.t.at >= l) break;
+            n += 1;
+            const key: input_log.Key = .{
+                .at = u.t.at,
+                .ord = if (self.last_key) |k| (if (k.at == u.t.at) k.ord + 1 else 0) else 0,
+            };
+            self.last_key = key;
+            if (!self.log_failed) input_log.writeRecord(w, 'A', key, u.data) catch {
+                self.log_failed = true;
+            };
+            self.link.gpa.free(u.data);
+        }
+        self.unlogged.replaceRangeAssumeCapacity(0, n, &.{});
+    }
+
+    fn deinit(self: *EthEnd, gpa: Allocator) void {
+        for (self.unlogged.items) |u| gpa.free(u.data);
+        self.unlogged.deinit(gpa);
+    }
+};
+
+/// An Ethernet link: two ends or more, each with its own transmit line
+/// (full duplex; no collisions), every frame to every other end.
+pub const EthLink = struct {
+    spec: LinkFile.Link,
+    ends: []*EthEnd = &.{},
+    gpa: Allocator,
+    /// Sent since the last boundary.
+    wire: std.ArrayList(EthFrame) = .empty,
+    /// The pcap being written, and the frames delivered and not yet in it.
+    pcap: ?*Io.Writer = null,
+    pcap_failed: bool = false,
+    unwritten: std.ArrayList(EthFrame) = .empty,
+    /// Out of memory while a frame was sent: the run cannot be trusted.
+    failed: bool = false,
+
+    fn depart(self: *EthLink, from: *EthEnd, t: u64, frame: []const u8) Allocator.Error!void {
+        const leave = @max(t, from.free_at);
+        const wire = self.spec.wireNs(frame.len);
+        from.free_at = leave + wire;
+        const data = try self.gpa.dupe(u8, frame);
+        errdefer self.gpa.free(data);
+        try self.wire.append(self.gpa, .{ .leave = leave, .at = leave + wire + self.spec.delay_ns, .from = from.index, .seq = from.frames, .data = data });
+        from.frames += 1;
+        from.bytes += frame.len;
+    }
+
+    /// At the boundary `now`: what is on the wire goes into the other ends'
+    /// timed queues at each receiver's first tick at or after its arrival
+    /// (and to their logs and the pcap once nothing can come before it).
+    fn deliver(self: *EthLink, now: u64) Allocator.Error!void {
+        defer self.wire.clearRetainingCapacity();
+        for (self.wire.items, 0..) |f, i| {
+            errdefer for (self.wire.items[i..]) |g| self.gpa.free(g.data);
+            for (self.ends) |to| {
+                if (to.index == f.from or to.replaying) continue;
+                const port = to.port orelse continue;
+                const t: netdev.Timed = .{ .at = to.member.clock.ticksFor(f.at), .ns = f.at, .ord = f.ord(), .data = f.data };
+                try port.arrive(t);
+                if (to.log != null) {
+                    const copy = try self.gpa.dupe(u8, f.data);
+                    errdefer self.gpa.free(copy);
+                    var k = to.unlogged.items.len;
+                    while (k > 0 and t.before(to.unlogged.items[k - 1].t)) k -= 1;
+                    try to.unlogged.insert(self.gpa, k, .{ .t = t, .data = copy });
+                }
+            }
+            if (self.pcap != null) {
+                try self.unwritten.append(self.gpa, f);
+            } else self.gpa.free(f.data);
+        }
+        // A frame sent after this boundary leaves at `now` or later.
+        self.flush(now);
+        // One put in after it arrives after it.
+        for (self.ends) |e| e.flushLog(now + 1);
+    }
+
+    /// Write the pcap's frames that left before `final_ns` (all with null).
+    fn flush(self: *EthLink, final_ns: ?u64) void {
+        const w = self.pcap orelse return;
+        std.mem.sort(EthFrame, self.unwritten.items, {}, EthFrame.leftBefore);
+        var n: usize = 0;
+        for (self.unwritten.items) |f| {
+            if (final_ns) |fin| if (f.leave >= fin) break;
+            n += 1;
+            if (!self.pcap_failed) writePcapRecord(w, f.leave, f.data) catch {
+                self.pcap_failed = true;
+            };
+            self.gpa.free(f.data);
+        }
+        self.unwritten.replaceRangeAssumeCapacity(0, n, &.{});
+    }
+
+    /// Start the link's pcap on `w`: nanosecond timestamps, Ethernet.
+    pub fn pcapTo(self: *EthLink, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeInt(u32, 0xa1b23c4d, .little);
+        try w.writeInt(u16, 2, .little);
+        try w.writeInt(u16, 4, .little);
+        try w.writeInt(u32, 0, .little);
+        try w.writeInt(u32, 0, .little);
+        try w.writeInt(u32, 65535, .little);
+        try w.writeInt(u32, 1, .little); // LINKTYPE_ETHERNET
+        self.pcap = w;
+    }
+
+    fn writePcapRecord(w: *Io.Writer, ns: u64, data: []const u8) Io.Writer.Error!void {
+        try w.writeInt(u32, @truncate(ns / std.time.ns_per_s), .little);
+        try w.writeInt(u32, @intCast(ns % std.time.ns_per_s), .little);
+        try w.writeInt(u32, @intCast(data.len), .little);
+        try w.writeInt(u32, @intCast(data.len), .little);
+        try w.writeAll(data);
+    }
+
+    fn deinit(self: *EthLink) void {
+        for (self.wire.items) |f| self.gpa.free(f.data);
+        self.wire.deinit(self.gpa);
+        for (self.unwritten.items) |f| self.gpa.free(f.data);
+        self.unwritten.deinit(self.gpa);
+    }
+};
+
 /// Options for `Set.init` beyond the link file.
 pub const Options = struct {
     /// Overrides the file's quantum (checked against the links the same).
@@ -469,6 +707,8 @@ pub const Set = struct {
     members: []Member,
     links: []*UartLink,
     ends: []*End,
+    eth_links: []*EthLink = &.{},
+    eth_ends: []*EthEnd = &.{},
     quantum_ns: u64,
     /// Set time: the last boundary.
     now_ns: u64 = 0,
@@ -522,7 +762,27 @@ pub const Set = struct {
             for (links.items) |l| gpa.destroy(l);
             links.deinit(gpa);
         }
+        var eth_ends: std.ArrayList(*EthEnd) = .empty;
+        errdefer {
+            for (eth_ends.items) |e| {
+                if (e.port) |p| p.link = null;
+                gpa.destroy(e);
+            }
+            eth_ends.deinit(gpa);
+        }
+        var eth_links: std.ArrayList(*EthLink) = .empty;
+        errdefer {
+            for (eth_links.items) |l| {
+                gpa.free(l.ends);
+                gpa.destroy(l);
+            }
+            eth_links.deinit(gpa);
+        }
         for (file.links) |spec| {
+            if (spec.kind == .ethernet) {
+                try self.initEth(spec, &eth_links, &eth_ends, diag);
+                continue;
+            }
             const l = try gpa.create(UartLink);
             links.append(gpa, l) catch |e| {
                 gpa.destroy(l);
@@ -557,12 +817,73 @@ pub const Set = struct {
                 p.instance.host.console_in = &e.rx;
             }
         }
+        // The lists' slices: each taken one freed if a later one fails.
+        const eth_l = try eth_links.toOwnedSlice(gpa);
+        errdefer {
+            for (eth_l) |l| {
+                gpa.free(l.ends);
+                gpa.destroy(l);
+            }
+            gpa.free(eth_l);
+        }
+        const eth_e = try eth_ends.toOwnedSlice(gpa);
+        errdefer {
+            for (eth_e) |e| {
+                if (e.port) |p| p.link = null;
+                gpa.destroy(e);
+            }
+            gpa.free(eth_e);
+        }
         self.links = try links.toOwnedSlice(gpa);
         self.ends = ends.toOwnedSlice(gpa) catch |e| {
             gpa.free(self.links);
             return e;
         };
+        self.eth_links = eth_l;
+        self.eth_ends = eth_e;
         return self;
+    }
+
+    /// An Ethernet link's ends: each device's packet port joined to it.
+    fn initEth(self: *Set, spec: LinkFile.Link, links: *std.ArrayList(*EthLink), ends: *std.ArrayList(*EthEnd), diag: *Diagnostic) Error!void {
+        const gpa = self.gpa;
+        const l = try gpa.create(EthLink);
+        l.* = .{ .spec = spec, .gpa = gpa };
+        l.ends = gpa.alloc(*EthEnd, spec.ends.len) catch |e| {
+            gpa.destroy(l);
+            return e;
+        };
+        links.append(gpa, l) catch |e| {
+            gpa.free(l.ends);
+            gpa.destroy(l);
+            return e;
+        };
+        for (spec.ends, 0..) |es, k| {
+            const e = try gpa.create(EthEnd);
+            ends.append(gpa, e) catch |err| {
+                gpa.destroy(e);
+                return err;
+            };
+            e.* = .{ .link = l, .index = @intCast(k), .member = &self.members[es.member], .device = es.device };
+            l.ends[k] = e;
+            const s = e.member.s orelse continue;
+            const p = for (s.sys.peripherals.items) |p| {
+                if (std.mem.eql(u8, p.name, es.device)) break p;
+            } else {
+                diag.set("{s}:{s}: member \"{s}\"'s machine has no device \"{s}\"", .{ e.member.name, es.device, e.member.name, es.device });
+                return error.BadSet;
+            };
+            const port = p.instance.host.net orelse {
+                diag.set("{s}:{s}: the device has no packet port; an Ethernet link's end needs one (\"net\": {{}} in its machine file)", .{ e.member.name, es.device });
+                return error.BadSet;
+            };
+            if (port.hasSource()) {
+                diag.set("{s}:{s}: its packet port has a source of its own ({s}); an Ethernet link's end takes its frames from the link", .{ e.member.name, es.device, if (port.loopback) "loopback" else port.spec_backend });
+                return error.BadSet;
+            }
+            port.linkTo(.{ .ctx = e, .send = EthEnd.hookSend });
+            e.port = port;
+        }
     }
 
     pub fn deinit(self: *Set) void {
@@ -579,6 +900,19 @@ pub const Set = struct {
         }
         gpa.free(self.ends);
         gpa.free(self.links);
+        for (self.eth_ends) |e| {
+            // The port outlives the set (its session's): unhook it.
+            if (e.port) |p| p.link = null;
+            e.deinit(gpa);
+            gpa.destroy(e);
+        }
+        for (self.eth_links) |l| {
+            l.deinit();
+            gpa.free(l.ends);
+            gpa.destroy(l);
+        }
+        gpa.free(self.eth_ends);
+        gpa.free(self.eth_links);
         gpa.free(self.members);
         self.scratch.deinit(gpa);
         gpa.destroy(self);
@@ -602,6 +936,19 @@ pub const Set = struct {
     /// Replay `e`'s arrivals from its link log `bytes` (the member alone):
     /// checked against the member's machine and image.
     pub fn replayFrom(self: *Set, e: *End, bytes: []const u8, diag: *Diagnostic) Error!void {
+        var log = try self.takeLog(e.member, bytes, .console, diag);
+        errdefer log.deinit(self.gpa);
+        e.replay = log;
+        e.timeline.deinit();
+        e.timeline = try input_log.Timeline.replay(self.gpa, &e.rx, &e.replay.?);
+        e.timeline.link = true;
+        // The replay reset the stream: it answers through the timeline.
+        e.rx.timeline = &e.timeline;
+    }
+
+    /// A link log of `kind` read for `m`, checked against its machine and
+    /// image; its set end taken as the replay's.
+    fn takeLog(self: *Set, m: *Member, bytes: []const u8, kind: input_log.Kind, diag: *Diagnostic) Error!input_log.Log {
         var d: input_log.Diagnostic = .{};
         var log = input_log.parse(self.gpa, bytes, &d) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -611,9 +958,16 @@ pub const Set = struct {
             },
         };
         errdefer log.deinit(self.gpa);
-        const s = e.member.s.?;
-        if (log.check(s.inputIdentity(), &d)) |m| {
-            diag.set("{s}", .{m});
+        if (log.kind != kind) {
+            diag.set("it is a link log of {s}, and this end's link carries {s}", .{
+                if (log.kind == .frames) "Ethernet frames" else "console bytes",
+                if (kind == .frames) "Ethernet frames" else "a UART's bytes",
+            });
+            return error.BadSet;
+        }
+        const s = m.s.?;
+        if (log.check(s.inputIdentity(), &d)) |msg| {
+            diag.set("{s}", .{msg});
             return error.BadSet;
         }
         if (log.set_end) |se| {
@@ -624,12 +978,35 @@ pub const Set = struct {
             self.replay_end = se;
         }
         self.replaying = true;
-        e.replay = log;
-        e.timeline.deinit();
-        e.timeline = try input_log.Timeline.replay(self.gpa, &e.rx, &e.replay.?);
-        e.timeline.link = true;
-        // The replay reset the stream: it answers through the timeline.
-        e.rx.timeline = &e.timeline;
+        return log;
+    }
+
+    /// The Ethernet end `member:device`, if it is one.
+    pub fn ethEnd(self: *Set, member: usize, device: []const u8) ?*EthEnd {
+        for (self.eth_ends) |e| if (e.member == &self.members[member] and std.mem.eql(u8, e.device, device)) return e;
+        return null;
+    }
+
+    /// Write `e`'s arrivals, a frame a record, as a link log to `w`.
+    pub fn logEthTo(self: *Set, e: *EthEnd, w: *Io.Writer) Io.Writer.Error!void {
+        _ = self;
+        const s = e.member.s.?;
+        try input_log.writeHeaderOf(w, .frames, s.inputIdentity(), s.retired());
+        e.log = w;
+    }
+
+    /// Replay `e`'s arrivals from its link log `bytes` (the member alone):
+    /// every frame into the port's queue at its tick, in the log's order.
+    pub fn replayEthFrom(self: *Set, e: *EthEnd, bytes: []const u8, diag: *Diagnostic) Error!void {
+        var log = try self.takeLog(e.member, bytes, .frames, diag);
+        defer log.deinit(self.gpa);
+        const port = e.port.?;
+        var start: usize = 0;
+        for (log.arrivals, 0..) |a, i| {
+            try port.arrive(.{ .at = a.key.at, .ord = i, .data = log.data[start..a.end] });
+            start = a.end;
+        }
+        e.replaying = true;
     }
 
     /// One slice: every member that has not stopped runs to the slice's end
@@ -647,6 +1024,10 @@ pub const Set = struct {
         }
         self.now_ns = until;
         for (self.links) |l| try l.deliver(&self.scratch);
+        for (self.eth_links) |l| {
+            if (l.failed) return error.OutOfMemory;
+            try l.deliver(until);
+        }
     }
 
     /// Why a set ended; the values are a link log's 'S' record's.
@@ -670,8 +1051,19 @@ pub const Set = struct {
     /// Each link log's last record: where and why the set ended, so a
     /// member replayed alone stops there (`--replay-member`).
     pub fn endLogs(self: *Set, ended: Ended) void {
+        const se: input_log.SetEnd = .{ .ns = self.now_ns, .why = @intFromEnum(ended) };
         for (self.ends) |e| if (e.log) |w| if (!e.log_failed) {
-            input_log.writeSetEnd(w, .{ .ns = self.now_ns, .why = @intFromEnum(ended) }) catch {
+            input_log.writeSetEnd(w, se) catch {
+                e.log_failed = true;
+            };
+        };
+        // Ethernet: the pcaps' last frames (all left before the end); the
+        // logs' arrivals the members could still see (a frame arriving
+        // after the end never reached its member), then the end.
+        for (self.eth_links) |l| l.flush(null);
+        for (self.eth_ends) |e| if (e.log) |w| {
+            e.flushLog(self.now_ns + 1);
+            if (!e.log_failed) input_log.writeSetEnd(w, se) catch {
                 e.log_failed = true;
             };
         };
@@ -784,6 +1176,133 @@ test "a link file: members in order, ends, the quantum no longer than a link's l
         try testing.expectError(error.BadLinkFile, LinkFile.parse(gpa, c[0], "", &d));
         try testing.expect(std.mem.indexOf(u8, d.message(), c[1]) != null);
     }
+}
+
+test "an Ethernet link file: a hub's ends, the rate, the latency of the shortest frame (PLAN.md M33 FT-12)" {
+    const gpa = testing.allocator;
+    var d: Diagnostic = .{};
+    const text =
+        \\{"link": 1, "members": {"a": {"machine": "m", "image": "i", "hz": 25000000}, "b": {"machine": "m", "image": "j", "hz": 25000000},
+        \\                        "c": {"machine": "m", "image": "k", "hz": 25000000}},
+        \\ "links": [{"kind": "ethernet", "ends": ["a:eth", "b:eth", "c:eth"], "pcap": "w.pcap"},
+        \\           {"kind": "uart", "ends": ["a:uart1", "b:uart1"], "baud": 115200}]}
+    ;
+    var lf = try LinkFile.parse(gpa, text, "dir", &d);
+    defer lf.deinit();
+    try testing.expectEqual(@as(usize, 3), lf.links[0].ends.len);
+    try testing.expectEqual(@as(u64, 100_000_000), lf.links[0].rate);
+    try testing.expectEqualStrings("dir/w.pcap", lf.links[0].pcap.?);
+    // 100 Mb/s: preamble, 60 bytes, FCS and gap -- 84 bytes, 6.72 us.
+    try testing.expectEqual(@as(u64, 6_720), lf.links[0].latencyNs());
+    try testing.expectEqual(@as(u64, 6_720), lf.quantum());
+    try testing.expectEqual(@as(u64, 6_720), lf.links[0].wireNs(42));
+    try testing.expectEqual(@as(u64, 123_040), lf.links[0].wireNs(1514));
+    const said = [_]struct { []const u8, []const u8 }{
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "ethernet", "ends": ["a:eth"]}]}
+            ,
+            "two ends or more",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "ethernet", "ends": ["a:e0", "a:e1"], "baud": 9600}]}
+            ,
+            "\"rate\"",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "uart", "ends": ["a:u0", "a:u1"], "rate": 9600}]}
+            ,
+            "\"baud\"",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "ethernet", "ends": ["a:e0", "a:e1"], "rate": 0}]}
+            ,
+            "rate",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "ethernet", "ends": ["a:e0", "a:e1", "a:e0"]}]}
+            ,
+            "itself",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "quantum": 6721, "links": [{"kind": "ethernet", "ends": ["a:e0", "a:e1"]}]}
+            ,
+            "latency",
+        },
+    };
+    for (said) |c| {
+        try testing.expectError(error.BadLinkFile, LinkFile.parse(gpa, c[0], "", &d));
+        try testing.expect(std.mem.indexOf(u8, d.message(), c[1]) != null);
+    }
+}
+
+/// A three-end hub with no sessions (the members' clocks only): its ends'
+/// ports, and b's link log written to `log`.
+const TestHub = struct {
+    members: [3]Member,
+    ends: [3]EthEnd,
+    end_ptrs: [3]*EthEnd,
+    ports: [3]*netdev.Port,
+    link: EthLink,
+    log: Io.Writer.Allocating,
+
+    fn init(self: *TestHub, gpa: Allocator) !void {
+        self.link = .{ .spec = .{ .kind = .ethernet, .ends = &.{} }, .gpa = gpa };
+        self.log = .init(gpa);
+        for (0..3) |i| {
+            self.members[i] = .{ .name = "m", .s = null, .clock = .{ .hz = 25_000_000 } };
+            self.ports[i] = try netdev.Port.create(gpa, null, ".", .{});
+            self.ends[i] = .{ .link = &self.link, .index = @intCast(i), .member = &self.members[i], .device = "eth", .port = self.ports[i] };
+            self.ports[i].linkTo(.{ .ctx = &self.ends[i], .send = EthEnd.hookSend });
+            self.end_ptrs[i] = &self.ends[i];
+        }
+        self.link.ends = &self.end_ptrs;
+        self.ends[1].log = &self.log.writer;
+    }
+
+    fn deinit(self: *TestHub, gpa: Allocator) void {
+        self.link.deinit();
+        for (&self.ends) |*e| e.deinit(gpa);
+        for (self.ports) |p| p.destroy();
+        self.log.deinit();
+    }
+};
+
+test "an Ethernet hub: a frame's order at its receiver and in its log do not depend on the boundary that put it in" {
+    // PLAN.md M33 FT-12: a's long frame holds its line, so its short one
+    // leaves behind it and arrives after c's, which was sent later -- and,
+    // with short slices, put in at a later boundary.
+    const gpa = testing.allocator;
+    var logs: [2][]u8 = undefined;
+    for (0..2) |case| {
+        var h: TestHub = undefined;
+        try h.init(gpa);
+        defer h.deinit(gpa);
+        const big = [_]u8{0xaa} ** 1514;
+        try h.link.depart(&h.ends[0], 0, &big); // leaves at 0, arrives at 123040
+        try h.link.depart(&h.ends[0], 10, "a-short"); // leaves at 123040, arrives at 129760
+        if (case == 1) try h.link.deliver(100);
+        try h.link.depart(&h.ends[2], 122_000, "c-short"); // arrives at 128720
+        try h.link.deliver(122_500);
+        try testing.expectEqual(@as(u64, 129_760), h.ends[0].free_at);
+        var input: InputStream = .{};
+        const p = h.ports[1];
+        // 25 MHz: 40 ns a tick. Nothing before the first arrival's tick.
+        try testing.expect(!p.pending(3075, &input));
+        try testing.expectEqual(@as(usize, 1514), p.recv(3076, &input).?.len);
+        try testing.expect(p.recv(3217, &input) == null);
+        try testing.expectEqualStrings("c-short", p.recv(3218, &input).?);
+        try testing.expectEqualStrings("a-short", p.recv(3244, &input).?);
+        // c got a's two; a got c's; nobody got its own.
+        try testing.expectEqual(@as(usize, 2), h.ports[2].timed.items.len);
+        try testing.expectEqual(@as(usize, 1), h.ports[0].timed.items.len);
+        h.ends[1].flushLog(null);
+        logs[case] = try gpa.dupe(u8, h.log.written());
+    }
+    defer for (logs) |l| gpa.free(l);
+    try testing.expectEqualSlices(u8, logs[0], logs[1]);
+    // Three 'A' records, keyed by b's ticks of arrival.
+    try testing.expectEqual(@as(usize, 3 * (17 + 4) + 1514 + 7 + 7), logs[0].len);
+    try testing.expectEqual(@as(u64, 3218), std.mem.readInt(u64, logs[0][21 + 1514 + 1 ..][0..8], .little));
 }
 
 test "a UART link: each byte leaves when the line is free, arrives a character later" {
