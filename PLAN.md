@@ -8268,6 +8268,65 @@ and are kept, so they have gaps.
   unpack (like the kernel) does not, so the check leaves that name out.
   Its device nodes are not compared either: it took the test's
   character device for a block device and failed to make it.
+  *Done (2026-12-10), the proofreading's findings.* (1) squashfs: an
+  extended file of 2^64 - 1 bytes overflowed `(size + bs - 1) / bs`
+  (now `size / bs` plus a tail block; a block start past 2^64 lists the
+  file as bad). (2) A fragment's table entry is `cursor.entry`. (3) UBI's
+  LEB count is a u64. The sweep found no other overflow, and reading
+  every parser for arithmetic on a declared number found none either.
+  (4) `--max-bytes` now bounds work and memory. Every byte a decompressor
+  makes is charged, and so is every buffer a parser builds: squashfs
+  metadata and fragment blocks, symlink targets, names and paths (a path
+  is at most 4096 bytes), JFFS2 node pages and the zeros a zero node
+  covers. JFFS2 shares one 1 MiB page buffer (the 1500-node bomb held
+  1.5 GiB) and squashfs one block of scratch (it held one per file).
+  Decoders run in a metered allocator (types.Meter) with a quota of
+  4 x (max + 1 MiB) + 16 MiB: std's xz holds a whole xz block whatever
+  its limit. Scratch goes to a freeing allocator (Ctx.gpa), not the
+  arena, where zstd's 8 MiB window leaked once per block. Files are
+  hashed within --max-bytes too. docs/json.md states the bound: about
+  the input, plus twice --max-bytes, plus one decoder's quota, plus the
+  records. (5) The search is linear. A failed parse says how far it read
+  its own image (Ctx.extent), and that format is not tried again inside
+  it (cpio without a trailer, JFFS2, UBI, squashfs, UF2). Zip's end
+  records and ESP's erased runs are indexed once per blob (types.Index).
+  UF2's families are a map. TRX's CRC is taken after its offsets are
+  checked. Zip members whose bytes overlap are listed bad, as Python's
+  zipfile refuses them: re-reading them was quadratic, and they make the
+  non-recursive zip bomb. The JSON writer grouped facts pairwise (18 s
+  for a UF2 of 8192 families); it uses a map now. (6) A failed stream
+  is charged the larger of what it made and what it held. With nothing
+  left, no stream is decoded. (7) The text output escapes C0, DEL, C1,
+  U+2028-202E, U+2066-2069 and bytes that are not UTF-8 as `\xNN`, and a
+  backslash as `\\`. The JSON was already escaped by std.json; a test
+  parses it back. **Tests.** In `zig build test`, the proofreader's
+  crafted squashfs (size, fragment) and UBI (lnum) images, built in the
+  tests. Each panicked before the fix, checked by putting the old line
+  back. `types.sweep` runs a crafted-header test per parser (squashfs on
+  an uncompressed image built in the test, JFFS2 and UBI with their CRCs
+  made good again, cpio's and the BCM tag's text fields, zip, UF2, ESP
+  image and table, MCUboot, TRX, TP-Link, SEAMA). It sets every declared
+  size, offset, count and index to 0, 1, 2, max, max-1, half, the blob's
+  length either side, past the blob and the original either side. Also
+  tested: the JFFS2 bomb's peak memory (under 4 MiB; 200 MiB before),
+  zip overlap, the EOCD index against the scan, UF2 by family, a failed
+  stream's charge and the decoder quota, and the text escaping. Gate
+  `unpack` (230 cases) gains `adversarial`: a 4 MiB blob per format
+  (zip, cpio, UF2, JFFS2, UBI, TRX, squashfs, MCUboot, ESP table, gzip,
+  xz; images.py's `adv_*`), each under 60 s and a memory bound on the
+  Debug build (0.1-5 s, 26-95 MiB measured). `otadata` checks the boot
+  slot against ESP-IDF's otatool.py: its switch_ota_partition, with an
+  in-memory target, writes the otadata of nine switches across three
+  slots. The ESP table is compared on offsets and sizes.
+  requirements.txt is pinned with every release file's sha256
+  (pin_hashes.py, from PyPI's JSON) and installs with
+  `--require-hashes`. **Not done.** MCUboot and TRX are not given an
+  extent. Their failed parses are cheap, so a header every 32 bytes is
+  linear, but slow in Debug: 5 s for 4 MiB of MCUboot headers.
+  **Findings, not fixed here.** Zig 0.16's std xz never checks a
+  block's CRC32/CRC64/SHA-256 (`// TODO` in xz/Decompress.zig), so unpack
+  accepts an xz stream with a wrong check. `jsonName` cuts a name that
+  is not UTF-8 at about 1000 bytes (a 4096-byte buffer).
 - **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
   No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
   region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's

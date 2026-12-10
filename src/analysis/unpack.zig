@@ -426,7 +426,15 @@ const usage =
     \\  -o, --out DIR    where to write
     \\  --json           one ladybug.unpack/1 object (docs/json.md)
     \\  --depth N        how deep to recurse [default: 8]
-    \\  --max-bytes N    the most to decompress, and to write [default: 1 GiB]
+    \\  --max-bytes N    the most to decompress or build, and the most to
+    \\                   hash and write [default: 1 GiB]
+    \\
+    \\  Bounds: every byte a decompressor makes (whether or not its stream
+    \\  turns out good) and every buffer a parser builds is charged to
+    \\  --max-bytes, and files are hashed and written within it. Peak
+    \\  memory is about the input, plus 2 x --max-bytes of contents, plus
+    \\  what one decoder may hold (4 x --max-bytes + 20 MiB at most),
+    \\  plus records of the entries; the search over a blob is linear in it.
     \\
 ;
 
@@ -517,7 +525,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         try jw.objectField("truncated");
         try jw.write(w.truncated);
         try jw.objectField("found");
-        try jsonNodes(&jw, nodes);
+        try jsonNodes(gpa, &jw, nodes);
         try jw.endObject();
         try out.writeByte('\n');
     } else {
@@ -579,9 +587,22 @@ fn jsonValue(jw: *std.json.Stringify, v: types.Value) !void {
     }
 }
 
-fn jsonNodes(jw: *std.json.Stringify, nodes: []const Node) !void {
+fn jsonNodes(a: Allocator, jw: *std.json.Stringify, nodes: []const Node) !void {
     try jw.beginArray();
     for (nodes) |n| {
+        // Facts by key, in the order each key first comes; a key given
+        // more than once is an array. (Grouped in a map: a UF2 of 8192
+        // families has 16384 facts, and pairwise was 18 s.)
+        var by_key: std.StringArrayHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+        defer {
+            for (by_key.values()) |*v| v.deinit(a);
+            by_key.deinit(a);
+        }
+        for (n.facts, 0..) |f, i| {
+            const gop = try by_key.getOrPut(a, f.key);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(a, @intCast(i));
+        }
         try jw.beginObject();
         try jw.objectField("format");
         try jw.write(n.format.name());
@@ -593,25 +614,17 @@ fn jsonNodes(jw: *std.json.Stringify, nodes: []const Node) !void {
         try jw.write(&std.fmt.bytesToHex(n.sha256, .lower));
         try jw.objectField("dir");
         try jsonName(jw, n.dir);
-        // Facts by key; a key given more than once is an array.
         try jw.objectField("facts");
         try jw.beginObject();
-        for (n.facts, 0..) |f, i| {
-            var seen = false;
-            for (n.facts[0..i]) |g| if (std.mem.eql(u8, g.key, f.key)) {
-                seen = true;
-            };
-            if (seen) continue;
-            var count: usize = 0;
-            for (n.facts) |g| if (std.mem.eql(u8, g.key, f.key)) {
-                count += 1;
-            };
-            try jw.objectField(f.key);
-            if (count == 1) {
-                try jsonValue(jw, f.value);
+        var it = by_key.iterator();
+        while (it.next()) |kv| {
+            try jw.objectField(kv.key_ptr.*);
+            const idx = kv.value_ptr.items;
+            if (idx.len == 1) {
+                try jsonValue(jw, n.facts[idx[0]].value);
             } else {
                 try jw.beginArray();
-                for (n.facts) |g| if (std.mem.eql(u8, g.key, f.key)) try jsonValue(jw, g.value);
+                for (idx) |i| try jsonValue(jw, n.facts[i].value);
                 try jw.endArray();
             }
         }
@@ -664,7 +677,7 @@ fn jsonNodes(jw: *std.json.Stringify, nodes: []const Node) !void {
             }
             if (r.found.len > 0) {
                 try jw.objectField("found");
-                try jsonNodes(jw, r.found);
+                try jsonNodes(a, jw, r.found);
             }
             try jw.endObject();
         }
@@ -883,7 +896,7 @@ test "names from an archive: the text output escapes control bytes, the JSON is 
     var jbuf: [4096]u8 = undefined;
     var jw_out = Io.Writer.fixed(&jbuf);
     var jw: std.json.Stringify = .{ .writer = &jw_out };
-    try jsonNodes(&jw, &nodes);
+    try jsonNodes(testing.allocator, &jw, &nodes);
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, jw_out.buffered(), .{});
     defer parsed.deinit();
     const path = parsed.value.array.items[0].object.get("files").?.array.items[0].object.get("path").?.string;

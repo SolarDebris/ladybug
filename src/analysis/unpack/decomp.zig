@@ -464,6 +464,34 @@ test "mutated streams of every method: an error or bytes, never a panic" {
     try mutateBlock(.gzip, @embedFile("testdata/text.gz"), text.len);
 }
 
+test "a stream that fails says what it made; a decoder past its quota is TooLarge" {
+    const gpa = testing.allocator;
+    const text = @embedFile("testdata/text.txt");
+    // gzip and xz whose checks fail at the end: the whole text was made.
+    {
+        const z = try gpa.dupe(u8, @embedFile("testdata/text.gz"));
+        defer gpa.free(z);
+        z[z.len - 8] ^= 0xff;
+        var made: usize = 0;
+        try testing.expectError(Error.Corrupt, streamMade(gpa, .gzip, z, 1 << 20, null, &made));
+        try testing.expect(made >= text.len);
+    }
+    // Asked for 100 bytes, each decoder stops having held at most
+    // memoryFor(100), and says so.
+    inline for (.{ .{ Method.xz, "testdata/text.xz" }, .{ Method.lzma, "testdata/text.lzma" }, .{ Method.zstd, "testdata/text.zst" }, .{ Method.gzip, "testdata/text.gz" } }) |c| {
+        var made: usize = 0;
+        try testing.expectError(Error.TooLarge, streamMade(gpa, c[0], @embedFile(c[1]), 100, null, &made));
+        try testing.expect(made > 100 and made <= memoryFor(100));
+    }
+    // A decoder that would hold more than its quota is stopped there: std
+    // xz holds a whole block (here 20000 bytes) whatever its limit.
+    var meter = types.Meter{ .child = gpa, .quota = 4096 };
+    var u: usize = 0;
+    var k: usize = 0;
+    try testing.expectError(Error.OutOfMemory, xz(meter.allocator(), @embedFile("testdata/text.xz"), 10, &u, &k));
+    try testing.expect(meter.hit and meter.peak <= 4096);
+}
+
 test "the tools' streams decode to the text" {
     const gpa = testing.allocator;
     const text = @embedFile("testdata/text.txt");

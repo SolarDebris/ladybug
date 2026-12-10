@@ -16,8 +16,10 @@ the directories -- with what a reference tool extracts from the same image:
   mcuboot      imgtool sign (an unsigned image, hash TLV): payload, version
   esp-*        the ESP32-C3 flash images (firmware/build_esp32c3.sh):
                esptool image-info for each app/bootloader image, ESP-IDF's
-               gen_esp32part.py for the partition table
-  uf2          MicroPython's Pico UF2 (fetch.sh --unpack): uf2conv.py
+               gen_esp32part.py for the partition table (offsets and sizes)
+  otadata      ESP-IDF's otatool.py switching between three OTA slots, its
+               otadata in a crafted flash: the slot unpack says boots
+  uf2         MicroPython's Pico UF2 (fetch.sh --unpack): uf2conv.py
   trx          a TRX of a gzip kernel and a squashfs: binwalk -e
   tplink       the OpenWrt Archer C7 sysupgrade (fetch.sh --linux): binwalk's
                offsets, Python's lzma for the kernel
@@ -35,6 +37,9 @@ the directories -- with what a reference tool extracts from the same image:
                dynamic volume: ubireader_extract_images, unsquashfs
   bcmtag      a crafted BCM63xx tag: no reference tool exists here, so a
                round trip of the writer in unpack/images.py only
+  adversarial  a 4 MiB blob per format (unpack/images.py's adv_*) made to
+               be quadratic to search or unbounded to decode (PLAN.md M33
+               FT-1's proofreading): each within a time and a memory bound
 
 The Python tools come from a venv (LADYBUG_UNPACK_VENV, default
 .tmp/unpack-venv; tests/firmware/unpack/requirements.txt). Exit 77
@@ -54,6 +59,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -69,6 +75,7 @@ UF2 = os.path.join(IMG, "dl", "unpack", "RPI_PICO-20241129-v1.24.1.uf2")
 UF2CONV = os.path.join(IMG, "dl", "unpack", "uf2conv.py")
 ESP32C3 = os.path.join(IMG, "esp32c3")
 GEN_PART = os.path.join(IMG, "_tools", "esp-idf-v5.5.6", "components", "partition_table", "gen_esp32part.py")
+OTATOOL = os.path.join(IMG, "_tools", "esp-idf-v5.5.6", "components", "app_update", "otatool.py")
 
 
 def sha(b: bytes) -> str:
@@ -376,7 +383,10 @@ def case_esp(c: Check) -> None:
         facts = pt[0]["facts"]
         for r in rows:
             fact = facts.get(f"partition {r[0]}", "")
-            c.ok(f"esp-{app} partition {r[0]}", f" {int(r[3], 16):#010x} " in f" {fact.split(' ')[1]} ", f"{fact} vs {r}")
+            # "nvs 0x00009000 24576 bytes" against nvs,data,nvs,0x9000,24K,
+            f = fact.split(" ")
+            c.ok(f"esp-{app} partition {r[0]}", len(f) == 4 and int(f[1], 16) == int(r[3], 0) and
+                 int(f[2]) == csv_size(r[4]), f"{fact} vs {r}")
         with open(fl, "rb") as f:
             flash = f.read()
         for f in pt[0]["files"]:
@@ -388,6 +398,88 @@ def case_esp(c: Check) -> None:
                     with open(os.path.join(out, f["out"]), "rb") as fh:
                         fh.seek(sub["offset"])
                         esp_against_esptool(c, f"esp-{app}-{f['path']}", sub, fh.read(sub["size"]))
+
+
+def csv_size(s: str) -> int:
+    """gen_esp32part.py's CSV size: hex, decimal, or with K or M."""
+    s = s.strip()
+    mult = {"k": 1024, "m": 1024 * 1024}.get(s[-1:].lower(), 1)
+    return int(s[:-1] if mult > 1 else s, 0) * mult
+
+
+def case_otadata(c: Check) -> None:
+    """Which OTA slot boots, against ESP-IDF's otatool.py: it writes the
+    otadata that switches to a slot (switch_ota_partition: its sequence
+    number arithmetic and CRC); unpack must name that slot. otatool reads
+    and writes the flash over a serial port: its target is replaced by
+    one that keeps the partition table and the otadata in memory."""
+    d = c.dir("otadata")
+    for p in (os.path.dirname(GEN_PART), os.path.dirname(OTATOOL)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import gen_esp32part as gen  # noqa: E402
+    import otatool  # noqa: E402
+    otatool.quiet = True
+    parts = [("nvs", 1, 2, 0x9000, 0x4000, 0), ("otadata", 1, 0, 0xD000, 0x2000, 0),
+             ("phy_init", 1, 1, 0xF000, 0x1000, 0), ("ota_0", 0, 0x10, 0x10000, 0x10000, 0),
+             ("ota_1", 0, 0x11, 0x20000, 0x10000, 0), ("ota_2", 0, 0x12, 0x30000, 0x10000, 0)]
+    table = images.esp_partitions(parts)
+
+    class Target:
+        partition_table = gen.PartitionTable.from_binary(table)
+        written = b""
+
+        def write_partition(self, _which, path):
+            with open(path, "rb") as f:
+                self.written = f.read()
+
+    t = otatool.OtatoolTarget.__new__(otatool.OtatoolTarget)
+    t.target, t.spi_flash_sec_size, t.otadata = Target(), otatool.SPI_FLASH_SEC_SIZE, b"\xff" * 0x2000
+    app = images.esp_image([(0x42000020, images.payload(256, 50))], 0x42000020)
+    for step, slot in enumerate([1, 2, 0, 0, 2, 1, 1, 0, 2]):
+        t.switch_ota_partition(slot)
+        t.otadata = t.target.written
+        flash = images.esp_flash({0xD000: t.otadata, 0x10000: app, 0x20000: app, 0x30000: app}, table, b"", 0x40000)
+        p = os.path.join(d, f"flash{step}.bin")
+        with open(p, "wb") as f:
+            f.write(flash)
+        j = c.unpack(p, os.path.join(d, f"out{step}"))
+        pt = first(j, "esp-partitions")
+        got = pt["facts"].get("ota_boot") if pt else None
+        c.ok(f"otadata step {step}", got == f"ota_{slot}", f"otatool switched to ota_{slot}, unpack says {got}")
+
+
+def case_adversarial(c: Check) -> None:
+    """Each format's adversarial blob: bounded time (the Debug build, a
+    generous bound: the quadratic search took hours at this size) and
+    bounded memory (the input, what --max-bytes lets a decoder hold --
+    decomp.memoryFor -- and the output twice over, plus the process)."""
+    d = c.dir("adversarial")
+    n = 4 << 20
+    for name in images.ADVERSARIAL:
+        p = os.path.join(d, f"{name}.bin")
+        # Made in a child: ru_maxrss counts what the forking process held
+        # (until exec), and making the gzip and xz blobs grows this one.
+        subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import images; "
+                        "open(sys.argv[3], 'wb').write(images.ADVERSARIAL[sys.argv[2]](int(sys.argv[4])))",
+                        os.path.join(HERE, "unpack"), name, p, str(n)], check=True)
+        # JFFS2's tree fails under a small budget: the case where every
+        # later node was searched from again.
+        mb = 4096 if name == "jffs2" else 16 << 20
+        out = os.path.join(d, f"out-{name}")
+        t0 = time.time()
+        proc = subprocess.Popen(["timeout", "-s", "KILL", "300", c.lb, "unpack", p, "-o", out, "--json",
+                                 "--max-bytes", str(mb)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _, status, ru = os.wait4(proc.pid, 0)
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        secs = time.time() - t0
+        rss = ru.ru_maxrss * 1024
+        bound = n + 4 * (mb + (1 << 20)) + (16 << 20) + 2 * mb + (96 << 20)
+        c.ok(f"adversarial {name} runs", proc.returncode in (0, 1), f"exit {proc.returncode}")
+        c.ok(f"adversarial {name} time", secs < 60, f"{secs:.1f} s")
+        c.ok(f"adversarial {name} memory", rss < bound, f"{rss >> 20} MiB, bound {bound >> 20} MiB")
+        print(f"  adversarial {name}: {secs:.2f} s, {rss >> 20} MiB (--max-bytes {mb})")
+        shutil.rmtree(out, ignore_errors=True)
 
 
 def case_uf2(c: Check) -> None:
@@ -641,6 +733,7 @@ CASES = {
     "cpio": case_cpio, "hostile": case_hostile, "dfu": case_dfu, "mcuboot": case_mcuboot, "esp": case_esp,
     "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams,
     "bcmtag": case_bcmtag, "squashfs": case_squashfs, "jffs2": case_jffs2, "ubi": case_ubi,
+    "otadata": case_otadata, "adversarial": case_adversarial,
 }
 
 
@@ -659,13 +752,14 @@ def main() -> int:
     if subprocess.run([vpy, "-c", "import esptool, imgtool, jefferson, ubireader, lzo"],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode if os.path.exists(vpy) else True:
         print(f"unpack_check: skipped: no reference venv at {venv} (python3 -m venv {venv} && "
-              f"{venv}/bin/pip install -r tests/firmware/unpack/requirements.txt)")
+              f"{venv}/bin/pip install --require-hashes -r tests/firmware/unpack/requirements.txt)")
         return SKIP
     # The writers (images.py) use the venv's lzo: run under it.
     if os.path.realpath(sys.prefix) != os.path.realpath(venv):
         os.execv(vpy, [vpy, os.path.abspath(__file__), *sys.argv[1:]])
     for need, what in [(OPENWRT, "firmware/fetch.sh --linux"), (DFU, "firmware/fetch.sh --products"),
                        (UF2, "firmware/fetch.sh --unpack"), (GEN_PART, "firmware/build_esp32c3.sh"),
+                       (OTATOOL, "firmware/build_esp32c3.sh"),
                        (os.path.join(ESP32C3, "hello_world", "flash.bin"), "firmware/build_esp32c3.sh")]:
         if not os.path.exists(need):
             print(f"unpack_check: skipped: {need} missing ({what})")

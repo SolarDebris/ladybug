@@ -292,18 +292,35 @@ header's fields: strings, integers, booleans, words as `"0x..."`; a key
 given more than once is an array) and `files`. A file record has `path`
 (the name as the archive has it; bytes that are not UTF-8 as `\xNN`),
 `kind` (`file`, `dir`, `symlink`, `chardev`, `blockdev`, `fifo`,
-`socket`), `size`, `sha256` (files), `offset` (where its bytes are in the
+`socket`), `size`, `sha256` (files, but not one refused past
+`--max-bytes`: files are hashed within it), `offset` (where its bytes are in the
 blob, when they are a slice of it), `mode` (octal string), `target`
 (symlinks), `major`/`minor` (devices), `part` (a container's part: it is
 searched whole), `out` (where it was written, relative to DIR, or
 `null`), `refused` (why it was not written: a name that would leave DIR,
 a duplicate, past `--max-bytes`), `bad` (why its contents could not be
-read: a corrupt block, encryption, an erased partition) and `found`
+read: a corrupt block, encryption, an erased partition, a zip member
+whose bytes overlap another's) and `found`
 (what it holds, the same nodes). Links, devices, fifos and sockets are
 never made on disk: `out` is `null`. `exit_code` is 0 when something was
 found, 1 when nothing was or FILE could not be read (then `error`), 3
 when DIR could not be made or is not empty. `truncated` is true when
 `--max-bytes` stopped the writing.
+
+`--max-bytes` (default 1 GiB) bounds work and memory, not only output
+(M33 FT-1's proofreading). Every byte a decompressor makes is charged to
+it, whether or not the stream turns out good, and so is every buffer a
+parser builds for contents, metadata, names or paths. With nothing left,
+a stream is not decoded. Files are hashed and written within the same
+amount again. One decoder holds at most 4 x (`--max-bytes` + 1 MiB) +
+16 MiB (past that its stream is `TooLarge`). So peak memory is about the
+input size, plus twice `--max-bytes` of contents, plus one decoder's
+bound, plus the records of the entries (a few hundred bytes each). The
+search over a blob is linear in its size. A format whose parse failed is
+not tried again inside what that parse read of its own image, and zip's
+end records and erased flash are indexed once per blob. The text output
+escapes control characters, bidirectional overrides and bytes that are
+not UTF-8 in names and facts as `\xNN`, and a backslash as `\\`.
 
 ## `ladybug.disas/1`
 
