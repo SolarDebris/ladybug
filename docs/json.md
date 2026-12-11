@@ -346,8 +346,9 @@ One that saved the set has `snapshot`: `{"path": F, "time_ns": T}`.
 reason when the replay reaches where its link log says the set ended;
 `time_ns` the set time of the last boundary;
 `quantum_ns` the slice. Each member (in the file's order; with
-`--replay-member` the one replayed): `stopped`, the boundary it stopped
-at (`stop_ns`), its machine clock (`clock`, ticks) and that as set time
+`--replay-member` the one replayed): `stopped`, the boundary the set
+sees its stop at (`stop_ns`: on the slice's grid, so after `time_ns`
+when `--max-time` cut the slice it stopped in short), its machine clock (`clock`, ticks) and that as set time
 (`member_time_ns`), `state_hash` with `--state-hash` (emu's), and `emu`,
 its `ladybug.emu/1` object (a member still running has the stop
 `max-insns`, exit code 0). A scripted peer (docs/link.md) is `{"name",

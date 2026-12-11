@@ -10242,6 +10242,68 @@ and are kept, so they have gaps.
   `emu --replay-input` and `--replay-member` commands instead. A set a
   plugin or script error stopped cannot be saved, so `run` returns the
   error and the state before it.
+  *Proofreading, stage 2 (2026-12-11).* Eleven findings, each with its
+  test. **(1) Bug, fixed:** a set cut by `--max-time` after a member
+  stopped and before the next boundary ended at the cut (the stop was
+  recorded at the slice's end, the cut), so restored it ended early with
+  other link logs. A stop is now seen at the first boundary on the
+  slice's grid (`Member.stop_ns`, `Set.seenStopped`); a run cut short of
+  it ends `max_time` with the member stopped and `stop_ns` ahead.
+  link-snap cuts every pair three more times in its last slice (start +
+  1, middle, end - 1) and twice in a row there; link-peer at end - 1; an
+  MCP test runs the example firmware in off-grid pieces to the one-piece
+  end and log. **(2) Bug, fixed:** a `Stop` was read back by
+  `bytesToValue`: a corrupt tag panicked, and a `plugin_error` would
+  have carried a pointer from the file. It is written and read field by
+  field (`W.value`, `R.value`), every tag and flag checked, a slice
+  never read. **(3) Bug, fixed:** counts of held lines, Ethernet and CAN
+  ends and log lists were u32s allocated for unbounded; every count is
+  now `R.count`, bounded by the bytes left (and by the set's sizes in
+  `check`, held lines against the member's cores). **(4) Gap, fixed:**
+  no integrity check. `LBLINK` version 2 ends with a SHA-256 of the
+  file, checked first (unit test: every truncation and one bit flipped
+  at every byte refused); also the slice against `checkQuantum`, a
+  stop's boundary against set time, CAN modes one of three. *Finding,
+  not fixed:* a plain `LBSNAP` has no checksum and its core and NVIC
+  bytes are believed (`bytesToValue`): a corrupt `Nvic.prigroup` (a u3
+  in a byte) overflows in nvic.zig `groupIn` -- confirmed by reading; my
+  770 byte flips of the example firmware's snapshot gave 227 refusals,
+  539 runs and no panic, the proofreader's was byte 8302 of a pair's
+  `LBLINK`. Validating every frontend's state is its own item (a
+  checksum in `LBSNAP` would be a format version). **(5) Gap, fixed for
+  peers:** a peer's script is loaded by `Script.loadPeer`, where
+  `tostring`, `print` and `string.format` give a table, function,
+  userdata or thread as its type's name and `%p` is an error; docs/link.md
+  says what is left to the script (`pairs` over keys that are tables or
+  functions, `collectgarbage("count")`). link-peer's `blind` case.
+  *Finding:* ordinary Lua models have stock `tostring` and `print`
+  (`luaL_tolstring`), so a model that logs a table logs a host address;
+  it reaches only the log, not the guest, unless the model computes with
+  it. **(6) Gap, fixed:** MCP `snapshot restore` left the later run's
+  logs in place, and a timed-out run its partial ones: logs and pcaps
+  are kept with each snapshot and put back, and a failed run puts back
+  what was there. **(7) Gap, fixed:** `snapshot save` to an unwritable
+  `file` is a tool error and takes no snapshot. **(8) Bug, fixed (cause
+  older):** `Session.apply` told structural refusals by words in the
+  message, which holds the image's path; and a forced restore stopped
+  checking at the first difference, so another machine's snapshot went
+  in unchecked. The mismatch has a kind (`Session.Mismatch`); the test
+  restores an image whose path holds every trigger word. *Finding, not
+  fixed:* the unchecked forced restore is relied on. Making `--force`
+  pass the structural checks behind a content difference failed the
+  `fork` gate check: the MCP server's reload and fork candidates force a
+  state onto another machine file ("the memory map differs (21 regions,
+  the snapshot 6)"). So `emu --restore --force` of an lm3s6965 snapshot
+  onto cortex-m-generic runs, as the proofreader saw, and `apply`'s
+  comment that the map must match even when forced was wrong (corrected
+  to what it does). What a forced restore may carry across machine
+  files needs its own rule -- by region and device name, refused where
+  a name matches and a size does not -- and its own item. **(9) Gap, fixed:** a peer's saved state
+  holds a hash of script, model and args, all checked on restore.
+  **(10) Bug, fixed:** `dev:schedule(15, t)` in a peer is an error
+  (`Host.reserved_timer_key`). **(11) Minor, fixed:** `--restore` with a
+  `--max-time` before the snapshot is exit 2; MCP refuses a negative
+  `for_ns`; forceHint's two-string test gave way to (8)'s.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values

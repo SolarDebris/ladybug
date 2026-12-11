@@ -57,6 +57,11 @@ which changes nothing but the order of the work.
 - `stop`: `any` (default: at the boundary after any member stops), `all`
   (after every member has), or a member's name. `--max-time T` stops at
   set time T (ns, or `us`, `ms`, `s` after the number) whatever the rule.
+  A stop is seen at a boundary on the slice's grid (a multiple of the
+  slice): a `--max-time` that cuts a slice short after a member stopped
+  in it ends the run `max_time`, that member `stopped` with a `stop_ns`
+  still ahead -- the boundary the rule will hold at, which is where the
+  set ends if it is saved there and restored.
 
 ## Time
 
@@ -264,7 +269,7 @@ is only the end's name in logs:
 | a UART link | `dev:console_write(bytes)` sends; `dev:console_read()` is the next byte that has arrived, or nil; `dev:console_pending()` |
 | a CAN link | `dev:can_online(1)` joins the bus (a peer starts off it); `dev:can_send(frame)`, `dev:can_recv()`, `dev:can_pending()`, `dev:can_abort(tag)` -- the 16-byte frames and confirmations of docs/plugins.md |
 | an Ethernet link | `dev:net_send(frame)`, `dev:net_recv()`, `dev:net_pending()` |
-| time | `dev:icount()` is set time in ns; `dev:schedule(key, t)` arms timer `key` (0 to 14) for set time `t` |
+| time | `dev:icount()` is set time in ns; `dev:schedule(key, t)` arms timer `key` (0 to 14; 15 is the link's and an error) for set time `t` |
 | | `dev:log(text)` (and `print`) write the peer's log: its console in the output |
 
 A peer runs no instructions; it handles events. `create(dev, args)` runs
@@ -286,6 +291,19 @@ and compares the machine's trace. A timer armed for `now` or earlier
 fires again at once; a script that does it without end is stopped
 (100000 events at one ns).
 
+A peer sees nothing of the host, so that its run is the same every
+time. `tostring`, `print` and `string.format("%s")` give a table, a
+function, a userdata (`dev`) or a thread as its type's name -- `table`,
+not `table: 0x55d0c0a1e2f0` -- or as its own `__tostring` or `__name`;
+`%p` is an error. There is no clock but `dev:icount()`, no `os` or `io`,
+and `math.random` is the instance's own generator, saved with it
+(docs/plugins.md). What is left to the script: do not let the order of
+`pairs` or `next` over a table whose *keys* are tables, functions or
+userdata reach what it sends or logs -- such keys are placed by their
+addresses, which differ from run to run (string, number and boolean
+keys are in the same order every run); do not use `collectgarbage
+("count")` for anything but a log line; and raise errors with strings.
+
 A peer never stops, and has no say in the stop rule (`"stop"` cannot
 name it; `any` and `all` are about the machines; a set of peers alone
 needs `--max-time`). A script error -- in `create`: the set is not set
@@ -298,7 +316,7 @@ reaches the same log and event count; a log recorded under another
 script is refused); a snapshot holds its state -- `self` as a model's
 is saved (its `save`, or a copy: docs/plugins.md), its timers, its time
 and the arrivals it has yet to be told of -- and restores only under
-the same script. On a restore `create` runs first, as it must to make
+the same script, `"model"` and `"args"`. On a restore `create` runs first, as it must to make
 the instance, and what it sent or logged is discarded: the saved state
 replaces it. The peer has no trace (`--trace-dir` writes none for it).
 
@@ -318,7 +336,9 @@ the `link-snap` gate check cuts the UART, two-core, Ethernet and CAN
 pairs with traffic in flight and compares traces, link logs, pcaps,
 consoles and states with the run that was not cut.
 
-The file (`LBLINK`, src/core/linksnap.zig has the layout) holds every
+The file (`LBLINK`, version 2; src/core/linksnap.zig has the layout)
+ends with a SHA-256 of itself, checked before anything in it is read: a
+file cut short or changed is refused. It holds every
 member's own snapshot whole (docs/snapshot-format.md), what stopped a
 member that has stopped, each console so far, and what the coordinator
 holds that no member does: line-free times and counts, a UART end's
@@ -330,12 +350,16 @@ restored run writes them whole: byte for byte the uncut run's, and
 `--replay-member` replays a member from them from power-on.
 
 - **All or nothing.** A restore checks the whole file before it changes
-  anything: its version; that the link file describes the same set (the
+  anything: its checksum and version; every count against the bytes
+  there are and the set's own sizes, every stop, mode and flag against
+  the values there are (nothing in a file is taken for a pointer); the
+  slice against the links' latencies; that the link file describes the same set (the
   members, their order and `hz`, each link's kind, ends and speed -- not
   paths, the stop rule, the slice or a pcap's name, which may differ);
   every member's snapshot against its machine file, image and plugins,
   as `emu --restore` checks one. A refusal says which, exits 3 and runs
   nothing. There is no `--force` for a set.
+- `--max-time` before the snapshot's time is a usage error (exit 2).
 - **The slice.** A restored set runs at the slice it was saved with
   unless `--quantum` gives another. Boundaries stay on the slice's grid
   (multiples of it): a set saved at a `--max-time` off the grid has its

@@ -283,8 +283,11 @@ restored runs on as the set that was saved would have -- the `link-snap`
 gate check holds traces, link logs and pcaps to that -- so the pieces
 are one run, and the same calls give the same bytes every time.
 `snapshot` keeps named copies of that state (`save`, with `file` to
-copy the `LBLINK` out as well; `restore`; `list`; `delete`): every
-member, and what the links hold in flight. `log` lists the ends with
+copy the `LBLINK` out as well -- if that cannot be written nothing is
+saved; `restore`; `list`; `delete`): every member, what the links hold
+in flight, and the link logs and pcaps as they were, so `log` after a
+`restore` is of the restored state. A `run` that fails or is killed at
+its `timeout` leaves the state, the logs and the pcaps as they were. `log` lists the ends with
 the number of arrivals each has had and the links' pcap files; with
 `end` (`"b:uart1"`) it decodes that end's link log, `limit` arrivals
 from index `from`: the receiving member's `clock` at the arrival, `hex`,
