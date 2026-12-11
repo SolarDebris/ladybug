@@ -9482,6 +9482,91 @@ and are kept, so they have gaps.
   (`stm32wba`, M33) matched `stm32wb` (M4), the LPC11U6x/E6x (`lpc11u6`,
   `lpc11e6`, M0+) `lpc11` (M0); added, with a machine_file.zig test of
   those names beside the WB55/WB15/LPC1114/LPC11U37 that keep theirs.
+
+  *Design, the next families (2026-12-11): the STM32WB and STM32U5
+  first; then Kinetis K64F and SAM3X, GD32, ADC and bxCAN, each with its
+  own design paragraph here before its first commit.* The order is the
+  user's; a family is committed on its own with its check, and one that
+  cannot be checked to the end is left out, not half done. What a family
+  is, as the first three: its entry and models in plugins/lib/
+  manifest.json, the models in plugins/lib (new branches beside the
+  existing families', which keep their code paths), scaffold naming the
+  family from an SVD device and from an image, a pinned firmware image to
+  its console on scaffold's first round with no hand edits, its cases in
+  tests/firmware/library_check.py (the gate's `library` check), a unit
+  test of the shipped manifest (modellib.zig) and of each new model
+  (lua_plugin.zig), docs/model-library.md's table. Register layouts are
+  read from the vendor's CMSIS device header at the pinned commit (the
+  struct offsets and the `_Pos` definitions) and reset values from the
+  vendor's SVD; where a shared STM32 model is reused the header is what
+  says the layout matches, per register, not the family's name. The
+  existing families must not move: the library check's existing cases
+  as before, and for each touched shared model a register-for-register
+  comparison of old and new plugins on the existing examples (--mmio-log
+  windows identical).
+  **STM32WB** (the WB55: Cortex-M4 application core; RM0434). Family
+  `stm32wb`, matched by `stm32wbxx` (the HAL's file names), `stm32wb5`,
+  `stm32wb3` and `stm32wb1` (SVD devices `STM32WB55_CM4`...): not the
+  bare `stm32wb`, which is also a prefix of the STM32WB0x (another chip,
+  Cortex-M0+) and the STM32WBA (Cortex-M33, the U5's register
+  generation). No family map (the segments' flash and SRAM1 and the STM32
+  boot alias are right). Models at the WB55's bases: `rcc` family `wb` --
+  the L4's offsets for CR, CFGR, PLLCFGR, BDCR, CSR and CRRCR (stm32wb55xx.h),
+  but CFGR's HPREF/PPRE1F/PPRE2F (16-18) and EXTCFGR's (0x108) SHDHPREF/
+  C2HPREF (16, 17) prescaler-applied flags always set (HAL_RCC_ClockConfig
+  waits on each), CSR's LSI2RDY (3) following LSI2ON (2), the SVD's reset
+  values (CR 0x61 with MSIRDY, CFGR 0x00070000, PLLCFGR 0x22040100, SMPSCR
+  0x301, HSECR 0x30, EXTCFGR 0x00030000), no PLLSAI2 -- so a branch of its
+  own, not args on `l4`; `pwr` the L4's (CR1, SR2 at the same offsets and
+  bits: VOSF, REGLPF) with the WB's CR5 at 0x1c left as storage; `flash`
+  the L4's layout (KEYR 0x08, SR 0x10, CR 0x14, LOCK 31) with ACR's reset
+  0x600 as args, at 0x58004000; GPIO v2 (A-E, H) at 0x48000000; USART1
+  and LPUART1 (v2: the same CR1-PRESC offsets); TIM1/2/16/17; the channel
+  DMA (`dma_ch`) with a third way to name a channel's request, the WB's
+  DMAMUX1 (`args.mux`: the DMA's first DMAMUX channel, 0 for DMA1, 7 for
+  DMA2; the request id from the `dmamux` model's CxCR, answered by the
+  USARTs' `dma_rx`/`dma_tx` ids as on the H7), seven lines; `dmamux`;
+  I2C v2, SPI v2; EXTI, SYSCFG as storage. The second core (the radio's
+  Cortex-M0+), IPCC and HSEM are not modelled: a BLE or Thread
+  application stalls where it waits for CPU2, and the manifest says so.
+  Reference: STM32CubeWB v1.25.0 (30b9c8a5) P-NUCLEO-WB55.Nucleo examples
+  built unchanged as their STM32CubeIDE projects list them, pinned as the
+  H7's; QEMU has no WB machine and there is no board here, so the
+  reference is each example's own console and verdict: UART_Printf (MSI
+  and the PLL to 64 MHz, USART1, printf to its "Test finished
+  successfully" line), UART_HyperTerminal_DMA (USART1 through DMA1 and
+  DMAMUX1: banner, ten characters echoed, its LEDs from --mmio-log),
+  HAL_TimeBase_TIM (TIM17 as the HAL tick: PSC and ARR from the clock
+  tree read back, the interrupt's period). With ST's own SVD
+  (STM32WB55_CM4.svd from modm-io/cmsis-svd-stm32 at e79021ac, Apache-2.0:
+  cmsis-svd-data has no WB), which names FLASH `Flash`, the ADC `ADC` and
+  SYSCFG `SYSCFG_VREFBUF`.
+  **STM32U5** (the U575/U585: Cortex-M33; RM0456). A new register
+  generation, nothing taken from the L4 by name. Family `stm32u5` with a
+  memory map (2 MiB flash, SRAM1-3 768 KiB at 0x20000000, SRAM4 16 KiB at
+  0x28000000). The examples are built without TrustZone, so everything is
+  at the non-secure aliases (0x4xxxxxxx); the secure aliases (0x5xxxxxxx),
+  GTZC and a TrustZone image are out of scope. `rcc` family `u5` (CR's
+  MSIS/MSIK/HSI16/HSI48/SHSI/HSE/PLL1-3 ready bits following their
+  enables, ICSCR1's reset ranges, CFGR1 at 0x1c with SWS following SW,
+  PLLnCFGR/DIVR as storage, BDCR at 0xf0 with LSERDY, LSESYSRDY and
+  LSIRDY following); `pwr` family `u5` (VOSR: VOSRDY set, BOOSTRDY
+  following BOOSTEN; SVMSR: ACTVOSRDY set, ACTVOS following VOSR.VOS, REGS
+  following CR3.REGSEL -- what HAL_PWREx_ControlVoltageScaling and
+  HAL_PWREx_ConfigSupply wait on); `flash` family `u5` (ACR; NSKEYR 0x08,
+  NSSR 0x20, NSCR 0x28 with LOCK 31 in the existing key code; the secure
+  registers as storage); GPIO v2 (A-I) at 0x42020000; USART1-3, UART4/5,
+  LPUART1 (v2 offsets, checked against stm32u575xx.h); TIM1-8/15-17;
+  ICACHE (CR as written, SR not busy: HAL_ICACHE_Enable/Disable); EXTI
+  (the U5's own layout) and SYSCFG as storage; I2C v2. Not: GPDMA/LPDMA
+  (a new linked-list DMA), the U5's SPI (the H7's generation), ADC, OTG.
+  Reference: STM32CubeU5 v1.9.0 (d88042df) examples as their STM32CubeIDE
+  projects list them: STM32U575I-EV UART_Printf (SMPS supply, range 1 with
+  the booster, MSI and PLL1 to 160 MHz, ICACHE, USART1, printf) and
+  NUCLEO-U575ZI-Q HAL_TimeBase_TIM (TIM7 as the HAL tick); QEMU has no U5
+  machine, so the reference is again the example's console and the HAL's
+  own arithmetic; cmsis-svd-data's STM32U575.svd at the pin.
+  Staging: this design; the WB; the U5; then the next design.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several
