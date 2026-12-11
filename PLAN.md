@@ -8890,6 +8890,10 @@ and are kept, so they have gaps.
   way, rightly): the hint is offered for every refusal (emu_run.zig) and
   should be only for the ones `--force` overrides (the machine file,
   image and plugin hashes). Not fixed here (src/frontend, outside FT-2).
+  *Stage 3's fixes' merge gate (2026-12-10, Debug of c5930dc against
+  c13f880's ReleaseFast; unit, fmt, corpus, the traces, snapshot, jit,
+  arch):* every check passed, r52 7/7, but unit's FT-13 solver-timeout
+  test again (flaky under load; its cause is FT-13's fix coder's).
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
