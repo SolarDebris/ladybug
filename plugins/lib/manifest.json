@@ -202,6 +202,12 @@
         { "name": "I2C4", "base": "0x58001c00", "irq": 95, "families": ["stm32h7"] } ],
       "covers": "CR2 transfers -- SADD, RD_WRN, NBYTES, RELOAD (TCR), AUTOEND (STOPF) or software end (TC), START/STOP -- TXIS/TXDR, RXNE/RXDR, NACKF and the automatic STOP on a NACK, ICR, the interrupts; busdev.lua's devices; args.log",
       "leaves_out": "slave mode, 10-bit addresses, SMBus, DMA, TIMINGR (accepted, not timed), wake-up" },
+    { "id": "stm32.bxcan", "families": ["stm32f1", "stm32f2", "stm32f4"], "svd": ["CAN1", "CAN"], "plugin": "stm32.lua", "model": "can",
+      "size": "0x400", "instances": [
+        { "name": "CAN1", "base": "0x40006400", "irqs": [19, 20, 21, 22], "args": { "banks": 14 }, "families": ["stm32f1"] },
+        { "name": "CAN1", "base": "0x40006400", "irqs": [19, 20, 21, 22], "args": { "banks": 28 }, "families": ["stm32f2", "stm32f4"] } ],
+      "covers": "bxCAN's CAN1 (PLAN.md M33 FT-12): sleep, initialisation and normal modes, three TX mailboxes and their TSR flags, two three-deep RX FIFOs, the filter banks (32/16-bit, mask/list, RM0090's FMI numbering and priority), the four interrupt lines, NART; frames through the machine file's \"can\": {} on a linked set's CAN link (docs/link.md) -- without it the controller is alone on its bus",
+      "leaves_out": "CAN2, time-triggered mode, TXFP (the bus takes a node's frames by identifier), aborting a frame already offered, loopback on the bus (LBKM loops back inside the model), error frames and counters, bus-off, wake-up on bus activity" },
     { "id": "stm32.spi_v1", "families": ["stm32f1", "stm32f2", "stm32f4"], "svd": ["SPI*"], "plugin": "stm32.lua", "model": "spi",
       "args": { "layout": "v1", "devices": [] }, "size": "0x400", "instances": [
         { "name": "SPI1", "base": "0x40013000", "irq": 35 }, { "name": "SPI2", "base": "0x40003800", "irq": 36 },

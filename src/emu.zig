@@ -41,6 +41,7 @@ pub const mmio_report = @import("emu/modelling/mmio_report.zig");
 pub const hostio = @import("emu/io/hostio.zig");
 pub const netdev = @import("emu/io/netdev.zig");
 pub const usbdev = @import("emu/io/usbdev.zig");
+pub const candev = @import("emu/io/candev.zig");
 pub const usbip = @import("emu/io/usbip.zig");
 pub const mmio_log = @import("emu/modelling/mmio_log.zig");
 
@@ -85,6 +86,7 @@ test {
     _ = hostio;
     _ = netdev;
     _ = usbdev;
+    _ = candev;
     _ = usbip;
     _ = mmio_log;
 }

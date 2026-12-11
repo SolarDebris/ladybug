@@ -51,6 +51,7 @@ const input_log = emu.input_log;
 const InputStream = emu.space.InputStream;
 const Instance = emu.device.Instance;
 const netdev = emu.netdev;
+const candev = emu.candev;
 
 /// The ns a slice takes when no link sets it (`"quantum": "auto"` with no
 /// links).
@@ -97,19 +98,21 @@ pub const LinkFile = struct {
         hz: ?u64 = null,
     };
 
-    pub const Kind = enum { uart, ethernet };
+    pub const Kind = enum { uart, ethernet, can };
 
     pub const EndSpec = struct { member: usize, device: []const u8 };
 
     pub const Link = struct {
         kind: Kind,
-        /// Two for a UART; two or more for Ethernet (a hub).
+        /// Two for a UART; two or more for Ethernet (a hub) and CAN (a bus).
         ends: []const EndSpec,
         baud: u32 = 115200,
         /// Ethernet's line rate, bits a second.
         rate: u64 = 100_000_000,
         delay_ns: u64 = 0,
-        /// Ethernet: a pcap of every frame as it left, in set time.
+        /// CAN's bit rate, bits a second.
+        bitrate: u64 = 500_000,
+        /// Ethernet, CAN: a pcap of every frame as it left, in set time.
         pcap: ?[]const u8 = null,
 
         /// The time a character takes on the wire: a start bit, eight data
@@ -127,11 +130,18 @@ pub const LinkFile = struct {
             return @intCast(@as(u128, bits) * std.time.ns_per_s / self.rate);
         }
 
-        /// The least time from a byte's or a frame's sending to its arrival.
+        /// A CAN bit's time (floored to the ns).
+        pub fn bitNs(self: Link) u64 {
+            return std.time.ns_per_s / self.bitrate;
+        }
+
+        /// The least time from a byte's or a frame's sending to its arrival
+        /// (CAN: the shortest frame's, `candev.min_frame_bits`).
         pub fn latencyNs(self: Link) u64 {
             return switch (self.kind) {
                 .uart => self.charNs(),
                 .ethernet => self.wireNs(0),
+                .can => candev.min_frame_bits * self.bitNs(),
             } + self.delay_ns;
         }
     };
@@ -257,7 +267,7 @@ pub const LinkFile = struct {
                 };
                 var lk = lo.iterator();
                 while (lk.next()) |e| {
-                    const known = [_][]const u8{ "kind", "ends", "baud", "rate", "delay_ns", "pcap" };
+                    const known = [_][]const u8{ "kind", "ends", "baud", "rate", "bitrate", "delay_ns", "pcap" };
                     for (known) |k| {
                         if (std.mem.eql(u8, k, e.key_ptr.*)) break;
                     } else return bad(diag, "link {d}: unknown key \"{s}\"", .{ li, e.key_ptr.* });
@@ -267,7 +277,7 @@ pub const LinkFile = struct {
                     else => return bad(diag, "link {d}: \"kind\" is a string", .{li}),
                 };
                 const kind = std.meta.stringToEnum(Kind, kind_s) orelse
-                    return bad(diag, "link {d}: kind \"{s}\" is not one this ladybug has (uart, ethernet)", .{ li, kind_s });
+                    return bad(diag, "link {d}: kind \"{s}\" is not one this ladybug has (uart, ethernet, can)", .{ li, kind_s });
                 const ends_v = switch (lo.get("ends") orelse return bad(diag, "link {d}: no \"ends\"", .{li})) {
                     .array => |x| x.items,
                     else => return bad(diag, "link {d}: \"ends\" is an array", .{li}),
@@ -275,13 +285,19 @@ pub const LinkFile = struct {
                 switch (kind) {
                     .uart => {
                         if (ends_v.len != 2) return bad(diag, "link {d}: a UART link has two ends", .{li});
-                        if (lo.get("rate") != null or lo.get("pcap") != null) return bad(diag, "link {d}: \"rate\" and \"pcap\" are an Ethernet link's; a UART's speed is its \"baud\"", .{li});
+                        if (lo.get("rate") != null or lo.get("pcap") != null) return bad(diag, "link {d}: \"rate\" and \"pcap\" are an Ethernet or CAN link's; a UART's speed is its \"baud\"", .{li});
                     },
                     .ethernet => {
                         if (ends_v.len < 2) return bad(diag, "link {d}: an Ethernet link has two ends or more (a hub)", .{li});
                         if (lo.get("baud") != null) return bad(diag, "link {d}: \"baud\" is a UART link's; an Ethernet link's speed is its \"rate\" (bits a second)", .{li});
                     },
+                    .can => {
+                        if (ends_v.len < 2) return bad(diag, "link {d}: a CAN link has two ends or more (a bus)", .{li});
+                        if (lo.get("baud") != null or lo.get("rate") != null) return bad(diag, "link {d}: a CAN link's speed is its \"bitrate\" (bits a second), not \"baud\" or \"rate\"", .{li});
+                        if (lo.get("delay_ns") != null) return bad(diag, "link {d}: a CAN link has no \"delay_ns\": a bus's propagation is inside its bit time", .{li});
+                    },
                 }
+                if (kind != .can and lo.get("bitrate") != null) return bad(diag, "link {d}: \"bitrate\" is a CAN link's", .{li});
                 const ends = try a.alloc(EndSpec, ends_v.len);
                 for (ends_v, 0..) |ev, k| {
                     const s = switch (ev) {
@@ -305,6 +321,11 @@ pub const LinkFile = struct {
                     // At most 100 Gb/s: the shortest frame still takes a ns.
                     if (r != .integer or r.integer <= 0 or r.integer > 100_000_000_000) return bad(diag, "link {d}: \"rate\" is a positive number of bits a second, at most 100 Gb/s", .{li});
                     l.rate = @intCast(r.integer);
+                }
+                if (lo.get("bitrate")) |r| {
+                    // Classic CAN: at most 1 Mb/s.
+                    if (r != .integer or r.integer <= 0 or r.integer > 1_000_000) return bad(diag, "link {d}: \"bitrate\" is a positive number of bits a second, at most 1 Mb/s (classic CAN)", .{li});
+                    l.bitrate = @intCast(r.integer);
                 }
                 if (lo.get("pcap")) |p| {
                     const s = switch (p) {
@@ -695,6 +716,269 @@ pub const EthLink = struct {
     }
 };
 
+/// Arrivals at an end not yet in its link log, written once no later
+/// boundary can put one before them (a CAN end's; the Ethernet end keeps
+/// its own, the same).
+const FrameLog = struct {
+    log: ?*Io.Writer = null,
+    failed: bool = false,
+    unlogged: std.ArrayList(Unlogged) = .empty,
+    last_key: ?input_log.Key = null,
+
+    /// A copy of `t`'s frame, in the port's order.
+    fn add(self: *FrameLog, gpa: Allocator, t: netdev.Timed) Allocator.Error!void {
+        if (self.log == null) return;
+        const copy = try gpa.dupe(u8, t.data);
+        errdefer gpa.free(copy);
+        var k = self.unlogged.items.len;
+        while (k > 0 and t.before(self.unlogged.items[k - 1].t)) k -= 1;
+        try self.unlogged.insert(gpa, k, .{ .t = .{ .at = t.at, .ns = t.ns, .ord = t.ord, .data = copy }, .data = copy });
+    }
+
+    /// Write those whose tick is before `lim` (all with null).
+    fn flush(self: *FrameLog, gpa: Allocator, lim: ?u64) void {
+        const w = self.log orelse return;
+        var n: usize = 0;
+        for (self.unlogged.items) |u| {
+            if (lim) |l| if (u.t.at >= l) break;
+            n += 1;
+            const key: input_log.Key = .{
+                .at = u.t.at,
+                .ord = if (self.last_key) |k| (if (k.at == u.t.at) k.ord + 1 else 0) else 0,
+            };
+            self.last_key = key;
+            if (!self.failed) input_log.writeRecord(w, 'A', key, u.data) catch {
+                self.failed = true;
+            };
+            gpa.free(u.data);
+        }
+        self.unlogged.replaceRangeAssumeCapacity(0, n, &.{});
+    }
+
+    fn deinit(self: *FrameLog, gpa: Allocator) void {
+        for (self.unlogged.items) |u| gpa.free(u.data);
+        self.unlogged.deinit(gpa);
+    }
+};
+
+/// A frame offered to a CAN bus and not yet sent: ready from the bit
+/// boundary `ready` (set time), from end `from`, its place among that end's
+/// offers, and its arbitration field (`candev.arbitrationKey`).
+const CanOffer = struct {
+    ready: u64,
+    from: u32,
+    seq: u64,
+    key: u64,
+    frame: candev.Frame,
+
+    /// Who wins among offers ready together: the least arbitration field;
+    /// equal fields (a bus error on hardware) by end, an end's own by its
+    /// offering order.
+    fn beats(a: CanOffer, b: CanOffer) bool {
+        if (a.key != b.key) return a.key < b.key;
+        if (a.from != b.from) return a.from < b.from;
+        return a.seq < b.seq;
+    }
+};
+
+/// One end of a CAN link: the device's CAN port (candev.zig) joined to the
+/// bus. On the heap: the port holds it.
+pub const CanEnd = struct {
+    link: *CanLink,
+    index: u32,
+    member: *Member,
+    device: []const u8,
+    port: ?*candev.Port = null,
+    /// Its place on the bus: `mode` as of the last boundary, and the
+    /// changes since (time-ordered: a member's time only grows).
+    mode: candev.Mode = .off,
+    changes: std.ArrayList(struct { t: u64, mode: candev.Mode }) = .empty,
+    offers: u64 = 0,
+    /// Frames it sent and were acknowledged, and their data bytes.
+    frames: u64 = 0,
+    bytes: u64 = 0,
+    flog: FrameLog = .{},
+    replaying: bool = false,
+
+    /// Its mode at set time `t` (not before the last boundary).
+    fn modeAt(self: *const CanEnd, t: u64) candev.Mode {
+        var m = self.mode;
+        for (self.changes.items) |c| {
+            if (c.t > t) break;
+            m = c.mode;
+        }
+        return m;
+    }
+
+    /// `Port.send`'s hook: the frame is offered at the time of the
+    /// instruction whose write sent it (`Session.accessClock`).
+    fn hookSend(ctx: *anyopaque, frame: *const candev.Frame) void {
+        const self: *CanEnd = @ptrCast(@alignCast(ctx));
+        // Replayed alone: what it sends goes nowhere (its confirmations
+        // come from its link log).
+        if (self.replaying) return;
+        const s = self.member.s orelse return;
+        self.link.offer(self, self.member.clock.ns(s.accessClock()), frame) catch {
+            self.link.failed = true;
+        };
+    }
+
+    fn hookOnline(ctx: *anyopaque, mode: candev.Mode) void {
+        const self: *CanEnd = @ptrCast(@alignCast(ctx));
+        const s = self.member.s orelse return;
+        self.setMode(self.member.clock.ns(s.accessClock()), mode) catch {
+            self.link.failed = true;
+        };
+    }
+
+    fn setMode(self: *CanEnd, t: u64, mode: candev.Mode) Allocator.Error!void {
+        try self.changes.append(self.link.gpa, .{ .t = t, .mode = mode });
+    }
+
+    fn deinit(self: *CanEnd, gpa: Allocator) void {
+        self.changes.deinit(gpa);
+        self.flog.deinit(gpa);
+    }
+};
+
+/// A CAN bus: two ends or more on one medium. A frame offered at t is
+/// ready from the first bit boundary at or after t; when the bus is idle
+/// at a bit boundary S, the frames ready by S arbitrate and the winner
+/// holds the bus for its bits (`candev.frameBits`), then 3 bits of
+/// intermission. It is acknowledged if another end is on the bus at S, and
+/// arrives at its end (EOF) at every other end on the bus or listening;
+/// its sender gets its confirmation then. Unacknowledged, it is tried
+/// again at the next idle bit (a one-shot frame is confirmed "not
+/// acknowledged"; one that loses arbitration, "arbitration lost").
+pub const CanLink = struct {
+    spec: LinkFile.Link,
+    ends: []*CanEnd = &.{},
+    gpa: Allocator,
+    pending: std.ArrayList(CanOffer) = .empty,
+    /// When the bus is next idle (a bit boundary, set time).
+    bus_free: u64 = 0,
+    /// Rounds resolved: the tie-break of arrivals at one ns.
+    rounds: u64 = 0,
+    pcap: ?*Io.Writer = null,
+    pcap_failed: bool = false,
+    failed: bool = false,
+
+    fn offer(self: *CanLink, from: *CanEnd, t: u64, frame: *const candev.Frame) Allocator.Error!void {
+        const bit = self.spec.bitNs();
+        const ready = (std.math.divCeil(u64, t, bit) catch unreachable) * bit;
+        try self.pending.append(self.gpa, .{ .ready = ready, .from = from.index, .seq = from.offers, .key = candev.arbitrationKey(candev.Fields.of(frame)), .frame = frame.* });
+        from.offers += 1;
+    }
+
+    /// At the boundary `now`: the rounds that begin before it, in time
+    /// order. Every offer and mode change made before `now` is in, so a
+    /// round beginning before it has all its contenders; it ends at least
+    /// the shortest frame later, at or after `now` when the slice is no
+    /// longer than the link's latency (docs/link.md's invariant).
+    fn deliver(self: *CanLink, now: u64) Allocator.Error!void {
+        const bit = self.spec.bitNs();
+        while (self.pending.items.len > 0) {
+            var first = self.pending.items[0].ready;
+            for (self.pending.items) |o| first = @min(first, o.ready);
+            const s = @max(self.bus_free, first);
+            if (s >= now) break;
+            var w: usize = 0;
+            for (self.pending.items, 0..) |o, i| {
+                if (o.ready > s) continue;
+                if (self.pending.items[w].ready > s or o.beats(self.pending.items[w])) w = i;
+            }
+            const win = self.pending.items[w];
+            const sender = self.ends[win.from];
+            const f = candev.Fields.of(&win.frame);
+            const end = s + @as(u64, candev.frameBits(f)) * bit;
+            var acked = false;
+            for (self.ends) |e| if (e != sender and e.modeAt(s) == .on) {
+                acked = true;
+            };
+            const round = self.rounds;
+            self.rounds += 1;
+            if (acked) {
+                var rx = win.frame;
+                rx[5] = 0;
+                rx[6] = 0;
+                for (self.ends) |e| if (e != sender and e.modeAt(s) != .off) try self.put(e, end, round, 0, &rx);
+                if (self.pcap) |pw| if (!self.pcap_failed) writeCanPcapRecord(pw, s, f) catch {
+                    self.pcap_failed = true;
+                };
+                sender.frames += 1;
+                sender.bytes += f.dataLen();
+            }
+            // One-shot frames are done whether they won or lost.
+            var i: usize = 0;
+            while (i < self.pending.items.len) {
+                const o = self.pending.items[i];
+                const won = o.from == win.from and o.seq == win.seq;
+                const one_shot = o.frame[5] & candev.Flags.one_shot != 0;
+                if (o.ready > s or !(won and acked) and !one_shot) {
+                    i += 1;
+                    continue;
+                }
+                var conf = o.frame;
+                conf[5] = candev.Flags.confirm | if (won) (if (acked) 0 else candev.Flags.no_ack) else candev.Flags.arb_lost;
+                // Several confirmations at one end and ns: by their offering order.
+                try self.put(self.ends[o.from], end, round, 1 + o.seq, &conf);
+                _ = self.pending.orderedRemove(i);
+            }
+            self.bus_free = end + 3 * bit;
+        }
+        // Every future round begins at `now` or later: the changes before
+        // it are history.
+        for (self.ends) |e| {
+            e.mode = e.modeAt(now);
+            var k: usize = 0;
+            while (k < e.changes.items.len and e.changes.items[k].t <= now) k += 1;
+            e.changes.replaceRangeAssumeCapacity(0, k, &.{});
+        }
+        for (self.ends) |e| e.flog.flush(self.gpa, e.member.clock.ticksFor(now + 1));
+    }
+
+    /// A frame (or confirmation) for `e` at set time `at`.
+    fn put(self: *CanLink, e: *CanEnd, at: u64, round: u64, sub: u64, frame: *const candev.Frame) Allocator.Error!void {
+        if (e.replaying) return;
+        const port = e.port orelse return;
+        // A reception is a round's first; confirmations after it, by the
+        // offers' sequence (`sub`, 1 on): never the order they sit in.
+        const t: netdev.Timed = .{ .at = e.member.clock.ticksFor(at), .ns = at, .ord = round << 32 | (sub & 0xffff_ffff), .data = frame };
+        try port.arrive(t);
+        try e.flog.add(self.gpa, t);
+    }
+
+    /// Start the link's pcap on `w`: nanosecond timestamps, SocketCAN.
+    pub fn pcapTo(self: *CanLink, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeInt(u32, 0xa1b23c4d, .little);
+        try w.writeInt(u16, 2, .little);
+        try w.writeInt(u16, 4, .little);
+        try w.writeInt(u32, 0, .little);
+        try w.writeInt(u32, 0, .little);
+        try w.writeInt(u32, 65535, .little);
+        try w.writeInt(u32, 227, .little); // LINKTYPE_CAN_SOCKETCAN
+        self.pcap = w;
+    }
+
+    /// A frame as SocketCAN's pcap has it: the identifier word big-endian,
+    /// the length, three bytes of padding, the data.
+    fn writeCanPcapRecord(w: *Io.Writer, ns: u64, f: candev.Fields) Io.Writer.Error!void {
+        const n: u32 = @intCast(8 + f.dataLen());
+        try w.writeInt(u32, @truncate(ns / std.time.ns_per_s), .little);
+        try w.writeInt(u32, @intCast(ns % std.time.ns_per_s), .little);
+        try w.writeInt(u32, n, .little);
+        try w.writeInt(u32, n, .little);
+        try w.writeInt(u32, f.id | (if (f.ext) candev.EFF else 0) | (if (f.rtr) candev.RTR else 0), .big);
+        try w.writeByte(f.dlc);
+        try w.writeAll(&.{ 0, 0, 0 });
+        try w.writeAll(f.data[0..f.dataLen()]);
+    }
+
+    fn deinit(self: *CanLink) void {
+        self.pending.deinit(self.gpa);
+    }
+};
+
 /// Options for `Set.init` beyond the link file.
 pub const Options = struct {
     /// Overrides the file's quantum (checked against the links the same).
@@ -709,6 +993,8 @@ pub const Set = struct {
     ends: []*End,
     eth_links: []*EthLink = &.{},
     eth_ends: []*EthEnd = &.{},
+    can_links: []*CanLink = &.{},
+    can_ends: []*CanEnd = &.{},
     quantum_ns: u64,
     /// Set time: the last boundary.
     now_ns: u64 = 0,
@@ -778,9 +1064,29 @@ pub const Set = struct {
             }
             eth_links.deinit(gpa);
         }
+        var can_ends: std.ArrayList(*CanEnd) = .empty;
+        errdefer {
+            for (can_ends.items) |e| {
+                if (e.port) |p| p.link = null;
+                gpa.destroy(e);
+            }
+            can_ends.deinit(gpa);
+        }
+        var can_links: std.ArrayList(*CanLink) = .empty;
+        errdefer {
+            for (can_links.items) |l| {
+                gpa.free(l.ends);
+                gpa.destroy(l);
+            }
+            can_links.deinit(gpa);
+        }
         for (file.links) |spec| {
             if (spec.kind == .ethernet) {
                 try self.initEth(spec, &eth_links, &eth_ends, diag);
+                continue;
+            }
+            if (spec.kind == .can) {
+                try self.initCan(spec, &can_links, &can_ends, diag);
                 continue;
             }
             const l = try gpa.create(UartLink);
@@ -834,6 +1140,22 @@ pub const Set = struct {
             }
             gpa.free(eth_e);
         }
+        const can_l = try can_links.toOwnedSlice(gpa);
+        errdefer {
+            for (can_l) |l| {
+                gpa.free(l.ends);
+                gpa.destroy(l);
+            }
+            gpa.free(can_l);
+        }
+        const can_e = try can_ends.toOwnedSlice(gpa);
+        errdefer {
+            for (can_e) |e| {
+                if (e.port) |p| p.link = null;
+                gpa.destroy(e);
+            }
+            gpa.free(can_e);
+        }
         self.links = try links.toOwnedSlice(gpa);
         self.ends = ends.toOwnedSlice(gpa) catch |e| {
             gpa.free(self.links);
@@ -841,6 +1163,8 @@ pub const Set = struct {
         };
         self.eth_links = eth_l;
         self.eth_ends = eth_e;
+        self.can_links = can_l;
+        self.can_ends = can_e;
         return self;
     }
 
@@ -886,6 +1210,51 @@ pub const Set = struct {
         }
     }
 
+    /// A CAN link's ends: each device's CAN port joined to the bus.
+    fn initCan(self: *Set, spec: LinkFile.Link, links: *std.ArrayList(*CanLink), ends: *std.ArrayList(*CanEnd), diag: *Diagnostic) Error!void {
+        const gpa = self.gpa;
+        const l = try gpa.create(CanLink);
+        l.* = .{ .spec = spec, .gpa = gpa };
+        l.ends = gpa.alloc(*CanEnd, spec.ends.len) catch |e| {
+            gpa.destroy(l);
+            return e;
+        };
+        links.append(gpa, l) catch |e| {
+            gpa.free(l.ends);
+            gpa.destroy(l);
+            return e;
+        };
+        for (spec.ends, 0..) |es, k| {
+            const e = try gpa.create(CanEnd);
+            ends.append(gpa, e) catch |err| {
+                gpa.destroy(e);
+                return err;
+            };
+            e.* = .{ .link = l, .index = @intCast(k), .member = &self.members[es.member], .device = es.device };
+            l.ends[k] = e;
+            const s = e.member.s orelse continue;
+            const p = for (s.sys.peripherals.items) |p| {
+                if (std.mem.eql(u8, p.name, es.device)) break p;
+            } else {
+                diag.set("{s}:{s}: member \"{s}\"'s machine has no device \"{s}\"", .{ e.member.name, es.device, e.member.name, es.device });
+                return error.BadSet;
+            };
+            const port = p.instance.host.can orelse {
+                diag.set("{s}:{s}: the device has no CAN port; a CAN link's end needs one (\"can\": {{}} in its machine file)", .{ e.member.name, es.device });
+                return error.BadSet;
+            };
+            if (port.link != null) {
+                diag.set("{s}:{s} is the end of more than one link", .{ e.member.name, es.device });
+                return error.BadSet;
+            }
+            // Where the controller is already (a reset that put it on the
+            // bus): from the set's start.
+            e.mode = port.mode;
+            port.linkTo(.{ .ctx = e, .send = CanEnd.hookSend, .online = CanEnd.hookOnline });
+            e.port = port;
+        }
+    }
+
     pub fn deinit(self: *Set) void {
         const gpa = self.gpa;
         for (self.ends) |e| {
@@ -913,6 +1282,18 @@ pub const Set = struct {
         }
         gpa.free(self.eth_ends);
         gpa.free(self.eth_links);
+        for (self.can_ends) |e| {
+            if (e.port) |p| p.link = null;
+            e.deinit(gpa);
+            gpa.destroy(e);
+        }
+        for (self.can_links) |l| {
+            l.deinit();
+            gpa.free(l.ends);
+            gpa.destroy(l);
+        }
+        gpa.free(self.can_ends);
+        gpa.free(self.can_links);
         gpa.free(self.members);
         self.scratch.deinit(gpa);
         gpa.destroy(self);
@@ -959,10 +1340,16 @@ pub const Set = struct {
         };
         errdefer log.deinit(self.gpa);
         if (log.kind != kind) {
-            diag.set("it is a link log of {s}, and this end's link carries {s}", .{
-                if (log.kind == .frames) "Ethernet frames" else "console bytes",
-                if (kind == .frames) "Ethernet frames" else "a UART's bytes",
-            });
+            const what = struct {
+                fn f(k: input_log.Kind) []const u8 {
+                    return switch (k) {
+                        .frames => "Ethernet frames",
+                        .can => "CAN frames",
+                        else => "a UART's bytes",
+                    };
+                }
+            }.f;
+            diag.set("it is a link log of {s}, and this end's link carries {s}", .{ what(log.kind), what(kind) });
             return error.BadSet;
         }
         const s = m.s.?;
@@ -1009,6 +1396,37 @@ pub const Set = struct {
         e.replaying = true;
     }
 
+    /// The CAN end `member:device`, if it is one.
+    pub fn canEnd(self: *Set, member: usize, device: []const u8) ?*CanEnd {
+        for (self.can_ends) |e| if (e.member == &self.members[member] and std.mem.eql(u8, e.device, device)) return e;
+        return null;
+    }
+
+    /// Write `e`'s arrivals (frames and confirmations) as a link log to `w`.
+    pub fn logCanTo(self: *Set, e: *CanEnd, w: *Io.Writer) Io.Writer.Error!void {
+        _ = self;
+        const s = e.member.s.?;
+        try input_log.writeHeaderOf(w, .can, s.inputIdentity(), s.retired());
+        e.flog.log = w;
+    }
+
+    /// Replay `e`'s arrivals from its link log `bytes` (the member alone).
+    pub fn replayCanFrom(self: *Set, e: *CanEnd, bytes: []const u8, diag: *Diagnostic) Error!void {
+        var log = try self.takeLog(e.member, bytes, .can, diag);
+        defer log.deinit(self.gpa);
+        const port = e.port.?;
+        var start: usize = 0;
+        for (log.arrivals, 0..) |a, i| {
+            if (a.end - start != candev.FRAME_LEN) {
+                diag.set("record {d} of the link log is {d} bytes, not a CAN frame's 16", .{ i, a.end - start });
+                return error.BadSet;
+            }
+            try port.arrive(.{ .at = a.key.at, .ord = i, .data = log.data[start..a.end] });
+            start = a.end;
+        }
+        e.replaying = true;
+    }
+
     /// One slice: every member that has not stopped runs to the slice's end
     /// (`until`, set time), in the file's order; then the links carry what
     /// was sent.
@@ -1025,6 +1443,10 @@ pub const Set = struct {
         self.now_ns = until;
         for (self.links) |l| try l.deliver(&self.scratch);
         for (self.eth_links) |l| {
+            if (l.failed) return error.OutOfMemory;
+            try l.deliver(until);
+        }
+        for (self.can_links) |l| {
             if (l.failed) return error.OutOfMemory;
             try l.deliver(until);
         }
@@ -1057,14 +1479,24 @@ pub const Set = struct {
                 e.log_failed = true;
             };
         };
-        // Ethernet: the pcaps' last frames (all left before the end); the
-        // logs' arrivals the members could still see (a frame arriving
-        // after the end never reached its member), then the end.
-        for (self.eth_links) |l| l.flush(null);
+        // Ethernet: the pcaps' last frames, those that left before the end
+        // (one still queued behind a busy line never went on the wire in
+        // a slice the set ran); the logs' arrivals the members could still
+        // see (a frame arriving after the end never reached its member),
+        // then the end.
+        for (self.eth_links) |l| l.flush(self.now_ns);
         for (self.eth_ends) |e| if (e.log) |w| {
             e.flushLog(self.now_ns + 1);
             if (!e.log_failed) input_log.writeSetEnd(w, se) catch {
                 e.log_failed = true;
+            };
+        };
+        // CAN: the pcaps hold the frames of the rounds begun before the
+        // end already; the logs as Ethernet's.
+        for (self.can_ends) |e| if (e.flog.log) |w| {
+            e.flog.flush(self.gpa, e.member.clock.ticksFor(self.now_ns + 1));
+            if (!e.flog.failed) input_log.writeSetEnd(w, se) catch {
+                e.flog.failed = true;
             };
         };
     }
@@ -1145,7 +1577,7 @@ test "a link file: members in order, ends, the quantum no longer than a link's l
         \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}},
         \\ "links": [{"kind": "uart", "ends": ["a:u0", "a:u1"]}, {"kind": "uart", "ends": ["a:u1", "a:u2"]}]}
         ,
-        \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "can", "ends": ["a:u0", "a:u1"]}]}
+        \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "radio", "ends": ["a:u0", "a:u1"]}]}
         ,
         \\{"link": 1, "members": {"a": {"machine": "m", "image": "i", "speed": 1}}}
         ,
@@ -1303,6 +1735,298 @@ test "an Ethernet hub: a frame's order at its receiver and in its log do not dep
     // Three 'A' records, keyed by b's ticks of arrival.
     try testing.expectEqual(@as(usize, 3 * (17 + 4) + 1514 + 7 + 7), logs[0].len);
     try testing.expectEqual(@as(u64, 3218), std.mem.readInt(u64, logs[0][21 + 1514 + 1 ..][0..8], .little));
+}
+
+test "a set's end writes to an Ethernet link's pcap only the frames that left before it" {
+    // PLAN.md M33 FT-12 (Ethernet's proofreading): a frame queued behind a
+    // long one leaves after the set's end, so it never went on the wire.
+    const gpa = testing.allocator;
+    var d: Diagnostic = .{};
+    var lf = try LinkFile.parse(gpa,
+        \\{"link": 1, "members": {"a": {"machine": "m", "image": "i", "hz": 25000000}, "b": {"machine": "m", "image": "j", "hz": 25000000}},
+        \\ "links": [{"kind": "ethernet", "ends": ["a:eth", "b:eth"]}]}
+    , "", &d);
+    defer lf.deinit();
+    const set = try Set.init(gpa, &lf, &.{ null, null }, .{}, &d);
+    defer set.deinit();
+    var pcap: Io.Writer.Allocating = .init(gpa);
+    defer pcap.deinit();
+    const l = set.eth_links[0];
+    try l.pcapTo(&pcap.writer);
+    const big = [_]u8{0xaa} ** 1514;
+    try l.depart(l.ends[0], 0, &big); // leaves at 0, the line busy to 123040
+    try l.depart(l.ends[0], 10, "a-short"); // leaves at 123040
+    try set.step(100_000);
+    set.endLogs(.max_time);
+    try testing.expectEqual(@as(usize, 24 + 16 + 1514), pcap.written().len);
+}
+
+test "a CAN link file: ends on a bus, the bit rate, the latency of the shortest frame (PLAN.md M33 FT-12)" {
+    const gpa = testing.allocator;
+    var d: Diagnostic = .{};
+    var lf = try LinkFile.parse(gpa,
+        \\{"link": 1, "members": {"a": {"machine": "m", "image": "i", "hz": 168000000}, "b": {"machine": "m", "image": "j", "hz": 168000000},
+        \\                        "c": {"machine": "m", "image": "k", "hz": 168000000}},
+        \\ "links": [{"kind": "can", "ends": ["a:can1", "b:can1", "c:can1"], "pcap": "bus.pcap"}]}
+    , "dir", &d);
+    defer lf.deinit();
+    try testing.expectEqual(LinkFile.Kind.can, lf.links[0].kind);
+    try testing.expectEqual(@as(u64, 500_000), lf.links[0].bitrate);
+    try testing.expectEqualStrings("dir/bus.pcap", lf.links[0].pcap.?);
+    // 500 kb/s: 2 us a bit, 44 bits.
+    try testing.expectEqual(@as(u64, 88_000), lf.quantum());
+    const said = [_]struct { []const u8, []const u8 }{
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "can", "ends": ["a:c"]}]}
+            ,
+            "two ends or more",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "can", "ends": ["a:c", "a:d"], "baud": 9600}]}
+            ,
+            "\"bitrate\"",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "can", "ends": ["a:c", "a:d"], "delay_ns": 5}]}
+            ,
+            "propagation",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "can", "ends": ["a:c", "a:d"], "bitrate": 2000000}]}
+            ,
+            "1 Mb/s",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "links": [{"kind": "uart", "ends": ["a:c", "a:d"], "bitrate": 500000}]}
+            ,
+            "CAN link's",
+        },
+        .{
+            \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}}, "quantum": 88001, "links": [{"kind": "can", "ends": ["a:c", "a:d"]}]}
+            ,
+            "latency",
+        },
+    };
+    for (said) |c| {
+        try testing.expectError(error.BadLinkFile, LinkFile.parse(gpa, c[0], "", &d));
+        try testing.expect(std.mem.indexOf(u8, d.message(), c[1]) != null);
+    }
+}
+
+/// A CAN bus of three ends with no sessions (the members' clocks only, 25
+/// MHz: 40 ns a tick), 500 kb/s; every end's link log and the pcap written.
+const TestBus = struct {
+    members: [3]Member,
+    ends: [3]CanEnd,
+    end_ptrs: [3]*CanEnd,
+    ports: [3]*candev.Port,
+    link: CanLink,
+    logs: [3]Io.Writer.Allocating,
+    pcap: Io.Writer.Allocating,
+
+    fn init(self: *TestBus, gpa: Allocator) !void {
+        self.link = .{ .spec = .{ .kind = .can, .ends = &.{} }, .gpa = gpa };
+        self.pcap = .init(gpa);
+        try self.link.pcapTo(&self.pcap.writer);
+        for (0..3) |i| {
+            self.members[i] = .{ .name = "m", .s = null, .clock = .{ .hz = 25_000_000 } };
+            self.ports[i] = try candev.Port.create(gpa);
+            self.ends[i] = .{ .link = &self.link, .index = @intCast(i), .member = &self.members[i], .device = "can1", .port = self.ports[i] };
+            self.end_ptrs[i] = &self.ends[i];
+            self.logs[i] = .init(gpa);
+            self.ends[i].flog.log = &self.logs[i].writer;
+        }
+        self.link.ends = &self.end_ptrs;
+    }
+
+    fn deinit(self: *TestBus, gpa: Allocator) void {
+        self.link.deinit();
+        for (&self.ends) |*e| e.deinit(gpa);
+        for (self.ports) |p| p.destroy();
+        for (&self.logs) |*l| l.deinit();
+        self.pcap.deinit();
+    }
+
+    fn frame(id: u32, data: []const u8) candev.Frame {
+        return candev.make(id, id > 0x7ff, false, data, @intCast(data.len), 0, 0);
+    }
+
+    /// The (ns, id, flags) of what `e` was given, in order.
+    fn got(self: *TestBus, e: usize, out: [][3]u64) usize {
+        for (self.ports[e].timed.items, 0..) |t, i| {
+            const f = candev.Fields.of(t.data[0..16]);
+            out[i] = .{ t.ns, f.id, f.flags };
+        }
+        return self.ports[e].timed.items.len;
+    }
+};
+
+test "a CAN bus: the lowest identifier wins a bit time's arbitration, the losers follow it after the intermission" {
+    const gpa = testing.allocator;
+    var b: TestBus = undefined;
+    try b.init(gpa);
+    defer b.deinit(gpa);
+    for (&b.ends) |*e| e.mode = .on;
+    // All three offered within the first bit (2000 ns): ready at 2000.
+    try b.link.offer(&b.ends[0], 100, &TestBus.frame(0x123, &.{ 0x11, 0x22, 0x33, 0x44 }));
+    try b.link.offer(&b.ends[1], 1999, &TestBus.frame(0x0f0, &.{ 0xde, 0xad, 0xbe, 0xef }));
+    try b.link.offer(&b.ends[2], 1500, &TestBus.frame(0x7ff, &.{}));
+    // Nothing begins at or after a boundary: at 2000, no round yet.
+    try b.link.deliver(2000);
+    try testing.expectEqual(@as(usize, 0), b.ports[0].timed.items.len);
+    try b.link.deliver(1_000_000);
+    // 0x0f0 (78 bits): 2000 to 158000; then 3 bits; 0x123 (77 bits) from
+    // 164000 to 318000; 0x7ff (47 bits) from 324000 to 418000.
+    var g: [8][3]u64 = undefined;
+    try testing.expectEqual(@as(usize, 3), b.got(0, &g));
+    try testing.expectEqual([3]u64{ 158_000, 0x0f0, 0 }, g[0]);
+    try testing.expectEqual([3]u64{ 318_000, 0x123, candev.Flags.confirm }, g[1]);
+    try testing.expectEqual([3]u64{ 418_000, 0x7ff, 0 }, g[2]);
+    try testing.expectEqual(@as(usize, 3), b.got(2, &g));
+    try testing.expectEqual([3]u64{ 418_000, 0x7ff, candev.Flags.confirm }, g[2]);
+    try testing.expectEqual(@as(u64, 424_000), b.link.bus_free);
+    // The pcap: three frames at their starts, SocketCAN's big-endian id.
+    const p = b.pcap.written();
+    try testing.expectEqual(@as(usize, 24 + (16 + 12) + (16 + 12) + (16 + 8)), p.len);
+    try testing.expectEqual(@as(u32, 2000), std.mem.readInt(u32, p[24 + 4 ..][0..4], .little));
+    try testing.expectEqual(@as(u32, 0x0f0), std.mem.readInt(u32, p[24 + 16 ..][0..4], .big));
+    try testing.expectEqual(@as(u32, 164_000), std.mem.readInt(u32, p[24 + 28 + 4 ..][0..4], .little));
+    try testing.expectEqual(@as(u64, 1), b.ends[0].frames);
+    try testing.expectEqual(@as(u64, 4), b.ends[0].bytes);
+}
+
+test "a CAN bus: a standard frame beats an extended one of the same base, a data frame its remote frame" {
+    const gpa = testing.allocator;
+    var b: TestBus = undefined;
+    try b.init(gpa);
+    defer b.deinit(gpa);
+    for (&b.ends) |*e| e.mode = .on;
+    try b.link.offer(&b.ends[0], 0, &TestBus.frame(0x123 << 18, &.{}));
+    try b.link.offer(&b.ends[1], 0, &candev.make(0x123, false, true, &.{}, 2, 0, 0));
+    try b.link.offer(&b.ends[2], 0, &TestBus.frame(0x123, &.{}));
+    try b.link.deliver(10_000_000);
+    var g: [8][3]u64 = undefined;
+    try testing.expectEqual(@as(usize, 3), b.got(0, &g));
+    try testing.expectEqual(@as(u64, 0x123), g[0][1]); // the data frame
+    try testing.expectEqual(@as(u64, 0x123), g[1][1]); // its remote frame
+    try testing.expect(candev.Fields.of(b.ports[0].timed.items[1].data[0..16]).rtr);
+    try testing.expectEqual(@as(u64, candev.Flags.confirm), g[2][2]); // its own, last
+}
+
+test "a CAN bus: acknowledged only while another end is on it; retried until then; one-shot frames confirmed with why" {
+    const gpa = testing.allocator;
+    var b: TestBus = undefined;
+    try b.init(gpa);
+    defer b.deinit(gpa);
+    b.ends[0].mode = .on;
+    b.ends[2].mode = .listen; // receives, acknowledges nothing
+    try b.link.offer(&b.ends[0], 0, &TestBus.frame(0x100, &.{}));
+    try b.link.deliver(500_000);
+    // Tried and not acknowledged, again and again: nothing given to anyone.
+    for (b.ports) |p| try testing.expectEqual(@as(usize, 0), p.timed.items.len);
+    try testing.expectEqual(@as(usize, 1), b.link.pending.items.len);
+    // b comes on the bus at 600 us: the first try beginning there or after.
+    try b.ends[1].setMode(600_000, .on);
+    try b.link.deliver(2_000_000);
+    var g: [8][3]u64 = undefined;
+    try testing.expectEqual(@as(usize, 1), b.got(1, &g));
+    const at = g[0][0];
+    // Tries take 48 + 3 bits (0x100, no data: 44 bits and 4 stuff bits, as
+    // link_can_check.py's stuffer has it).
+    const bits: u64 = candev.frameBits(candev.Fields.of(&TestBus.frame(0x100, &.{})));
+    try testing.expectEqual(@as(u64, 48), bits);
+    const s = at - bits * 2000;
+    try testing.expect(s >= 600_000 and s < 600_000 + (bits + 3) * 2000);
+    try testing.expectEqual(@as(u64, 0), s % ((bits + 3) * 2000));
+    try testing.expectEqual(@as(usize, 1), b.got(2, &g)); // the listener received it
+    try testing.expectEqual(@as(usize, 1), b.got(0, &g));
+    try testing.expectEqual([3]u64{ at, 0x100, candev.Flags.confirm }, g[0]);
+    // One-shot: b goes off the bus; a's one-shot is not acknowledged, and
+    // c's one-shot loses to a frame of a's.
+    try b.ends[1].setMode(2_100_000, .off);
+    try b.link.offer(&b.ends[0], 2_200_000, &candev.make(0x200, false, false, &.{}, 0, candev.Flags.one_shot, 7));
+    try b.link.deliver(3_000_000);
+    try testing.expectEqual(@as(usize, 2), b.got(0, &g));
+    try testing.expectEqual(@as(u64, candev.Flags.confirm | candev.Flags.no_ack), g[1][2]);
+    try testing.expectEqual(@as(u8, 7), b.ports[0].timed.items[1].data[6]);
+    b.ends[2].mode = .on;
+    try b.link.offer(&b.ends[0], 3_100_000, &TestBus.frame(0x050, &.{}));
+    try b.link.offer(&b.ends[2], 3_100_000, &candev.make(0x060, false, false, &.{}, 0, candev.Flags.one_shot, 1));
+    try b.link.deliver(4_000_000);
+    try testing.expectEqual(@as(usize, 0), b.link.pending.items.len);
+    // c (an unacknowledged frame reached nobody): 0x100, then the frame it
+    // lost to before its confirmation, at one ns.
+    try testing.expectEqual(@as(usize, 3), b.got(2, &g));
+    try testing.expectEqual(@as(u64, 0x050), g[1][1]);
+    try testing.expectEqual([3]u64{ g[1][0], 0x060, candev.Flags.confirm | candev.Flags.arb_lost }, g[2]);
+}
+
+test "a CAN bus: what each end is given, and its link log, do not depend on the boundaries the rounds were resolved at" {
+    // PLAN.md M33 FT-12: offers and mode changes made in a slice are known
+    // at its end; a round is resolved at the first boundary after it
+    // begins. One boundary at the end (every offer known) and boundaries
+    // every Q for several Q no longer than the latency give the same.
+    const gpa = testing.allocator;
+    const Ev = struct { t: u64, end: u2, what: enum { offer, offer1, on, off, listen }, id: u32 = 0, n: u8 = 0 };
+    const evs = [_]Ev{
+        .{ .t = 0, .end = 0, .what = .on },
+        .{ .t = 10, .end = 1, .what = .on },
+        .{ .t = 30_000, .end = 2, .what = .listen },
+        .{ .t = 1_000, .end = 0, .what = .offer, .id = 0x300, .n = 8 },
+        .{ .t = 1_200, .end = 1, .what = .offer, .id = 0x100, .n = 2 },
+        .{ .t = 1_999, .end = 1, .what = .offer, .id = 0x200, .n = 0 },
+        .{ .t = 2_001, .end = 0, .what = .offer, .id = 0x080, .n = 1 },
+        .{ .t = 90_000, .end = 2, .what = .on },
+        .{ .t = 91_000, .end = 2, .what = .offer1, .id = 0x7f0, .n = 3 },
+        .{ .t = 91_000, .end = 0, .what = .offer, .id = 0x18ff0001, .n = 8 },
+        .{ .t = 250_000, .end = 1, .what = .off },
+        .{ .t = 260_000, .end = 0, .what = .offer1, .id = 0x111, .n = 0 },
+        .{ .t = 400_000, .end = 0, .what = .off },
+        .{ .t = 401_000, .end = 2, .what = .offer, .id = 0x222, .n = 5 },
+        .{ .t = 700_000, .end = 1, .what = .on },
+    };
+    const end_t: u64 = 3_000_000;
+    var want: ?[4][]u8 = null;
+    defer if (want) |w| for (w) |x| gpa.free(x);
+    for ([_]u64{ end_t, 88_000, 44_000, 1_000, 30_011 }) |q| {
+        var b: TestBus = undefined;
+        try b.init(gpa);
+        defer b.deinit(gpa);
+        var next: usize = 0;
+        var bnd: u64 = 0;
+        while (bnd < end_t) {
+            bnd = @min(end_t, bnd + q);
+            while (next < evs.len and evs[next].t < bnd) : (next += 1) {
+                const e = evs[next];
+                const ce = &b.ends[e.end];
+                const data = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+                switch (e.what) {
+                    .offer => try b.link.offer(ce, e.t, &TestBus.frame(e.id, data[0..e.n])),
+                    .offer1 => try b.link.offer(ce, e.t, &candev.make(e.id, e.id > 0x7ff, false, data[0..e.n], @intCast(e.n), candev.Flags.one_shot, 0)),
+                    .on => try ce.setMode(e.t, .on),
+                    .off => try ce.setMode(e.t, .off),
+                    .listen => try ce.setMode(e.t, .listen),
+                }
+            }
+            try b.link.deliver(bnd);
+        }
+        for (&b.ends) |*e| e.flog.flush(gpa, null);
+        var got: [4][]u8 = undefined;
+        for (0..3) |i| got[i] = try gpa.dupe(u8, b.logs[i].written());
+        got[3] = try gpa.dupe(u8, b.pcap.written());
+        if (want) |w| {
+            defer for (got) |x| gpa.free(x);
+            for (w, got) |x, y| try testing.expectEqualSlices(u8, x, y);
+        } else want = got;
+    }
+    // Something happened: every log holds records; the pcap seven frames
+    // (0x100, 0x080, 0x200, 0x300, the extended one, 0x111, 0x222 once b
+    // is back; 0x7f0, a one-shot, lost).
+    for (want.?[0..3]) |l| try testing.expect(l.len > 2 * (17 + 4 + 16));
+    var n: usize = 0;
+    var at: usize = 24;
+    while (at < want.?[3].len) : (n += 1) at += 16 + std.mem.readInt(u32, want.?[3][at + 8 ..][0..4], .little);
+    try testing.expectEqual(@as(usize, 7), n);
 }
 
 test "a UART link: each byte leaves when the line is free, arrives a character later" {

@@ -29,6 +29,7 @@ const AccessError = space_mod.AccessError;
 const hostio = @import("../io/hostio.zig");
 const netdev = @import("../io/netdev.zig");
 const usbdev = @import("../io/usbdev.zig");
+const candev = @import("../io/candev.zig");
 
 /// How many independent keyed timers one device may hold.
 pub const MAX_TIMER_KEYS = 16;
@@ -115,6 +116,8 @@ pub const Host = struct {
     net: ?*netdev.Port = null,
     /// Its USB port (`"usb"`). Owned by the system.
     usb: ?*usbdev.Port = null,
+    /// Its CAN port (`"can"`). Owned by the system.
+    can: ?*candev.Port = null,
 };
 
 /// A device's pending timer deadlines: the plain one and the keyed ones.

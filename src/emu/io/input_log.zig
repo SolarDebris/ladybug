@@ -25,7 +25,8 @@
 //! The file, little-endian:
 //!
 //!   header   magic "LBINPUT\0", u16 version, u16 kind (0: console bytes,
-//!            1: Ethernet frames, a linked set's -- see below),
+//!            1: Ethernet frames, 2: CAN frames, a linked set's -- see
+//!            below),
 //!            [32] SHA-256 of the machine file, [32] of the image (as a
 //!            snapshot's provenance has them), u64 instructions retired
 //!            when the recording began (0 from power-on; a snapshot's
@@ -45,7 +46,10 @@
 //! record is one whole frame, its key the receiver's tick of arrival and
 //! its place among the frames at that tick, in the order the port gives
 //! them. Only `ladybug link --replay-member` replays it; `emu
-//! --replay-input` refuses it (its records are no console's bytes).
+//! --replay-input` refuses it (its records are no console's bytes). A log
+//! of kind 2 is a CAN link end's, the same with 16-byte CAN frames
+//! (src/emu/io/candev.zig): the frames it received and its own frames'
+//! confirmations.
 //!
 //! Records are in key order and written whole as they happen, so a log of a
 //! recording that was killed is complete up to its last record. 'E' is
@@ -68,6 +72,8 @@ pub const Kind = enum(u16) {
     console = 0,
     /// An Ethernet link end's arrivals: a frame a record.
     frames = 1,
+    /// A CAN link end's arrivals: a 16-byte frame a record.
+    can = 2,
     _,
 };
 

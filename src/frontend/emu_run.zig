@@ -464,7 +464,7 @@ pub const Run = struct {
             };
             const log = &self.replay_log.?;
             if (log.kind != .console) {
-                try err.print("ladybug: cannot replay '{s}': it is an Ethernet link end's log of frames, not console input; replay it with `ladybug link FILE --replay-member M --link-log DIR`\n", .{opts.replay_input});
+                try err.print("ladybug: cannot replay '{s}': it is {s} link end's log of frames, not console input; replay it with `ladybug link FILE --replay-member M --link-log DIR`\n", .{ opts.replay_input, if (log.kind == .can) "a CAN" else "an Ethernet" });
                 return EXIT_SETUP;
             }
             if (log.check(s.inputIdentity(), &d)) |m| {

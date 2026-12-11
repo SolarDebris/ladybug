@@ -1370,6 +1370,316 @@ function exti.write(self, dev, offset, size, value)
   exti_irq(self, dev)
 end
 
+-- ---------------- can (bxCAN) ----------------
+-- The F1/F2/F4's bxCAN (RM0090 32, RM0008 24): MCR/MSR's sleep,
+-- initialisation and normal modes (SLAK and INAK follow SLEEP and INRQ at
+-- once; normal when both are clear), three TX
+-- mailboxes (TIxR, TDTxR, TDLxR, TDHxR; TXRQ offers the frame to the
+-- peripheral's CAN port, "can": {} -- src/emu/io/candev.zig -- and the
+-- port's confirmation completes it: TSR's RQCP, TXOK, ALST, TERR, TME,
+-- CODE, LOW), two three-deep RX FIFOs (RFxR's FMP, FULL, FOVR, RFOM; RFLM
+-- locks a full one), the filter banks (FMR.FINIT, FM1R, FS1R, FFA1R, FA1R
+-- and FiR1/FiR2: 32- and 16-bit, mask and list, the FMI numbering and
+-- match priority of RM0090 32.7.4), IER's four interrupt lines (TX, RX0,
+-- RX1, SCE), NART (one-shot frames). Frames arrive on a poll every
+-- args.poll instructions (default 1000) and when a status register is
+-- read. args.banks: filter banks (28 on the F2/F4, 14 on the F1); CAN1's
+-- are those below FMR.CAN2SB. Not modelled: time-triggered mode and its
+-- time stamps, TXFP (the bus takes a node's frames by identifier), an
+-- abort (ABRQ) of a frame already offered to the bus, loopback on the bus
+-- (LBKM loops a frame back inside the model, at its next poll, the bus
+-- seeing nothing), error frames, TEC/REC and bus-off (ESR is storage),
+-- wake-up on bus activity, CAN2.
+local can = {}
+local K_CANPOLL = 0
+local function can_regs_reset(s)
+  s.mcr, s.ier, s.esr, s.btr = 0x00010002, 0, 0, 0x01230000
+  s.msr_w1c = 0            -- ERRI, WKUI, SLAKI
+  s.tsr = 0                -- RQCPx, TXOKx, ALSTx, TERRx
+  s.mb = {}
+  for i = 0, 2 do s.mb[i] = { tir = 0, tdtr = 0, tdlr = 0, tdhr = 0, pending = false, offered = false } end
+  s.fifo = { [0] = {}, [1] = {} }
+  s.fovr = { [0] = false, [1] = false }
+  s.lb = {}                -- frames looped back, for the next poll
+  s.fmr, s.fm1r, s.fs1r, s.ffa1r, s.fa1r = 0x2A1C0E01, 0, 0, 0, 0
+  s.fr = {}
+  s.bus = 0                -- the port's mode: 0 off, 1 on, 2 listening
+  s.polling = false        -- the poll's timer is set
+end
+function can.create(dev, args)
+  local s = { poll = math.tointeger(args.poll) or 1000, banks = math.tointeger(args.banks) or 28 }
+  if s.poll < 1 then s.poll = 1 end
+  can_regs_reset(s)
+  dev:host_poll(K_CANPOLL)
+  return s
+end
+local function can_mode(s)
+  if s.mcr & 2 ~= 0 then return "sleep" elseif s.mcr & 1 ~= 0 then return "init" end
+  return "normal"
+end
+local function can_loopback(s) return s.btr & (1 << 30) ~= 0 end
+local function can_irq(self, dev)
+  local ier, t = self.ier, self.tsr
+  dev:irq(0, ier & 1 ~= 0 and t & 0x10101 ~= 0)
+  for f = 0, 1 do
+    local n, sh = #self.fifo[f], 1 + 3 * f
+    dev:irq(1 + f, (ier >> sh & 1 ~= 0 and n > 0) or (ier >> (sh + 1) & 1 ~= 0 and n == 3)
+                   or (ier >> (sh + 2) & 1 ~= 0 and self.fovr[f]))
+  end
+  local m = self.msr_w1c
+  dev:irq(3, (ier & (1 << 15) ~= 0 and m & 4 ~= 0) or (ier & (1 << 16) ~= 0 and m & 8 ~= 0)
+             or (ier & (1 << 17) ~= 0 and m & 16 ~= 0))
+end
+-- The frame a mailbox holds, as candev.zig's 16 bytes.
+local function mb_frame(self, i)
+  local m = self.mb[i]
+  local ext, rtr = m.tir & 4 ~= 0, m.tir & 2 ~= 0
+  local id = ext and (m.tir >> 3 & 0x1fffffff) or (m.tir >> 21 & 0x7ff)
+  local w = id | (ext and 0x80000000 or 0) | (rtr and 0x40000000 or 0)
+  local dlc = m.tdtr & 0xf
+  if dlc > 8 then dlc = 8 end
+  local flags = (self.mcr & 0x10 ~= 0) and 1 or 0
+  return string.pack("<I4BBBBI4I4", w, dlc, flags, i, 0, m.tdlr & 0xffffffff, m.tdhr & 0xffffffff)
+end
+-- Offer the mailboxes waiting for normal mode (or loop them back).
+local function can_offer(self, dev)
+  if can_mode(self) ~= "normal" then return end
+  for i = 0, 2 do
+    local m = self.mb[i]
+    if m.pending and not m.offered then
+      m.offered = true
+      if can_loopback(self) then self.lb[#self.lb + 1] = mb_frame(self, i)
+      else dev:can_send(mb_frame(self, i)) end
+    end
+  end
+end
+-- The port's mode follows the controller's.
+local function can_bus(self, dev)
+  local b = 0
+  if can_mode(self) == "normal" and not can_loopback(self) then
+    b = (self.btr & (1 << 31) ~= 0) and 2 or 1
+  end
+  if b ~= self.bus then self.bus = b; dev:can_online(b) end
+  if can_mode(self) == "normal" and not self.polling then
+    self.polling = true
+    dev:schedule(K_CANPOLL, dev:icount() + self.poll)
+  end
+end
+-- The filter bank `b`'s registers.
+local function fr(self, b, k) return self.fr[2 * b + k] or 0 end
+-- Which filter of which FIFO takes a frame whose RIxR word is `w` (bits
+-- 31-1: STID, EXID, IDE, RTR): RM0090 32.7.4 -- a 32-bit filter before a
+-- 16-bit one, a list before a mask, then the lower filter number; the
+-- numbers run per FIFO over every bank assigned to it, active or not.
+local function can_filter(self, w)
+  local can1 = self.banks
+  local sb = self.fmr >> 8 & 0x3f
+  if self.banks > 14 and sb < can1 then can1 = sb end
+  local w16 = ((w >> 21 & 0x7ff) << 5) | ((w >> 1 & 1) << 4) | ((w >> 2 & 1) << 3) | (w >> 18 & 7)
+  local num = { [0] = 0, [1] = 0 }
+  local best
+  for b = 0, can1 - 1 do
+    local f = self.ffa1r >> b & 1
+    local s32, list = self.fs1r >> b & 1 == 1, self.fm1r >> b & 1 == 1
+    local n = s32 and (list and 2 or 1) or (list and 4 or 2)
+    if self.fa1r >> b & 1 == 1 then
+      local r1, r2 = fr(self, b, 0), fr(self, b, 1)
+      local hit
+      if s32 then
+        if list then
+          if (w ~ r1) & 0xfffffffe == 0 then hit = 0 elseif (w ~ r2) & 0xfffffffe == 0 then hit = 1 end
+        elseif (w ~ r1) & r2 & 0xfffffffe == 0 then hit = 0 end
+      else
+        local h = { r1 & 0xffff, r1 >> 16, r2 & 0xffff, r2 >> 16 }
+        if list then
+          for k = 1, 4 do if hit == nil and h[k] == w16 then hit = k - 1 end end
+        else
+          if (w16 ~ h[1]) & h[2] == 0 then hit = 0 elseif (w16 ~ h[3]) & h[4] == 0 then hit = 1 end
+        end
+      end
+      if hit then
+        local rank = (s32 and 0 or 2) + (list and 0 or 1)
+        local fmi = num[f] + hit
+        if best == nil or rank < best.rank or (rank == best.rank and fmi < best.fmi) then
+          best = { rank = rank, fifo = f, fmi = fmi }
+        end
+      end
+    end
+    num[f] = num[f] + n
+  end
+  return best
+end
+local function can_take(self, dev, frame)
+  local w, dlc, flags, tag, _, lo, hi = string.unpack("<I4BBBBI4I4", frame)
+  if flags & 0x80 ~= 0 then
+    -- The confirmation of a mailbox's frame.
+    local m = self.mb[tag]
+    if m == nil or not m.pending then return end
+    m.pending, m.offered = false, false
+    m.tir = m.tir & ~1
+    local sh = 8 * tag
+    local ok = flags & 0x06 == 0
+    self.tsr = self.tsr | (1 << sh) | (ok and (2 << sh) or 0) | ((flags & 4 ~= 0) and (4 << sh) or 0)
+                        | ((flags & 2 ~= 0) and (8 << sh) or 0)
+    return
+  end
+  if self.fmr & 1 ~= 0 then return end        -- filters being set up: no reception
+  local ext, rtr = w & 0x80000000 ~= 0, w & 0x40000000 ~= 0
+  local rir = ext and (((w & 0x1fffffff) << 3) | 4) or ((w & 0x7ff) << 21)
+  if rtr then rir = rir | 2 end
+  local hit = can_filter(self, rir)
+  if hit == nil then return end
+  local q = self.fifo[hit.fifo]
+  local e = { rir = rir, rdtr = (dlc & 0xf) | (hit.fmi << 8), rdlr = lo, rdhr = hi }
+  if #q == 3 then
+    self.fovr[hit.fifo] = true
+    if self.mcr & 8 == 0 then q[3] = e end    -- RFLM clear: the last one overwritten
+  else q[#q + 1] = e end
+end
+local function can_poll(self, dev)
+  if #self.lb > 0 then
+    local lb = self.lb
+    self.lb = {}
+    for _, f in ipairs(lb) do
+      local w, dlc, flags, tag = string.unpack("<I4BBB", f)
+      can_take(self, dev, f)                                  -- received (loopback)
+      can_take(self, dev, string.pack("<I4BBB", w, dlc, 0x80, tag) .. f:sub(8))  -- and sent
+    end
+  end
+  while dev:can_pending() do can_take(self, dev, dev:can_recv()) end
+  can_irq(self, dev)
+end
+function can.reset(self, dev, kind)
+  can_regs_reset(self)
+  dev:can_online(0)
+  can_irq(self, dev)
+end
+function can.tick(self, dev, key, now)
+  if key ~= K_CANPOLL then return end
+  self.polling = false
+  can_poll(self, dev)
+  if can_mode(self) == "normal" then
+    self.polling = true
+    dev:schedule(K_CANPOLL, now + self.poll)
+  end
+end
+local function can_tsr(self)
+  local v = self.tsr
+  local free, low = nil, nil
+  for i = 0, 2 do
+    if not self.mb[i].pending then
+      v = v | (1 << (26 + i))
+      if free == nil then free = i end
+    end
+  end
+  if free == nil then
+    -- All three pending: CODE is the lowest priority one (the highest
+    -- identifier), and LOW marks it.
+    local key = function(i) local t = self.mb[i].tir; return (t & 4 ~= 0) and (t >> 3) or ((t >> 21) << 18) end
+    low = 0
+    for i = 1, 2 do if key(i) > key(low) then low = i end end
+    v = v | (low << 24) | (1 << (29 + low))
+  else v = v | (free << 24) end
+  return v
+end
+function can.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v = 0
+  if w == 0x004 or w == 0x008 or w == 0x00c or w == 0x010 then can_poll(self, dev) end
+  if w == 0x000 then v = self.mcr
+  elseif w == 0x004 then
+    -- INAK and SLAK follow INRQ and SLEEP at once (both set: initialisation
+    -- requested from sleep, as HAL_CAN_Init does it).
+    v = (self.mcr & 3) | self.msr_w1c | 0xC00
+  elseif w == 0x008 then v = can_tsr(self)
+  elseif w == 0x00c or w == 0x010 then
+    local f = (w - 0x00c) >> 2
+    local n = #self.fifo[f]
+    v = n | (n == 3 and 8 or 0) | (self.fovr[f] and 16 or 0)
+  elseif w == 0x014 then v = self.ier
+  elseif w == 0x018 then v = self.esr
+  elseif w == 0x01c then v = self.btr
+  elseif w >= 0x180 and w < 0x1b0 then
+    local m = self.mb[(w - 0x180) >> 4]
+    local r = w & 0xc
+    v = (r == 0 and m.tir) or (r == 4 and m.tdtr) or (r == 8 and m.tdlr) or m.tdhr
+  elseif w >= 0x1b0 and w < 0x1d0 then
+    local e = self.fifo[(w - 0x1b0) >> 4][1]
+    if e then
+      local r = w & 0xc
+      v = (r == 0 and e.rir) or (r == 4 and e.rdtr) or (r == 8 and e.rdlr) or e.rdhr
+    end
+  elseif w == 0x200 then v = self.fmr
+  elseif w == 0x204 then v = self.fm1r
+  elseif w == 0x20c then v = self.fs1r
+  elseif w == 0x214 then v = self.ffa1r
+  elseif w == 0x21c then v = self.fa1r
+  elseif w >= 0x240 and w < 0x240 + 8 * self.banks then v = self.fr[(w - 0x240) >> 2] or 0 end
+  return extract(v, offset, size)
+end
+function can.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  if w == 0x000 then
+    local v = merge(self.mcr, offset, size, value)
+    if v & (1 << 15) ~= 0 then
+      can_regs_reset(self)                -- RESET: the master reset, to sleep
+      self.bus = -1
+    else
+      local was = can_mode(self)
+      self.mcr = v & 0x100ff
+      if can_mode(self) == "sleep" and was ~= "sleep" then self.msr_w1c = self.msr_w1c | 16 end
+    end
+  elseif w == 0x004 then
+    self.msr_w1c = self.msr_w1c & ~(merge(0, offset, size, value) & 0x1c)
+  elseif w == 0x008 then
+    local v = merge(0, offset, size, value)
+    for i = 0, 2 do
+      local sh = 8 * i
+      if v >> sh & 1 ~= 0 then self.tsr = self.tsr & ~(0xf << sh) end
+      local m = self.mb[i]
+      -- ABRQ: only a frame not yet offered to the bus can be taken back.
+      if v >> (sh + 7) & 1 ~= 0 and m.pending and not m.offered then
+        m.pending = false
+        m.tir = m.tir & ~1
+        self.tsr = (self.tsr & ~(0xf << sh)) | (1 << sh)
+      end
+    end
+  elseif w == 0x00c or w == 0x010 then
+    local f = (w - 0x00c) >> 2
+    local v = merge(0, offset, size, value)
+    if v & 8 ~= 0 then end                -- FULL clears itself with the FIFO
+    if v & 16 ~= 0 then self.fovr[f] = false end
+    if v & 32 ~= 0 and #self.fifo[f] > 0 then table.remove(self.fifo[f], 1) end
+  elseif w == 0x014 then self.ier = merge(self.ier, offset, size, value) & 0x38f7f
+  elseif w == 0x018 then self.esr = (self.esr & ~0x70) | (merge(self.esr, offset, size, value) & 0x70)
+  elseif w == 0x01c then
+    if self.mcr & 1 ~= 0 then self.btr = merge(self.btr, offset, size, value) & 0xc37f03ff end
+  elseif w >= 0x180 and w < 0x1b0 then
+    local i = (w - 0x180) >> 4
+    local m = self.mb[i]
+    local r = w & 0xc
+    if not m.pending then
+      if r == 0 then
+        m.tir = merge(m.tir, offset, size, value)
+        if m.tir & 1 ~= 0 then m.pending, m.offered = true, false end
+      elseif r == 4 then m.tdtr = merge(m.tdtr, offset, size, value) & 0xffff810f
+      elseif r == 8 then m.tdlr = merge(m.tdlr, offset, size, value)
+      else m.tdhr = merge(m.tdhr, offset, size, value) end
+    end
+  elseif w == 0x200 then self.fmr = merge(self.fmr, offset, size, value) & 0x3f01 | 0x2A1C0000
+  elseif w == 0x204 then self.fm1r = merge(self.fm1r, offset, size, value) & 0x0fffffff
+  elseif w == 0x20c then self.fs1r = merge(self.fs1r, offset, size, value) & 0x0fffffff
+  elseif w == 0x214 then self.ffa1r = merge(self.ffa1r, offset, size, value) & 0x0fffffff
+  elseif w == 0x21c then self.fa1r = merge(self.fa1r, offset, size, value) & 0x0fffffff
+  elseif w >= 0x240 and w < 0x240 + 8 * self.banks then
+    local k = (w - 0x240) >> 2
+    self.fr[k] = merge(self.fr[k] or 0, offset, size, value)
+  end
+  can_bus(self, dev)
+  can_offer(self, dev)
+  can_irq(self, dev)
+end
+
 -- ---------------- tim ----------------
 -- CR1 0x00 (CEN 0), DIER 0x0c (UIE 0), SR 0x10 (UIF 0, rc_w0), EGR 0x14
 -- (UG 0), CNT 0x24, PSC 0x28, ARR 0x2c; the rest storage.
@@ -1439,4 +1749,4 @@ function tim.write(self, dev, offset, size, value)
 end
 
 return { name = "lib-stm32", models = { rcc = rcc, pwr = pwr, flash = flash, gpio = gpio, usart = usart, tim = tim, regfile = regfile,
-  i2c = i2c, spi = spi, dma = dma, dmamux = dmamux, dma_ch = dmac, exti = exti } }
+  i2c = i2c, spi = spi, dma = dma, dmamux = dmamux, dma_ch = dmac, exti = exti, can = can } }

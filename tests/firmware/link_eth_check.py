@@ -38,11 +38,14 @@ the server's FIN -- and exits by semihosting. Then:
              from the I2C EEPROM, `hz` 168 MHz): the client's console and
              frames as against the AN385, the server's console; traces,
              logs, pcap, clocks and states identical across runs, member
-             order and two more slices; each member replayed alone (no
+             order and two more slices; each member replayed alone (its
+             trace, console, clock, state, stop and end as in the set; no
              QEMU has the F407's Ethernet)
 
-Exits 77 (skip) without qemu-system-arm or the three images
-(firmware/build_io.sh an385net an385netc f407net).
+Exits 77 (skip) at once without the AN385 images (firmware/build_io.sh
+an385net an385netc); without qemu-system-arm or the F407 image
+(build_io.sh f407net) it runs every other part and then exits 77 naming
+what was missing -- or 1 if a part that ran failed.
 """
 from __future__ import annotations
 
@@ -405,27 +408,42 @@ def part_f407(lb, work, first):
         r = run([lb, "link", os.path.join(d, "link.json"), "--json", "--state-hash", "--replay-member", m, "--link-log",
                  os.path.join(d, "logs"), "--trace-dir", td], 600)
         try:
-            x = json.loads(r.stdout)["members"][0]
+            rj = json.loads(r.stdout)
+            x = rj["members"][0]
         except (ValueError, IndexError, KeyError):
-            x = None
-        ok = x is not None and digest(os.path.join(td, f"{m}.trace")) == want[f"trace/{m}.trace"] and \
-            x["state_hash"] == want[f"{m}.state_hash"] and x["clock"] == want[f"{m}.clock"]
-        check(ok, f"f407: {m} alone from its link log: its trace, clock and state in the set (exit {r.returncode})")
+            rj, x = None, None
+        mset = {mm["name"]: mm for mm in js["members"]}[m]
+        diff = ["the run"] if x is None else \
+            [k for k, ok in (("trace", digest(os.path.join(td, f"{m}.trace")) == want[f"trace/{m}.trace"]),
+                             ("state", x["state_hash"] == want[f"{m}.state_hash"]),
+                             ("clock", x["clock"] == want[f"{m}.clock"]),
+                             ("console", x["emu"]["console"] == mset["emu"]["console"]),
+                             ("stopped", x["stopped"] == mset["stopped"]),
+                             ("ended", rj["ended"] == ("stopped" if mset["stopped"] else js["ended"]))) if not ok]
+        check(not diff, f"f407: {m} alone from its link log: its trace, console, clock, state, stop and end in the set "
+              f"(exit {r.returncode}){(' -- differ: ' + ', '.join(diff)) if diff else ''}")
 
 
 def main() -> int:
+    global F407
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
     ap.add_argument("--work", help="where to run (default: a temporary directory)")
+    ap.add_argument("--f407-image", default=F407, help="the F407 server (default: io/stm32f407-net/app.elf)")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
-    if not shutil.which("qemu-system-arm"):
-        print("link_eth_check: qemu-system-arm is not installed")
-        return 77
-    for img in (SERVER, CLIENT, F407):
+    F407 = os.path.abspath(a.f407_image)
+    for img in (SERVER, CLIENT):
         if not os.path.exists(img):
-            print(f"link_eth_check: {os.path.relpath(img, REPO)} is not built (firmware/build_io.sh an385net an385netc f407net)")
+            print(f"link_eth_check: {os.path.relpath(img, REPO)} is not built (firmware/build_io.sh an385net an385netc)")
             return 77
+    # What is missing skips only the part that needs it; the rest runs, and
+    # a failure there is a failure, not a skip.
+    missing = []
+    if not shutil.which("qemu-system-arm"):
+        missing.append("qemu-system-arm is not installed (the qemu part)")
+    if not os.path.exists(F407):
+        missing.append(f"{os.path.relpath(F407, REPO)} is not built (firmware/build_io.sh f407net; the f407 part)")
     work = os.path.abspath(a.work) if a.work else tempfile.mkdtemp(prefix="link-eth-check-")
     os.makedirs(work, exist_ok=True)
     first = part_pair(lb, work)
@@ -433,14 +451,20 @@ def main() -> int:
         part_slices(lb, work, first)
         part_replay(lb, work, first)
         part_refused(lb, work)
-        part_qemu(work, first)
-        part_f407(lb, work, first)
+        if shutil.which("qemu-system-arm"):
+            part_qemu(work, first)
+        if os.path.exists(F407):
+            part_f407(lb, work, first)
     if lc.failures:
         print(f"link-eth: {len(lc.failures)} FAILED")
         return 1
+    if missing:
+        for m in missing:
+            print(f"link_eth_check: {m}")
+        print("link-eth: every other part passed; skipped what needs the above")
+        return 77
     print("link-eth: all passed")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

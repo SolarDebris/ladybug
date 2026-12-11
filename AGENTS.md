@@ -106,7 +106,8 @@ worktree needs, before its first run:
 - `firmware/images/` populated (in a worktree, a symlink to the main
   checkout's; `firmware/build_*.sh` and `fetch.sh` make it, the
   `agent_trial` check's from `build_agent_trial.sh`, the `link-eth`
-  check's lwIP client from `build_io.sh an385netc`);
+  check's lwIP client from `build_io.sh an385netc`, the `link-can`
+  check's two-node CAN image from `build_io.sh f407can`);
 - the C test plugins: `python3 -c "import sys; sys.path.insert(0,'tests/firmware'); import bench; bench.build_plugins('include')"`
   (reference traces recorded without them differ);
 - `make` in `tests/firmware` and in each of `tests/firmware/arch/*`,

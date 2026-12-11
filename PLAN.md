@@ -9698,6 +9698,127 @@ and are kept, so they have gaps.
   ReleaseFast): every check passed but unit's solver-timeout test again
   (passes alone, under CPU load and in the gate's unit check alone; its
   steps now fail with named errors to find which).
+  *Design, Ethernet's three minor fixes and stage 3's CAN (2026-12-10).*
+  **The fixes, each test-first.** (1) `endLogs` writes to a link's pcap
+  only the frames that left before the set's end (a frame still queued
+  behind a busy line never went on the wire in a slice the set ran): a
+  unit test of a set ended while a frame waits. (2) link-eth runs the
+  AN385 parts when only the F407 image is missing and then skips, naming
+  it; it fails (1) if any part failed; without qemu-system-arm it runs
+  all but the QEMU part and skips so too; without the AN385 images it
+  skips at once. (3) The F407 replay compares console, stopped and ended
+  as the AN385's does. **CAN: the model.** bxCAN, `can` in stm32.lua
+  (CAN1 of the F1/F2/F4, 0x40006400; interrupt lines TX, RX0, RX1, SCE):
+  MCR/MSR's init, sleep and normal modes (INAK and SLAK follow at once),
+  three TX mailboxes (TXRQ hands the frame to the port; TSR's RQCP, TXOK,
+  ALST, TERR, TME, CODE, LOW), two three-deep RX FIFOs (FMP, FULL, FOVR,
+  RFOM, RFLM), the filter banks (FINIT, FM1R, FS1R, FFA1R, FA1R; 32- and
+  16-bit, mask and list; the reference manual's FMI numbering and match
+  priority), IER's interrupts; NART; BTR and ESR as storage (TEC/REC 0).
+  Not modelled: time-triggered mode, CAN2, aborting a mailbox already
+  handed to the bus, loopback on the bus (LBKM loops back inside the
+  model only), error frames and counters. FDCAN (G4/H7) later. **The
+  port.** A peripheral's `"can": {}` gives its model a CAN port
+  (src/emu/io/candev.zig): `dev:can_send(frame)`, `dev:can_recv()`,
+  `dev:can_pending()`, `dev:can_online(mode)` (0 off the bus, 1 on it, 2
+  listening only); a frame is 16 bytes, SocketCAN's `can_frame` (the id
+  with its EFF and RTR flags, the DLC, a tag the model chooses -- its
+  mailbox -- and a flags byte: one-shot when sent; done, not
+  acknowledged or arbitration lost on a confirmation). Unlinked, a frame
+  goes nowhere and is never acknowledged (a node alone on its bus).
+  **The link.** `{"kind": "can", "ends": [two or more], "bitrate":
+  500000, "pcap": "bus.pcap"}`: one shared bus. A frame offered at the
+  sender's `accessClock` t is ready from the first bit boundary at or
+  after t. When the bus is idle at a bit boundary S (the last frame's end
+  plus the 3-bit intermission), the frames ready at S arbitrate: the
+  least arbitration field wins (base ID, RTR or SRR, IDE, the 18-bit
+  extension, RTR -- a standard frame beats an extended one of the same
+  base, a data frame its remote frame; equal fields from two ends, a bus
+  error on hardware, go by end order, one end's own by its offering
+  order), the rest wait for the next idle bit. A frame's time is its bits
+  at the bit rate (ns per bit floored): SOF to EOF with stuff bits
+  counted exactly (CRC-15 computed; a stuff bit after five equal bits,
+  SOF to the CRC's end). It is acknowledged if another end is on the bus
+  (mode 1) at S -- an end's mode changes are timed as its sends are --
+  and then arrives at its end (EOF) at every other end on the bus (1 or
+  2), and the sender gets its confirmation then. Unacknowledged, the
+  attempt holds the bus to its end and the frame is retried at the next
+  idle bit (a one-shot frame is confirmed "not acknowledged"; a one-shot
+  that loses arbitration, "arbitration lost"). **Slice independence.**
+  At a boundary B the link resolves, in time order, the rounds with S <
+  B: every frame ready by S and every mode change by S is in (each was
+  made before B), and the round ends at S plus a frame's time, at least
+  (B - Q) plus the shortest frame (44 bits: a standard frame with no data
+  and no stuff bits) -- at or after B when Q is at most that, the link's
+  latency (`"quantum": "auto"`; 88 us at 500 kb/s). So every arrival and
+  confirmation is at or after the boundary it is put in at
+  (docs/link.md's invariant). No `delay_ns`: propagation is inside the
+  bit time. **Logs, pcap, output.** A CAN end's link log is of kind `can`
+  (2): a record a frame (receptions and confirmations), keyed as an
+  Ethernet end's; `--replay-member` fills the port's queue from it;
+  `emu --replay-input` refuses it. The link's pcap: LINKTYPE_CAN_SOCKETCAN,
+  every acknowledged frame as it went on the bus (S), in bus order.
+  `ladybug.link/1`: `bitrate`, `frames` per end. **Firmware.**
+  firmware/io/can/main_f407.c on ST's HAL CAN (stm32f4xx_hal_driver
+  v1.8.6, f407net's pin), build_io.sh `f407can` (io/stm32f407-can/app.elf,
+  pinned by SHA-256, the working directory and the toolchain mapped out
+  of its debug information as the client's): one image, its role from
+  PA0 (the gpio model's `idr` in each machine file, tests/firmware/link/
+  f407-can-{a,b}.json), 500 kb/s from APB1's 42 MHz. Both offer a frame
+  at the same instruction -- A 0x123, B 0x0F0: B wins, A's follows; a
+  request/response ping-pong (0x101 to 0x201, four rounds); B fills its
+  three mailboxes at once (0x300, 0x100, 0x200: sent by ID); an
+  extended frame to A's FIFO1 by a list filter; a remote frame A answers;
+  each prints what it got (FIFO, FMI) and exits by semihosting. **The
+  check** `link-can` (tests/firmware/link_can_check.py, gate/io.py):
+  consoles and exits; the pcap against a hand-checked expected log (the
+  frames' order, IDs and data, and each one's start and length from an
+  independent Python bit stuffer and CRC-15); traces, link logs, pcap,
+  consoles, clocks and states identical across runs, member order and
+  slices (auto, half, 1 us, an odd length); each member replayed alone;
+  refusals. It skips only without the image. Unit tests: stuffed
+  lengths, arbitration among three ends, standard against extended, the
+  loser's retry after the intermission, ACK only from an end on the bus
+  and the retry until there is one, one-shot, and a slices case (the
+  same offers resolved at one boundary and at many: every port's queue
+  and link log identical). **Reference.** QEMU's CAN controllers are the
+  ZynqMP's (xlnx-zcu102: Cortex-A53/R5F), Versal's CAN FD and the SJA1000
+  on PCI cards; none sits on a board whose CAN the model library covers
+  (QEMU's STM32 machines have no bxCAN), and its `can-bus` runs in host
+  time with no bit timing. No reference is feasible: CAN's correctness
+  rests on the unit tests and the hand-checked log. **Staging.** (1) the
+  fixes; (2) the port and the link with their unit tests; (3) the bxCAN
+  model; (4) the firmware; (5) `link-can`.
+
+  *Done, Ethernet's three minor fixes (2026-12-10).* A set's end flushes
+  an Ethernet link's pcap at the set's time, so a frame still on the wire
+  is left out (a unit test, failing before: 24 + 16 + 1514 bytes, the
+  later frame not written). `link-eth` skips at once only without the
+  AN385 images; without QEMU or the F407 image it runs the rest, then
+  exits 77 naming what was missing (1 if anything failed). The F407
+  replay now compares console, stopped and ended beside trace, state and
+  clock.
+
+  *Done, stage 3's CAN (2026-12-10).* As designed: src/emu/io/candev.zig
+  (frames, stuffed lengths, the port), the link in linkset.zig (rounds at
+  boundaries, arbitration, ACK, retry, one-shot, confirmations, logs of
+  kind "can", the pcap), `dev:can_*` in Lua, the machine file's `"can":
+  {}`, stm32.lua's `can` (bxCAN; in the manifest for F1/F2/F4 as
+  `stm32.bxcan`), firmware/io/can on ST's HAL (`build_io.sh f407can`,
+  pinned: the same bytes from another directory) and `link-can`. The
+  bus as worked by hand: 16 frames from 5.012 ms to 7.884 ms; 0x0F0 wins
+  over 0x123 and 0x123 follows it 81 bits later; B's three mailboxes
+  back to back by identifier (1 2 0 done). Findings: HAL_CAN_Init asks
+  for initialisation from sleep (SLEEP and INRQ both set) and waits for
+  INAK with SLAK still set -- the model's MSR follows the two bits
+  separately. A 16-bit list filter's identifiers are FR1's halves then
+  FR2's, so HAL's IdLow/MaskIdLow are filters 0 and 1. A mutation that
+  resolves a round at a boundary up to 50 us before the round begins
+  (before every offer that could join it is in) passes `link-can` -- the
+  pair never offers a frame inside that window -- and is caught only by
+  linkset.zig's unit tests. Not done: error
+  frames and counters, bus-off, CAN FD, CAN2, TXFP, aborting a frame
+  already offered, a scripted CAN peer (FT-12's later stage).
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values

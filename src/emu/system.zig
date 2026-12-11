@@ -23,6 +23,7 @@ const IrqSink = device.IrqSink;
 const hostio = @import("io/hostio.zig");
 const netdev = @import("io/netdev.zig");
 const usbdev = @import("io/usbdev.zig");
+const candev = @import("io/candev.zig");
 /// The machine's scheduling policy: the machine file picks it, the
 /// address space carries it to the cores (`AddressSpace.schedule`).
 pub const Schedule = @import("schedule.zig").Schedule;
@@ -163,6 +164,8 @@ pub const System = struct {
     host_files: std.ArrayList(*hostio.Files) = .empty,
     /// Peripherals' Ethernet ports (`"net"`).
     net_ports: std.ArrayList(NetPort) = .empty,
+    /// Peripherals' CAN ports (`"can"`).
+    can_ports: std.ArrayList(*candev.Port) = .empty,
     /// Peripherals' USB ports (`"usb"`).
     usb_ports: std.ArrayList(UsbPort) = .empty,
 
@@ -237,6 +240,7 @@ pub const System = struct {
                 .files = try self.openFiles(p, opts, diag),
                 .net = try self.openNet(p, opts, diag),
                 .usb = try self.openUsb(p, opts, diag),
+                .can = try self.openCan(p),
             };
             try self.peripherals.ensureUnusedCapacity(gpa, 1);
             const inst = switch (try self.resolve(p.plugin, opts, diag)) {
@@ -330,6 +334,15 @@ pub const System = struct {
         return port;
     }
 
+    fn openCan(self: *System, p: machine_file.Peripheral) Error!?*candev.Port {
+        if (!p.can) return null;
+        try self.can_ports.ensureUnusedCapacity(self.gpa, 1);
+        const port = try candev.Port.create(self.gpa);
+        port.name = p.name;
+        self.can_ports.appendAssumeCapacity(port);
+        return port;
+    }
+
     fn openUsb(self: *System, p: machine_file.Peripheral, opts: Options, diag: *Diagnostic) Error!?*usbdev.Port {
         const spec = p.usb orelse return null;
         try self.usb_ports.ensureUnusedCapacity(self.gpa, 1);
@@ -364,6 +377,8 @@ pub const System = struct {
         self.host_files.deinit(gpa);
         for (self.net_ports.items) |n| n.port.destroy();
         self.net_ports.deinit(gpa);
+        for (self.can_ports.items) |c| c.destroy();
+        self.can_ports.deinit(gpa);
         for (self.usb_ports.items) |u| u.port.destroy();
         self.usb_ports.deinit(gpa);
         for (self.natives.items) |n| n.destroy();
