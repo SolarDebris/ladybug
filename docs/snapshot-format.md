@@ -158,8 +158,10 @@ region implies, or more pages in total than the regions could hold.
     input_pos      u64  bytes of the fuzz input consumed
     input_exhausted u8
     console_pos    u64  bytes of --console-in consumed
-    nmodels        u32  the MMIO models' passthrough values, as pairs
-      u64 ...
+    nmodels        u32  the MMIO models' passthrough bytes, as pairs
+      u64 ...           (address, byte); a value past a byte, from a file
+                        written before they were bytes, is its bytes from
+                        the address on, little-endian
     fault_pc       u64  the lockup detector: the pc of the last fault
                         delivered as an exception (all ones: none)
     faults_here    u32  how many times in a row it has faulted there

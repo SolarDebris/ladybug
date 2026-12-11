@@ -91,10 +91,14 @@ pub const Registry = struct {
     /// The model for a site not in the map: full-width fuzz of the access.
     /// New sites are recorded so they can be written to the model file.
     default_width: u8 = 4,
-    /// The last value written to each MMIO address, backing the passthrough
+    /// The last byte written to each MMIO address, backing the passthrough
     /// model. Keyed by address, not by site, so a write at one pc and a read
-    /// at another agree -- Fuzzware semantics. Part of the fuzz snapshot.
-    last_write: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// at another agree -- Fuzzware semantics. A byte per address, as
+    /// memory holds them: a read narrower than the write, or at an offset
+    /// into it, gets the bytes at its own address in the access's byte
+    /// order (a big-endian `sw` read back by an `lbu` is the word's top
+    /// byte). Part of the fuzz snapshot.
+    last_write: std.AutoHashMapUnmanaged(u64, u8) = .empty,
     /// Infer a model for a newly seen site from the lifted IR (M10f iv). When
     /// on, a new site is queued in `pending` for the engine to analyse.
     infer: bool = true,
@@ -168,6 +172,12 @@ pub const Registry = struct {
     /// `input` according to the site's model. A site not yet modelled gets a
     /// full-width fuzz model recorded for it.
     pub fn read(self: *Registry, pc: u64, addr: u64, size: u8, input: *InputStream) u64 {
+        return self.readAs(pc, addr, size, .little, input);
+    }
+
+    /// `read`, the access's byte order given (a `passthrough` read puts
+    /// the bytes at its address together in it).
+    pub fn readAs(self: *Registry, pc: u64, addr: u64, size: u8, endian: std.builtin.Endian, input: *InputStream) u64 {
         const key = Key{ .pc = pc, .addr = addr };
         const gop = self.sites.getOrPut(self.gpa, key) catch {
             return self.fuzzBytes(size, input, .bytes);
@@ -181,7 +191,7 @@ pub const Registry = struct {
 
         return switch (site.model) {
             .constant => |v| v,
-            .passthrough => self.last_write.get(addr) orelse 0,
+            .passthrough => self.written(addr, size, endian),
             .set => |values| blk: {
                 if (values.len == 0) break :blk 0;
                 const idx = self.fuzzBytes(1, input, .{ .set = values });
@@ -200,11 +210,26 @@ pub const Registry = struct {
         };
     }
 
-    /// Record a write, for the passthrough model.
-    pub fn write(self: *Registry, pc: u64, addr: u64, value: u64) void {
-        // Record the value per address for passthrough reads, and count the
+    /// The `size` bytes last written from `addr` on, in `endian` order (0
+    /// where nothing was).
+    fn written(self: *const Registry, addr: u64, size: u8, endian: std.builtin.Endian) u64 {
+        var v: u64 = 0;
+        for (0..@min(size, 8)) |i| {
+            const b: u64 = self.last_write.get(addr +% i) orelse 0;
+            v |= b << @intCast(8 * (if (endian == .little) i else size - 1 - i));
+        }
+        return v;
+    }
+
+    /// Record an `size`-byte write in `endian` order, for the passthrough
+    /// model.
+    pub fn write(self: *Registry, pc: u64, addr: u64, size: u8, endian: std.builtin.Endian, value: u64) void {
+        // Record the bytes per address for passthrough reads, and count the
         // write against a site so the model file shows write activity.
-        self.last_write.put(self.gpa, addr, value) catch {};
+        for (0..@min(size, 8)) |i| {
+            const sh: u6 = @intCast(8 * (if (endian == .little) i else size - 1 - i));
+            self.last_write.put(self.gpa, addr +% i, @truncate(value >> sh)) catch {};
+        }
         const gop = self.sites.getOrPut(self.gpa, .{ .pc = pc, .addr = addr }) catch return;
         if (!gop.found_existing) gop.value_ptr.* = .{ .model = .passthrough };
         gop.value_ptr.writes += 1;
@@ -227,8 +252,10 @@ pub const Registry = struct {
     // be restored between fuzz inputs. Sites discovered after the snapshot
     // keep their default (0), which is what a fresh run would see.
 
-    /// The passthrough last-write map, as address/value pairs, for the fuzz
-    /// snapshot.
+    /// The passthrough last-write map, as address/byte pairs, for the fuzz
+    /// snapshot. (A snapshot from before the map held bytes has
+    /// address/value pairs: a value past a byte is restored as its bytes,
+    /// little-endian, from the address on.)
     pub fn saveState(self: *Registry, gpa: Allocator) Allocator.Error![]u64 {
         const out = try gpa.alloc(u64, self.last_write.count() * 2);
         var it = self.last_write.iterator();
@@ -244,7 +271,14 @@ pub const Registry = struct {
         self.last_write.clearRetainingCapacity();
         var i: usize = 0;
         while (i + 1 < state.len) : (i += 2) {
-            self.last_write.put(self.gpa, state[i], state[i + 1]) catch {};
+            var v = state[i + 1];
+            var a = state[i];
+            while (true) {
+                self.last_write.put(self.gpa, a, @truncate(v)) catch {};
+                v >>= 8;
+                a +%= 1;
+                if (v == 0) break;
+            }
         }
     }
 
@@ -418,7 +452,7 @@ test "passthrough returns the last write to that site" {
     var input = InputStream{};
     try r.put(.{ .pc = 0x200, .addr = 0x5000 }, .passthrough);
     // Written at one pc, read at another: passthrough keys on the address.
-    r.write(0x201, 0x5000, 0xcafe);
+    r.write(0x201, 0x5000, 4, .little, 0xcafe);
     try testing.expectEqual(0xcafe, r.read(0x200, 0x5000, 4, &input));
     try testing.expectEqual(0, input.remaining()); // consumed nothing
 }
@@ -533,11 +567,11 @@ test "passthrough state saves and restores for fuzz determinism" {
     defer r.deinit();
     var input = InputStream{};
     try r.put(.{ .pc = 0x200, .addr = 0x5000 }, .passthrough);
-    r.write(0x200, 0x5000, 0x11);
+    r.write(0x200, 0x5000, 4, .little, 0x11);
 
     const state = try r.saveState(testing.allocator);
     defer testing.allocator.free(state);
-    r.write(0x200, 0x5000, 0x99); // mutate
+    r.write(0x200, 0x5000, 4, .little, 0x99); // mutate
     try testing.expectEqual(0x99, r.read(0x200, 0x5000, 4, &input));
     r.restoreState(state);
     try testing.expectEqual(0x11, r.read(0x200, 0x5000, 4, &input)); // back to snapshot

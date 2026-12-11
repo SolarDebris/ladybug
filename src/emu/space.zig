@@ -1053,7 +1053,7 @@ pub const AddressSpace = struct {
     }
 
     fn accessRaw(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, endian: Endian, value: u64, pc: u64) AccessError!u64 {
-        const found = self.resolve(addr) orelse return self.unmapped(kind, addr, size, pc, value);
+        const found = self.resolve(addr) orelse return self.unmapped(kind, addr, size, endian, pc, value);
         const r = found[0];
         const a = found[1];
         const off = a - r.base;
@@ -1119,7 +1119,7 @@ pub const AddressSpace = struct {
         }
     }
 
-    fn unmapped(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, pc: u64, value: u64) AccessError!u64 {
+    fn unmapped(self: *AddressSpace, kind: AccessKind, addr: u64, size: u8, endian: Endian, pc: u64, value: u64) AccessError!u64 {
         if (self.mt) |m| m.lock();
         defer if (self.mt) |m| m.unlock();
         // The machine's counters, policy and input, not a view's copy.
@@ -1145,14 +1145,16 @@ pub const AddressSpace = struct {
                     // it, and consumption is the model's width, not the access
                     // width -- so a mutation stays local to one register.
                     if (kind == .write) {
-                        m.write(pc, addr, value);
+                        m.write(pc, addr, size, endian, value);
                         return 0;
                     }
                     // A model's value is the register's; the access
                     // sees its own width of it, as a device read does
                     // (a 7-bit `bitextract` shifted by 2 under an
-                    // `ldrb` gave the register 0x1fc).
-                    return m.read(pc, addr, size, &sh.input) & sizeMask(size);
+                    // `ldrb` gave the register 0x1fc). A `passthrough`
+                    // read gets the bytes written at its own address, in
+                    // its byte order.
+                    return m.readAs(pc, addr, size, endian, &sh.input) & sizeMask(size);
                 }
                 if (kind == .write) return 0;
                 sh.stats.fuzz_bytes += size;
@@ -2300,6 +2302,29 @@ test "an MMIO model's value wider than its access is cut to the access (PLAN.md 
     s.input.reset(&.{ 0xff, 0xff });
     try testing.expectEqual(0xfc, try s.load(0x4000_0000, 1, .little));
     try testing.expectEqual(0x1fc, try s.load(0x4000_0000, 2, .little));
+}
+
+test "a passthrough read gets the bytes its own address holds, in either byte order (PLAN.md M33 FT-13)" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    var m = mmio_model.Registry.init(testing.allocator);
+    defer m.deinit();
+    s.policy = .fuzz;
+    s.models = &m;
+    for ([_]u64{ 0x4000_0000, 0x4000_0001, 0x4000_0002, 0x4000_0003 }) |a| try m.put(.{ .pc = 0, .addr = a }, .passthrough);
+    for ([_]Endian{ .big, .little }) |e| {
+        try s.store(0x4000_0000, 4, e, 0x1122_3344);
+        // A word read back whole, and a byte and a halfword at an offset:
+        // big-endian, the byte at the word's address is its top (MIPS's
+        // `sw` then `lbu`); little-endian, its bottom.
+        try testing.expectEqual(0x1122_3344, try s.load(0x4000_0000, 4, e));
+        try testing.expectEqual(@as(u64, if (e == .big) 0x11 else 0x44), try s.load(0x4000_0000, 1, e));
+        try testing.expectEqual(@as(u64, if (e == .big) 0x44 else 0x11), try s.load(0x4000_0003, 1, e));
+        try testing.expectEqual(@as(u64, if (e == .big) 0x3344 else 0x1122), try s.load(0x4000_0002, 2, e));
+        // A byte stored into the word is in the next word read.
+        try s.store(0x4000_0001, 1, e, 0xaa);
+        try testing.expectEqual(@as(u64, if (e == .big) 0x11aa_3344 else 0x1122_aa44), try s.load(0x4000_0000, 4, e));
+    }
 }
 
 test "hooks see each access before and after, and can inject a read" {
