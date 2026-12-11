@@ -10764,6 +10764,12 @@ and are kept, so they have gaps.
   rerun). Corpus 127 of 127, the traces 127 identical each (the record
   now has every run), jit 254, so no trace moved. sym 143, sym-z3 158,
   sym-p2im 47, sym-p2im-z3 48, mcp 28, fuzz 17, tracecheck 4.
+  *S4's fixes' merge gate (2026-12-11, Debug of 0d1d0cd against 7c4b38b's
+  ReleaseFast, z3 on PATH; unit, fmt, corpus, tracecheck, the traces,
+  snapshot, jit, fuzz, the sym checks, mcp, python, agent):* 0 failed, 0
+  skipped -- traces 127 identical each, sym 143, sym-z3 158, sym-p2im 47,
+  sym-p2im-z3 48, python 166 (its console-input flake did not show; a fix
+  is in hand).
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
