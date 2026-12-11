@@ -291,9 +291,13 @@ ARCHES = {
     "r52": dict(
         dir="r52", make=["make", "-s"],
         board="mps3-an536", qemu="qemu-system-arm", cpu=None, mem="3G",
+        # -icount: one instruction a tick of the 62.5 MHz counter, as the
+        # machine file's timebase (stage C's timer and GIC tests).
+        qemu_extra=["-icount", "shift=4,sleep=off"],
         elfs="build/*.elf",
         trace="pc r0-r12 sp lr cpsr  (as A32)",
-        oracle="oracle_a32.py", omachine="mps3-an536", unicorn=False, oflags=["--mem", "3G"],
+        oracle="oracle_a32.py", omachine="mps3-an536", unicorn=False,
+        oflags=["--mem", "3G", "--qemu-args", "-icount shift=4,sleep=off"],
         lmachine="../machines/mps3-an536.json",
         # Hyp mode's own prefetch aborts leave a line's state as it was
         # (fold_fetch_faults' `hyp_fetch`).

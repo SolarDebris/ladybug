@@ -361,8 +361,10 @@ pub const Hyp = extern struct {
     vmpidr: u32 = 0,
     /// ELR_hyp: where ERET returns to from Hyp mode.
     elr: u32 = 0,
+    /// CNTHCTL (reset 3: PL1PCTEN and PL1PCEN, as QEMU's) and the Hyp
+    /// timer (CNTHP_*, PPI 26). CNTVOFF is the A profile's `Timer.voff`.
     cnthctl: u32 = 0,
-    cntvoff: u64 = 0,
+    cnthp: timer_mod.Channel = .{},
     /// HTCR, VTCR and the word at opc1 4, c2, c0, 0: stored as written
     /// (no translation tables to control); FCSEIDR, which ARMv8 keeps.
     htcr: u32 = 0,
@@ -388,9 +390,11 @@ pub const Config = struct {
     /// Where the vectors are with SCTLR.V clear (0) -- or 0xffff0000 set.
     high_vectors: bool = false,
     /// The interrupt controller, if the machine has one in the core: a
-    /// PL190 VIC, or a GICv2 (distributor and CPU interface).
+    /// PL190 VIC, or a GICv2 (distributor and CPU interface) -- or, on a
+    /// core with Hyp mode, a GICv3 (`v3`: `cpu` the redistributor, `irqs`
+    /// its interrupt count; PLAN.md M33 FT-2 stage 3).
     vic_base: ?u32 = null,
-    gic: ?struct { dist: u32, cpu: u32 } = null,
+    gic: ?struct { v3: bool = false, dist: u32, cpu: u32, irqs: u16 = gic_mod.N } = null,
     fault_log: ?*std.Io.Writer = null,
     stop_on_fault: bool = false,
     console: ?*std.Io.Writer = null,
@@ -682,7 +686,11 @@ pub const Cpu = struct {
             self.vic = try vic_mod.Vic.create(gpa, space, base, .{ .ctx = self, .func = vicLines });
         }
         if (cfg.gic) |g| {
-            self.gic = try gic_mod.Gic.createFor(gpa, space, g.dist, g.cpu, .{ .ctx = self, .func = vicLines }, cfg.cpus);
+            const n: gic_mod.Notify = .{ .ctx = self, .func = vicLines };
+            self.gic = if (g.v3)
+                try gic_mod.Gic.createV3Irqs(gpa, space, g.dist, g.cpu, n, cfg.cpus, g.irqs)
+            else
+                try gic_mod.Gic.createFor(gpa, space, g.dist, g.cpu, n, cfg.cpus);
         }
         return self;
     }
@@ -847,6 +855,7 @@ pub const Cpu = struct {
             g.reset();
             g.setInput(gic_mod.PPI_PHYS_TIMER, false);
             g.setInput(gic_mod.PPI_VIRT_TIMER, false);
+            if (self.cfg.model.el2) g.setInput(gic_mod.PPI_HYP_TIMER, false);
         }
         // Several cores: all but core 0 start powered off, for PSCI's
         // CPU_ON.
@@ -869,6 +878,7 @@ pub const Cpu = struct {
             // QEMU's R52: SCTLR its reset_sctlr, HSCTLR zero; VPIDR and
             // VMPIDR the MIDR and MPIDR.
             self.sctlr = 0x30c5_0838;
+            self.cp15.hyp.cnthctl = 3;
             self.cp15.hyp.vpidr = self.cfg.model.midr;
             self.cp15.hyp.vmpidr = 0x8000_0000 | (@as(u32, self.cfg.index) +% self.cfg.affinity);
         } else if (self.cfg.model.pmsa != 0) {
@@ -993,7 +1003,7 @@ pub const Cpu = struct {
     /// wakes itself for.
     pub fn wakeDeadline(self: *Cpu, now: u64) ?u64 {
         if (self.gic == null) return null;
-        const t = self.cp15.timer.nextDue(now);
+        const t = self.timersDue(now);
         const w = self.wfe_due orelse return t;
         return if (t) |x| @min(x, w) else w;
     }
@@ -1008,7 +1018,7 @@ pub const Cpu = struct {
             self.wfe_due = null;
             if (self.sleeping == .wfe) self.event_reg = true;
         };
-        const due = self.cp15.timer.nextDue(self.last_retired) orelse return;
+        const due = self.timersDue(self.last_retired) orelse return;
         if (due > now) return;
         self.last_retired = now;
         self.updateTimer(now);
@@ -1033,7 +1043,7 @@ pub const Cpu = struct {
     /// the boundary where it would have been taken.
     pub fn nextDue(self: *const Cpu) u64 {
         if (self.gic == null) return std.math.maxInt(u64);
-        var t = self.cp15.timer.nextDue(self.last_retired) orelse std.math.maxInt(u64);
+        var t = self.timersDue(self.last_retired) orelse std.math.maxInt(u64);
         // Several cores: the deadlines QEMU's timer list holds, which the
         // round's budget runs to -- each timer enabled and not met, IMASK
         // or not (gt_recalc_timer; PLAN.md M30 EX-4).
@@ -1070,12 +1080,24 @@ pub const Cpu = struct {
         self.space.deadlineArmed(at, self.cfg.index);
     }
 
-    /// Drive the timer PPIs from the counter at `now`.
+    /// Drive the timer PPIs from the counter at `now`: on a core with Hyp
+    /// mode the Hyp timer's too (PPI 26).
     fn updateTimer(self: *Cpu, now: u64) void {
         const g = self.gic orelse return;
         const t = &self.cp15.timer;
         g.setInput(gic_mod.PPI_PHYS_TIMER, t.phys.output(now));
         g.setInput(gic_mod.PPI_VIRT_TIMER, t.virt.output(t.virtCount(now)));
+        if (self.cfg.model.el2) g.setInput(gic_mod.PPI_HYP_TIMER, self.cp15.hyp.cnthp.output(now));
+    }
+
+    /// The soonest clock at which a timer output rises: the physical and
+    /// virtual timers', and on a core with Hyp mode the Hyp timer's.
+    fn timersDue(self: *const Cpu, now: u64) ?u64 {
+        var d = self.cp15.timer.nextDue(now);
+        if (self.cfg.model.el2) if (self.cp15.hyp.cnthp.due(now)) |h| {
+            d = if (d) |x| @min(x, h) else h;
+        };
+        return d;
     }
 
     pub fn sleepStop(self: *Cpu) Stop {
@@ -1228,6 +1250,8 @@ pub const Cpu = struct {
     /// Syndrome classes (HSR.EC) and IL.
     const EC_UNCATEGORIZED: u32 = 0x00;
     const EC_WFX: u32 = 0x01;
+    const EC_CP15_32: u32 = 0x03;
+    const EC_CP15_64: u32 = 0x04;
     const EC_SVC: u32 = 0x11;
     const EC_HVC: u32 = 0x12;
     const EC_IABORT: u32 = 0x20;
@@ -1491,6 +1515,7 @@ pub const Cpu = struct {
             const t = &self.cp15.timer;
             if (g.inputLevel(gic_mod.PPI_PHYS_TIMER) != t.phys.output(now)) return false;
             if (g.inputLevel(gic_mod.PPI_VIRT_TIMER) != t.virt.output(t.virtCount(now))) return false;
+            if (self.cfg.model.el2 and g.inputLevel(gic_mod.PPI_HYP_TIMER) != self.cp15.hyp.cnthp.output(now)) return false;
         }
         self.last_retired = now;
         return true;
@@ -1502,7 +1527,7 @@ pub const Cpu = struct {
     /// of it is still to come (a deadline passed binds none).
     pub fn quietUntil(self: *const Cpu, now: u64) u64 {
         if (self.gic == null) return std.math.maxInt(u64);
-        var t = self.cp15.timer.nextDue(now) orelse std.math.maxInt(u64);
+        var t = self.timersDue(now) orelse std.math.maxInt(u64);
         if (self.peers != null) for (0..2) |ch| {
             if (self.channelArmed(ch, now)) |d| t = @min(t, d);
         };
@@ -2012,7 +2037,9 @@ pub const Cpu = struct {
             // and nothing else; everything else is UNDEFINED there.
             const priv = self.curMode() != MODE_USR;
             if (self.cfg.model.pmsa8) {
+                if (self.gic != null and r52IccReg(op1, crn, crm, op2)) return self.r52Icc(at, enc, null);
                 if (!self.r52Access(op1, crn, crm, op2, false)) return self.undefAt(at);
+                if (self.r52TimerTraps(r52Key(op1, crn, crm, op2), false)) return self.cpTrap(at, enc, false, true);
                 return self.r52CpRead(op1, crn, crm, op2) orelse self.undefAt(at);
             }
             if (self.cfg.model.pmsa != 0) {
@@ -2164,7 +2191,10 @@ pub const Cpu = struct {
         const enc: u32 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
         if ((enc >> 16) & 0xf != 15 or !self.cfg.model.arch.atLeast(.v7a)) return self.undefAt(at);
-        if (self.cfg.model.pmsa8 and !r52Elsewhere64(enc)) return self.r52Cp64(enc, null) orelse self.undefAt(at);
+        if (self.cfg.model.pmsa8) {
+            if (r52Gt64(enc)) return self.r52Cp64Gt(at, enc, null);
+            return self.r52Cp64(enc, null) orelse self.undefAt(at);
+        }
         if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, false)) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
@@ -2193,7 +2223,10 @@ pub const Cpu = struct {
         const v = args[1];
         const at: u32 = @truncate(args[2]);
         if ((enc >> 16) & 0xf != 15 or !self.cfg.model.arch.atLeast(.v7a)) return self.undefAt(at);
-        if (self.cfg.model.pmsa8 and !r52Elsewhere64(enc)) return if (self.r52Cp64(enc, v) != null) 0 else self.undefAt(at);
+        if (self.cfg.model.pmsa8) {
+            if (r52Gt64(enc)) return self.r52Cp64Gt(at, enc, v);
+            return if (self.r52Cp64(enc, v) != null) 0 else self.undefAt(at);
+        }
         if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, true)) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
@@ -2307,8 +2340,10 @@ pub const Cpu = struct {
             0 => if (op2 == 0) {
                 t.frq = v;
             },
+            // QEMU's CNTKCTL keeps what is written (the R52's, read back
+            // by t_cp15); the A profile's keeps the ARMv7 fields.
             1 => if (op2 == 0) {
-                t.kctl = v & 0x3ff;
+                t.kctl = if (self.cfg.model.pmsa8) v else v & 0x3ff;
             },
             2 => switch (op2) {
                 0 => t.phys.writeTval(now, v),
@@ -2346,7 +2381,9 @@ pub const Cpu = struct {
         const crm = (enc >> 4) & 0xf;
         const op2 = enc & 7;
         if (self.cfg.model.pmsa8) {
+            if (self.gic != null and r52IccReg(op1, crn, crm, op2)) return self.r52Icc(at, enc, v);
             if (!self.r52Access(op1, crn, crm, op2, true)) return self.undefAt(at);
+            if (self.r52TimerTraps(r52Key(op1, crn, crm, op2), false)) return self.cpTrap(at, enc, false, false);
             if (!self.r52CpWrite(op1, crn, crm, op2, v)) return self.undefAt(at);
             return 0;
         }
@@ -2820,11 +2857,249 @@ pub const Cpu = struct {
         };
     }
 
-    /// The R52's 64-bit registers left to the A profile's MRRC/MCRR: CRm
-    /// 12 (the GIC's SGI registers) and 14 (the generic timer's), stage
-    /// C's (PLAN.md M33 FT-2).
-    fn r52Elsewhere64(enc: u32) bool {
+    /// The R52's 64-bit registers of the GIC (CRm 12: the SGI registers)
+    /// and the generic timer (CRm 14), `r52Cp64Gt`'s.
+    fn r52Gt64(enc: u32) bool {
         return enc & 0xf == 12 or enc & 0xf == 14;
+    }
+
+    /// A Cortex-R52's MRRC (`write` null) or MCRR of the GIC's or the
+    /// generic timer's 64-bit registers, as QEMU's: MCRR c12 opc1 0, 1, 2
+    /// are ICC_SGI1R, ICC_ASGI1R and ICC_SGI0R (write-only, PL1; from EL1
+    /// under HCR.IMO/FMO or ICH_HCR.TC trapped to Hyp mode,
+    /// gicv3_sgi_access); c14 opc1 0-3 CNTPCT, CNTVCT, CNTP_CVAL and
+    /// CNTV_CVAL (User mode by CNTKCTL; from EL1 and User mode the physical
+    /// ones trapped to Hyp mode by CNTHCTL), opc1 4 CNTVOFF and 6
+    /// CNTHP_CVAL (Hyp mode's).
+    fn r52Cp64Gt(self: *Cpu, at: u32, enc: u32, write: ?u64) interp.HelperError!u64 {
+        const op1 = (enc >> 12) & 0xf;
+        const el = self.curEl();
+        if (enc & 0xf == 12) {
+            const g = self.gic orelse return self.undefAt(at);
+            const v = write orelse return self.undefAt(at);
+            if (op1 > 2 or el == 0) return self.undefAt(at);
+            if (self.gicTraps(0x0cb5)) return self.cpTrap(at, enc, true, false);
+            g.iccSgi(v, op1 == 0);
+            return 0;
+        }
+        const t = &self.cp15.timer;
+        const h = &self.cp15.hyp;
+        switch (op1) {
+            0, 1, 2, 3 => {
+                if ((op1 <= 1 and write != null) or (el == 0 and !self.pl0Timer64(enc, write != null))) return self.undefAt(at);
+                if (self.r52TimerTraps(@intCast(0x00e0 | op1 << 12), true)) return self.cpTrap(at, enc, true, write == null);
+            },
+            4, 6 => if (el != 2) return self.undefAt(at),
+            else => return self.undefAt(at),
+        }
+        const now = self.timerNow();
+        if (write) |v| {
+            switch (op1) {
+                2 => t.phys.cval = v,
+                3 => t.virt.cval = v,
+                4 => t.voff = v,
+                6 => h.cnthp.cval = v,
+                else => unreachable,
+            }
+            self.updateTimer(self.last_retired);
+            if (op1 == 2 or op1 == 3) self.timerArmed(op1 - 2);
+            return 0;
+        }
+        return switch (op1) {
+            0 => now,
+            1 => t.virtCount(now),
+            2 => t.phys.cval,
+            3 => t.virt.cval,
+            4 => t.voff,
+            6 => h.cnthp.cval,
+            else => unreachable,
+        };
+    }
+
+    /// Does CNTHCTL send this access of EL1 or User mode to Hyp mode
+    /// (gt_counter_access, gt_timer_access with EL2 and no E2H)? PL1PCTEN
+    /// clear: CNTPCT (`is64` opc1 0); PL1PCEN clear: the physical timer's
+    /// CNTP_TVAL, CNTP_CTL and CNTP_CVAL. `k` is `r52Key`'s (64-bit: opc1
+    /// and CRm alone).
+    fn r52TimerTraps(self: *const Cpu, k: u16, is64: bool) bool {
+        if (self.curEl() == 2 or self.gic == null) return false;
+        const c = self.cp15.hyp.cnthctl;
+        if (is64) return switch (k) {
+            0x00e0 => c & 1 == 0,
+            0x20e0 => c & 2 == 0,
+            else => false,
+        };
+        return (k == 0x0e20 or k == 0x0e21) and c & 2 == 0;
+    }
+
+    /// An access of CP15 trapped to Hyp mode (an access function's
+    /// CP_ACCESS_TRAP_EL2): HVBAR + 0x14 with QEMU's syndrome -- EC 0x03
+    /// for MCR/MRC, 0x04 for MCRR/MRRC, IL, CV and COND AL, the encoding,
+    /// Rt (and Rt2) as the instruction at `at` names them, the direction
+    /// (syn_cp15_rt_trap, syn_cp15_rrt_trap).
+    fn cpTrap(self: *Cpu, at: u32, enc: u32, is64: bool, read: bool) interp.HelperError!u64 {
+        var b: [4]u8 = @splat(0);
+        self.space.readBytes(at, &b) catch {};
+        const w = std.mem.readInt(u32, &b, .little);
+        // T32's second halfword holds what A32's bits 15:0 do.
+        const lo: u32 = if (self.thumb()) w >> 16 else w & 0xffff;
+        const hi: u32 = if (self.thumb()) w & 0xffff else w >> 16;
+        var iss: u32 = (1 << 24) | (0xe << 20) | (((lo >> 12) & 0xf) << 5) | @intFromBool(read);
+        if (is64) {
+            iss |= (((enc >> 12) & 0xf) << 16) | ((hi & 0xf) << 10) | ((enc & 0xf) << 1);
+        } else {
+            iss |= ((enc & 7) << 17) | (((enc >> 12) & 7) << 14) | (((enc >> 8) & 0xf) << 10) | (((enc >> 4) & 0xf) << 1);
+        }
+        const ec: u32 = if (is64) EC_CP15_64 else EC_CP15_32;
+        self.state.r[15] = at;
+        if (self.cfg.fault_log) |fl| {
+            fl.print("fault: cp15 trap to hyp at pc=0x{x:0>8}\n", .{at}) catch {};
+            fl.flush() catch {};
+        }
+        if (self.cfg.stop_on_fault) return self.stopWith(.{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+        self.takeHyp(.trap, (ec << 26) | HSR_IL | iss, at);
+        self.redirect = true;
+        self.exc_timed = true;
+        return interp.HelperError.Stop;
+    }
+
+    /// Is this CP15 encoding the GICv3 CPU interface's (c12, CRm 8-15;
+    /// ICC_PMR at c4, c6, 0)?
+    fn r52IccReg(op1: u32, crn: u32, crm: u32, op2: u32) bool {
+        return (crn == 12 and crm >= 8) or (op1 == 0 and crn == 4 and crm == 6 and op2 == 0);
+    }
+
+    /// From EL1 (Non-secure: the R52 has no EL3), does this ICC access go to
+    /// Hyp mode (QEMU's gicv3_irqfiq_access, gicv3_dir_access,
+    /// gicv3_sgi_access, gicv3_fiq_access, gicv3_irq_access)? ICH_HCR.TC
+    /// for the registers of both groups, TDIR (or TC) for DIR, HCR.IMO or
+    /// FMO (or TC) for the SGI registers (`k` 0x0cb5 for all three), TALL0
+    /// and TALL1 for each group's. `k` is `r52Key`'s.
+    fn gicTraps(self: *const Cpu, k: u16) bool {
+        if (self.curEl() != 1) return false;
+        const g = self.gic orelse return false;
+        const h = g.ichHcr();
+        const H = gic_mod.Gic.ICH_HCR;
+        return switch (k) {
+            0x0460, 0x0cb3, 0x0cc4 => h & H.TC != 0,
+            0x0cb1 => h & (H.TDIR | H.TC) != 0,
+            0x0cb5 => self.cp15.hyp.hcr & (HCR_IMO | HCR_FMO) != 0 or h & H.TC != 0,
+            0x0c80...0x0c87, 0x0cc6 => h & H.TALL0 != 0,
+            0x0c90...0x0c93, 0x0cc0...0x0cc3, 0x0cc7 => h & H.TALL1 != 0,
+            else => false,
+        };
+    }
+
+    /// The GICv3 CPU interface through CP15 on the R52 (QEMU's
+    /// arm_gicv3_cpuif.c, its AArch32 views): MRC (`write` null) or MCR
+    /// of the ICC registers at PL1 and up -- at EL1 under HCR.IMO/FMO the
+    /// group's ICV view -- ICC_HSRE and the ICH registers in Hyp mode,
+    /// what EL1 traps to Hyp mode (`gicTraps`) taken there; the rest
+    /// UNDEFINED. As a64/cpu.zig's iccRead/iccWrite, with the same calls;
+    /// ICH_LRn and ICH_LRCn are the low and high halves of the 64-bit list
+    /// registers.
+    fn r52Icc(self: *Cpu, at: u32, enc: u32, write: ?u32) interp.HelperError!u64 {
+        const g = self.gic.?;
+        const k = r52Key((enc >> 12) & 7, (enc >> 8) & 0xf, (enc >> 4) & 0xf, enc & 7);
+        const el = self.curEl();
+        if (el == 0) return self.undefAt(at);
+        if ((k >> 12) == 4) {
+            if (el != 2) return self.undefAt(at);
+            return if (self.ichAccess(g, k, write)) |v| v else self.undefAt(at);
+        }
+        if ((k >> 12) != 0) return self.undefAt(at);
+        // Read-only and write-only registers.
+        const ro = switch (k) {
+            0x0c80, 0x0c82, 0x0cb3, 0x0cc0, 0x0cc2 => true,
+            else => false,
+        };
+        const wo = k == 0x0c81 or k == 0x0cc1 or k == 0x0cb1;
+        const known = switch (k) {
+            0x0460, 0x0c80...0x0c84, 0x0c90, 0x0cb1, 0x0cb3, 0x0cc0...0x0cc7 => true,
+            else => false,
+        };
+        if (!known or (ro and write != null) or (wo and write == null)) return self.undefAt(at);
+        if (self.gicTraps(k)) return self.cpTrap(at, enc, false, write == null);
+        const hcr = self.cp15.hyp.hcr;
+        const icv = el == 1;
+        const both = icv and hcr & (HCR_IMO | HCR_FMO) != 0;
+        const v0 = icv and hcr & HCR_FMO != 0;
+        const v1 = icv and hcr & HCR_IMO != 0;
+        if (write) |w| {
+            const v: u64 = w;
+            switch (k) {
+                0x0460 => if (both) g.icvSetPmr(v) else g.iccSetPmr(v),
+                0x0c81 => if (v0) g.icvEoi(false, v) else g.iccEoi(v),
+                0x0cc1 => if (v1) g.icvEoi(true, v) else g.iccEoi(v),
+                0x0c83 => if (v0) g.icvSetBpr(false, v) else g.iccSetBpr(false, v),
+                0x0cc3 => if (v1) g.icvSetBpr(true, v) else g.iccSetBpr(true, v),
+                // The physical active priorities follow the acknowledged
+                // interrupts (gic.zig); a write is not kept (PLAN.md M33
+                // FT-2's notes). The virtual ones are ICH_AP0R0/AP1R0.
+                0x0c84 => if (v0) g.ichSetApr(false, v),
+                0x0c90 => if (v1) g.ichSetApr(true, v),
+                0x0cb1 => if (both) g.icvDir(v) else g.iccDir(v),
+                0x0cc4 => if (both) g.icvSetCtlr(v) else g.iccSetCtlr(v),
+                0x0cc5 => {}, // SRE: RAO/WI
+                0x0cc6 => if (v0) g.icvSetIgrpen(false, v) else g.iccSetIgrpen(false, v),
+                0x0cc7 => if (v1) g.icvSetIgrpen(true, v) else g.iccSetIgrpen(true, v),
+                else => unreachable,
+            }
+            return 0;
+        }
+        return @as(u32, @truncate(switch (k) {
+            0x0460 => if (both) g.icvPmr() else g.iccPmr(),
+            0x0c80 => if (v0) g.icvAck(false) else g.iccAck(false),
+            0x0c82 => if (v0) g.icvHppir(false) else g.iccHppir(false),
+            0x0c83 => if (v0) g.icvBpr(false) else g.iccBpr(false),
+            0x0c84 => if (v0) g.ichApr(false) else g.iccApr(false),
+            0x0c90 => if (v1) g.ichApr(true) else g.iccApr(true),
+            0x0cb3 => if (both) g.icvRpr() else g.iccRpr(),
+            0x0cc0 => if (v1) g.icvAck(true) else g.iccAck(true),
+            0x0cc2 => if (v1) g.icvHppir(true) else g.iccHppir(true),
+            0x0cc3 => if (v1) g.icvBpr(true) else g.iccBpr(true),
+            0x0cc4 => if (both) g.icvCtlr() else g.iccCtlr(),
+            0x0cc5 => 7, // SRE, DFB, DIB
+            0x0cc6 => if (v0) g.icvIgrpen(false) else g.iccIgrpen(false),
+            0x0cc7 => if (v1) g.icvIgrpen(true) else g.iccIgrpen(true),
+            else => unreachable,
+        }));
+    }
+
+    /// Hyp mode's GIC registers (opc1 4, c12): ICC_HSRE (SRE, DFB, DIB
+    /// and Enable: RAO/WI), ICH_AP0R0, ICH_AP1R0, ICH_HCR, ICH_VTR,
+    /// ICH_MISR, ICH_EISR, ICH_ELRSR, ICH_VMCR, ICH_LR0-3 and ICH_LRC0-3.
+    /// The value read (0 for a write), or null for UNDEFINED.
+    fn ichAccess(self: *Cpu, g: *gic_mod.Gic, k: u16, write: ?u32) ?u64 {
+        _ = self;
+        if (write) |w| {
+            const v: u64 = w;
+            switch (k) {
+                0x4c95 => {},
+                0x4c80 => g.ichSetApr(false, v),
+                0x4c90 => g.ichSetApr(true, v),
+                0x4cb0 => g.ichSetHcr(v),
+                0x4cb7 => g.ichSetVmcr(v),
+                0x4cc0...0x4cc3 => g.ichSetLr(k & 3, (g.ichLr(k & 3) & ~@as(u64, 0xffff_ffff)) | v),
+                0x4ce0...0x4ce3 => g.ichSetLr(k & 3, (g.ichLr(k & 3) & 0xffff_ffff) | (v << 32)),
+                else => return null,
+            }
+            return 0;
+        }
+        return @as(u32, @truncate(switch (k) {
+            0x4c95 => 0xf,
+            0x4c80 => g.ichApr(false),
+            0x4c90 => g.ichApr(true),
+            0x4cb0 => g.ichHcr(),
+            0x4cb1 => g.ichVtr(),
+            0x4cb2 => g.ichMisr(),
+            0x4cb3 => g.ichEisr(),
+            0x4cb5 => g.ichElrsr(),
+            0x4cb7 => g.ichVmcr(),
+            0x4cc0...0x4cc3 => g.ichLr(k & 3),
+            0x4ce0...0x4ce3 => g.ichLr(k & 3) >> 32,
+            else => return null,
+        }));
     }
 
     /// A Cortex-R52's MRRC (`write` null) or MCRR of `write`: the value
@@ -3014,7 +3289,7 @@ pub const Cpu = struct {
             0x0b00 => 0,
             0x0c00 => c.vbar,
             0x0c01 => 0,
-            0x0c10 => 0, // ISR: no interrupt lines yet (PLAN.md M33 FT-2 stage 3)
+            0x0c10 => self.r52Isr(),
             0x0d00 => h.fcseidr,
             0x0d01 => c.contextidr,
             0x0d02 => c.tpidrurw,
@@ -3056,9 +3331,24 @@ pub const Cpu = struct {
             0x4a30, 0x4a31 => 0, // HAMAIR0, HAMAIR1
             0x4c00 => h.hvbar,
             0x4d02 => h.htpidr,
+            0x4e10 => if (self.gic != null) h.cnthctl else null,
+            0x4e20 => if (self.gic != null) h.cnthp.readTval(self.timerNow()) else null,
+            0x4e21 => if (self.gic != null) h.cnthp.readCtl(self.timerNow()) else null,
             0x4f00 => 0,
             else => null,
         };
+    }
+
+    /// ISR (isr_read): I and F from the GIC's IRQ and FIQ -- at EL1 under
+    /// HCR.IMO/FMO from its virtual interface's -- A never (no SError
+    /// source).
+    fn r52Isr(self: *const Cpu) u32 {
+        const g = self.gic orelse return 0;
+        const hcr = if (self.curEl() == 1) self.cp15.hyp.hcr else 0;
+        var v: u32 = 0;
+        if (if (hcr & HCR_IMO != 0) g.virqOut() else g.irqOut()) v |= CTL_I;
+        if (if (hcr & HCR_FMO != 0) g.vfiqOut() else g.fiqOut()) v |= CTL_F;
+        return v;
     }
 
     /// ATS1CPR/CPW/CUR/CUW, ATS12NSOPR/PW/UR/UW and ATS1HR/HW on the R52
@@ -3190,6 +3480,18 @@ pub const Cpu = struct {
             0x4a21 => h.hmair1 = v,
             0x4c00 => h.hvbar = v & ~@as(u32, 0x1f),
             0x4d02 => h.htpidr = v,
+            // CNTHCTL keeps QEMU's valid mask (gt_cnthctl_write, no ECV or
+            // RME); the Hyp timer as the others (gt_hyp_*_write).
+            0x4e10, 0x4e20, 0x4e21 => {
+                if (self.gic == null) return false;
+                const now = self.timerNow();
+                switch (k) {
+                    0x4e10 => h.cnthctl = v & 0xfff,
+                    0x4e20 => h.cnthp.writeTval(now, v),
+                    else => h.cnthp.writeCtl(v),
+                }
+                self.updateTimer(self.last_retired);
+            },
             // RAZ/WI: auxiliary control and fault status, the TCM regions,
             // the IMPLEMENTATION DEFINED ones; and the operations
             // -- caches, branch predictors, barriers, TLBs (nothing to
@@ -3703,6 +4005,57 @@ test "the Cortex-R52: a fault's level is the fault's own -- an alignment fault a
     _ = c.onMemFault(.{ .kind = .read, .va = 0x2800_9000, .pa = null, .pc = 0x2000_0200, .err = error.Translation });
     try std.testing.expectEqual(@as(u32, 0x9600_000c), c.cp15.hyp.hsr);
     try std.testing.expectEqual(@as(u32, 0x0028_0090), c.cp15.hyp.hpfar);
+}
+
+test "the Cortex-R52's GICv3 and timers: CNTHCTL, the Hyp timer on PPI 26, ISR, the ICC registers, the traps to Hyp mode (PLAN.md M33 FT-2 stage 3)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 } });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    const g = c.gic.?;
+    try std.testing.expectEqual(@as(u16, 128), g.nirq);
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(?u32, 3), c.r52CpRead(4, 14, 1, 0)); // CNTHCTL
+    // The Hyp timer, PPI 26 as group 1 through the redistributor.
+    try space.store(0xf000_0000, 4, .little, 2); // GICD_CTLR: EnableGrp1
+    try space.store(0xf011_0080, 4, .little, 1 << 26); // GICR_IGROUPR0
+    try space.store(0xf011_0100, 4, .little, 1 << 26); // GICR_ISENABLER0
+    try std.testing.expectEqual(@as(u64, 0), try c.r52Icc(0x2000_0000, 0x000f_0cc7, 1)); // ICC_IGRPEN1
+    try std.testing.expectEqual(@as(u64, 0), try c.r52Icc(0x2000_0000, 0x000f_0460, 0xff)); // ICC_PMR
+    c.last_retired = 100;
+    try std.testing.expect(c.r52CpWrite(4, 14, 2, 0, 10)); // CNTHP_TVAL
+    try std.testing.expect(c.r52CpWrite(4, 14, 2, 1, 1)); // CNTHP_CTL: enabled
+    try std.testing.expectEqual(@as(?u64, 110), c.timersDue(100));
+    try std.testing.expect(!g.inputLevel(gic_mod.PPI_HYP_TIMER));
+    c.updateTimer(110);
+    try std.testing.expect(g.inputLevel(gic_mod.PPI_HYP_TIMER));
+    try std.testing.expectEqual(@as(?u32, CTL_I), c.r52CpRead(0, 12, 1, 0)); // ISR
+    try std.testing.expectEqual(@as(u64, 26), try c.r52Icc(0x2000_0000, 0x000f_0cc2, null)); // ICC_HPPIR1
+    try std.testing.expectEqual(@as(u64, 26), try c.r52Icc(0x2000_0000, 0x000f_0cc0, null)); // ICC_IAR1
+    try std.testing.expectEqual(@as(?u32, 0), c.r52CpRead(0, 12, 1, 0)); // active: not signalled
+    try std.testing.expectEqual(@as(u64, 0), try c.r52Icc(0x2000_0000, 0x000f_0cc1, 26)); // ICC_EOIR1
+    // From SVC mode with CNTHCTL 0, MRRC CNTPCT goes to Hyp mode: EC 0x04,
+    // IL, CV, COND AL, CRm 14, a read.
+    try std.testing.expect(c.r52CpWrite(4, 14, 1, 0, 0));
+    c.cp15.hyp.hvbar = 0x2000_1000;
+    c.setMode(MODE_SVC);
+    try std.testing.expectError(error.Stop, c.r52Cp64Gt(0x2000_0040, 0x000f_000e, null));
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x13e0_001d), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u32, 0x2000_0040), c.cp15.hyp.elr);
+    try std.testing.expectEqual(@as(u32, 0x2000_1014), c.state.r[15]);
+    // An SGI written from EL1 under HCR.IMO: EC 0x04, CRm 12, a write.
+    c.cp15.hyp.hcr = HCR_IMO;
+    c.setMode(MODE_SVC);
+    try std.testing.expectError(error.Stop, c.r52Cp64Gt(0x2000_0080, 0x000f_000c, 1 << 24));
+    try std.testing.expectEqual(@as(u32, 0x13e0_0018), c.cp15.hyp.hsr);
+    // In Hyp mode the same write is the SGI's (INTID 1, this core).
+    try space.store(0xf011_0080, 4, .little, 0xffff);
+    try space.store(0xf011_0100, 4, .little, 1 << 1);
+    try std.testing.expectEqual(@as(u64, 0), try c.r52Cp64Gt(0x2000_0080, 0x000f_000c, (1 << 24) | 1));
+    try std.testing.expectEqual(@as(u64, 1), g.iccHppir(true));
 }
 
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {

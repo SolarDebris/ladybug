@@ -71,7 +71,7 @@ pub fn create(b: *Setup) session.Error!*Cpu {
         .psci = desc.psci,
         .gic = if (desc.interrupt_controller) |ic| switch (ic.kind) {
             .gicv2 => .{ .dist = @truncate(ic.base), .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000) },
-            .gicv3 => .{ .v3 = true, .dist = @truncate(ic.base), .cpu = @truncate(ic.redist_base orelse ic.base + 0xa0000) },
+            .gicv3 => .{ .v3 = true, .dist = @truncate(ic.base), .cpu = @truncate(ic.redist_base orelse ic.base + 0xa0000), .irqs = @intCast(ic.irqs orelse 288) },
             .pl190, .clint, .plic, .microvm, .pc => null,
         } else null,
         .trace_fp = desc.fpu != null,

@@ -116,6 +116,11 @@ pub const Gic = struct {
     waker: u32 = 0,
     icc_ctlr: u32 = 0,
     irouter: [N]u64 = @splat(0),
+    /// A GICv3's interrupt count, SGIs and PPIs included (QEMU's
+    /// `num-irq`): its distributor's registers past it are RAZ/WI and an
+    /// input past it is ignored. N (QEMU's virt board's) but where the
+    /// machine says otherwise (mps3-an536's 128; PLAN.md M33 FT-2 stage 3).
+    nirq: u16 = N,
     notify: Notify,
     /// Several CPUs: this one's number, GICD_ITARGETSR (SPIs), the SPIs
     /// it targets this CPU with as a bitmap, and per SGI the CPUs that
@@ -172,9 +177,15 @@ pub const Gic = struct {
     /// from `redist_base`, one frame pair per core (PLAN.md M25 MC-1); this
     /// one is CPU 0's and owns the rest (`createBanked`).
     pub fn createV3(gpa: Allocator, space: *AddressSpace, dist_base: u32, redist_base: u32, notify: Notify, cpus: u8) !*Gic {
+        return createV3Irqs(gpa, space, dist_base, redist_base, notify, cpus, N);
+    }
+
+    /// A GICv3 with `nirq` interrupts (a multiple of 32, 64 to N).
+    pub fn createV3Irqs(gpa: Allocator, space: *AddressSpace, dist_base: u32, redist_base: u32, notify: Notify, cpus: u8, nirq: u16) !*Gic {
+        std.debug.assert(nirq % 32 == 0 and nirq >= 64 and nirq <= N);
         const self = try gpa.create(Gic);
         errdefer gpa.destroy(self);
-        self.* = .{ .version = .v3, .notify = notify, .space = space };
+        self.* = .{ .version = .v3, .notify = notify, .space = space, .nirq = nirq };
         if (cpus > 1) {
             const p = try gpa.create(Peers);
             p.* = .{ .n = cpus };
@@ -192,7 +203,7 @@ pub const Gic = struct {
     /// CPU `cpu`'s GIC, beside CPU 0's (`createFor`, `createV3`).
     pub fn createBanked(gpa: Allocator, first: *Gic, cpu: u8, notify: Notify) !*Gic {
         const self = try gpa.create(Gic);
-        self.* = .{ .version = first.version, .notify = notify, .cpu_id = cpu, .peers = first.peers, .space = first.space, .lpis = first.lpis };
+        self.* = .{ .version = first.version, .notify = notify, .cpu_id = cpu, .peers = first.peers, .space = first.space, .lpis = first.lpis, .nirq = first.nirq };
         first.peers.?.gics[cpu] = self;
         self.reset();
         return self;
@@ -368,7 +379,7 @@ pub const Gic = struct {
         const n = self.notify;
         const lv = self.level;
         const ver = self.version;
-        self.* = .{ .version = ver, .notify = n, .level = lv, .cpu_id = self.cpu_id, .peers = self.peers, .space = self.space, .lpis = self.lpis };
+        self.* = .{ .version = ver, .notify = n, .level = lv, .cpu_id = self.cpu_id, .peers = self.peers, .space = self.space, .lpis = self.lpis, .nirq = self.nirq };
         if (self.lpis) {
             self.itsReset();
             self.lpi.ctlr = LPI_CES;
@@ -533,7 +544,7 @@ pub const Gic = struct {
     /// A peripheral's line: `irq` is its SPI number (INTID 32 + irq), as a
     /// device tree's `<0 irq flags>` names it.
     pub fn setLine(self: *Gic, irq: u32, high: bool) void {
-        if (irq >= N - 32) return;
+        if (irq >= self.nirq - 32) return;
         self.setInput(irq + 32, high);
         if (self.peers != null) self.share();
     }
@@ -541,7 +552,7 @@ pub const Gic = struct {
     /// A PPI or SPI input by INTID. A rising edge sets an edge-triggered
     /// interrupt's latch.
     pub fn setInput(self: *Gic, id: u32, high: bool) void {
-        if (id < 16 or id >= N) return;
+        if (id < 16 or id >= self.nirq) return;
         const was = get(&self.level, id);
         if (was == high) return;
         put(&self.level, id, high);
@@ -599,7 +610,7 @@ pub const Gic = struct {
     /// GICC_EOIR: drop the running priority of `id`, and deactivate it
     /// unless EOImode splits that off to GICC_DIR.
     fn endOfInterrupt(self: *Gic, id: u32) void {
-        if (id >= N and !(self.lpis and id >= LPI_START)) return;
+        if (id >= self.nirq and !(self.lpis and id >= LPI_START)) return;
         // The architecture says the EOI should name the running interrupt;
         // QEMU drops the named one wherever it is, and so do we.
         var i: usize = self.depth;
@@ -611,7 +622,7 @@ pub const Gic = struct {
                 break;
             }
         }
-        if (!self.eoiMode() and id < N) put(&self.active, id, false);
+        if (!self.eoiMode() and id < self.nirq) put(&self.active, id, false);
         self.share();
     }
 
@@ -845,12 +856,12 @@ pub const Gic = struct {
     /// frame lay out alike -- groups, enables, pending, active, priorities,
     /// configuration -- for the INTIDs each holds: the SGI frame 0-31, the
     /// distributor the rest (its first word of each RAZ/WI).
-    fn ownsWord(sgi_frame: bool, idx: usize) bool {
-        return if (sgi_frame) idx == 0 else idx != 0 and idx < W;
+    fn ownsWord(self: *const Gic, sgi_frame: bool, idx: usize) bool {
+        return if (sgi_frame) idx == 0 else idx != 0 and idx < self.nirq / 32;
     }
 
-    fn ownsId(sgi_frame: bool, id: u32) bool {
-        return if (sgi_frame) id < 32 else id >= 32 and id < N;
+    fn ownsId(self: *const Gic, sgi_frame: bool, id: u32) bool {
+        return if (sgi_frame) id < 32 else id >= 32 and id < self.nirq;
     }
 
     fn v3Read(self: *const Gic, off: u32, size: u8, sgi_frame: bool) u64 {
@@ -858,13 +869,13 @@ pub const Gic = struct {
             var v: u64 = 0;
             for (0..size) |k| {
                 const id = off + @as(u32, @intCast(k)) - 0x400;
-                if (ownsId(sgi_frame, id)) v |= @as(u64, self.prio[id]) << @intCast(8 * k);
+                if (self.ownsId(sgi_frame, id)) v |= @as(u64, self.prio[id]) << @intCast(8 * k);
             }
             return v;
         }
         const a = off & ~@as(u32, 3);
         const idx = (a & 0x7f) / 4;
-        const own = ownsWord(sgi_frame, idx);
+        const own = self.ownsWord(sgi_frame, idx);
         const word: u32 = switch (a) {
             0x080...0x0fc => if (own) self.group[idx] else 0,
             0x100...0x1fc => if (own) self.enabled[idx] else 0,
@@ -875,7 +886,7 @@ pub const Gic = struct {
                 var v: u32 = 0;
                 for (0..16) |k| {
                     const id = first + @as(u32, @intCast(k));
-                    if (ownsId(sgi_frame, id) and get(&self.edge, id)) v |= @as(u32, 2) << @intCast(2 * k);
+                    if (self.ownsId(sgi_frame, id) and get(&self.edge, id)) v |= @as(u32, 2) << @intCast(2 * k);
                 }
                 break :blk v;
             },
@@ -888,7 +899,7 @@ pub const Gic = struct {
         if (off >= 0x400 and off < 0x800) {
             for (0..size) |k| {
                 const id = off + @as(u32, @intCast(k)) - 0x400;
-                if (ownsId(sgi_frame, id)) self.prio[id] = @truncate(value >> @intCast(8 * k));
+                if (self.ownsId(sgi_frame, id)) self.prio[id] = @truncate(value >> @intCast(8 * k));
             }
             return;
         }
@@ -900,11 +911,11 @@ pub const Gic = struct {
             if (first < 16) return; // the SGIs' configuration is fixed
             for (0..16) |k| {
                 const id = first + @as(u32, @intCast(k));
-                if (ownsId(sgi_frame, id)) put(&self.edge, id, v >> @intCast(2 * k + 1) & 1 != 0);
+                if (self.ownsId(sgi_frame, id)) put(&self.edge, id, v >> @intCast(2 * k + 1) & 1 != 0);
             }
             return;
         }
-        if (!ownsWord(sgi_frame, idx)) return;
+        if (!self.ownsWord(sgi_frame, idx)) return;
         switch (a) {
             0x080...0x0fc => self.group[idx] = v,
             0x100...0x17c => self.enabled[idx] |= v,
@@ -938,7 +949,7 @@ pub const Gic = struct {
     fn v3DistRead(self: *Gic, off: u32, size: u8) u64 {
         if (off >= 0x6000 and off < 0x8000) {
             const n = (off - 0x6000) / 8;
-            if (n < 32 or n >= N) return 0;
+            if (n < 32 or n >= self.nirq) return 0;
             return (self.irouter[n] >> @intCast(8 * (off & 7))) & sizeMask64(size);
         }
         const word: u32 = if (v3Id(off, 0x92)) |v| v else switch (off & ~@as(u32, 3)) {
@@ -946,7 +957,7 @@ pub const Gic = struct {
             0x000 => self.dist_ctlr | (1 << 4) | (1 << 6),
             // ITLinesNumber; IDbits 16; A3V and No1N; no LPIs, no Security
             // Extensions.
-            0x004 => (N / 32 - 1) | (0xf << 19) | (1 << 24) | (1 << 25) | (@as(u32, @intFromBool(self.lpis)) << 17),
+            0x004 => (@as(u32, self.nirq) / 32 - 1) | (0xf << 19) | (1 << 24) | (1 << 25) | (@as(u32, @intFromBool(self.lpis)) << 17),
             0x008 => 0x0300_043b,
             else => return self.v3Read(off, size, false),
         };
@@ -956,7 +967,7 @@ pub const Gic = struct {
     fn v3DistWrite(self: *Gic, off: u32, size: u8, value: u64) void {
         if (off >= 0x6000 and off < 0x8000) {
             const n = (off - 0x6000) / 8;
-            if (n < 32 or n >= N) return;
+            if (n < 32 or n >= self.nirq) return;
             const sh: u6 = @intCast(8 * (off & 7));
             const m = sizeMask64(size) << sh;
             self.irouter[n] = (self.irouter[n] & ~m) | ((value << sh) & m);
@@ -1057,7 +1068,7 @@ pub const Gic = struct {
     /// ICC_DIR_EL1.
     pub fn iccDir(self: *Gic, v: u64) void {
         const id: u32 = @truncate(v & 0xffffff);
-        if (id < N) put(&self.active, id, false);
+        if (id < self.nirq) put(&self.active, id, false);
         self.notify.func(self.notify.ctx);
         if (id >= 32) self.share();
     }
@@ -2719,6 +2730,45 @@ test "GICv3: SGIs through ICC_SGI1R_EL1, IROUTER, and the ID registers" {
     try testing.expectEqual(0x3b, Gic.distRead(&g, 0xffe8, 4));
     try testing.expectEqual(0x3b, rr(&g, 0xffe8));
     try testing.expectEqual((1 << 24) | (1 << 4), Gic.redistRead(&g, 0x8, 8));
+}
+
+test "GICv3 with 128 interrupts (mps3-an536): ITLinesNumber 3, the SPIs past 127 RAZ/WI, their lines ignored" {
+    var g = Gic{ .version = .v3, .notify = .{ .ctx = null, .func = nop }, .nirq = 128 };
+    g.reset();
+    try testing.expectEqual(128, g.nirq); // reset keeps it
+    try testing.expectEqual(3, Gic.distRead(&g, 0x004, 4) & 0x1f);
+    dw(&g, 0x000, 2);
+    g.iccSetIgrpen(true, 1);
+    g.iccSetPmr(0xff);
+    // INTID 127 is the last: its enable, group, priority and IROUTER stick.
+    dw(&g, 0x080 + 4 * 3, 0xffff_ffff);
+    dw(&g, 0x100 + 4 * 3, 1 << 31);
+    try testing.expectEqual(1 << 31, Gic.distRead(&g, 0x100 + 4 * 3, 4));
+    Gic.distWrite(&g, 0x400 + 127, 1, 0x40);
+    try testing.expectEqual(0x40, Gic.distRead(&g, 0x400 + 127, 1));
+    Gic.distWrite(&g, 0x6000 + 8 * 127, 8, 1);
+    try testing.expectEqual(1, Gic.distRead(&g, 0x6000 + 8 * 127, 8));
+    // INTID 128 up: nothing.
+    dw(&g, 0x080 + 4 * 4, 0xffff_ffff);
+    dw(&g, 0x100 + 4 * 4, 1);
+    dw(&g, 0x200 + 4 * 4, 1);
+    try testing.expectEqual(0, Gic.distRead(&g, 0x080 + 4 * 4, 4));
+    try testing.expectEqual(0, Gic.distRead(&g, 0x100 + 4 * 4, 4));
+    try testing.expectEqual(0, Gic.distRead(&g, 0x200 + 4 * 4, 4));
+    Gic.distWrite(&g, 0x400 + 128, 1, 0x40);
+    try testing.expectEqual(0, Gic.distRead(&g, 0x400 + 128, 1));
+    Gic.distWrite(&g, 0x6000 + 8 * 128, 8, 1);
+    try testing.expectEqual(0, Gic.distRead(&g, 0x6000 + 8 * 128, 8));
+    g.setLine(96, true); // INTID 128
+    try testing.expect(!g.inputLevel(128));
+    try testing.expect(!g.irqOut());
+    // SPI 95 (INTID 127) is the last line.
+    g.setLine(95, true);
+    try testing.expect(g.irqOut());
+    try testing.expectEqual(127, g.iccAck(true));
+    // The default is QEMU's virt's 288.
+    var v = testGicV3();
+    try testing.expectEqual(8, Gic.distRead(&v, 0x004, 4) & 0x1f);
 }
 
 test "two CPUs: an SGI from CPU 0 to CPU 1 carries its source, SPIs go where ITARGETSR says" {

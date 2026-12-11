@@ -18,8 +18,13 @@
  * mode, with PMUSERENR 0 ("u"), 0xe ("v": all but EN) and 0xf ("U"),
  * then the cycle counter, PMCR.C and PMXEVTYPER's PMCCFILTR. SVC mode's
  * scan runs with HDCR.HPMN 5: PMCR.N below Hyp mode.
- * The GIC's registers (CRn 12, CRm 8 and up; ICC_PMR) are t_gic's, the
- * generic timer's (CRn 14) t_timer's. */
+ * The GIC's CPU interface (CRn 12, CRm 8 and up; ICC_PMR; MCRR c12) and
+ * the generic timer (CRn 14, MRRC/MCRR c14) are scanned with the rest
+ * (stage C): QEMU runs under -icount, so a counter or a TVAL reads the
+ * instruction count it is read at. The mask pass leaves out the physical
+ * active priority registers ICC_AP0R0/AP1R0, which QEMU keeps as written
+ * and ladybug derives from the acknowledged interrupts (PLAN.md M33
+ * FT-2's notes). */
 #include "rt.h"
 
 static u32 code[4] __attribute__((aligned(16)));
@@ -41,16 +46,9 @@ static void puthex(u32 v, int digits) {
     for (int i = (digits - 1) * 4; i >= 0; i -= 4) putc_(x[(v >> i) & 15]);
 }
 
-static int elsewhere(u32 op1, u32 crn, u32 crm, u32 op2) {
-    (void)op1; (void)op2;
-    return (crn == 12 && crm >= 8) || (crn == 4 && crm == 6) || crn == 14;
-}
-
-/* MRRC/MCRR p15, op1, r0, r1, CRm: CRm 12 is the GIC's SGI registers,
- * CRm 14 the generic timer's (its counters count time). */
-static int elsewhere64(u32 op1, u32 crm) {
-    (void)op1;
-    return crm == 12 || crm == 14;
+/* ICC_AP0R0, ICC_AP1R0: see above. */
+static int apr(u32 op1, u32 crn, u32 crm, u32 op2) {
+    return op1 == 0 && crn == 12 && ((crm == 8 && op2 == 4) || (crm == 9 && op2 == 0));
 }
 
 static int run(u32 insn, u32 *v) {
@@ -94,7 +92,6 @@ static void scan(const char *who) {
         for (u32 crn = 0; crn < 16; crn++)
             for (u32 crm = 0; crm < 16; crm++)
                 for (u32 op2 = 0; op2 < 8; op2++) {
-                    if (elsewhere(op1, crn, crm, op2)) continue;
                     u32 enc = (op1 << 21) | (crn << 16) | (op2 << 5) | crm;
                     u32 key = (op1 << 12) | (crn << 8) | (crm << 4) | op2;
                     u32 v = 0;
@@ -119,8 +116,8 @@ static void masks(void) {
         for (u32 crn = 0; crn < 16; crn++)
             for (u32 crm = 0; crm < 16; crm++)
                 for (u32 op2 = 0; op2 < 8; op2++) {
-                    if (elsewhere(op1, crn, crm, op2)) continue;
-                    if ((op1 == 4 && crn == 1 && crm == 0 && op2 == 0) || (op1 == 4 && crn == 12)) continue;
+                    if (apr(op1, crn, crm, op2)) continue;
+                    if ((op1 == 4 && crn == 1 && crm == 0 && op2 == 0) || (op1 == 4 && crn == 12 && crm == 0 && op2 == 0)) continue;
                     u32 enc = (op1 << 21) | (crn << 16) | (op2 << 5) | crm;
                     u32 v = 0;
                     if (!run(0xee100f10u | enc, &v)) continue;
@@ -160,7 +157,6 @@ static void scan64(const char *who) {
     u32 n = 0;
     for (u32 op1 = 0; op1 < 16; op1++)
         for (u32 crm = 0; crm < 16; crm++) {
-            if (elsewhere64(op1, crm)) continue;
             u32 enc = (op1 << 4) | crm, lo = 0, hi = 0;
             if (!run64(0xec510f00u | enc, &lo, &hi)) continue; /* mrrc p15, op1, r0, r1, crm */
             u32 wl = lo, wh = hi;
@@ -174,7 +170,6 @@ static void scan64(const char *who) {
 static void masks64(void) {
     for (u32 op1 = 0; op1 < 16; op1++)
         for (u32 crm = 0; crm < 16; crm++) {
-            if (elsewhere64(op1, crm)) continue;
             u32 enc = (op1 << 4) | crm, lo = 0, hi = 0;
             if (!run64(0xec510f00u | enc, &lo, &hi)) continue;
             u32 wl = ~0u, wh = ~0u, ol = 0, oh = 0, zl = 0, zh = 0;
