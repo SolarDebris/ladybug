@@ -1,0 +1,95 @@
+t_gic2: iidr 0000043b
+t_gic2: gicr_iidr 0000043b
+t_gic2: pmr 000000f8
+t_gic2: ipriority 41 000000ff
+t_gic2: -- prio ff
+t_gic2: hppir1 000003ff
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000000
+t_gic2: rpr 000000ff
+t_gic2: iar1 000003ff
+t_gic2: iar0 000003ff
+t_gic2: -- prio fe
+t_gic2: hppir1 00000029
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000000
+t_gic2: rpr 000000ff
+t_gic2: iar1 000003ff
+t_gic2: iar0 000003ff
+t_gic2: -- prio f8
+t_gic2: hppir1 00000029
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000000
+t_gic2: rpr 000000ff
+t_gic2: iar1 000003ff
+t_gic2: iar0 000003ff
+t_gic2: -- pmr 60
+t_gic2: hppir1 00000029
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000000
+t_gic2: rpr 000000ff
+t_gic2: iar1 000003ff
+t_gic2: iar0 000003ff
+t_gic2: -- pmr ff
+t_gic2: hppir1 00000029
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000080
+t_gic2: rpr 000000ff
+t_gic2: iar1 00000029
+t_gic2: iar0 000003ff
+t_gic2: -- g0 off
+t_gic2: hppir1 000003ff
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000000
+t_gic2: rpr 000000ff
+t_gic2: iar1 000003ff
+t_gic2: iar0 000003ff
+t_gic2: -- g0 on
+t_gic2: hppir1 000003ff
+t_gic2: hppir0 00000009
+t_gic2: isr 00000040
+t_gic2: rpr 000000ff
+t_gic2: iar0 9 00000009
+t_gic2: -- 9 active
+t_gic2: hppir1 00000029
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000000
+t_gic2: rpr 00000010
+t_gic2: -- 9 done
+t_gic2: hppir1 00000029
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000080
+t_gic2: rpr 000000ff
+t_gic2: iar1 00000029
+t_gic2: iar0 000003ff
+t_gic2: -- g1 off
+t_gic2: hppir1 000003ff
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000000
+t_gic2: rpr 000000ff
+t_gic2: iar1 000003ff
+t_gic2: iar0 000003ff
+t_gic2: -- g1 on
+t_gic2: hppir1 00000029
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000080
+t_gic2: rpr 000000ff
+t_gic2: iar1 00000029
+t_gic2: iar0 000003ff
+t_gic2: iar1 000003ff
+t_gic2: iar0 00000009
+t_gic2: -- dist g0 off
+t_gic2: hppir1 00000029
+t_gic2: hppir0 000003ff
+t_gic2: isr 00000080
+t_gic2: rpr 000000ff
+t_gic2: iar1 00000029
+t_gic2: iar0 000003ff
+t_gic2: -- dist g0 on
+t_gic2: hppir1 000003ff
+t_gic2: hppir0 00000009
+t_gic2: isr 00000040
+t_gic2: rpr 000000ff
+t_gic2: iar1 000003ff
+t_gic2: iar0 00000009
+DONE 4d0cfbd6

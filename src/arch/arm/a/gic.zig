@@ -454,16 +454,20 @@ pub const Gic = struct {
     }
 
     /// The highest-priority interrupt that could be signalled, before the
-    /// running-priority test (what GICC_HPPIR names), or SPURIOUS.
+    /// running-priority test (what GICC_HPPIR names), or SPURIOUS: on a
+    /// GICv3 QEMU's hppi if PMR lets it through (icc_hppi_can_preempt).
     fn best(self: *const Gic) u32 {
-        return self.bestUnder(self.pmr);
+        if (self.version == .v3) {
+            const id = self.hppiV3();
+            if (id == SPURIOUS or self.prioOf(id) >= self.pmr) return SPURIOUS;
+            return id;
+        }
+        return self.bestV2();
     }
 
-    /// The highest-priority pending interrupt with a priority below `mask`.
-    /// ICC_HPPIRn reads it unmasked (0x100): QEMU's hppi ignores PMR, which
-    /// only gates the acknowledge and the IRQ/FIQ lines
-    /// (icc_hppi_can_preempt).
-    fn bestUnder(self: *const Gic, mask: u32) u32 {
+    /// A GICv2's: the highest-priority pending interrupt, under PMR, of a
+    /// group both the distributor and the CPU interface enable.
+    fn bestV2(self: *const Gic) u32 {
         var id_best: u32 = SPURIOUS;
         var p_best: u32 = 0x100;
         for (0..W) |w| {
@@ -476,19 +480,53 @@ pub const Gic = struct {
                 const id: u32 = @as(u32, @intCast(w)) * 32 + bitn;
                 if (!self.groupEnabled(id)) continue;
                 const p = self.prio[id];
-                if (p >= mask) continue;
+                if (p >= self.pmr) continue;
                 if (p < p_best) {
                     p_best = p;
                     id_best = id;
                 }
             }
         }
-        // The redistributor's best LPI (group 1), after the others: an
-        // equal priority goes to the lower INTID.
-        if (self.lpiCandidate()) |id| {
-            const p = self.lpi.hpp_prio;
-            if (self.cpu_ctlr & 2 != 0 and p < mask and p < p_best) id_best = id;
+        return id_best;
+    }
+
+    /// A GICv3's highest-priority pending interrupt, QEMU's hppi
+    /// (gicr_int_pending, gicd_int_pending, irqbetter): pending, enabled,
+    /// not active, of a group the *distributor* enables -- whatever the
+    /// CPU interface's ICC_IGRPENn say -- ties to the lower INTID, the
+    /// redistributor's best LPI (group 1) after the rest. SPURIOUS when
+    /// there is none, when its priority is 0xff, or when ICC_IGRPENn
+    /// disables its group (icc_no_enabled_hppi): then nothing is signalled
+    /// and HPPIR and IAR read 1023, even with an interrupt of an enabled
+    /// group pending at a lower priority. PMR takes no part (ICC_HPPIRn
+    /// names an interrupt it masks; `best` applies it).
+    fn hppiV3(self: *const Gic) u32 {
+        var id_best: u32 = SPURIOUS;
+        // An interrupt of priority 0xff is never the one.
+        var p_best: u32 = 0xff;
+        for (0..W) |w| {
+            var cand = self.pendingWord(w) & self.enabled[w] & ~self.active[w];
+            // Several CPUs: an SPI goes to the CPUs it targets.
+            if (self.peers != null and w > 0) cand &= self.tmask[w];
+            while (cand != 0) {
+                const bitn: u5 = @intCast(@ctz(cand));
+                cand &= cand - 1;
+                const id: u32 = @as(u32, @intCast(w)) * 32 + bitn;
+                if (self.dist_ctlr & (if (get(&self.group, id)) @as(u32, 2) else 1) == 0) continue;
+                const p = self.prio[id];
+                if (p < p_best) {
+                    p_best = p;
+                    id_best = id;
+                }
+            }
         }
+        // `lpiCandidate` has the distributor's group 1 enable and a
+        // priority below 0xff; an equal one goes to the lower INTID.
+        if (self.lpiCandidate()) |id| {
+            if (self.lpi.hpp_prio < p_best) id_best = id;
+        }
+        if (id_best == SPURIOUS) return SPURIOUS;
+        if (self.cpu_ctlr & (if (self.isG1(id_best)) @as(u32, 2) else 1) == 0) return SPURIOUS;
         return id_best;
     }
 
@@ -1062,7 +1100,7 @@ pub const Gic = struct {
 
     /// ICC_HPPIR0/1_EL1.
     pub fn iccHppir(self: *const Gic, g1: bool) u64 {
-        const id = self.bestUnder(0x100);
+        const id = self.hppiV3();
         if (id == SPURIOUS or self.isG1(id) != g1) return SPURIOUS;
         return id;
     }
@@ -2794,6 +2832,62 @@ test "GICv3: GICD_IIDR is QEMU's gicv3_iidr, ICC_HPPIR1 names a pending interrup
     try testing.expectEqual(SPURIOUS, g.iccAck(true));
     g.iccSetPmr(0xf8);
     try testing.expectEqual(41, g.iccAck(true));
+}
+
+test "GICv3: a pending interrupt of priority 0xff is none (QEMU's icc_no_enabled_hppi): HPPIR1 and IAR1 read 1023 (PLAN.md M33 FT-2 stage 3 C's proofreading)" {
+    var g = testGicV3();
+    dw(&g, 0x000, 2);
+    g.iccSetIgrpen(true, 1);
+    g.iccSetPmr(0xff);
+    dw(&g, 0x080 + 4, 0xffff_ffff);
+    dw(&g, 0x100 + 4, 1 << 9);
+    Gic.distWrite(&g, 0x400 + 41, 1, 0xff);
+    dw(&g, 0x200 + 4, 1 << 9);
+    try testing.expectEqual(SPURIOUS, g.iccHppir(true));
+    try testing.expectEqual(SPURIOUS, g.iccAck(true));
+    try testing.expect(!g.irqOut());
+    // 0xfe is an interrupt, named though PMR (0xf8) masks it.
+    Gic.distWrite(&g, 0x400 + 41, 1, 0xfe);
+    try testing.expectEqual(41, g.iccHppir(true));
+    try testing.expectEqual(SPURIOUS, g.iccAck(true));
+}
+
+test "GICv3: the highest pending is chosen by the distributor's group enables; its group disabled at the CPU interface, nothing is signalled (QEMU's hppi, icc_hppi_can_preempt)" {
+    var g = testGicV3();
+    dw(&g, 0x000, 3);
+    g.iccSetPmr(0xff);
+    g.iccSetIgrpen(true, 1);
+    Gic.redistWrite(&g, 0x10080, 4, 0xffff_00ff); // SGIs 8-15 group 0
+    Gic.redistWrite(&g, 0x10100, 4, 0xffff);
+    dw(&g, 0x080 + 4, 0xffff_ffff);
+    dw(&g, 0x100 + 4, 1 << 9);
+    // SGI 9 (group 0, 0x10) with IGRPEN0 clear, SPI 41 (group 1, 0x60).
+    Gic.redistWrite(&g, 0x10400 + 9, 1, 0x10);
+    Gic.distWrite(&g, 0x400 + 41, 1, 0x60);
+    Gic.redistWrite(&g, 0x10200, 4, 1 << 9);
+    dw(&g, 0x200 + 4, 1 << 9);
+    try testing.expectEqual(SPURIOUS, g.iccHppir(true));
+    try testing.expectEqual(SPURIOUS, g.iccHppir(false));
+    try testing.expect(!g.irqOut() and !g.fiqOut());
+    try testing.expectEqual(SPURIOUS, g.iccAck(true));
+    try testing.expectEqual(SPURIOUS, g.iccAck(false));
+    // IGRPEN0 set: SGI 9 as FIQ; while it is active, SPI 41 is named but
+    // cannot preempt; after its EOI, SPI 41.
+    g.iccSetIgrpen(false, 1);
+    try testing.expect(g.fiqOut() and !g.irqOut());
+    try testing.expectEqual(9, g.iccAck(false));
+    try testing.expectEqual(41, g.iccHppir(true));
+    try testing.expect(!g.irqOut());
+    g.iccEoi(9);
+    try testing.expect(g.irqOut());
+    try testing.expectEqual(41, g.iccAck(true));
+    g.iccEoi(41);
+    // Group 0 disabled at the distributor: SGI 9 is passed over.
+    dw(&g, 0x000, 2);
+    Gic.redistWrite(&g, 0x10200, 4, 1 << 9);
+    dw(&g, 0x200 + 4, 1 << 9);
+    try testing.expectEqual(41, g.iccHppir(true));
+    try testing.expect(g.irqOut());
 }
 
 test "two CPUs: an SGI from CPU 0 to CPU 1 carries its source, SPIs go where ITARGETSR says" {

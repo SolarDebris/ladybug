@@ -380,7 +380,9 @@ pub const Hyp = extern struct {
 pub const HCR_VM: u32 = 1 << 0;
 pub const HCR_FMO: u32 = 1 << 3;
 pub const HCR_IMO: u32 = 1 << 4;
+pub const HCR_AMO: u32 = 1 << 5;
 pub const HCR_DC: u32 = 1 << 12;
+pub const HCR_TGE: u32 = 1 << 27;
 pub const HCR_TWI: u32 = 1 << 13;
 pub const HCR_TWE: u32 = 1 << 14;
 pub const HCR_HCD: u32 = 1 << 29;
@@ -1473,6 +1475,14 @@ pub const Cpu = struct {
         return null;
     }
 
+    /// HCR as QEMU's arm_hcr_el2_eff gives the interrupt routing and the
+    /// GIC's views: TGE sets IMO, FMO and AMO. (The bits TGE clears --
+    /// VI, VF, the traps -- are not used through it.)
+    fn hcrEff(self: *const Cpu) u32 {
+        const h = self.cp15.hyp.hcr;
+        return if (h & HCR_TGE != 0) h | HCR_IMO | HCR_FMO | HCR_AMO else h;
+    }
+
     /// IRQ and FIQ on a core with Hyp mode (QEMU's arm_excp_unmasked for
     /// AArch32 with EL2 and no EL3): HCR.IMO/FMO route them to Hyp mode,
     /// where from EL1 or EL0 CPSR's mask does not apply and in Hyp mode it
@@ -1481,7 +1491,7 @@ pub const Cpu = struct {
     fn hypInterrupts(self: *Cpu, irq: bool, fiq: bool, settle: emu.engine.Settle) void {
         const s = &self.state;
         const el = self.curEl();
-        const hcr = self.cp15.hyp.hcr;
+        const hcr = self.hcrEff();
         const Line = struct { pending: bool, route: u32, mask: u32, hyp: HypVector, el1: Exception };
         const lines = [_]Line{
             .{ .pending = fiq, .route = HCR_FMO, .mask = CTL_F, .hyp = .fiq, .el1 = .fiq },
@@ -2986,7 +2996,7 @@ pub const Cpu = struct {
         return switch (k) {
             0x0460, 0x0cb3, 0x0cc4 => h & H.TC != 0,
             0x0cb1 => h & (H.TDIR | H.TC) != 0,
-            0x0cb5 => self.cp15.hyp.hcr & (HCR_IMO | HCR_FMO) != 0 or h & H.TC != 0,
+            0x0cb5 => self.hcrEff() & (HCR_IMO | HCR_FMO) != 0 or h & H.TC != 0,
             0x0c80...0x0c87, 0x0cc6 => h & H.TALL0 != 0,
             0x0c90...0x0c93, 0x0cc0...0x0cc3, 0x0cc7 => h & H.TALL1 != 0,
             else => false,
@@ -3023,7 +3033,7 @@ pub const Cpu = struct {
         };
         if (!known or (ro and write != null) or (wo and write == null)) return self.undefAt(at);
         if (self.gicTraps(k)) return self.cpTrap(at, enc, false, write == null);
-        const hcr = self.cp15.hyp.hcr;
+        const hcr = self.hcrEff();
         const icv = el == 1;
         const both = icv and hcr & (HCR_IMO | HCR_FMO) != 0;
         const v0 = icv and hcr & HCR_FMO != 0;
@@ -3347,7 +3357,7 @@ pub const Cpu = struct {
     /// source).
     fn r52Isr(self: *const Cpu) u32 {
         const g = self.gic orelse return 0;
-        const hcr = if (self.curEl() == 1) self.cp15.hyp.hcr else 0;
+        const hcr = if (self.curEl() == 1) self.hcrEff() else 0;
         var v: u32 = 0;
         if (if (hcr & HCR_IMO != 0) g.virqOut() else g.irqOut()) v |= CTL_I;
         if (if (hcr & HCR_FMO != 0) g.vfiqOut() else g.fiqOut()) v |= CTL_F;
@@ -4092,6 +4102,30 @@ test "the Cortex-R52's interrupts as QEMU's target_el_table: Hyp mode takes one 
     c.hypInterrupts(true, false, settle);
     try std.testing.expectEqual(MODE_HYP, c.curMode());
     try std.testing.expectEqual(@as(u32, 0x2000_1018), c.state.r[15]);
+}
+
+test "the Cortex-R52's HCR.TGE routes IRQ and FIQ as IMO and FMO do (QEMU's arm_hcr_el2_eff): from User mode to Hyp mode past CPSR's masks (PLAN.md M33 FT-2 stage 3 C's proofreading)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").? });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    const Nop = struct {
+        fn f(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const settle: emu.engine.Settle = .{ .ctx = &dummy, .func = Nop.f };
+    c.cp15.hyp.hvbar = 0x2000_1000;
+    c.cp15.vbar = 0x2000_2000;
+    c.cp15.hyp.hcr = HCR_TGE;
+    try std.testing.expectEqual(HCR_TGE | HCR_IMO | HCR_FMO | HCR_AMO, c.hcrEff());
+    c.setMode(MODE_USR);
+    c.state.ctl |= CTL_I | CTL_F;
+    c.state.r[15] = 0x2000_0100;
+    c.hypInterrupts(false, true, settle);
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_101c), c.state.r[15]);
 }
 
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
