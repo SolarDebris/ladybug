@@ -9448,6 +9448,59 @@ and are kept, so they have gaps.
   through a modelled GPIO (GPIOTE's events, the ESP GPIO's latched
   status: esp32c3.lua's gpio is the strap register only) -- the line
   is the controller's, as on the STM32; `"int"` on the STM32 SPI.
+
+  *Design, typed streams for `"net"` and `"usb"` (2026-12-11).* Today
+  `"fuzz": true` on either reads the default stream, in the format each
+  always had, so a typed input cannot hold frames beside a sensor's
+  replies and havoc cuts across frame and transfer boundaries. **The
+  name.** `"fuzz": "NAME"` (a string where `true` was) makes the port
+  read the typed input's record NAME instead; `true` stays the default
+  stream, byte for byte what it was. **What a record is.** The data of
+  a record is the port's existing format, so a plain seed's bytes are a
+  typed seed's record data unchanged (and `netframes.seed()`, a recorded
+  USB session, wrap as they are):
+  - kind 4, *frames* (network): entries `u16le length, the frame`
+    (destination MAC first, no FCS), delivered in order as the model
+    asks for them;
+  - kind 5, *transfers* (USB): entries of one header byte -- bit 6 a
+    bus reset (nothing follows); else the low nibble the endpoint and
+    bit 7 IN -- then for endpoint 0 the 8-byte SETUP and, host to
+    device, wLength bytes of data stage; for any other endpoint `u16le
+    length` and, for OUT, that many bytes.
+  **How the port reads it.** The port keeps its own cursor over the
+  record's data. `InputStream` counts its inputs (an epoch that
+  `setFuzz` and `reset` advance); a port whose cursor is of an older
+  epoch looks its record up again and starts at 0 -- no snapshot format
+  changes, since the fuzzer and `--input` set the input after any
+  restore. With no input yet (the boot to a start point) or no such
+  record the port is silent and ends nothing; when its record is used
+  up the run ends as it does for the default stream (the port is what
+  drives the firmware; usb after its grace). Not attributed to a
+  concolic run (`--sym` refuses typed inputs already). **Mutation**
+  (streams.zig's `Mutator`, one record picked a mutation as now, havoc
+  on its raw data one time in three): *frames* -- one frame picked:
+  havoc inside it alone (the others and every length intact); a
+  big-endian 16-bit window in it set to a boundary value (network
+  lengths are big-endian: 0, 1, the frame's length and its neighbours,
+  0x5dc, 0xffff); the frame cut short or padded; duplicated; dropped;
+  swapped with its neighbour; a byte set to a boundary value.
+  *transfers* -- one entry picked: a SETUP's wValue, wIndex or wLength
+  set to a boundary value (the data stage resized to wLength when host
+  to device, so the entries after it still parse), its bRequest or
+  bmRequestType changed (direction kept); an OUT's data havocked alone,
+  or its length changed with it; the entry duplicated, dropped, or a
+  bus reset put before it. An entry that does not parse to the end
+  (a cut tail) is kept as it is, as the other kinds do. **Determinism.**
+  The mutator draws only from the campaign's generator, the port reads
+  only its record, in order, when the model asks: a campaign is its
+  seed's, and a crash input replays alone with `emu --input`. Tests:
+  streams.zig (each kind's entries parse after 20 000 mutations, every
+  other record byte for byte); netdev.zig and usbdev.zig (a named port
+  reads its record and not the default stream, starts again on a new
+  input, is silent without a record); gate `io-net` and `io-usb`, a
+  case each: the planted overflow found from the same seed wrapped as
+  a typed record, twice at the same exec, the crash typed and replaying
+  alone.
 - **FT-7. The model library wider** (M a family). 69 models over
   STM32F1/F2/F4/F7/L4/G4, nRF51/52, the RP2040, ESP32-C3/S3 and the
   FE310. Next by what devices in the field carry: STM32H7 (the I2C and
