@@ -108,7 +108,8 @@ worktree needs, before its first run:
   checkout's; `firmware/build_*.sh` and `fetch.sh` make it, the
   `agent_trial` check's from `build_agent_trial.sh`, the `link-eth`
   check's lwIP client from `build_io.sh an385netc`, the `link-can`
-  check's two-node CAN image from `build_io.sh f407can`, the `fuzz-bus`
+  check's two-node CAN image from `build_io.sh f407can`, the `link-radio`
+  check's Zephyr Bluetooth samples from `build_radio.sh`, the `fuzz-bus`
   and `fuzz-solve` checks' bus firmware from `build_io.sh g474busfuzz`);
 - the C test plugins: `python3 -c "import sys; sys.path.insert(0,'tests/firmware'); import bench; bench.build_plugins('include')"`
   (reference traces recorded without them differ);

@@ -93,6 +93,20 @@ M31 ST-6).
                  each member replayed alone; the set cut at three times
                  and restored; refusals and a script's error (the CAN
                  case skipped without the image, after the rest)
+  link-radio     link_radio_check.py (PLAN.md M33 FT-12 stage 4): two
+                 nRF52840s on a radio link running Zephyr 3.7.1's
+                 Bluetooth samples on its own controller -- beacon and
+                 observer (the observer prints the beacon), peripheral_hr
+                 and central_hr (a connection, GATT discovery, heart rate
+                 notifications); the frames on air against the Bluetooth
+                 specification worked in the check (whitening, CRC-24,
+                 the PDUs the samples' sources give, advertising
+                 intervals, T_IFS, the transmit window, Channel Selection
+                 Algorithm #2, sequence numbers, the PHY update's
+                 instant); identical twice, in the other order and in
+                 other slices; each member replayed alone; cut and
+                 restored; loss by seed; refusals (skipped without
+                 firmware/build_radio.sh's images; ~5 min)
 """
 
 from . import C, HERE
@@ -136,6 +150,10 @@ CHECKS = [
     # ... and a member that is a Lua script: a UART line and a CAN
     # dialogue answered by a peer, in every slice, replayed, cut and restored.
     C("link-peer", [f"{HERE}/link_peer_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=40),
+    # ... stage 4: two nRF52840s on a 2.4 GHz link, Zephyr's BLE controller
+    # advertising, scanning and in a connection, the air against the
+    # specification's known answers.
+    C("link-radio", [f"{HERE}/link_radio_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=300),
 ]
 
 QUICK_TIER = ()

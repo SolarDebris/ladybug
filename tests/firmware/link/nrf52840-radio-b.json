@@ -29,7 +29,7 @@
     { "name": "ficr", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x10000000", "size": "0x1000",
       "args": { "size": "0x1000", "fill": "0xffffffff",
                 "init": { "0x10": "4096", "0x14": "256", "0x60": "0x2b3c4d5e", "0x64": "0x0a0a0a0a",
-                          "0xa0": "0xffffffff", "0xa4": "0x7e57b0b0", "0xa8": "0x0000e2b2",
+                          "0xa0": "0xffffffff", "0xa4": "0x0e54a609", "0xa8": "0x0000ebe9",
                           "0x100": "0x52840", "0x130": "8", "0x134": "0" } } },
     { "name": "uicr", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x10001000", "size": "0x1000",
       "args": { "size": "0x1000", "fill": "0xffffffff", "init": { "0x200": "18", "0x204": "18" } } }
