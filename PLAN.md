@@ -8894,6 +8894,62 @@ and are kept, so they have gaps.
   c13f880's ReleaseFast; unit, fmt, corpus, the traces, snapshot, jit,
   arch):* every check passed, r52 7/7, but unit's FT-13 solver-timeout
   test again (flaky under load; its cause is FT-13's fix coder's).
+
+  *Design, stage C in detail (2026-12-10).* The reference is QEMU 11.1.1's
+  mps3-an536 (one core: its default) with arm_gicv3_cpuif.c's AArch32
+  views, arm_gicv3_dist.c and helper.c's generic timer (gt_*_access,
+  gt_cnthctl_write, the CNTHP_* and CNTVOFF reginfo), cpu-irq.c's
+  arm_excp_unmasked and isr_read. **The GIC.** gic.zig's GICv3 gains a
+  per-instance interrupt count (`nirq`, 288 unless the machine says
+  otherwise): GICD_TYPER's ITLinesNumber, the SPI registers past it RAZ/WI
+  and an input past it ignored, as QEMU's `num_irq` bounds them; the
+  machine file's `interrupt_controller` takes `"irqs"` (a multiple of 32,
+  64 to 288), and mps3-an536.json has 128 (QEMU's NUM_SPIS 96 + 32), the
+  distributor at 0xf0000000, the redistributor at 0xf0100000. Every other
+  GIC keeps 288, so no a64 or v7-A trace moves. a/frontend.zig allows a
+  GICv3 on the A profile for a core with Hyp mode (the R52) only; the
+  core's `Config.gic` says which version. **The CPU interface.** The
+  R52's CP15 c12 CRm 8-15 and c4 c6 0 go to `r52Gic` before the table:
+  the ICC registers at PL1 and up (UNDEFINED at EL0), as a64/cpu.zig's
+  iccRead/iccWrite with the same `icc*` calls -- ICC_SRE reading 7, ICC_HSRE
+  0xf in Hyp mode; at EL1 under HCR.IMO/FMO the group's ICV view
+  (QEMU's icv_access); the ICH registers in Hyp mode (AP0R0/AP1R0, HCR,
+  VTR, MISR, EISR, ELRSR, VMCR, LR0-3 and LRC0-3 as the 64-bit LRs'
+  halves); MCRR c12 opc1 0/1/2 the SGI1R/ASGI1R/SGI0R writes. EL1's traps
+  to Hyp mode as QEMU's accessfns (ICH_HCR.TC/TALL0/TALL1/TDIR, an SGI
+  write under HCR.IMO or FMO) take HVBAR+0x14 with HSR EC 0x03 (MCR/MRC)
+  or 0x04 (MCRR/MRRC), IL, CV 1, COND 0xe and the encoding, Rt (and Rt2)
+  read again from the instruction (syn_cp15_rt_trap/rrt_trap). ISR (c12,
+  c1, 0) is I and F from the GIC's IRQ/FIQ -- at EL1 under IMO/FMO from
+  the virtual interface's. **The timer.** The R52's c14 as QEMU's: CNTFRQ
+  (Hyp mode writes it), CNTKCTL, the physical and virtual TVAL/CTL;
+  CNTHCTL (opc1 4, c14, c1, 0; reset 3, 0xfff kept), CNTHP_TVAL/CTL (opc1
+  4, c14, c2, 0/1), MRRC/MCRR CNTPCT, CNTVCT, CNTP_CVAL, CNTV_CVAL,
+  CNTVOFF (opc1 4) and CNTHP_CVAL (opc1 6); from EL1 and EL0 CNTHCTL's
+  PL1PCTEN clear traps CNTPCT and PL1PCEN clear the physical timer's
+  registers to Hyp mode (after CNTKCTL's EL0 checks, which UNDEF). The Hyp
+  timer (`Hyp.cnthp`) drives PPI 26 beside 30 and 27, in every place the
+  two do (deadlines, quiet boundaries, reset). The event stream stays
+  CNTKCTL's (CNTHCTL's EVNTEN is stored only). **Interrupts.** IRQ and
+  FIQ by HCR.IMO/FMO as `hypInterrupts` has them (written in stage A,
+  tested now). **Time.** The suite runs QEMU under `-icount shift=4`
+  (16 ns an instruction: one tick of the 62.5 MHz counter) and the board
+  has the matching `timebase`, so the counters and TVALs are values a
+  trace can match; every existing r52 test is to stay QEMU's under it.
+  **Tests.** t_cp15 drops its CRn 12/14 and MRRC/MCRR CRm 12/14
+  exclusions (QEMU's table read off as before, counters included); t_gic
+  (SGIs by ICC_SGI1R/SGI0R, an SPI pended by GICD_ISPENDR, PPIs from the
+  timer, group 0 as FIQ, priorities, PMR, BPR, preemption by the running
+  priority and a nested interrupt, EOImode 0 and 1 with ICC_DIR, RPR,
+  HPPIR, APR, ISR; at EL1 and in Hyp mode under HCR.IMO/FMO, and the
+  SGI trap), t_timer (the physical, virtual and Hyp timers through the GIC,
+  CNTVOFF, TVAL's sign, ISTATUS and IMASK, the CNTHCTL traps, CNTFRQ and
+  CNTKCTL from User mode), t_gic again as Thumb. The snapshot layout of
+  the A-profile cores changes again (`Hyp.cnthp`), documented as stage
+  3's was. Out of scope: the second core, the virtual interface beyond
+  what the ICV calls already do (no maintenance interrupt wiring test),
+  HCR.TGE's routing and the VI/VF bits, CNTHCTL's event stream, the PMU
+  overflow interrupt (PPI 23).
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
