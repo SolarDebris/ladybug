@@ -12124,6 +12124,13 @@ and are kept, so they have gaps.
      2, 3; then the three campaigns' hand-offs: entries done of the
      queue, execs, queries, sat+missed, finds):
 
+  *The leftovers' merge gate (2026-12-11, 67ff160; FT-1's and FT-5's).*
+  unit, fmt, corpus, trace, trace-opt1, trace-defer (127 identical
+  each), snapshot, fuzz 18, fuzz-boot 3, fuzz-bugs 16, fuzz-bus 23,
+  fuzz-solve 48, agent, mcp, library 71, fork, python 174, ci, unpack
+  370, io, io-net, io-usb: 0 failed, 0 skipped. The full gate runs with
+  FT-12 stage 4 and FT-2's leftovers merged beside them.
+
      | app | without | `--solve-stalled 20` | `--solve-stalled 200` |
      |---|---|---|---|
      | PLC | 694 565 725 | 660 633 735 (all 256; 1359, 1237, 0, 78) | 809 611 740 (280 of 296; 1539, 1477, 0, 49) |
