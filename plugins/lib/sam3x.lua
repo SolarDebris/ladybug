@@ -56,7 +56,10 @@
 --            count per two of its periods, the way RIOT prescales its
 --            timer; the half period of phase before the first edge is not
 --            kept. The counter runs up to 2^32, or to RC and from 0 again
---            (WAVSEL UP_RC; CPCTRG in capture mode). Compare flags in
+--            (WAVSEL UP_RC; CPCTRG in capture mode). In waveform mode
+--            CPCSTOP (CMR 6) stops the clock at the RC compare and CPCDIS
+--            (7) disables it: a one-shot, until the next trigger (and
+--            CLKEN). Compare flags in
 --            waveform mode when CV reaches RA, RB, RC (a compare register
 --            at 0 matches at every wrap to 0); the overflow flag.
 
@@ -241,6 +244,7 @@ end
 -- IMR 0x2c (IER 0x24, IDR 0x28); BCR 0xc0 (SYNC), BMR 0xc4.
 local tc = {}
 local TC_DIV = { [0] = 2, 8, 32, 128 }
+local TC_XC
 function tc.create(dev, args)
   local s = { ipt = num(args.insns_per_tick) or 1 }
   if s.ipt < 1 then s.ipt = 1 end
@@ -273,9 +277,8 @@ local function t_tick(self, n, depth)
   local x = sel - 5
   local src = (self.bmr >> (2 * x)) & 3
   if src < 2 then return nil end
-  local others = {}
-  for m = 0, 2 do if m ~= x then others[#others + 1] = m end end
-  local m = others[src - 1]
+  local m = TC_XC[x][src]
+  if m == x then return nil end
   local s = self.ch[m]
   -- TIOAm toggling on its RC compare: one rising edge per two periods.
   if not (s.en and s.started) or (s.cmr >> 15) & 1 == 0 or (s.cmr >> 13) & 3 ~= 2 or (s.cmr >> 18) & 3 ~= 3 or s.rc == 0 then
@@ -284,6 +287,13 @@ local function t_tick(self, n, depth)
   local st = t_tick(self, m, depth + 1)
   return st and 2 * s.rc * st or nil
 end
+-- BMR's TCnXCnS, as Atmel's header numbers them (sam3xa component_tc.h:
+-- TC_BMR_TC0XC0S_TIOA1 2, _TIOA2 3; TC1XC1S_TIOA0 2, _TIOA2 3; TC2XC2S_TIOA1
+-- 2, _TIOA2 3). For XC2 the datasheet's block diagram draws TIOA0 and
+-- TIOA1, its field table and the SVD TIOA1 and TIOA2; the model follows
+-- the header and the table, so XC2 = 3 is channel 2's own output, which
+-- cannot clock it: the counter stands.
+TC_XC = { [0] = { [2] = 1, [3] = 2 }, [1] = { [2] = 0, [3] = 2 }, [2] = { [2] = 1, [3] = 2 } }
 local function t_n(c, dev) return (dev:icount() - c.base) // c.tick end
 local function t_count(c, dev)
   if not c.run then return c.frozen end
@@ -310,11 +320,23 @@ local function t_events(c, dev)
   if not c.run then return end
   local n1 = t_n(c, dev)
   if n1 <= c.last then return end
+  -- A waveform with CPCSTOP (6) or CPCDIS (7): the first RC compare stops
+  -- the clock, and nothing after it happens.
+  local stop
+  if (c.cmr >> 15) & 1 == 1 and c.cmr & 0xc0 ~= 0 then
+    local at = (t_uprc(c) and c.rc > 0) and 0 or c.rc
+    local k = t_next(c, at)
+    if k and k <= n1 then stop, n1 = at, k end
+  end
   for _, e in ipairs(t_watch(c)) do
     local k = t_next(c, e[2])
     if k and k <= n1 then c.sr = c.sr | e[1] end
   end
   c.last = n1
+  if stop then
+    c.frozen, c.run, c.started = stop, false, false
+    if c.cmr & 0x80 ~= 0 then c.en = false end
+  end
 end
 local function t_sync(self, dev)
   for n = 0, 2 do
@@ -368,6 +390,12 @@ function tc.read(self, dev, offset, size)
   if w < 0xc0 then
     local n, r = w >> 6, w & 0x3c
     local c = self.ch[n]
+    if r == 0x10 or r == 0x20 then
+      -- A stop at an RC compare found now: the timers and any channel this
+      -- one clocks follow.
+      t_sync(self, dev)
+      t_start(self, dev, nil)
+    end
     if r == 0x04 then return c.cmr
     elseif r == 0x10 then return t_count(c, dev)
     elseif r == 0x14 then return c.ra elseif r == 0x18 then return c.rb elseif r == 0x1c then return c.rc

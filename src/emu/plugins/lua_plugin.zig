@@ -4110,6 +4110,89 @@ test "sam3x TC: the divided clock, RC's period, the compare flags and interrupts
     try ts.store(tc + 0xc0, 0x1);
     try testing.expectEqual(0, try ts.load(tc + 0x10));
 }
+
+test "sam3x TC: CPCSTOP and CPCDIS make a one-shot of the RC compare; TC2XC2S as Atmel's header numbers it (M33 FT-7 proofreading)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m3", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "tc0", "plugin": "lib-sam3x", "model": "tc", "base": "0x40080000", "size": "0x100", "irqs": [27, 28, 29] } ] }
+    , &.{shippedPlugin("lib/sam3x.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    IrqLevels.level[27] = false;
+    const tc = 0x4008_0000;
+    // Channel 0: a waveform on MCK/2 up to RC = 100 with CPCSTOP: one RC
+    // compare, 200 instructions after the trigger, and the clock stops
+    // (CLKSTA stays: stopped, not disabled). RA and RB out of the way.
+    try ts.store(tc + 0x14, 0xffff);
+    try ts.store(tc + 0x18, 0xffff);
+    try ts.store(tc + 0x04, 0xc040);
+    try ts.store(tc + 0x1c, 100);
+    try ts.store(tc + 0x24, 0x10);
+    try ts.store(tc + 0x00, 0x5);
+    const t0 = ts.clock;
+    ts.clock = t0 + 199;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(!IrqLevels.level[27]);
+    try testing.expectEqual(99, try ts.load(tc + 0x10));
+    ts.clock = t0 + 200;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(IrqLevels.level[27]);
+    try testing.expectEqual(0x10010, try ts.load(tc + 0x20));
+    for ([_]u64{ 400, 600, 5000 }) |d| {
+        ts.clock = t0 + d;
+        ts.sys.serviceTimers(ts.clock);
+        try testing.expect(!IrqLevels.level[27]);
+        try testing.expectEqual(0x10000, try ts.load(tc + 0x20));
+        try testing.expectEqual(0, try ts.load(tc + 0x10));
+    }
+    // A trigger starts one more period, seen here without any tick
+    // delivered between: the flag and the stop are the same either way.
+    try ts.store(tc + 0x00, 0x4);
+    ts.clock += 150;
+    try testing.expectEqual(75, try ts.load(tc + 0x10));
+    ts.clock += 1000;
+    try testing.expectEqual(0, try ts.load(tc + 0x10));
+    try testing.expectEqual(0x10010, try ts.load(tc + 0x20));
+    // CPCDIS: the compare disables the clock (CLKSTA clear); a trigger
+    // alone does not start it again, CLKEN with one does.
+    try ts.store(tc + 0x04, 0xc080);
+    try ts.store(tc + 0x00, 0x4);
+    ts.clock += 200;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x10, try ts.load(tc + 0x20));
+    try ts.store(tc + 0x00, 0x4);
+    ts.clock += 100;
+    try testing.expectEqual(0, try ts.load(tc + 0x10));
+    try ts.store(tc + 0x00, 0x5);
+    ts.clock += 100;
+    try testing.expectEqual(50, try ts.load(tc + 0x10));
+    // Counting up without the reset at RC (WAVSEL 0): it stops at RC.
+    try ts.store(tc + 0x00, 0x2);
+    try ts.store(tc + 0x04, 0x8040);
+    try ts.store(tc + 0x00, 0x5);
+    _ = try ts.load(tc + 0x20);
+    ts.clock += 3000;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(100, try ts.load(tc + 0x10));
+    try testing.expectEqual(0x10010, try ts.load(tc + 0x20));
+
+    // BMR's TC2XC2S (sam3xa component_tc.h): 2 is TIOA1, 3 is TIOA2 --
+    // channel 2's own output, which cannot clock it. Channel 1 toggles
+    // TIOA1 every 50 instructions; channel 2 on XC2 counts one per 100.
+    try ts.store(tc + 0x44, 0xcc000);
+    try ts.store(tc + 0x5c, 25);
+    try ts.store(tc + 0x40, 0x5);
+    try ts.store(tc + 0xc4, 0x20);
+    try ts.store(tc + 0x84, 0x8007);
+    try ts.store(tc + 0x80, 0x5);
+    ts.clock += 350;
+    try testing.expectEqual(3, try ts.load(tc + 0x90));
+    try ts.store(tc + 0xc4, 0x30);
+    ts.clock += 1000;
+    try testing.expectEqual(3, try ts.load(tc + 0x90));
+}
+
 test "stm32 bxCAN: only normal mode, not silent, transmits; leaving the bus or an abort takes a frame back; reset drops it (M33 FT-12)" {
     var b: CanBench = undefined;
     try b.init();
