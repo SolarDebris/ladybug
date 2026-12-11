@@ -10142,6 +10142,11 @@ and are kept, so they have gaps.
     `setStopAt` comes after `attach`'s and replaces the target's stop
     (a target at a block start is then found only by the tracker, which
     cannot stop there). Not fixed (outside the items).
+  *The full gate on 3e282d4 (2026-12-10; FT-12 Ethernet, FT-2 stage 3
+  A-B and its fixes, FT-13 S3 and its fixes; against c5930dc's
+  ReleaseFast, z3 on PATH):* 0 failed, 0 skipped -- unit too, the
+  solver-timeout test's /proc read fixed. sym 85, sym-z3 91, sym-p2im 39,
+  sym-p2im-z3 40, link-uart and link-eth all passed, r52 7/7.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
