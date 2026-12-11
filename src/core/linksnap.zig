@@ -121,7 +121,7 @@ pub fn describe(file: *const linkset.LinkFile) [32]u8 {
     put.int(&h, file.members.len);
     for (file.members) |m| {
         put.str(&h, m.name);
-        put.int(&h, 0); // a machine (1: a scripted peer)
+        put.int(&h, @intFromBool(m.script != null)); // a machine, or a scripted peer
         put.int(&h, m.hz orelse 0);
     }
     put.int(&h, file.links.len);
@@ -241,7 +241,7 @@ pub fn save(gpa: Allocator, set: *Set, extra: Extra, diag: *Diagnostic) Error![]
     for (set.members, 0..) |*m, i| {
         at = try w.begin("MEMB");
         try w.bytes(m.name);
-        try w.int(u8, 0);
+        try w.int(u8, @intFromBool(m.peer != null));
         if (m.stop) |st| {
             if (st == .plugin_error) {
                 diag.set("member \"{s}\" was stopped by a plugin error: there is nothing to resume", .{m.name});
@@ -253,7 +253,17 @@ pub fn save(gpa: Allocator, set: *Set, extra: Extra, diag: *Diagnostic) Error![]
         const con: Extra.Console = if (i < extra.consoles.len) extra.consoles[i] else .{};
         try w.bytes(con.bytes);
         try w.int(u64, con.dropped);
-        if (m.s) |s| {
+        if (m.peer) |p| {
+            const state = p.save(gpa) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    diag.set("member \"{s}\": {s}", .{ m.name, p.failure.message() orelse "the script cannot save its state" });
+                    return error.Refused;
+                },
+            };
+            defer gpa.free(state);
+            try w.bytes(state);
+        } else if (m.s) |s| {
             const held = try s.heldTraces(gpa);
             defer gpa.free(held);
             try w.int(u32, @intCast(held.len));
@@ -702,6 +712,12 @@ fn check(gpa: Allocator, set: *Set, img: *const Image, snaps: []?Session.Snapsho
     for (img.members, set.members, snaps) |mi, *m, *slot| {
         if (!std.mem.eql(u8, mi.name, m.name)) return refuse(diag, "corrupt: member \"{s}\" where the set has \"{s}\"", .{ mi.name, m.name });
         if (mi.stop) |b| if (b.len != @sizeOf(Stop)) return refuse(diag, "corrupt: member \"{s}\"'s stop is {d} bytes", .{ m.name, b.len });
+        if (m.peer) |p| {
+            if (mi.kind != 1) return refuse(diag, "member \"{s}\" is a scripted peer, the snapshot's a machine", .{m.name});
+            if (mi.stop != null) return refuse(diag, "corrupt: the scripted peer \"{s}\" stopped", .{m.name});
+            if (p.checkState(mi.state)) |why| return refuse(diag, "member \"{s}\": {s}", .{ m.name, why });
+            continue;
+        }
         const s = m.s orelse return refuse(diag, "member \"{s}\" is not built", .{m.name});
         if (mi.kind != 0) return refuse(diag, "member \"{s}\" is a machine, the snapshot's a scripted peer", .{m.name});
         slot.* = Session.Snapshot.read(gpa, mi.state) catch |e| switch (e) {
@@ -754,6 +770,15 @@ pub fn restore(gpa: Allocator, set: *Set, img: *const Image, diag: *Diagnostic) 
     try check(gpa, set, img, snaps, diag);
 
     for (img.members, set.members, snaps) |mi, *m, *slot| {
+        if (m.peer) |p| {
+            p.restore(mi.state) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.RestoreRefused => return refuse(diag, "member \"{s}\": {s}; the set is part restored and cannot run", .{ m.name, p.failure.message() orelse "the script did not take its saved state" }),
+            };
+            m.stop = null;
+            m.stop_ns = 0;
+            continue;
+        }
         const s = m.s.?;
         s.apply(&slot.*.?, false) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,

@@ -10186,6 +10186,39 @@ and are kept, so they have gaps.
   write a log the saving run did not is refused. The `--force` finding
   is fixed apart (`emu_run.forceHint`, `Session.snap_forcible`). No
   single-machine trace moved (trace, corpus: 127 runs).
+  *Done, stage 2 (2): the Lua peer (2026-12-11).* src/core/linkpeer.zig
+  (`Peer`: the script, one instance of its model on a host the set
+  builds, `runUntil`, `wake`, `save`/`restore`), a link file's member
+  `{"script", "model", "args"}`, `Member.peer` and `Set.startPeers` in
+  linkset.zig, kind 1 members in `LBLINK`, the CLI's output for a peer
+  (its log as console, `events`), docs/link.md "A scripted peer",
+  docs/json.md. As designed: set time in ns as its clock, timers by
+  `dev:schedule`, arrivals as `tick` with key 15 at their ns, a timer
+  before the arrival at its ns, an event at a boundary the next
+  slice's; sends leave at the event's time through the same hooks a
+  machine's do (`Member.sendNs`). A peer never stops (`"stop"` may not
+  name one; peers alone need `--max-time`); its script's error is a
+  `plugin_error` stop that ends the set whatever the rule, exit 3. Its
+  link logs are written on the script's SHA-256 (no image), so
+  `--replay-member` of a peer works and another script is refused. The
+  check is `link-peer` (tests/firmware/link_peer_check.py): link-uart's
+  pinger answered by link/peer_pong.lua (from a timer), link-can's node
+  A -- ST's HAL on the F407, which checks every frame itself -- by
+  link/peer_can_b.lua playing all of node B (arbitration won, pongs,
+  three frames by identifier, an extended and a remote frame); the same
+  twice, in the other order, in four slices (the machine's trace, state
+  and clock, the peer's log and events, the pcap), each member replayed
+  alone, three cuts restored, two peers on an Ethernet link at
+  hand-checked times, refusals, a `tick` that raises. Unit tests: event
+  order across slicings, save/restore, the stuck-timer guard. Not as
+  designed: (a) the `LBLINK` description hash says only that the member
+  is a peer; the script's hash is in the peer's saved state and checked
+  there (same refusal, one place). (b) On a restore `create` must run
+  to make the instance; what it sent or logged is discarded (the CLI
+  clears the peer's log before the saved one goes in). (c) A peer's
+  `dev:log` and `print` are its console in the output, not a
+  `<member>.log` file. Not done: a peer on a machine's timebase other
+  than ns, a peer with two ends of one kind (refused, saying so).
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values

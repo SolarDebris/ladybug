@@ -350,7 +350,10 @@ reason when the replay reaches where its link log says the set ended;
 at (`stop_ns`), its machine clock (`clock`, ticks) and that as set time
 (`member_time_ns`), `state_hash` with `--state-hash` (emu's), and `emu`,
 its `ladybug.emu/1` object (a member still running has the stop
-`max-insns`, exit code 0). Each link (UART links first, then Ethernet,
+`max-insns`, exit code 0). A scripted peer (docs/link.md) is `{"name",
+"script", "model", "stopped", "events", "console"}` instead: the events
+it handled, its log as `console`, and with `stopped` (its script's
+error) `stop_ns` and `error`. Each link (UART links first, then Ethernet,
 then CAN links, each in the file's order): `kind`, its `ends`
 (`member:device`), `latency_ns` (the character time, or the shortest
 frame's wire time, plus the delay) and `bytes`, the bytes sent from each
@@ -627,6 +630,26 @@ docs/hw-trace.md, "A model from a recording").
 | `peripheral` | the machine file entry for the draft; `machine` the copy of `-M` with it in place (`--machine-out`) |
 | `check` | `--check IMAGE`: the image run on `machine` against the recording's drafted windows (as `diff --ref hw:`): `matched`, `events`, `first_divergence` (`ladybug.hw-diff/1`'s), `stuck_polls` (the peripheral report's, in words), `retired` |
 | `exit_code` | 0, 2 a bad command line, 3 the recording could not be read or has no accesses (`error`) |
+
+## `ladybug.link-set/1`
+
+The MCP `link` tool (docs/mcp.md): a linked set's state after `open`, a
+`run` or a snapshot action.
+
+| Field | |
+|---|---|
+| `set` | the set's name |
+| `time_ns`, `quantum_ns` | set time now, and the slice |
+| `ended` | why the last run ended (`max_time`, `stopped`); `null` before the first |
+| `exit_code` | a run's: `ladybug link`'s exit status (the first stopped member's) |
+| `members[]` | `name`, `kind` (`machine`, `peer`), `stopped`; after a run also `stop` (the member's `ladybug.emu/1` stop, `null` while it runs), `stop_ns`, `clock`, `member_time_ns`, `retired`, `pc` -- a peer: `events`, `error` -- and `console` (since the last run) with `console_total` |
+| `links[]` | as `ladybug.link/1`'s |
+| `file` | the link file (`open`, `status`) |
+| `snapshots[]` | `name`, `time_ns` (`status`, `list`, snapshot actions; `saved` / `restored` name the one acted on, `snapshot_file` the `LBLINK` written) |
+
+`log` returns `{set, time_ns, ends: [{end, kind, file, arrivals}],
+pcaps}`, or for one `end` `{set, end, kind, file, total, from, arrivals:
+[{clock, ord, hex, text}], set_end: {time_ns, why}}`.
 
 ## `ladybug.usb-session/1`
 

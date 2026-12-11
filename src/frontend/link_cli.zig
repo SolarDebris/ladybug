@@ -7,6 +7,8 @@ const Io = std.Io;
 
 const linkset = @import("../core/linkset.zig");
 const linksnap = @import("../core/linksnap.zig");
+const linkpeer = @import("../core/linkpeer.zig");
+const lua_plugin = @import("../emu.zig").lua_plugin;
 const session_mod = @import("../core/session.zig");
 const Session = session_mod.Session;
 const Stop = session_mod.Stop;
@@ -150,6 +152,8 @@ fn parse(args: []const []const u8, err: *Io.Writer) !?Opts {
 /// One member's parts beside its session.
 const Part = struct {
     s: ?*Session = null,
+    /// A scripted peer: its console is its log lines (dev:log, print).
+    peer: ?*linkpeer.Peer = null,
     console: AgentJson.Keep = undefined,
     console_buf: [256]u8 = undefined,
     console_on: bool = false,
@@ -210,6 +214,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         if (p.hle) |h| h.destroy();
         if (p.instr) |*x| x.deinit();
         if (p.s) |s| s.destroy();
+        if (p.peer) |x| x.destroy();
         if (p.console_on) p.console.deinit();
         if (p.trace_file) |f| {
             p.trace_fw.interface.flush() catch {};
@@ -223,11 +228,35 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
     const sessions = try gpa.alloc(?*Session, lf.members.len);
     defer gpa.free(sessions);
     @memset(sessions, null);
+    const peers = try gpa.alloc(?*linkpeer.Peer, lf.members.len);
+    defer gpa.free(peers);
+    @memset(peers, null);
+    // Peers never stop: a set of them alone runs to --max-time.
+    if (only == null and o.max_time == null) {
+        for (lf.members) |m| {
+            if (m.script == null) break;
+        } else {
+            try err.print("ladybug link: every member of '{s}' is a scripted peer, and a peer never stops: give --max-time\n", .{o.file});
+            return EXIT_USAGE;
+        }
+    }
 
     for (lf.members, parts, 0..) |m, *p, mi| {
         if (only) |k| if (k != mi) continue;
         p.console = .init(gpa, null, .head, 1 << 20, &p.console_buf);
         p.console_on = true;
+        if (m.script) |path| {
+            var ld: lua_plugin.Diagnostic = .{};
+            p.peer = linkpeer.Peer.create(gpa, io, m.name, path, m.model, m.args_json, &p.console.interface, &ld) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                error.PeerFailed => {
+                    try err.print("ladybug link: member \"{s}\": {s}\n", .{ m.name, ld.text() });
+                    return EXIT_SETUP;
+                },
+            };
+            peers[mi] = p.peer;
+            continue;
+        }
         var log_out: *Io.Writer = err;
         if (o.trace_dir.len > 0) {
             p.trace_file = try createIn(io, o.trace_dir, m.name, ".trace", err) orelse return EXIT_SETUP;
@@ -270,7 +299,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         try p.instr.?.attach();
     }
 
-    const set = linkset.Set.init(gpa, &lf, sessions, .{ .quantum_ns = o.quantum }, &diag) catch |e| switch (e) {
+    const set = linkset.Set.init(gpa, &lf, sessions, .{ .quantum_ns = o.quantum, .peers = peers }, &diag) catch |e| switch (e) {
         error.OutOfMemory => return e,
         else => {
             try err.print("ladybug link: {s}: {s}\n", .{ o.file, diag.message() });
@@ -278,6 +307,13 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         },
     };
     defer set.deinit();
+    set.startPeers(&diag) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => {
+            try err.print("ladybug link: {s}: {s}\n", .{ o.file, diag.message() });
+            return EXIT_SETUP;
+        },
+    };
     // A member that stopped in its reset is stopped from the start.
     for (parts, set.members) |p, *m| if (p.boot_stop) |b| {
         m.stop = b;
@@ -318,6 +354,12 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         if (o.quantum == null) set.quantum_ns = img.quantum_ns;
         for (parts, img.members) |*p, mi| {
             if (!p.console_on) continue;
+            // What a peer's create logged is not the restored run's: its
+            // log is the saved one's, then what it logs from here.
+            if (p.peer != null) {
+                p.console.interface.flush() catch {};
+                p.console.kept.clearRetainingCapacity();
+            }
             try p.console.kept.appendSlice(gpa, mi.console);
             p.console.dropped = mi.console_dropped;
         }
@@ -364,7 +406,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         const can: ?*linkset.CanEnd = if (ei >= n_ue) set.can_ends[ei - n_ue] else null;
         const member = if (uart) |e| e.member else if (eth) |e| e.member else can.?.member;
         const device = if (uart) |e| e.device else if (eth) |e| e.device else can.?.device;
-        if (member.s == null) continue;
+        if (!member.built()) continue;
         var name_buf: [512]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "{s}.{s}", .{ member.name, device }) catch {
             try err.print("ladybug link: the end {s}:{s} has too long a name\n", .{ member.name, device });
@@ -500,10 +542,21 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         break;
     };
 
+    for (set.members) |m| if (m.peer) |p| if (p.failure.message()) |msg| {
+        try err.print("ladybug link: member \"{s}\": {s}\n", .{ m.name, msg });
+    };
+
     if (o.json) {
         try writeJson(out, set, &lf, parts, ended, code, o.state_hash, restored_ns, if (saved_ns) |t| .{ .path = o.snapshot_out, .time_ns = t } else null);
     } else {
         for (set.members, parts) |m, *p| {
+            if (m.peer) |peer| {
+                try out.print("--- {s} (a scripted peer's log) ---\n", .{m.name});
+                try out.writeAll(p.console.bytes());
+                if (p.console.bytes().len > 0 and p.console.bytes()[p.console.bytes().len - 1] != '\n') try out.writeByte('\n');
+                try out.print("--- {s}: {s}, {d} event(s)\n", .{ m.name, if (m.stop != null) "stopped by its script's error" else "a scripted peer", peer.events });
+                continue;
+            }
             const s = m.s orelse continue;
             try out.print("--- {s} (console) ---\n", .{m.name});
             try out.writeAll(p.console.bytes());
@@ -644,6 +697,29 @@ fn writeJson(out: *Io.Writer, set: *linkset.Set, lf: *const linkset.LinkFile, pa
     try jw.objectField("members");
     try jw.beginArray();
     for (set.members, parts, lf.members) |m, *p, spec| {
+        if (m.peer) |peer| {
+            try jw.beginObject();
+            try jw.objectField("name");
+            try jw.write(m.name);
+            try jw.objectField("script");
+            try jw.write(spec.script.?);
+            try jw.objectField("model");
+            try jw.write(spec.model);
+            try jw.objectField("stopped");
+            try jw.write(m.stop != null);
+            if (peer.failure.message()) |msg| {
+                try jw.objectField("stop_ns");
+                try jw.write(m.stop_ns);
+                try jw.objectField("error");
+                try jw.write(msg);
+            }
+            try jw.objectField("events");
+            try jw.write(peer.events);
+            try jw.objectField("console");
+            try jw.write(p.console.bytes());
+            try jw.endObject();
+            continue;
+        }
         const s = m.s orelse continue;
         try jw.beginObject();
         try jw.objectField("name");

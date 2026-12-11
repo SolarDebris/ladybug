@@ -84,6 +84,15 @@ M31 ST-6).
                  replayed alone from a restored run's logs; refusals
                  (without the io images the pairs that need them are
                  skipped after the rest has run)
+  link-peer      link_peer_check.py (PLAN.md M33 FT-12 stage 2): a
+                 scripted peer -- link-uart's pinger answered by
+                 link/peer_pong.lua, link-can's node A (ST's HAL CAN on
+                 an STM32F407) by link/peer_can_b.lua playing node B:
+                 consoles, the peer's log, the pcap's order; the same
+                 twice, in the other member order and in four slices;
+                 each member replayed alone; the set cut at three times
+                 and restored; refusals and a script's error (the CAN
+                 case skipped without the image, after the rest)
 """
 
 from . import C, HERE
@@ -124,6 +133,9 @@ CHECKS = [
     # ... stage 2: a set saved at a boundary and restored is the uncut set
     # (traces, link logs, pcaps, consoles, states), for all four pairs.
     C("link-snap", [f"{HERE}/link_snap_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=150),
+    # ... and a member that is a Lua script: a UART line and a CAN
+    # dialogue answered by a peer, in every slice, replayed, cut and restored.
+    C("link-peer", [f"{HERE}/link_peer_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=40),
 ]
 
 QUICK_TIER = ()

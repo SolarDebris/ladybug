@@ -52,6 +52,8 @@ const InputStream = emu.space.InputStream;
 const Instance = emu.device.Instance;
 const netdev = emu.netdev;
 const candev = emu.candev;
+const linkpeer = @import("linkpeer.zig");
+const Peer = linkpeer.Peer;
 
 /// The ns a slice takes when no link sets it (`"quantum": "auto"` with no
 /// links).
@@ -78,7 +80,8 @@ pub const Error = error{ BadLinkFile, BadSet } || Allocator.Error;
 // -- the link file ---------------------------------------------------------------
 
 /// A link file (docs/link.md): `{"link": 1, "quantum": "auto" | NS,
-/// "members": {NAME: {"machine": M, "image": I, "hz": N}, ...}, "links":
+/// "members": {NAME: {"machine": M, "image": I, "hz": N} | {"script": S,
+/// "model": "peer", "args": {...}} (a scripted peer, linkpeer.zig), ...}, "links":
 /// [{"kind": "uart", "ends": ["a:uart1", "b:uart1"], "baud": 115200,
 /// "delay_ns": 0}], "stop": "any" | "all" | NAME}`. Paths are relative to
 /// the file's directory. Members keep the file's order: the order they run
@@ -96,6 +99,11 @@ pub const LinkFile = struct {
         machine: []const u8,
         image: []const u8,
         hz: ?u64 = null,
+        /// A scripted peer's script (then no machine and no image), the
+        /// model of it the peer is, and the model's arguments (JSON).
+        script: ?[]const u8 = null,
+        model: []const u8 = "peer",
+        args_json: []const u8 = "{}",
     };
 
     pub const Kind = enum { uart, ethernet, can };
@@ -237,12 +245,31 @@ pub const LinkFile = struct {
             };
             var mk = mo.iterator();
             while (mk.next()) |e| {
-                const known = [_][]const u8{ "machine", "image", "hz", "script" };
+                const known = [_][]const u8{ "machine", "image", "hz", "script", "model", "args" };
                 for (known) |k| {
                     if (std.mem.eql(u8, k, e.key_ptr.*)) break;
                 } else return bad(diag, "member \"{s}\": unknown key \"{s}\"", .{ name, e.key_ptr.* });
             }
-            if (mo.get("script") != null) return bad(diag, "member \"{s}\": a scripted peer is not built yet (PLAN.md M33 FT-12, stage 2)", .{name});
+            if (mo.get("script")) |sv| {
+                // A scripted peer: a Lua model in place of a machine.
+                if (sv != .string) return bad(diag, "member \"{s}\": \"script\" is a path", .{name});
+                for ([_][]const u8{ "machine", "image", "hz" }) |k| if (mo.get(k) != null)
+                    return bad(diag, "member \"{s}\": a scripted peer (\"script\") has no \"{s}\": it is no machine, and its time is the set's", .{ name, k });
+                var model: []const u8 = "peer";
+                if (mo.get("model")) |mv| {
+                    if (mv != .string) return bad(diag, "member \"{s}\": \"model\" is the name of one of the script's models", .{name});
+                    model = mv.string;
+                }
+                var args_json: []const u8 = "{}";
+                if (mo.get("args")) |av| {
+                    if (av != .object) return bad(diag, "member \"{s}\": \"args\" is an object", .{name});
+                    args_json = std.json.Stringify.valueAlloc(a, av, .{}) catch return error.OutOfMemory;
+                }
+                members[i] = .{ .name = name, .machine = "", .image = "", .script = try join(a, dir, sv.string), .model = model, .args_json = args_json };
+                continue;
+            }
+            for ([_][]const u8{ "model", "args" }) |k| if (mo.get(k) != null)
+                return bad(diag, "member \"{s}\": \"{s}\" is a scripted peer's (a member with a \"script\")", .{ name, k });
             const machine = try str(mo, "machine", name, diag);
             const image = try str(mo, "image", name, diag);
             var hz: ?u64 = null;
@@ -417,12 +444,38 @@ pub const Clock = union(enum) {
 
 pub const Member = struct {
     name: []const u8,
-    /// Null for a member not built (another's replay alone).
+    /// Null for a member not built (another's replay alone), and for a
+    /// scripted peer.
     s: ?*Session,
     clock: Clock,
     /// What stopped it, and the set time of the boundary it stopped at.
     stop: ?Stop = null,
     stop_ns: u64 = 0,
+    /// A scripted peer (linkpeer.zig; the caller's): its clock is set time.
+    peer: ?*Peer = null,
+
+    pub fn built(m: *const Member) bool {
+        return m.s != null or m.peer != null;
+    }
+
+    /// The set time of what it is doing now -- the instruction writing to a
+    /// device (`Session.accessClock`), the event a peer handles: when what
+    /// it sends leaves. Null for a member not built.
+    fn sendNs(m: *const Member) ?u64 {
+        if (m.peer) |p| return p.now;
+        const s = m.s orelse return null;
+        return m.clock.ns(s.accessClock());
+    }
+
+    /// What its link logs are recorded on (a built member's).
+    fn identity(m: *const Member) input_log.Identity {
+        if (m.peer) |p| return p.identity();
+        return m.s.?.inputIdentity();
+    }
+
+    fn retired(m: *const Member) u64 {
+        return if (m.s) |s| s.retired() else 0;
+    }
 };
 
 /// A byte on the wire: when it arrives, in set time.
@@ -471,9 +524,8 @@ pub const End = struct {
     /// could arrive before the boundary it is put in at (docs/link.md).
     fn send(self: *End, bytes: []const u8) Io.Writer.Error!void {
         if (bytes.len == 0) return;
-        if (self.inst == null) return;
-        const s = self.member.s orelse return;
-        const t = self.member.clock.ns(s.accessClock());
+        if (self.inst == null and self.member.peer == null) return;
+        const t = self.member.sendNs() orelse return;
         self.link.depart(self.side, t, bytes) catch return error.WriteFailed;
     }
 };
@@ -510,7 +562,7 @@ pub const UartLink = struct {
             defer self.wire[side].clearRetainingCapacity();
             // A member replayed alone gets its arrivals from its log; a
             // member not built gets nothing.
-            if (to.replay != null or to.member.s == null) continue;
+            if (to.replay != null or !to.member.built()) continue;
             var i: usize = 0;
             while (i < items.len) {
                 const at = to.member.clock.ticksFor(items[i].at);
@@ -519,6 +571,7 @@ pub const UartLink = struct {
                     try scratch.append(self.gpa, items[i].byte);
                 }
                 const key = try to.timeline.arrive(&to.rx, &to.rx_data, at, scratch.items);
+                if (to.member.peer) |p| try p.wake(at);
                 if (to.log) |w| if (!to.log_failed) {
                     input_log.writeRecord(w, 'A', key, scratch.items) catch {
                         to.log_failed = true;
@@ -580,8 +633,7 @@ pub const EthEnd = struct {
     /// whose write sent it (`Session.accessClock`), as a UART byte does.
     fn hookSend(ctx: *anyopaque, frame: []const u8) void {
         const self: *EthEnd = @ptrCast(@alignCast(ctx));
-        const s = self.member.s orelse return;
-        const t = self.member.clock.ns(s.accessClock());
+        const t = self.member.sendNs() orelse return;
         self.link.depart(self, t, frame) catch {
             self.link.failed = true;
         };
@@ -654,6 +706,7 @@ pub const EthLink = struct {
                 const port = to.port orelse continue;
                 const t: netdev.Timed = .{ .at = to.member.clock.ticksFor(f.at), .ns = f.at, .ord = f.ord(), .data = f.data };
                 try port.arrive(t);
+                if (to.member.peer) |p| try p.wake(t.at);
                 if (to.log != null) {
                     const copy = try self.gpa.dupe(u8, f.data);
                     errdefer self.gpa.free(copy);
@@ -825,16 +878,16 @@ pub const CanEnd = struct {
         // Replayed alone: what it sends goes nowhere (its confirmations
         // come from its link log).
         if (self.replaying) return;
-        const s = self.member.s orelse return;
-        self.link.offer(self, self.member.clock.ns(s.accessClock()), frame) catch {
+        const t = self.member.sendNs() orelse return;
+        self.link.offer(self, t, frame) catch {
             self.link.failed = true;
         };
     }
 
     fn hookOnline(ctx: *anyopaque, mode: candev.Mode) void {
         const self: *CanEnd = @ptrCast(@alignCast(ctx));
-        const s = self.member.s orelse return;
-        self.setMode(self.member.clock.ns(s.accessClock()), mode) catch {
+        const t = self.member.sendNs() orelse return;
+        self.setMode(t, mode) catch {
             self.link.failed = true;
         };
     }
@@ -842,8 +895,8 @@ pub const CanEnd = struct {
     fn hookAbort(ctx: *anyopaque, tag: u8) void {
         const self: *CanEnd = @ptrCast(@alignCast(ctx));
         if (self.replaying) return;
-        const s = self.member.s orelse return;
-        self.link.abort(self, self.member.clock.ns(s.accessClock()), tag);
+        const t = self.member.sendNs() orelse return;
+        self.link.abort(self, t, tag);
     }
 
     /// A mode change at `t`: an end that is no longer on the bus (off, or
@@ -1023,6 +1076,7 @@ pub const CanLink = struct {
         // offers' sequence (`sub`, 1 on): never the order they sit in.
         const t: netdev.Timed = .{ .at = e.member.clock.ticksFor(at), .ns = at, .ord = round << 32 | (sub & 0xffff_ffff), .data = frame };
         try port.arrive(t);
+        if (e.member.peer) |p| try p.wake(t.at);
         try e.flog.add(self.gpa, t);
     }
 
@@ -1061,6 +1115,10 @@ pub const CanLink = struct {
 pub const Options = struct {
     /// Overrides the file's quantum (checked against the links the same).
     quantum_ns: ?u64 = null,
+    /// The scripted peers, by member (null for a machine and for a peer
+    /// not built); none when empty. Made by `Peer.create`, not started:
+    /// `startPeers` does that once the set has joined their ends.
+    peers: []const ?*Peer = &.{},
 };
 
 pub const Set = struct {
@@ -1095,7 +1153,17 @@ pub const Set = struct {
         self.* = .{ .gpa = gpa, .file = file, .members = &.{}, .links = &.{}, .ends = &.{}, .quantum_ns = q };
         self.members = try gpa.alloc(Member, file.members.len);
         errdefer gpa.free(self.members);
-        for (file.members, sessions, self.members) |spec, s, *m| {
+        if (file.stop == .member and file.members[file.stop.member].script != null) {
+            diag.set("\"stop\": member \"{s}\" is a scripted peer, which never stops", .{file.members[file.stop.member].name});
+            return error.BadSet;
+        }
+        for (file.members, sessions, self.members, 0..) |spec, s, *m, mi| {
+            if (spec.script != null) {
+                std.debug.assert(s == null);
+                // A peer's clock is set time.
+                m.* = .{ .name = spec.name, .s = null, .clock = .{ .tick_ns = 1 }, .peer = if (opts.peers.len > 0) opts.peers[mi] else null };
+                continue;
+            }
             var clock: Clock = .{ .hz = spec.hz orelse 1 };
             if (s) |se| {
                 if (se.threads != null) {
@@ -1189,6 +1257,16 @@ pub const Set = struct {
                 };
                 e.rx.timeline = &e.timeline;
                 l.ends[k] = e;
+                if (e.member.peer) |p| {
+                    if (p.uart) {
+                        diag.set("{s}:{s}: a scripted peer has one UART end (its dev:console_*), and \"{s}\" has one already", .{ e.member.name, es.device, e.member.name });
+                        return error.BadSet;
+                    }
+                    p.uart = true;
+                    p.host.console = &e.tx;
+                    p.host.console_in = &e.rx;
+                    continue;
+                }
                 const s = e.member.s orelse continue;
                 const p = for (s.sys.peripherals.items) |p| {
                     if (std.mem.eql(u8, p.name, es.device)) break p;
@@ -1268,6 +1346,16 @@ pub const Set = struct {
             };
             e.* = .{ .link = l, .index = @intCast(k), .member = &self.members[es.member], .device = es.device };
             l.ends[k] = e;
+            if (e.member.peer) |p| {
+                if (p.net != null) {
+                    diag.set("{s}:{s}: a scripted peer has one Ethernet end (its dev:net_*), and \"{s}\" has one already", .{ e.member.name, es.device, e.member.name });
+                    return error.BadSet;
+                }
+                const port = try p.netPort();
+                port.linkTo(.{ .ctx = e, .send = EthEnd.hookSend });
+                e.port = port;
+                continue;
+            }
             const s = e.member.s orelse continue;
             const p = for (s.sys.peripherals.items) |p| {
                 if (std.mem.eql(u8, p.name, es.device)) break p;
@@ -1310,6 +1398,17 @@ pub const Set = struct {
             };
             e.* = .{ .link = l, .index = @intCast(k), .member = &self.members[es.member], .device = es.device };
             l.ends[k] = e;
+            if (e.member.peer) |p| {
+                if (p.can != null) {
+                    diag.set("{s}:{s}: a scripted peer has one CAN end (its dev:can_*), and \"{s}\" has one already", .{ e.member.name, es.device, e.member.name });
+                    return error.BadSet;
+                }
+                const port = try p.canPort();
+                e.mode = port.mode;
+                port.linkTo(.{ .ctx = e, .send = CanEnd.hookSend, .online = CanEnd.hookOnline, .abort = CanEnd.hookAbort });
+                e.port = port;
+                continue;
+            }
             const s = e.member.s orelse continue;
             const p = for (s.sys.peripherals.items) |p| {
                 if (std.mem.eql(u8, p.name, es.device)) break p;
@@ -1330,6 +1429,26 @@ pub const Set = struct {
             e.mode = port.mode;
             port.linkTo(.{ .ctx = e, .send = CanEnd.hookSend, .online = CanEnd.hookOnline, .abort = CanEnd.hookAbort });
             e.port = port;
+        }
+    }
+
+    /// Start every scripted peer: its model's `create` runs, at set time 0,
+    /// its ends joined. Once, after `init` (a restore comes after it).
+    pub fn startPeers(self: *Set, diag: *Diagnostic) Error!void {
+        for (self.members) |*m| {
+            const p = m.peer orelse continue;
+            var ld: emu.lua_plugin.Diagnostic = .{};
+            p.start(&ld) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.PeerFailed => {
+                    diag.set("member \"{s}\": {s}", .{ m.name, ld.text() });
+                    return error.BadSet;
+                },
+            };
+            if (p.failure.message()) |msg| {
+                diag.set("member \"{s}\": {s}", .{ m.name, msg });
+                return error.BadSet;
+            }
         }
     }
 
@@ -1387,8 +1506,7 @@ pub const Set = struct {
     /// records as they come).
     pub fn logTo(self: *Set, e: *End, w: *Io.Writer) Io.Writer.Error!void {
         _ = self;
-        const s = e.member.s.?;
-        try input_log.writeHeader(w, s.inputIdentity(), s.retired());
+        try input_log.writeHeader(w, e.member.identity(), e.member.retired());
         e.log = w;
     }
 
@@ -1403,6 +1521,7 @@ pub const Set = struct {
         e.timeline.link = true;
         // The replay reset the stream: it answers through the timeline.
         e.rx.timeline = &e.timeline;
+        if (e.member.peer) |p| for (e.replay.?.arrivals) |a| try p.wake(a.key.at);
     }
 
     /// A link log of `kind` read for `m`, checked against its machine and
@@ -1430,8 +1549,7 @@ pub const Set = struct {
             diag.set("it is a link log of {s}, and this end's link carries {s}", .{ what(log.kind), what(kind) });
             return error.BadSet;
         }
-        const s = m.s.?;
-        if (log.check(s.inputIdentity(), &d)) |msg| {
+        if (log.check(m.identity(), &d)) |msg| {
             diag.set("{s}", .{msg});
             return error.BadSet;
         }
@@ -1455,8 +1573,7 @@ pub const Set = struct {
     /// Write `e`'s arrivals, a frame a record, as a link log to `w`.
     pub fn logEthTo(self: *Set, e: *EthEnd, w: *Io.Writer) Io.Writer.Error!void {
         _ = self;
-        const s = e.member.s.?;
-        try input_log.writeHeaderOf(w, .frames, s.inputIdentity(), s.retired());
+        try input_log.writeHeaderOf(w, .frames, e.member.identity(), e.member.retired());
         e.log = w;
     }
 
@@ -1469,6 +1586,7 @@ pub const Set = struct {
         var start: usize = 0;
         for (log.arrivals, 0..) |a, i| {
             try port.arrive(.{ .at = a.key.at, .ord = i, .data = log.data[start..a.end] });
+            if (e.member.peer) |p| try p.wake(a.key.at);
             start = a.end;
         }
         e.replaying = true;
@@ -1483,8 +1601,7 @@ pub const Set = struct {
     /// Write `e`'s arrivals (frames and confirmations) as a link log to `w`.
     pub fn logCanTo(self: *Set, e: *CanEnd, w: *Io.Writer) Io.Writer.Error!void {
         _ = self;
-        const s = e.member.s.?;
-        try input_log.writeHeaderOf(w, .can, s.inputIdentity(), s.retired());
+        try input_log.writeHeaderOf(w, .can, e.member.identity(), e.member.retired());
         e.flog.log = w;
     }
 
@@ -1500,17 +1617,28 @@ pub const Set = struct {
                 return error.BadSet;
             }
             try port.arrive(.{ .at = a.key.at, .ord = i, .data = log.data[start..a.end] });
+            if (e.member.peer) |p| try p.wake(a.key.at);
             start = a.end;
         }
         e.replaying = true;
     }
 
     /// One slice: every member that has not stopped runs to the slice's end
-    /// (`until`, set time), in the file's order; then the links carry what
-    /// was sent.
+    /// (`until`, set time), in the file's order -- a scripted peer handles
+    /// its events before it; then the links carry what was sent.
     pub fn step(self: *Set, until: u64) session_mod.RunError!void {
         for (self.members) |*m| {
             if (m.stop != null) continue;
+            if (m.peer) |p| {
+                p.runUntil(until);
+                // A script's error stops the set, as a plugin's stops a
+                // machine.
+                if (p.failure.message()) |msg| {
+                    m.stop = .{ .plugin_error = msg };
+                    m.stop_ns = until;
+                }
+                continue;
+            }
             const s = m.s orelse continue;
             const st = try s.runUntil(m.clock.ticksFor(until));
             if (st != .max_insns) {
@@ -1586,17 +1714,23 @@ pub const Set = struct {
     fn stopRuleMet(self: *Set) bool {
         var any = false;
         var all = true;
+        var machines: usize = 0;
         for (self.members) |m| {
+            // A peer stops only by its script's error, which ends the set
+            // whatever the rule; else it has no say in it.
+            if (m.peer != null and m.stop != null) return true;
             if (m.s == null) continue;
+            machines += 1;
             if (m.stop != null) any = true else all = false;
         }
         // Replayed alone: the other members are not there, so no rule
         // about them can be judged; the member stopping ends it, and the
-        // set's recorded end does (`run`).
-        if (self.replaying) return all;
+        // set's recorded end does (`run`) -- a peer's only end, so one
+        // whose logs record none does not start.
+        if (self.replaying) return if (machines > 0) all else self.replay_end == null;
         return switch (self.file.stop) {
             .any => any,
-            .all => all,
+            .all => all and machines > 0,
             .member => |i| self.members[i].s == null or self.members[i].stop != null,
         };
     }
