@@ -98,6 +98,17 @@
 #
 #   k64f/MK64F12.svd             cmsis-svd-data's (NXP's)
 #   sam3x/ATSAM3X8E.svd          cmsis-svd-data's (Atmel's), for the SAM3X
+#   gd32f1/usart_timer.elf       GigaDevice's GD32F10x standard peripheral
+#                                library (BSD-3-Clause; the files of
+#                                CommunityGD32Cores/gd32-pio-spl-package in
+#                                library/gd32f1/SHA256SUMS), its startup
+#                                file and SystemInit at 108 MHz, under
+#                                ladybug's own library/gd32f1/usart_timer.c
+#                                (the package has no examples): USART0,
+#                                TIMER1 against SysTick, a pin
+#   gd32f1/adc.elf               the same under library/gd32f1/adc.c: ADC0's
+#                                calibration and software-triggered
+#                                conversions
 #
 #   firmware/build_library.sh           build them
 #   firmware/build_library.sh --verify  only check what is present
@@ -199,6 +210,11 @@ CUBEWB_SUBS=(
     "Drivers/BSP/P-NUCLEO-WB55.Nucleo p-nucleo-wb55-nucleo-bsp ab57f80fa23df7c551953c43f30c3e48b0c606b4 2631673228cb24e271f10968a461cac2dca5c6fb779891b582b8807e2181a665"
 )
 # ST's own SVD (cmsis-svd-data has none for the WB): modm-io/cmsis-svd-stm32.
+GD32SPL_COMMIT=431ebdea002f24af68b61d18c2111d451b4d4dc7  # CommunityGD32Cores/gd32-pio-spl-package
+GD32F1_EXAMPLES=(
+    "usart_timer 27b988a648c9c85b467d8decb261ecc2030f385b517a64fc4c5fa754cc66c36c"
+    "adc c268dc550e833efc757218ca3e86fedbf0385bc97624341bc16d3ebb15eba5dc"
+)
 STSVD_COMMIT=e79021accd49bf19bd0b16065f5471fb073ff3ac
 WB55_SVD_SHA=cc5d40a8f9fa55398078609561b92b51d405d219a67ff951c8f2c6b6803d7b5a
 STM32WB_EXAMPLES=(
@@ -291,6 +307,10 @@ verify() {
     check "$U575_SVD_SHA" "$DEST/stm32u5/STM32U575.svd"
     check "$MK64F12_SVD_SHA" "$DEST/k64f/MK64F12.svd"
     check "$SAM3X8E_SVD_SHA" "$DEST/sam3x/ATSAM3X8E.svd"
+    for e in "${GD32F1_EXAMPLES[@]}"; do
+        set -- $e
+        check "${2:-}" "$DEST/gd32f1/$1.elf"
+    done
 }
 
 arm_toolchain() {
@@ -625,9 +645,48 @@ build_sam3x() {
     cp "$DL/sam3x/ATSAM3X8E.svd" "$DEST/sam3x/ATSAM3X8E.svd"
 }
 
+# GigaDevice's standard peripheral library for the GD32F10x as the
+# PlatformIO package carries it (pinned files, firmware/library/gd32f1/
+# SHA256SUMS), with ladybug's own applications from $SRCDIR/gd32f1: the
+# package has no examples. A GD32F103xB (GD32F10X_MD).
+gd32_tree() {
+    local t="$WORK/src/gd32f1" sum p
+    rm -rf "$t"; mkdir -p "$t"
+    while read -r sum p; do
+        fetch "https://raw.githubusercontent.com/CommunityGD32Cores/gd32-pio-spl-package/$GD32SPL_COMMIT/$p" "$sum" "$DL/gd32f1/spl/$p"
+        cp "$DL/gd32f1/spl/$p" "$t/$(basename "$p")"
+    done < "$SRCDIR/gd32f1/SHA256SUMS"
+    echo "$t"
+}
+
+build_gd32f1() {
+    local tc; tc="$(arm_toolchain)" || exit 1
+    local t; t="$(gd32_tree)" || exit 1
+    local mcu=(-mcpu=cortex-m3 -mthumb -mfloat-abi=soft) name f o
+    local cflags=("${mcu[@]}" -std=gnu11 -Os -ffunction-sections -fdata-sections -Wall --specs=nano.specs
+        -DGD32F10X_MD -DUSE_STDPERIPH_DRIVER -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. -I"$SRCDIR/gd32f1" -I"$t")
+    for name in usart_timer adc; do
+        local b="$WORK/build/gd32f1/$name" objs=()
+        rm -rf "$b"; mkdir -p "$b"
+        for f in "$SRCDIR/gd32f1/$name.c" "$t"/system_gd32f10x.c "$t"/gd32f10x_*.c; do
+            o="$b/$(basename "${f%.*}").o"
+            "$tc/bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$f" -o "$o"
+            objs+=("$o")
+        done
+        "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -x assembler-with-cpp -c "$t/startup_gd32f10x_md.S" -o "$b/startup.o"
+        "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -T "$SRCDIR/gd32f1/gd32f103xb.ld" \
+            --specs=nosys.specs --specs=nano.specs -static -Wl,--gc-sections -Wl,--build-id=none \
+            -Wl,--no-warn-rwx-segments -Wl,-Map="$b/$name.map" "$b/startup.o" "${objs[@]}" \
+            -Wl,--start-group -lc -lm -Wl,--end-group -o "$b/$name.elf"
+        mkdir -p "$DEST/gd32f1"
+        cp "$b/$name.elf" "$DEST/gd32f1/$name.elf"
+    done
+    "$tc/bin/arm-none-eabi-size" "$DEST"/gd32f1/*.elf >&2
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; build_stm32wb; build_stm32u5; build_k64f; build_sam3x; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; build_stm32wb; build_stm32u5; build_k64f; build_sam3x; build_gd32f1; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     rp2040) build_rp2040 ;;
     stm32h7) build_stm32h7 ;;
     stm32f0) build_stm32f0 ;;
@@ -636,5 +695,6 @@ case "${1:-}" in
     stm32u5) build_stm32u5 ;;
     k64f) build_k64f ;;
     sam3x) build_sam3x ;;
-    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0|stm32wb|stm32u5|k64f|sam3x]" >&2; exit 2 ;;
+    gd32f1) build_gd32f1 ;;
+    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0|stm32wb|stm32u5|k64f|sam3x|gd32f1]" >&2; exit 2 ;;
 esac

@@ -3629,6 +3629,171 @@ test "stm32 WB RCC and PWR: the ready bits, the prescaler-applied flags and VOSF
     try testing.expectEqualStrings("hi!hi", ts.out.buffered());
     try testing.expect(IrqLevels.level[57]);
 }
+test "stm32 ADC, the F1's (and the GD32F10x's): calibration, software-triggered and ADON-rewritten conversions, scan, the internal channels, alignment, injected, the interrupt, continuous (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m3", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "adc1", "plugin": "lib-stm32", "model": "adc", "base": "0x40012400", "size": "0x400", "irq": 18,
+        \\      "args": { "layout": "f1", "channels": { "0": 1000, "1": 3000, "17": 1500 }, "period": 500 } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    const a = 0x4001_2400;
+    const trig: u32 = 0x001e_0000; // EXTTRIG, EXTSEL 7 (SWSTART)
+    try testing.expectEqual(0xfff, try ts.load(a + 0x24));
+    // SWSTART with ADON clear converts nothing; the bit reads 0.
+    try ts.store(a + 0x08, trig | 0x0040_0000);
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    try testing.expectEqual(trig, try ts.load(a + 0x08));
+    // ADON, then the calibration: RSTCAL and CAL read 0 at once.
+    try ts.store(a + 0x08, trig | 0x1);
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    try ts.store(a + 0x08, trig | 0x9);
+    try ts.store(a + 0x08, trig | 0x5);
+    try testing.expectEqual(trig | 0x1, try ts.load(a + 0x08));
+    // SQ1 = channel 1, by SWSTART: EOC and STRT, DR, EOC cleared by the read.
+    try ts.store(a + 0x34, 1);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expectEqual(3000, try ts.load(a + 0x4c));
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+    try ts.store(a + 0x00, 0); // rc_w0
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    // Without EXTTRIG, or with another EXTSEL, SWSTART starts nothing.
+    try ts.store(a + 0x08, 0x000e_0001 | 0x0040_0000);
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    try ts.store(a + 0x08, 0x0010_0001 | 0x0040_0000);
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    // 1 written to an ADON that is 1, nothing else changed: a conversion
+    // (RM0008's CR2). With another bit changed, none.
+    try ts.store(a + 0x34, 0);
+    try ts.store(a + 0x08, 0x0010_0001);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expectEqual(1000, try ts.load(a + 0x4c));
+    try ts.store(a + 0x00, 0);
+    try ts.store(a + 0x08, trig | 0x1);
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    // A channel with no value reads args.value's default; VREFINT reads 0
+    // until TSVREFE, then its value; the temperature sensor its default.
+    try ts.store(a + 0x34, 5);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(2048, try ts.load(a + 0x4c));
+    try ts.store(a + 0x34, 17);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(0, try ts.load(a + 0x4c));
+    try ts.store(a + 0x08, trig | 0x0080_0001);
+    try ts.store(a + 0x08, trig | 0x00c0_0001);
+    try testing.expectEqual(1500, try ts.load(a + 0x4c));
+    try ts.store(a + 0x34, 16);
+    try ts.store(a + 0x08, trig | 0x00c0_0001);
+    try testing.expectEqual(1775, try ts.load(a + 0x4c));
+    // Scan: L = 2 (three conversions), SQ1-3 = 0, 1, 0... DR keeps the
+    // last, SQ3 = channel 1. Without SCAN only SQ1 is converted.
+    try ts.store(a + 0x2c, 2 << 20);
+    try ts.store(a + 0x34, 0 | (0 << 5) | (1 << 10));
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(1000, try ts.load(a + 0x4c));
+    try ts.store(a + 0x04, 0x100);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(3000, try ts.load(a + 0x4c));
+    // Left-aligned.
+    try ts.store(a + 0x08, trig | 0x0040_0801);
+    try testing.expectEqual(3000 << 4, try ts.load(a + 0x4c));
+    try ts.store(a + 0x08, trig | 0x1);
+    // Injected: JL = 1, the last two fields of JSQR (JSQ3 = 1, JSQ4 = 0),
+    // JOFR1 = 100: JDR1 = 2900, JDR2 = 1000; JEOC, JSTRT and the F1's EOC.
+    try ts.store(a + 0x00, 0);
+    try ts.store(a + 0x14, 100);
+    try ts.store(a + 0x38, (1 << 20) | (1 << 10) | (0 << 15));
+    try ts.store(a + 0x08, trig | 0xf001 | 0x0020_0000);
+    try testing.expectEqual(0xe, try ts.load(a + 0x00));
+    try testing.expectEqual(2900, try ts.load(a + 0x3c));
+    try testing.expectEqual(1000, try ts.load(a + 0x40));
+    try ts.store(a + 0x00, 0);
+    // The interrupt: EOC and EOCIE, down when DR is read.
+    try ts.store(a + 0x04, 0x20);
+    try testing.expect(!IrqLevels.level[18]);
+    try ts.store(a + 0x34, 0);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expect(IrqLevels.level[18]);
+    try testing.expectEqual(1000, try ts.load(a + 0x4c));
+    try testing.expect(!IrqLevels.level[18]);
+    // Continuous: the next conversion is done args.period instructions
+    // after the last, until CONT is cleared.
+    try ts.store(a + 0x08, trig | 0x0040_0003);
+    try testing.expectEqual(1000, try ts.load(a + 0x4c));
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+    ts.clock += 499;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+    ts.clock += 1;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expect(IrqLevels.level[18]);
+    _ = try ts.load(a + 0x4c);
+    try ts.store(a + 0x08, trig | 0x1);
+    ts.clock += 2000;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+}
+
+test "stm32 ADC, the F2/F4's: three ADCs a page, SWSTART without a trigger enable, the resolution, CSR and CCR's internal-channel enables (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "adc", "plugin": "lib-stm32", "model": "adc", "base": "0x40012000", "size": "0x400", "irq": 18,
+        \\      "args": { "layout": "f4", "channels": { "3": 4095 }, "value": 100 } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    const a = 0x4001_2000;
+    // ADC1: ADON, SQ1 = 3, SWSTART (bit 30; it reads 0).
+    try ts.store(a + 0x08, 0x1);
+    try ts.store(a + 0x34, 3);
+    try ts.store(a + 0x08, 0x4000_0001);
+    try testing.expectEqual(0x1, try ts.load(a + 0x08));
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    // ADC2 (0x100) is its own: nothing converted there yet.
+    try testing.expectEqual(0, try ts.load(a + 0x100));
+    try ts.store(a + 0x108, 0x1);
+    try ts.store(a + 0x108, 0x4000_0001);
+    // CSR: each ADC's flags, a byte each.
+    try testing.expectEqual(0x1212, try ts.load(a + 0x300));
+    try testing.expectEqual(4095, try ts.load(a + 0x4c));
+    try testing.expectEqual(100, try ts.load(a + 0x14c));
+    try testing.expectEqual(0x1010, try ts.load(a + 0x300));
+    // RES = 8 bits: the value's top eight; left-aligned at bit 8.
+    try ts.store(a + 0x04, 2 << 24);
+    try ts.store(a + 0x08, 0x4000_0001);
+    try testing.expectEqual(255, try ts.load(a + 0x4c));
+    try ts.store(a + 0x08, 0x4000_0801);
+    try testing.expectEqual(255 << 8, try ts.load(a + 0x4c));
+    try ts.store(a + 0x04, 0);
+    try ts.store(a + 0x08, 0x1);
+    // VREFINT (17) reads 0 until CCR's TSVREFE; VBAT (18) until VBATE.
+    try ts.store(a + 0x34, 17);
+    try ts.store(a + 0x08, 0x4000_0001);
+    try testing.expectEqual(0, try ts.load(a + 0x4c));
+    try ts.store(a + 0x304, 0x0080_0000);
+    try testing.expectEqual(0x0080_0000, try ts.load(a + 0x304));
+    try ts.store(a + 0x08, 0x4000_0001);
+    try testing.expectEqual(1502, try ts.load(a + 0x4c));
+    // Injected by JSWSTART (bit 22): JEOC and JSTRT, not EOC.
+    try ts.store(a + 0x00, 0);
+    try ts.store(a + 0x38, 3 << 15);
+    try ts.store(a + 0x08, 0x0040_0001);
+    try testing.expectEqual(0xc, try ts.load(a + 0x00));
+    try testing.expectEqual(4095, try ts.load(a + 0x3c));
+    // The one interrupt line: ADC3's EOC with its EOCIE.
+    try testing.expect(!IrqLevels.level[18]);
+    try ts.store(a + 0x204, 0x20);
+    try ts.store(a + 0x208, 0x1);
+    try ts.store(a + 0x208, 0x4000_0001);
+    try testing.expect(IrqLevels.level[18]);
+    try testing.expectEqual(100, try ts.load(a + 0x24c));
+    try testing.expect(!IrqLevels.level[18]);
+}
+
 test "stm32 ICACHE: CACHEINV is a command, BSYENDF is set by an invalidation and cleared through FCR (M33 FT-7 proofreading)" {
     const ts = try TestSys.init(
         \\{ "arch": "armv8m.main", "cpu": "cortex-m33", "memory": [],

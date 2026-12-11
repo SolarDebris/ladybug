@@ -9781,17 +9781,67 @@ and are kept, so they have gaps.
   (not changed here); (2) an Arduino-core image carries no family
   string at all, so without an SVD the family must be given.
 
-  *Not done in FT-7 (2026-12-11):* GD32 (item 3), and item 4 -- an ADC
-  model for the families without one and wiring the bxCAN `can` model
-  into more families. Neither was started: the WB, U5, K64F and SAM3X
-  each took their unit tests, a gate case per claim and a comparison of
-  every reused struct, and a fifth family or a new ADC model done to
-  that standard did not fit in what was left of this session. For
-  whoever takes them: GD32F1/F4 would start from the `f1`/`f4` branches
-  with GigaDevice's SVDs (cmsis-svd-data has data/GigaDevice) for the
-  struct comparison; K64F-RIOT-ADC and the two SAM3 ADC tests are
-  ready-made images for an ADC (the K64F's spins in
-  kinetis_adc_calibrate reading ADC0 at 0x4003b000).
+  *Design, the GD32F10x, the ADC and bxCAN (2026-12-11).* The GD32F103
+  is sold as the STM32F103's equal, and gd32f10x_*.h against stm32f1xx.h
+  bears it out register by register for everything the F1's models
+  implement: so no new model, a family (`gd32f1`, matched by "gd32f10")
+  whose manifest entries put GigaDevice's names (RCU, FMC, PMU, TIMERx;
+  instances from 0) on the `f1` models, each entry saying where the part
+  differs. The reference is GigaDevice's header and the firmware library
+  running: QEMU has no GD32F1. No pinned source has GigaDevice's examples
+  (the PlatformIO SPL package has the library only), so the image is
+  ladybug's own main under the vendor's startup, SystemInit and library
+  -- said in the docs. The ADC: none of the STM32 families had one. One
+  model, `adc`, with the F1's layout (also the GD32's) and the F2/F4's
+  (three ADCs and the common registers in a page); the newer ADC (ADRDY,
+  ADSTART: F0, L0, L4, G4, H7, WB, U5) is another model and is not in
+  this item. bxCAN's `can` goes to the families whose parts have bxCAN at
+  0x40006400 with four vectors (F7, L4, GD32F10x); not the F0 (one
+  vector for the four lines).
+
+  *Done (2026-12-11).* **GD32F10x**: family `gd32f1`, ten manifest
+  entries on stm32.lua's models, no model code. Where it differs from the
+  STM32F1, exactly: (1) names only -- every register the models implement
+  is at the STM32F1's offset with the STM32F1's bits (RCU CTL/CFG0/BDCTL/
+  RSTSCK, PMU, FMC WS/KEY0/STAT0/CTL0/ADDR0, GPIO, USART, TIMER, I2C,
+  SPI, CAN, ADC), instances numbered from 0. How far that was compared:
+  the register maps of all of them; the bit definitions of RCU, PMU,
+  USART and ADC; I2C, SPI, CAN, TIMER, GPIO and FMC by their maps and
+  not bit by bit, and the images drive only GPIO and TIMER of those;
+  (2) RCU_CFG0 has PLLMF[4]
+  (bit 27; 29 on a connectivity part), ADCPSC[2] (28) and a two-bit USBD
+  prescaler, and there is RCU_DSV (0x34): storage, read back -- the
+  library's 108 MHz SystemInit (PLL x27) and rcu_clock_freq_get work on
+  it; (3) FMC has WSEN (0xfc) and PID (0x100), not modelled (read 0),
+  and the GD32F10x needs no flash wait states (nothing depends on it);
+  (4) the ADC's OVSAMPCTL (HD parts and later) is not modelled. Images:
+  `firmware/build_library.sh gd32f1` builds gd32f1/usart_timer.elf and
+  adc.elf (pinned hashes; the library's files pinned in
+  firmware/library/gd32f1/SHA256SUMS). Gate: gd32-usart-timer and
+  gd32-adc, both from the image alone, asserting cortex-m3. No
+  machines/ file: the family is not one board. **ADC**: `adc` in
+  stm32.lua, wired for stm32f1 (ADC1, ADC3), gd32f1 (ADC0, ADC2) and
+  stm32f2/f4 (ADC1-3 as one page); a unit test per layout. Under real
+  firmware: the GD32 library (gd32-adc) and P2IM's two STM32F103 tests
+  (f103-arduino-adc, f103-nuttx-adc -- NuttX's driver relies on RM0008's
+  "1 written to a set ADON starts a conversion", which the model has).
+  The F4 layout is unit-tested only (RM0090 and the header): no F4 image
+  with an ADC is in the gate. library_check.py's cases can now name a
+  family and set a model's arguments. **bxCAN**: stm32f7 (28 banks) and
+  stm32l4 (14) added to stm32.bxcan, gd32f1.can; a modellib test for the
+  wiring and for its absence on the FDCAN families. No F7, L4 or GD32
+  CAN image is in the gate: the model's behaviour is FT-12's F407 check.
+
+  *Left in FT-7 (2026-12-11):* the GD32F4xx (its RCU and PMU differ from
+  the STM32F4's in more than names: not started); the newer STM32 ADC
+  for F0/L0/L4/G4/H7/WB/U5, and an ADC for the K64F and the SAM3X
+  (K64F-RIOT-ADC spins in kinetis_adc_calibrate reading ADC0 at
+  0x4003b000; SAM3-RIOT-ADC and ARDUINO-SAM3-ADC are ready-made images);
+  the F1's ADC2 (it shares ADC1's vector, and two instances on one line
+  are not ORed); the F0's CAN. Finding: scaffold's default RAM for an
+  image-only STM32F1 leaves NUTTX-F103-ADC storing just under 0x20005000
+  outside it (logged as unmapped; the test still passes) -- scaffold's
+  sizing, not changed here.
 
   *Proofreading (2026-12-11).* Six findings, each fixed with its test
   first. (1) Bug, the Kinetis PIT: a channel's base never moved on an

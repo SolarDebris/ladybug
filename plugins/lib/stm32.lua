@@ -1850,6 +1850,173 @@ function can.write(self, dev, offset, size, value)
   can_irq(self, dev)
 end
 
+-- ---------------- adc ----------------
+-- The 12-bit ADC of the F1 (RM0008 ch. 11; the GD32F10x's has the same
+-- registers and bits, gd32f10x_adc.h) and of the F2/F4 (RM0090 ch. 13).
+-- args.layout f1: one ADC a page. f4: ADC1-3 at 0x000, 0x100 and 0x200 of
+-- one page on one interrupt, the common CSR (0x300, read-only) and CCR
+-- (0x304).
+--   SR 0x00 (rc_w0): EOC 1, JEOC 2, JSTRT 3, STRT 4; CR1 0x04: EOCIE 5,
+--   JEOCIE 7, SCAN 8, the F4's RES 24-25; CR2 0x08: ADON 0, CONT 1, ALIGN 11
+--   and, F1: CAL 2 and RSTCAL 3 (commands, done at once: they read 0),
+--   JEXTSEL 12-14, JEXTTRIG 15, EXTSEL 17-19, EXTTRIG 20, JSWSTART 21,
+--   SWSTART 22, TSVREFE 23; F4: JSWSTART 22, SWSTART 30 (TSVREFE 23 and
+--   VBATE 22 in CCR); SMPRx, JOFRx 0x14-0x20, HTR, LTR, SQR1-3 0x2c-0x34,
+--   JSQR 0x38, JDR1-4 0x3c-0x48, DR 0x4c.
+-- A regular conversion starts on SWSTART with ADON set -- on the F1 only
+-- if EXTTRIG is set and EXTSEL is 7 (SWSTART), and also when 1 is written
+-- to an ADON that is 1 with nothing else in CR2 changed -- and is done at
+-- once: SQ1 alone, or with SCAN the L+1 channels of SQR1-3, DR keeping the
+-- last; EOC and STRT set, EOC cleared by reading DR. With CONT the next is
+-- done args.period instructions (default 1000) later, and so on. An
+-- injected conversion (JSWSTART; F1: JEXTTRIG and JEXTSEL 7) fills JDR1..
+-- with the JL+1 last channels of JSQR less their JOFRx, and sets JEOC and
+-- JSTRT (the F1 EOC too: its EOC is for either group).
+-- A channel reads args.channels["N"] (0-4095), or args.value (default
+-- 2048); 16 and 17 (the temperature sensor and VREFINT; the F4's 18,
+-- VBAT) read 0 unless TSVREFE (VBATE) is set, and default to the
+-- datasheets' typical values at 3.3 V. The result is cut to RES bits and
+-- left-aligned if ALIGN. The interrupt is EOC and EOCIE, or JEOC and
+-- JEOCIE, of any of the page's ADCs.
+local adc = {}
+local ADC_LAY = {
+  f1 = { units = 1, sw = 22, jsw = 21, internal = { [16] = 1775, [17] = 1489 } },
+  f4 = { units = 3, sw = 30, jsw = 22, internal = { [16] = 943, [17] = 1502, [18] = 1024 } },
+}
+local function adc_irq(self, dev)
+  local level = false
+  for _, u in ipairs(self.u) do
+    local cr1 = u.r[0x04] or 0
+    if (u.sr & 0x2 ~= 0 and cr1 & 0x20 ~= 0) or (u.sr & 0x4 ~= 0 and cr1 & 0x80 ~= 0) then level = true end
+  end
+  dev:irq(0, level)
+end
+local function adc_sample(self, u, ch)
+  local def = self.lay.internal[ch]
+  if def then
+    local on
+    if self.f4 then on = (self.ccr >> (ch == 18 and 22 or 23)) & 1 else on = ((u.r[0x08] or 0) >> 23) & 1 end
+    if on == 0 then return 0 end
+  end
+  local v = self.values[ch] or def or self.value
+  if self.f4 then v = v >> (2 * (((u.r[0x04] or 0) >> 24) & 3)) end
+  return v
+end
+local function adc_regular(self, dev, u)
+  local n = 1
+  if (u.r[0x04] or 0) & 0x100 ~= 0 then n = (((u.r[0x2c] or 0) >> 20) & 0xf) + 1 end
+  local v = 0
+  for i = 1, n do
+    local reg = i <= 6 and 0x34 or (i <= 12 and 0x30 or 0x2c)
+    v = adc_sample(self, u, ((u.r[reg] or 0) >> (5 * ((i - 1) % 6))) & 0x1f)
+  end
+  if (u.r[0x08] or 0) & 0x800 ~= 0 then
+    local res = self.f4 and (((u.r[0x04] or 0) >> 24) & 3) or 0
+    v = v << (res == 3 and 2 or 4 + 2 * res)
+  end
+  u.dr = v & 0xffff
+  u.sr = u.sr | 0x12
+end
+local function adc_injected(self, dev, u)
+  local jsqr = u.r[0x38] or 0
+  local n = ((jsqr >> 20) & 3) + 1
+  for i = 1, n do
+    local v = adc_sample(self, u, (jsqr >> (5 * (4 - n + i - 1))) & 0x1f)
+    u.jdr[i] = (v - ((u.r[0x10 + 4 * i] or 0) & 0xfff)) & 0xffff
+  end
+  u.sr = u.sr | 0xc | (self.f4 and 0 or 0x2)
+end
+function adc.create(dev, args)
+  local lay = ADC_LAY[args.layout or "f1"]
+  if not lay then dev:log("adc: args.layout must be f1 or f4, not " .. tostring(args.layout)); return nil end
+  local self = { lay = lay, f4 = lay.units == 3, values = {}, value = (num(args.value) or 2048) & 0xfff,
+                 period = num(args.period) or 1000 }
+  if self.period < 1 then self.period = 1 end
+  for k, v in pairs(args.channels or {}) do
+    local ch = num(k)
+    if not ch or ch < 0 or ch > 18 or not num(v) then dev:log("adc: args.channels: \"" .. tostring(k) .. "\" must be a channel 0-18 and a value"); return nil end
+    self.values[ch] = num(v) & 0xfff
+  end
+  adc.reset(self, dev)
+  return self
+end
+function adc.reset(self, dev, kind)
+  self.u, self.ccr = {}, 0
+  for i = 1, self.lay.units do
+    self.u[i] = { r = { [0x24] = 0xfff }, sr = 0, dr = 0, jdr = { 0, 0, 0, 0 } }
+    dev:cancel(i - 1)
+  end
+end
+function adc.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v = 0
+  if self.f4 and w >= 0x300 then
+    if w == 0x300 then for i, u in ipairs(self.u) do v = v | ((u.sr & 0x3f) << (8 * (i - 1))) end
+    elseif w == 0x304 then v = self.ccr end
+    return extract(v, offset, size)
+  end
+  local u = self.u[(w >> 8) + 1]
+  if not u then return 0 end
+  local r = w & 0xff
+  if r == 0x00 then v = u.sr
+  elseif r == 0x4c then
+    v = u.dr
+    if u.sr & 0x2 ~= 0 then u.sr = u.sr & ~0x2; adc_irq(self, dev) end
+  elseif r >= 0x3c and r <= 0x48 then v = u.jdr[(r - 0x3c) // 4 + 1]
+  elseif r <= 0x38 then v = u.r[r] or 0 end
+  return extract(v, offset, size)
+end
+function adc.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  if self.f4 and w >= 0x300 then
+    if w == 0x304 then self.ccr = merge(self.ccr, offset, size, value) & 0x00c3df1f end
+    return
+  end
+  local idx = (w >> 8) + 1
+  local u = self.u[idx]
+  if not u then return end
+  local r = w & 0xff
+  if r == 0x00 then
+    u.sr = u.sr & merge(0xffffffff, offset, size, value)
+  elseif r == 0x08 then
+    local lay = self.lay
+    local old = u.r[0x08] or 0
+    local nv = merge(old, offset, size, value)
+    local cmd = (1 << lay.sw) | (1 << lay.jsw) | (self.f4 and 0 or 0xc)
+    local kept = nv & ~cmd
+    local on = old & 1 ~= 0
+    local reg = nv & (1 << lay.sw) ~= 0
+    local inj = nv & (1 << lay.jsw) ~= 0
+    if not self.f4 then
+      reg = reg and nv & 0x100000 ~= 0 and (nv >> 17) & 7 == 7
+      inj = inj and nv & 0x8000 ~= 0 and (nv >> 12) & 7 == 7
+      -- 1 written to an ADON that is 1, nothing else changed: a conversion.
+      if on and kept == old and merge(0, offset, size, value) & 1 ~= 0 and offset & 3 == 0 and nv & cmd == 0 then reg = true end
+    end
+    u.r[0x08] = kept
+    if on and kept & 1 ~= 0 then
+      if reg then
+        adc_regular(self, dev, u)
+        if kept & 0x2 ~= 0 then dev:schedule(idx - 1, dev:icount() + self.period) end
+      end
+      if inj then adc_injected(self, dev, u) end
+    end
+    if kept & 0x3 ~= 0x3 then dev:cancel(idx - 1) end
+  elseif r >= 0x3c then
+    return
+  else
+    u.r[r] = merge(u.r[r] or 0, offset, size, value)
+  end
+  adc_irq(self, dev)
+end
+function adc.tick(self, dev, key, now)
+  local u = self.u[key + 1]
+  if not u or (u.r[0x08] or 0) & 0x3 ~= 0x3 then return end
+  adc_regular(self, dev, u)
+  dev:schedule(key, now + self.period)
+  adc_irq(self, dev)
+end
+
 -- ---------------- icache ----------------
 -- The instruction cache's registers (U5/H5/L5; RM0456 ch. 8): CR 0x00 (EN 0
 -- and WAYSEL 2 as written, the monitors' bits 16-19; CACHEINV 1 is a
@@ -1951,4 +2118,4 @@ function tim.write(self, dev, offset, size, value)
 end
 
 return { name = "lib-stm32", models = { rcc = rcc, pwr = pwr, flash = flash, gpio = gpio, usart = usart, tim = tim, regfile = regfile,
-  i2c = i2c, spi = spi, dma = dma, dmamux = dmamux, dma_ch = dmac, exti = exti, can = can, icache = icache } }
+  i2c = i2c, spi = spi, dma = dma, dmamux = dmamux, dma_ch = dmac, exti = exti, can = can, icache = icache, adc = adc } }

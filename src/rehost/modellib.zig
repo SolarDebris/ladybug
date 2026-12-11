@@ -687,6 +687,49 @@ test "the shipped manifest knows the STM32U5: its SVD's device, the non-secure b
     // The U5's SPI is the H7's generation: no model claims it.
     try testing.expectEqual(0, (try lib.match(aa, "stm32u5", "SPI1", 0x4001_3000, 0x400, &amb)).len);
 }
+test "the GD32F10x family, the ADC and bxCAN where the parts have them (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    // GigaDevice's names (RCU, FMC, PMU; USART0, TIMER1, CAN0, ADC0: from 0)
+    // on the STM32F1's models, at the STM32F1's bases and interrupts.
+    try testing.expectEqualStrings("gd32f1", lib.familyOfDevice("GD32F103xx").?);
+    try testing.expectEqualStrings("gd32f1", lib.familyOfImage("..\x00GD32F10x USART0: CK_SYS %lu\x00..").?.id);
+    try testing.expectEqualStrings("gd32f1.rcu", (try lib.match(aa, "gd32f1", "RCU", 0x4002_1000, 0x400, &amb))[0].model.id);
+    try testing.expectEqualStrings("gd32f1.fmc", (try lib.match(aa, "gd32f1", "FMC", 0x4002_2000, 0x400, &amb))[0].model.id);
+    try testing.expectEqualStrings("gd32f1.pmu", (try lib.match(aa, "gd32f1", "PMU", 0x4000_7000, 0x400, &amb))[0].model.id);
+    const us0 = try lib.match(aa, "gd32f1", "USART0", 0x4001_3800, 0x400, &amb);
+    try testing.expectEqualStrings("gd32f1.usart", us0[0].model.id);
+    try testing.expectEqual(37, us0[0].irq.?);
+    try testing.expectEqual(38, (try lib.match(aa, "gd32f1", "USART1", 0x4000_4400, 0x400, &amb))[0].irq.?);
+    try testing.expectEqual(28, (try lib.match(aa, "gd32f1", "TIMER1", 0x4000_0000, 0x400, &amb))[0].irq.?);
+    try testing.expectEqualStrings("gd32f1.can", (try lib.match(aa, "gd32f1", "CAN0", 0x4000_6400, 0x400, &amb))[0].model.id);
+    const a0 = try lib.match(aa, "gd32f1", "ADC0", 0x4001_2400, 0x400, &amb);
+    try testing.expectEqualStrings("gd32f1.adc", a0[0].model.id);
+    try testing.expectEqual(18, a0[0].irq.?);
+    // The STM32 ADCs: the F1's a page each, the F2/F4's three in one.
+    try testing.expectEqualStrings("stm32.adc_f1", (try lib.match(aa, "stm32f1", "ADC1", 0x4001_2400, 0x400, &amb))[0].model.id);
+    try testing.expectEqualStrings("stm32.adc_f4", (try lib.match(aa, "stm32f4", "ADC1", 0x4001_2000, 0x400, &amb))[0].model.id);
+    try testing.expectEqualStrings("stm32.adc_f4", (try lib.match(aa, "stm32f2", null, 0x4001_2000, 0x400, &amb))[0].model.id);
+    // bxCAN: the F7's and the L4's CAN1, as the F4's (28 banks) and the
+    // F1's (14).
+    for ([_][]const u8{ "stm32f1", "stm32f2", "stm32f4", "stm32f7", "stm32l4" }) |f| {
+        const c = try lib.match(aa, f, "CAN1", 0x4000_6400, 0x400, &amb);
+        try testing.expectEqualStrings("stm32.bxcan", c[0].model.id);
+        try testing.expectEqual(4, c[0].irqs.?.array.items.len);
+        try testing.expectEqual(19, c[0].irqs.?.array.items[0].integer);
+    }
+    // No bxCAN on the parts with FDCAN or none.
+    for ([_][]const u8{ "stm32g4", "stm32h7", "stm32wb", "stm32u5", "stm32l0" }) |f|
+        try testing.expectEqual(0, (try lib.match(aa, f, null, 0x4000_6400, 0x400, &amb)).len);
+}
+
 test "the shipped manifest knows the Kinetis K64F: NXP's SVD device, RIOT's board string, its map, the PIT's four lines (M33 FT-7)" {
     var diag: []const u8 = "";
     const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });

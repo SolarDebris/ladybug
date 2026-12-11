@@ -293,6 +293,30 @@ EXAMPLES = {
                  ["main(): This is RIOT!"]),
     "k64-timer": (os.path.join(P2IM_UNIT, "K64F/K64F-RIOT-TIMER/K64F-RIOT-TIMER.elf"), K64_SVD, None, 300_000,
                   ["main(): This is RIOT!"]),
+    # The GD32F10x (PLAN.md M33 FT-7): GigaDevice's firmware library under
+    # ladybug's own two applications (firmware/build_library.sh gd32f1),
+    # from the image alone -- the family by the banner's "GD32F10x". The
+    # console is what the library computes from the registers: 108 MHz
+    # through PLLMF's fifth bit, BAUD 0x3aa (108 MHz / 115200), TIMER1's
+    # 1 kHz updates against SysTick's 100 ms.
+    "gd32-usart-timer": (os.path.join(LIB, "gd32f1/usart_timer.elf"), None, None, 30_000_000,
+                         ["GD32F10x USART0: CK_SYS 108000000 AHB 108000000 APB1 54000000 APB2 108000000\r\n"
+                          "RCU_CFG0 082b040a BAUD 03aa\r\n100 ms of SysTick: TIMER1 99 updates\r\necho: hello\r\nGD32 test finished\r\n"]),
+    # The ADC: the library's calibration (both waits end; CTL1 reads back
+    # without the command bits), its conversions of two pins' values, the
+    # internal channels' defaults, EOC cleared by the read (STAT 10: STRT),
+    # the interrupt on a left-aligned conversion (3000 << 4).
+    "gd32-adc": (os.path.join(LIB, "gd32f1/adc.elf"), None, None, 3_000_000,
+                 ["GD32F10x ADC0 calibrated: STAT 0 CTL1 9e0001\r\nPA0 1000 PA1 3000\r\ntemperature 1775 reference 1489\r\n"
+                  "PA0 again 1000, STAT 10\r\ninterrupts 1, PA1 left-aligned bb80\r\nGD32 ADC test finished\r\n"]),
+    # The STM32F1's ADC under real STM32F103 firmware (P2IM's unit tests):
+    # Arduino's analogRead polls EOC after SWSTART and prints volts of 5
+    # (1000 / 4095 * 5); NuttX's driver starts each conversion by writing 1
+    # to a set ADON and takes the sample in the EOC interrupt.
+    "f103-arduino-adc": (os.path.join(P2IM_UNIT, "F103/ARDUINO-F103-ADC/ARDUINO-F103-ADC.elf"), None, None, 3_000_000,
+                         ["1.22\r\n1.22\r\n"]),
+    "f103-nuttx-adc": (os.path.join(P2IM_UNIT, "F103/NUTTX-F103-ADC/NUTTX-F103-ADC.elf"), None, None, 20_000_000,
+                       ["Opening the ADC device: /dev/adc0\r\nSample:\r\n1: channel: 0 value: 1000\r\n"]),
     "sam3-usart": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART/SAM3-RIOT-USART.elf"), SAM3_SVD, None, 300_000, SAM3_HELLO),
     "sam3-usart-image": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART/SAM3-RIOT-USART.bin"), None, None, 300_000, SAM3_HELLO),
     "sam3-usart-read": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART-Read/SAM3-RIOT-USART-Read.elf"), SAM3_SVD, None, 300_000,
@@ -527,6 +551,10 @@ EXAMPLE_RUNS = {
     # From the image alone the core is the family's too (machine_file's
     # cpu_aliases: k64f, sam3x).
     "k64-usart-image": {"cpu": "cortex-m4"},
+    "gd32-usart-timer": {"cpu": "cortex-m3", "console_in": "hello\n", "end": "GD32 test finished\r\n"},
+    "gd32-adc": {"cpu": "cortex-m3", "end": "GD32 ADC test finished\r\n", "args": {"adc0": {"channels": {"0": 1000, "1": 3000}}}},
+    "f103-arduino-adc": {"family": "stm32f1", "args": {"adc1": {"value": 1000}}},
+    "f103-nuttx-adc": {"family": "stm32f1", "args": {"adc1": {"channels": {"0": 1000}}}},
     "sam3-usart-image": {"cpu": "cortex-m3"},
     "k64-usart-read": {"console_in": "0123456789", "mmio_log": "0x4006a000+0x1000",
                        "check": k64_usart_read("0123456789")},
@@ -704,7 +732,9 @@ def example(lb, name, tmp):
     image, svd, rom, budget, want = EXAMPLES[name]
     t0 = time.time()
     out = os.path.join(tmp, name)
-    rc, sj, err = jrun(lb, ["scaffold", image, "--out", out, "--force"] + (["--svd", svd] if svd else []))
+    fam = EXAMPLE_RUNS.get(name, {}).get("family")
+    rc, sj, err = jrun(lb, ["scaffold", image, "--out", out, "--force"] + (["--svd", svd] if svd else [])
+                       + (["--family", fam] if fam else []))
     mpath = os.path.join(out, "machine.json")
     if rc != 0 or not os.path.exists(mpath):
         return name, [(False, f"{name}: scaffold failed: exit {rc} {err.strip()[-300:]}")], time.time() - t0
@@ -715,6 +745,12 @@ def example(lb, name, tmp):
             if reg.get("name") == "bootrom":
                 reg["file"] = rom
     m.pop("unmapped", None)
+    # A model's arguments the case sets (an ADC's channel values).
+    for pname, pargs in EXAMPLE_RUNS.get(name, {}).get("args", {}).items():
+        hit = [p for p in m.get("peripherals", []) if p.get("name") == pname]
+        if not hit:
+            return name, [(False, f"{name}: scaffold wired no peripheral {pname!r}")], time.time() - t0
+        hit[0].setdefault("args", {}).update(pargs)
     sess = USB_SESSIONS.get(name)
     sock = f"@lb-library-{os.getpid()}-{name}"
     if sess:
