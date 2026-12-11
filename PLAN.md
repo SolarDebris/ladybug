@@ -10861,6 +10861,118 @@ and are kept, so they have gaps.
   and the spec's known answers stand alone. **Out of scope:** 802.15.4
   (stage 5), ESP (stage 6), the fuzz peer, CAN FD, a radio end on a
   scripted peer beyond what the port gives it for free.
+  *Done, stage 4 (2026-12-11).* All three steps: the models and the link
+  kind, beacon/observer, and the HR pair (a connection).
+  **What changed.** plugins/lib/nrf.lua: `radio`, `timer_exact`,
+  `rtc_exact`, `ecb`, the PPI's fixed channels 20-31 and group tasks as
+  PPI tasks, `rng`'s `period` and `seed`; the old `timer`, `rtc` and
+  `rng` behave as before (no single machine's trace moves: `trace`,
+  `corpus`, `library`, `agent_bench` below). src/core/linkset.zig: the
+  `radio` kind on the Ethernet carrier (`radio.Header`, `syncNs`,
+  `whiten`, `lost`; `EthEnd.wake` arms the receiving device's timer 15),
+  linksnap.zig's description hash, link_cli.zig's text and JSON
+  (`loss`, `seed`, `malformed`), lua_plugin.zig's `dev:net_next()` and
+  `dev:net_recv()`'s second value. Machines
+  tests/firmware/link/nrf52840-radio-{a,b}.json. firmware/build_radio.sh
+  builds Zephyr 3.7.1's beacon, observer, peripheral_hr and central_hr
+  for nrf52840dk/nrf52840, unchanged (SHA-256 fdf10cda..., c60c493a...,
+  bbf4bd04..., 0989246d...; two builds in different directories, the
+  same bytes; `-DBUILD_VERSION` because Zephyr's banner otherwise asks
+  git and finds this repository). docs/link.md "A radio link",
+  docs/json.md, docs/plugins.md, docs/model-library.md, the manifest's
+  `nrf52.radio`.
+  **The reference: BabbleSim was feasible**, without root, in minutes:
+  firmware/build_radio_bsim.sh builds BabbleSim's base, 2G4 phy,
+  NtNcable channel and Magic modem and nrf_hw_models at the revisions
+  Zephyr 3.7.1's west.yml names (each tarball pinned by SHA-256) with
+  the host's gcc 16 at -m32, the four samples for `nrf52_bsim`, runs
+  the two pairs and keeps each device's Tx dump:
+  tests/firmware/link/radio-bsim/{beacon.d0,hr.d0,hr.d1}.Tx.csv,
+  committed; a second run from a clean tree gave the same bytes, and
+  the script compares (`--update` replaces). One change to BabbleSim:
+  its FIFO directory, compiled in as /tmp/bs_$USER, takes its parent
+  from `BSIM_COM_ROOT` (a sed in the script, which checks it applied).
+  The machine files' FICR addresses are the ones the simulated devices
+  draw (nrf52_bsim's FICR has none), so nothing is masked but what a
+  random number chooses. Result: the beacon's first 45 packets are the
+  reference's bit for bit (frequency, PDU, CRC); the HR pair's ADV_IND
+  and CONNECT_IND (but access address, CRCInit, hop) are; and **the
+  connection is the reference's event by event for 71 events, 152
+  packets, every PDU whole** -- LLID, NESN, SN, MD and payload: feature
+  exchange, version, data length, the PHY update to 2 Mb/s at instant
+  10, MTU, GATT discovery, the CCC write, each notification in its
+  event, and the two packets the central does not acknowledge (its
+  flow control) with their retransmissions. Not the model against
+  itself anywhere: the check's own CRC-24, whitening and Channel
+  Selection Algorithm #2 are also run over the reference's packets.
+  **Test.** Unit: linkset.zig (the link file and refusals, the
+  whitening sequence, arrival ticks with no line wait, the header's
+  clamp, loss by seed, the pcap record, equal logs at one boundary or
+  two), lua_plugin.zig (the RADIO's bits against a CRC and whitener
+  written apart, its event times through PPI from TIMER0, reception,
+  CRCERROR, frequency and address mismatch, a snapshot mid-frame; the
+  exact timers). Gate `link-radio` (tests/firmware/link_radio_check.py,
+  173 lines of ok, ~5 min): for both pairs the consoles (the observer
+  prints `Device found: FD:9E:B2:48:47:39 (random) (RSSI -50), type 2,
+  AD data len 28`; the central connects, finds three attributes,
+  subscribes, prints notifications), the air against the specification
+  worked in the check -- whitening per channel and CRC-24 of every
+  frame from the link log's raw bytes, the PDUs the samples' sources
+  give, events on 37/38/39, advInterval + advDelay (102.4 to 109.5 ms),
+  T_IFS 150 +- 2 us for SCAN_REQ, SCAN_RSP, CONNECT_IND and inside every
+  connection event, the transmit window, 72 events 50 ms apart on CSA
+  #2's channels, CRCInit, the SN/NESN rule, 2 Mb/s from the instant, the
+  heart rate counting up -- and against the reference; identical twice,
+  members swapped, and at slices of 8 us, 1 us, 4999 ns; each member
+  replayed alone; link-snap's cuts on the beacon pair and two cuts on
+  the HR pair (an ADV_IND in flight; the peripheral mid-frame at 2
+  Mb/s); `loss` 0.5 by seed; refusals.
+  **Not as designed.** (1) No `late` counter: the link takes the
+  header's tick within 8 us of the hand-over, before or after, by a
+  clamp, so the slice invariant holds by construction and there is
+  nothing to count. After as well as before, because the first bit is a
+  chain delay (0.6 us) after START and a core woken at the event's own
+  tick hands the frame over before it: clamped to the hand-over, the
+  pcap was 0.6 us early against the header. (2) The exact timers are
+  new models (`timer_exact`, `rtc_exact`) beside the old ones, not a
+  change to them: the old RTC counts in whole instructions a tick and
+  corpus traces hold that. (3) The reference script is its own file,
+  not `build_radio.sh bsim`; the dump is compared whole, not with the
+  address masked. (4) The CRC and whitening are checked from the link
+  log's raw bytes (and the pcap against those), not from the pcap's
+  PDU. (5) The HR pair runs without traces in the check (13 million
+  instructions a member, most of it the host's ECC key): states,
+  clocks, instruction counts, logs and pcap stand for them there; the
+  beacon pair's runs compare traces.
+  **Not done, and why.** Encryption: CCM and AAR are storage, so a
+  pairing or an encrypted link stops at LL_START_ENC (central_hr asks
+  for no security; nothing here needs it) -- a stage of its own if a
+  firmware wants it. The Coded PHY (the central offers it; the link has
+  no mode for it). Collisions and three radios are in the model's rule
+  and the hub's unit test, not in a gate pair: no sample collides on a
+  lossless medium. RSSI is `args.rssi` (-50; BabbleSim's cable says
+  -59). A transmission cut short by DISABLE is on the link whole. The
+  MCP `link` tool and scripted peers take the kind as any other
+  (nothing kind-specific there) but no check drives a radio through
+  them.
+  **Findings.** (a) Zephyr's central puts its first packet 3.3 us
+  before the transmit window opens here, and 24 us before it in
+  BabbleSim: the anchor is whole microseconds from the captured end of
+  the ADV_IND less chain delays rounded up, on whichever radio's
+  constants -- Zephyr's arithmetic, not the model's; the check allows
+  the 16 us the controller allows itself and prints both. (b) An
+  event's PDUs are 610 us apart here and 603 in BabbleSim: its radio
+  ramps up in 40 us flat and its processor takes no time. (c) The old
+  `rng` raises VALRDY once per read: Zephyr's interrupt-driven entropy
+  driver stalls on it (the observer stopped after its banner); `period`
+  re-raises it. scaffold's nRF52 machines still get `rng` without a
+  period -- for RE-3's bench image this changes nothing (it reads no
+  entropy), a BLE image will want it. (d) The 12 fixed PPI channels
+  and the manifest's `nrf52.radio` let scaffold wire a RADIO into
+  an nRF52 machine; with the old `timer` its PPI chains fire at block
+  boundaries, good enough to boot, not to hold T_IFS: a BLE controller
+  wants the exact timers written in, as the two machine files here.
+
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
