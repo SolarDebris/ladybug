@@ -9019,6 +9019,56 @@ and are kept, so they have gaps.
   Held: IIDR 0x43b, nirq and RAZ/WI past it, the icount timebase (one
   tick per instruction, values as QEMU's own), Hyp routing, traps and
   syndromes.
+
+  *Done, stage C's proofreading fixes (2026-12-10).* Each test-first,
+  each moving ladybug to QEMU's behaviour on every GICv3 (the R52's and
+  a64's). (1) ICC_HPPIRn named a pending interrupt of priority 0xff (a
+  regression of stage C's HPPIR fix, which read the best interrupt
+  unmasked); QEMU's icc_no_enabled_hppi takes an hppi of priority 0xff
+  for none (1023). (2) The best pending interrupt was chosen among the
+  groups both the distributor and ICC_IGRPENn enable (older than stage
+  C); QEMU's hppi is chosen by the distributor's group enables only, and
+  when ICC_IGRPENn disables the winner's group nothing is signalled and
+  HPPIR and IAR read 1023, even with an enabled group's interrupt pending
+  at a lower priority (ladybug delivered that one: an IRQ QEMU does not
+  take). gic.zig's `hppiV3` is QEMU's hppi with icc_no_enabled_hppi,
+  ICC_HPPIRn's; `best` adds PMR, for the acknowledge, ISR and the IRQ/FIQ
+  lines (icc_hppi_can_preempt); the GICv2 keeps its own (`bestV2`,
+  unchanged). The virtual interface has its own (`hppvi`, which skips a
+  disabled group as QEMU's hppvi_index does) and is untouched. (3) HCR.TGE:
+  the R52's interrupt routing, ISR, the GIC traps and the ICV choice read
+  HCR through `hcrEff`, which sets IMO, FMO and AMO under TGE as QEMU's
+  arm_hcr_el2_eff does (the bits TGE clears are not read through it; TGE
+  is otherwise out of scope). *Tests:* gic.zig's "a pending interrupt of
+  priority 0xff is none" and "the highest pending is chosen by the
+  distributor's group enables", cpu.zig's TGE routing test (User mode's
+  FIQ to Hyp mode past CPSR.F); the r52 suite's t_gic2 (the proofreader's
+  t_proof: priority 0xff, 0xfe and 0xf8 under PMR, PMR 0x60, IIDR and
+  GICR_IIDR, group 0 disabled at the CPU interface with group 1 pending
+  below, group 1 disabled with group 0 below, group 0 disabled at the
+  distributor) and t_htimer (its t_proof2: the Hyp timer into a busy loop,
+  iteration count and counter delta, already QEMU's), and the a64 suite's
+  t_gicv3b (t_gic2's cases at EL1 through the ICC system registers on
+  virt,gic-version=3), each QEMU's UART and trace. *The full gate on
+  343305f failed a64-smp-gicv3-kernel* (chunk 11): the first different
+  instruction, 11,530,758, is the boot's GICD_IIDR read (x0 0x0300043b
+  before, 0x43b now) -- stage C's IIDR fix, which is QEMU's value (t_gic
+  and t_gicv3b read 0x43b from QEMU on mps3-an536 and virt,gic-version=3).
+  That fingerprint is ladybug's own trace (two cores), recorded with the
+  old value; with the old value put back this tree agrees with all 20M of
+  it (the hppi fixes move nothing there), and re-recorded with QEMU's only
+  chunk 11 changes. armsr-armv8-gicv3-smp2.kernel.sha1 re-recorded
+  (chunk 11). *Gate (Debug of ad4ee0c against 343305f's ReleaseFast;
+  unit, fmt, corpus, the traces, snapshot, jit, arch; then the four
+  kernel checks):* 0 failed, 0 skipped -- 127 identical in trace,
+  trace-opt1, trace-defer, 254 in jit, 127 restored exactly; arch every
+  set, a64 30/30, r52 13/13 (nothing else moved); a64-smp-gicv3-kernel,
+  a64-smp-kernel, a64-secure-kernel and a32-smp-kernel 20M each. *Finding,
+  not fixed:*
+  the GICv2 path still chooses its best among the groups both enables
+  allow; QEMU's arm_gic.c (gic_update) appears to choose by priority
+  alone and only then check the winner's group enables -- to compare
+  against QEMU before changing (no v2 suite case covers it).
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
