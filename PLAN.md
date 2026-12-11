@@ -10312,6 +10312,13 @@ and are kept, so they have gaps.
   every solved input replayed concretely reaches its target; angr on
   the P2IM and Fuzzware corpus for coverage.
 
+  *Stage 2's merge gate (2026-12-11, 14fd873).* unit, fmt, corpus,
+  trace, trace-opt1, trace-defer (127 identical each), snapshot (127
+  restore exactly), agent 17, mcp 28, fork 15, python 170, ci, link-uart,
+  link-eth, link-can, link-snap, link-peer: 0 failed, 0 skipped, against
+  a reference built from 0d1d0cd (no single-machine trace moved). The
+  full gate runs once FT-13 S5 and FT-7's families are merged beside it.
+
   *Design (2026-12-10, for review).* No code until it is reviewed.
   **The questions.** (1) Which input takes this branch the other way,
   or reaches this address -- where cmplog's input-to-state cannot (a
