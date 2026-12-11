@@ -10067,6 +10067,81 @@ and are kept, so they have gaps.
   runs past it; a mem: source's reaching input never reported (no parent
   link either); lb_solve/MCP argument checks; fuzz solved on a machine not
   fuzzing reports "nothing left to flip".
+
+  *Done (2026-12-10): S3's proofreading fixes.* (1) An answer that
+  cannot be trusted -- `failed` (the solver's answer does not satisfy
+  the query under ladybug's evaluator, or is unreadable) or sat whose
+  replay missed -- is now exit 6 (`EXIT_UNSOUND`, over 0 and 5) in both
+  modes; `--sym-target` used to exit 0 when reached whatever the
+  failed count, and its stderr named sat+missed queries but never a
+  failed one: each is now named (`solve: query N (PC#K): failed: ...`).
+  `ladybug.solve/1` has top-level `sound` and `unsound` (the query
+  indexes); MCP `solve` lifts `sound` and adds a `warning` naming them
+  (docs/json.md, cli.md, mcp.md, python.md). (2) A search started on a
+  machine already stopped on its target (`lb_run_to`, MCP `run
+  until_pc`: the engine's `resume_at` is `after_hooks`, so the next run
+  skips its stop-at check and the tracker cannot stop before a run's
+  first instruction) ran the block on and said "reached by the seed"
+  with the pc past it (fz-sym-cm, `--restore` a snapshot at main,
+  `--sym-target main`: pc 0x17c, retired 13 for 1). `attach` now asks
+  for a stop when the pc is on a single target and the run resumes in
+  the block (`Session.resumesInBlock`): reached at 0 instructions, the
+  machine stays; a fresh start is still `stop_at`'s (after interrupts,
+  as before). (3) A `mem` source's reaching input was kept
+  (`SearchResult.mem`) but never written: `search.mem` and every sat
+  query's `mem` now give each `mem` source's bytes whole (the start's,
+  the answer's put in; null without a `mem` source), and each query its
+  `parent` (the query whose answer's run it was asked in; null: the
+  seed), so a generation-2 answer can be rebuilt. (4) `lb_solve`
+  refuses `max_insns` 0 or negative (was: -1 defaulted silently, 0 ran
+  once empty), a `flip` that is not a string (was: ignored beside a
+  `target`), `sources` not an array; Python's error no longer says
+  "lb_solve: lb_solve:" (`_check` does not repeat a prefix the library's
+  message has -- every `lb_*` message, not only lb_solve's); the `fuzz`
+  source on a machine whose `unmapped` is not `fuzz` is refused before
+  any run (`emu`: exit 2; C API: setup error; MCP: the message) where it
+  used to search to "nothing left to flip", exit 5. (5) The flaky
+  timeout test: reproduced on a loaded host (1 of 8 parallel runs of
+  the unit binary, then a single `zig build test` beside them), the
+  error `WrapperChildSurvived`. The cause was the test's own check:
+  Zig 0.16's `readFileAlloc` sizes its read by the file's size, and a
+  `/proc` file's is 0, so `/proc/PID/stat` always read empty -- taken
+  for a live process. The test passed only when the killed child had
+  already been reaped by the first poll (ENOENT); on a loaded host its
+  zombie lingers and the test failed at once (the "30 s wait" never
+  waited). `procState` reads the file with `read` to its end. And
+  `runSolver` signalled the group again after its leader was reaped
+  (the defers' order, and after `wait` on success): the id could by
+  then be another group's -- now the group goes before the reap only,
+  never after. The test's steps print what failed (the runner prints
+  neither the error's name nor the test's frame). After the fix, on the
+  same host: 12 `zig build test` at load 9-14 (the unit binary looping
+  4-6 wide beside them, the sym checks and a gate run too) and 4 more
+  at load 4, 0 failed; 64 runs of the unit binary in those loops, 0
+  failed (before: 1 of the first 8). Tests: solve.zig ("a
+  solver that lies is caught as failed ..." -- a stand-in solver whose
+  first answer is the seed's values; "a search from a machine already
+  stopped on its target ..."; "a mem source's reaching input is reported
+  whole, and each query names its parent" -- generation 2 over RAM;
+  "the fuzz source on a machine whose unmapped reads do not take the
+  fuzz input is refused"; "procState reads a live process's and a
+  zombie's state"), test_ladybug.py (the C API: on the target, a lying
+  solver, the refusals said once), test_mcp.py (`run until_pc` then
+  `solve reach` the same, the liar's `sound` false and warning, the
+  refusals), and gate cases in `sym`/`sym-z3` (cm: the liar -- exit 6,
+  named on stderr; `--sym-target main` from the snapshot at main -- the
+  seed, the stop on main, retired unchanged; `"unmapped": "log"` --
+  exit 2). Each failed on c13f880's build (13 retired for 1, no `sound`,
+  the KeyError) where it could run.
+  Gate (Debug and ReleaseFast of this commit against c13f880's
+  ReleaseFast, z3 on PATH; --only unit, fmt, corpus, trace,
+  trace-opt1, trace-defer, jit, sym, sym-z3, sym-p2im, sym-p2im-z3, mcp,
+  python): 0 failed, 0 skipped; corpus 127 of 127, traces 127 identical
+  each, jit 254, sym 85, sym-z3 91, sym-p2im 39, sym-p2im-z3 40.
+  - Finding: `emu --sym-target T --snapshot-at pc=X` -- the snapshot's
+    `setStopAt` comes after `attach`'s and replaces the target's stop
+    (a target at a block start is then found only by the tracker, which
+    cannot stop there). Not fixed (outside the items).
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not

@@ -130,7 +130,9 @@ def _check(status: int, handle, what: str) -> None:
     if status == _capi.LB_OK:
         return
     cls = _ERRORS.get(status, LadybugError)
-    raise cls(f"{what}: {_message(handle)}", status)
+    msg = _message(handle)
+    # The library's own message may already name the call ("lb_solve: ...").
+    raise cls(msg if msg.startswith(f"{what}:") else f"{what}: {msg}", status)
 
 
 # -- what a run, a region and a hook event say ------------------------------

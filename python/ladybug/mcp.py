@@ -456,7 +456,10 @@ TOOLS = [
           "evaluator and replayed from the same start. Returns a ladybug.solve/1 report: `queries` (each "
           "branch flipped: sat/unsat/no-solver/..., the input bytes changed, the replay's verdict, the answer's "
           "input file) and for `reach` a `search` (reached, by which query, the reaching input file, runs and "
-          "flips by outcome). The machine moves on: it is left where the last run stopped -- at the target "
+          "flips by outcome). `sound` is false (and a `warning` names the queries) when an answer cannot be "
+          "trusted -- the solver's answer failed ladybug's own check, or an answer's replay did not take its "
+          "branch the other way: a bug, whatever else was found. The machine moves on: it is left where the "
+          "last run stopped -- at the target "
           "when reached, with the reaching input as its fuzz input. Snapshot first to ask again from the same "
           "place. Runs in the exact interpreter, several times slower than `run`.",
           {"sources": {"type": "array", "items": {"type": "string"}},
@@ -1383,7 +1386,14 @@ class Session:
         except self.lb.LadybugError as e:
             raise ToolError(str(e)) from None
         rep["path"]["listed"] = rep["path"]["listed"][:50]
-        return {"retired": m.retired, **self.where(m.pc), "solve": rep}
+        out = {"retired": m.retired, **self.where(m.pc), "sound": rep["sound"], "solve": rep}
+        if not rep["sound"]:
+            qs = rep["queries"]
+            out["warning"] = ("answers that cannot be trusted (a bug, the solver's or ladybug's): " + "; ".join(
+                f"query {i} at {qs[i]['pc']}#{qs[i]['occurrence']}: "
+                + (f"failed ({qs[i]['message']})" if qs[i]["result"] == "failed"
+                   else "its answer's replay did not take the branch the other way") for i in rep["unsound"]))
+        return out
 
     def _code_addr(self, v) -> int:
         """An address of code: on the M profile a Thumb symbol's bit 0 dropped."""

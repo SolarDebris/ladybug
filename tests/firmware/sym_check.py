@@ -167,6 +167,76 @@ def run_arch(lb, tag, machine, image, tmp, z3, solver):
               f"{tag} {name}: the answer, run alone from the snapshot, reaches {win}")
     for name, fn, win in CHECKS:
         target_case(lb, tag, machine, image, snap, tmp, z3, solver, name, win)
+    if tag == "cm":
+        proofread_cases(lb, machine, image, snap, tmp, z3, solver)
+
+
+# A stand-in solver (a process per query, the script its argument) whose
+# first answer is a lie: every variable the all-zero seed's 0x00, which
+# cannot take the flipped branch the other way. Later queries go to REAL
+# (z3), or are unsat.
+LIAR = """d=$(dirname "$1"); n=$(cat "$d/count" 2>/dev/null || echo 0); echo $((n+1)) > "$d/count"
+if [ "$n" != 0 ]; then if [ -n "REAL" ]; then exec REAL "$1"; fi; echo unsat; exit 0; fi
+printf 'sat\\n('
+for x in $(grep -o 'declare-const v[0-9]*' "$1" | cut -d' ' -f2); do printf '(%s #x00)' "$x"; done
+printf ')\\n'
+"""
+
+
+def proofread_cases(lb, machine, image, snap, tmp, z3, solver):
+    """FT-13 S3's proofreading fixes, on the Cortex-M3. A solver that lies
+    on the first query: caught (`failed`), `sound` false naming it, exit 6
+    whatever else (with z3 answering the rest the search goes on, but
+    the lie is the seed's first flip, the one win_lin needs: not reached). A search from the snapshot at main (stopped there by a stop
+    at a pc, so the next run goes straight into the block) for main: the
+    seed, at 0 instructions, the machine left on main. The fuzz source on
+    a machine whose unmapped reads are not the fuzz input: refused, exit
+    2."""
+    seed = os.path.join(tmp, "cm-zero.bin")
+    with open(seed, "wb") as f:
+        f.write(ZERO)
+    liar = os.path.join(tmp, "liar.sh")
+    with open(liar, "w") as f:
+        f.write(LIAR.replace("REAL", solver if z3 else ""))
+    d = os.path.join(tmp, "cm-liar")
+    p = emu(lb, machine, image, ["--restore", snap, "--input", seed, "--max-insns", "200000", "--sym", "fuzz",
+                                 "--sym-target", "win_lin", "--solve", d, "--solver", f"sh {liar}"])
+    try:
+        rep = json.load(open(os.path.join(d, "solve.json")))
+        s = rep["search"]
+    except (OSError, ValueError, KeyError):
+        check(False, f"cm liar: no report ({p.returncode}) {p.stderr[-300:]}")
+    else:
+        named = [l for l in p.stderr.splitlines() if l.startswith("solve: query ") and "failed:" in l]
+        check(p.returncode == 6 and rep["sound"] is False and len(rep["unsound"]) == 1
+              and s["flips"]["failed"] == 1 and len(named) == 1,
+              f"cm target win_lin, the solver's first answer a lie: failed, sound false, exit 6, named on "
+              f"stderr; reached {s['reached']} (exit {p.returncode}, unsound {rep['unsound']}, {named})")
+    d = os.path.join(tmp, "cm-at-main")
+    p = emu(lb, machine, image, ["--restore", snap, "--input", seed, "--max-insns", "200000", "--sym", "fuzz",
+                                 "--sym-target", "main", "--solve", d, "--solver", "none", "--json"])
+    try:
+        rep = json.load(open(os.path.join(d, "solve.json")))
+        s = rep["search"]
+        stop = json.loads(p.stdout)
+    except (OSError, ValueError, KeyError):
+        check(False, f"cm at main: no report ({p.returncode}) {p.stderr[-300:]}")
+    else:
+        check(p.returncode == 0 and s["reached"] and s["by_query"] is None and s["runs"] == 1
+              and (stop.get("stop") or {}).get("symbol") == "main" and s["retired"] == stop.get("retired"),
+              f"cm target main from the snapshot stopped on main: the seed at 0 instructions, left on main "
+              f"(exit {p.returncode}, stop {(stop.get('stop') or {}).get('symbol')}, retired {stop.get('retired')} "
+              f"/ {s['retired']})")
+    m = json.load(open(machine))
+    m["unmapped"] = "log"
+    logm = os.path.join(tmp, "cm-log.json")
+    with open(logm, "w") as f:
+        json.dump(m, f)
+    p = emu(lb, logm, image, ["--max-insns", "200000", "--sym", "fuzz", "--sym-target", "win_lin",
+                              "--solve", os.path.join(tmp, "cm-log"), "--solver", "none"])
+    check(p.returncode == 2 and '"unmapped" is not "fuzz"' in p.stderr,
+          f"cm: --sym fuzz on a machine with \"unmapped\": \"log\": refused, exit 2 (exit {p.returncode}: "
+          f"{p.stderr.strip()[-200:]})")
 
 
 def target_case(lb, tag, machine, image, snap, tmp, z3, solver, name, win):

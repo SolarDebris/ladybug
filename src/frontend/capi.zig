@@ -2158,7 +2158,11 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
         m.setError("lb_solve: \"dir\" (a directory for the queries and answers) is required", .{});
         return .arg;
     };
-    const max_insns = (num(o.get("max_insns")) catch null) orelse 1_000_000;
+    const max_insns = (num(o.get("max_insns")) catch 0) orelse 1_000_000;
+    if (max_insns == 0) {
+        m.setError("lb_solve: max_insns (per run): a number from 1", .{});
+        return .arg;
+    }
     const timeout_ms = (num(o.get("timeout_ms")) catch 0) orelse 10_000;
     if (timeout_ms == 0 or timeout_ms > solve_mod.max_timeout_ms) {
         m.setError("lb_solve: timeout_ms: 1 to {d}", .{solve_mod.max_timeout_ms});
@@ -2171,6 +2175,10 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
         return .arg;
     }
     const flip_text = str(o.get("flip"));
+    if (flip_text == null) if (o.get("flip")) |f| if (f != .null) {
+        m.setError("lb_solve: flip is a string, \"ADDR[#N]\"", .{});
+        return .arg;
+    };
     const target = num(o.get("target")) catch {
         m.setError("lb_solve: target is an address (a number or \"0x...\")", .{});
         return .arg;
@@ -2207,6 +2215,10 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
             } else |_| sp0.console_in.data = &.{};
         }
     }
+    if (o.get("sources")) |src| if (src != .array and src != .null) {
+        m.setError("lb_solve: sources is an array of strings: [\"fuzz\", \"console\", \"mem:ADDR+LEN\"]", .{});
+        return .arg;
+    };
     if (o.get("sources")) |src| if (src == .array) for (src.array.items) |x| {
         const t = if (x == .string) x.string else "";
         const spec = solve_mod.Spec.parse(t) catch {
@@ -2241,9 +2253,15 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
     };
     quietFn(m, true);
     defer quietFn(m, false);
-    c.prepare() catch |e| {
-        m.setError("lb_solve: cannot keep the start of the run: {t}", .{e});
-        return .setup;
+    c.prepare() catch |e| switch (e) {
+        error.FuzzWithoutFuzzPolicy => {
+            m.setError("lb_solve: the fuzz source: the machine's unmapped reads do not take the fuzz input (its \"unmapped\" is not \"fuzz\"), so no load would; open a machine with \"unmapped\": \"fuzz\", or name another source (console, mem:ADDR+LEN)", .{});
+            return .setup;
+        },
+        else => {
+            m.setError("lb_solve: cannot keep the start of the run: {t}", .{e});
+            return .setup;
+        },
     };
     c.attach() catch |e| {
         m.setError("lb_solve: {t}", .{e});
