@@ -220,6 +220,33 @@ def compare_tree(c: Check, name: str, node: dict | None, out: str, ref: dict, no
     print(f"  {name}: {nfiles} files, {len(ref)} names against the reference")
 
 
+def mode_bits(s: str) -> int:
+    """ls's ten characters ("-rwsr-xr-t") as permission bits."""
+    m = 0
+    for i, ch in enumerate(s[1:10]):
+        special = 0o4000 >> (i // 3)
+        if ch in "rwx":
+            m |= 1 << (8 - i)
+        elif ch in "st":
+            m |= (1 << (8 - i)) | special
+        elif ch in "ST":
+            m |= special
+    return m
+
+
+def compare_modes(c: Check, name: str, node: dict | None, ref: dict) -> None:
+    """Every file's and directory's permission bits against the
+    reference's {path: bits}. (Owners are not compared: unpack records
+    none.)"""
+    if node is None:
+        return
+    ours = {norm(f["path"]): int(f["mode"], 8) for f in node["files"] if "mode" in f and f["kind"] in ("file", "dir")}
+    missing = sorted(k for k in ref if k not in ours)
+    diff = sorted(k for k in ref if k in ours and ours[k] != ref[k])
+    c.ok(f"{name} modes", bool(ref) and not missing and not diff,
+         f"{len(ref)} in the reference; no mode for {missing[:5]}; differ {[(k, oct(ours[k]), oct(ref[k])) for k in diff[:3]]}")
+
+
 def source_tree(d: str) -> None:
     """Files of awkward sizes, nested directories, links, a hard link pair,
     an empty directory."""
@@ -482,7 +509,9 @@ def case_adversarial(c: Check) -> None:
                         os.path.join(HERE, "unpack"), name, p, str(n)], check=True)
         # JFFS2's tree fails under a small budget: the case where every
         # later node was searched from again.
-        mb = 4096 if name == "jffs2" else 16 << 20
+        # The many-names images with the default budget: 16 MiB would stop
+        # the unfixed reader early, and it is the time that is bounded.
+        mb = 4096 if name == "jffs2" else 1 << 30 if name.endswith("-names") or name.endswith("-dup") else 16 << 20
         out = os.path.join(d, f"out-{name}")
         t0 = time.time()
         proc = subprocess.Popen(["timeout", "-s", "KILL", "300", c.lb, "unpack", p, "-o", out, "--json",
@@ -678,8 +707,17 @@ def squash_devices(img: str) -> dict:
     return devs
 
 
+def squash_modes(img: str) -> dict:
+    out = subprocess.run(["unsquashfs", "-lls", "-d", "", img], stdout=subprocess.PIPE, text=True).stdout
+    modes = {}
+    for m in re.finditer(r"^([-d][-rwxsStT]{9}) \S+\s+\d+ \d{4}-\d\d-\d\d \d\d:\d\d /(.+)$", out, re.M):
+        modes[norm(m.group(2))] = mode_bits(m.group(1))
+    return modes
+
+
 def compare_squash(c: Check, name: str, node: dict | None, out: str, img: str, d: str) -> None:
     compare_tree(c, name, node, out, unsquash(c, img, os.path.join(d, "ref")), nodes_ok=False)
+    compare_modes(c, name, node, squash_modes(img))
     if node is None:
         return
     ours = {norm(f["path"]): (f["kind"], f.get("major"), f.get("minor")) for f in node["files"]
@@ -726,22 +764,26 @@ def case_squashfs(c: Check) -> None:
             compare_squash(c, "squashfs-openwrt", sq, out, img, os.path.join(d, "ow"))
 
 
-def sevenzip_tree(img: str) -> dict:
+def sevenzip_tree(img: str, modes: dict) -> dict:
     """7-Zip's tree of a SquashFS: its technical listing for what each
     name is and how long, `7z x -so` for the bytes -- every file's
     contents and every link's target, one after another in the listing's
     order. (Extracted to a directory, 7-Zip rewrites a link's absolute
-    target and drops one that climbs out, so the disk is not asked.)"""
+    target and drops one that climbs out, so the disk is not asked.)
+    `modes` is filled with each file's and directory's permission bits."""
     lst = subprocess.run(["timeout", "-s", "KILL", "300", "7z", "l", "-slt", img], stdout=subprocess.PIPE,
                          text=True, errors="surrogateescape").stdout
     data = subprocess.run(["timeout", "-s", "KILL", "300", "7z", "x", "-so", img], stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL).stdout
     out, pos = {}, 0
+    modes.clear()
     for block in lst.split("----------", 1)[-1].split("\n\n"):
         f = dict(l.split(" = ", 1) for l in block.splitlines() if " = " in l)
         if "Path" not in f or "Mode" not in f:
             continue
         rel, kind = norm(f["Path"]), f["Mode"][0]
+        if kind in "d-":
+            modes[rel] = mode_bits(f["Mode"])
         if kind == "d":
             out[rel] = ("dir",)
             continue
@@ -784,7 +826,9 @@ def case_squashfs3(c: Check) -> None:
         out = os.path.join(sub, "out")
         j = c.unpack(p, out)
         node = first(j, "squashfs")
-        compare_tree(c, f"squashfs3-{tag}", node, out, sevenzip_tree(p), nodes_ok=False)
+        modes: dict = {}
+        compare_tree(c, f"squashfs3-{tag}", node, out, sevenzip_tree(p, modes), nodes_ok=False)
+        compare_modes(c, f"squashfs3-{tag}", node, modes)
         if node is None:
             continue
         facts = node["facts"]
@@ -904,6 +948,20 @@ def case_ubifs(c: Check) -> None:
         j = c.unpack(p, out)
         node = first(j, "ubifs")
         compare_tree(c, f"ubifs-{tag}", node, out, tree, nodes_ok=False)
+        # Modes: ubireader restores them only as root, but lists them --
+        # a directory a run, so for one writer image and the real one.
+        if tag in ("lzo", "openwrt") and node is not None:
+            dirs = sorted(k for k, v in tree.items() if v == ("dir",))
+            dirs = [""] + (dirs if tag == "lzo" else [x for x in dirs if x in ("bin", "etc", "lib", "sbin", "usr/bin")])
+            modes = {}
+            for dn in dirs:
+                ls = subprocess.run(["timeout", "-s", "KILL", "120", c.tool("ubireader_list_files"), "-P", "/" + dn, p],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+                for ln in ls.splitlines():
+                    f = ln.split(None, 8)
+                    if len(f) == 9 and f[0][:2] in ("10", "40") and len(f[0]) <= 6:
+                        modes[norm(dn + "/" + f[8])] = int(f[0], 8) & 0o7777
+            compare_modes(c, f"ubifs-{tag}", node, modes)
         if node is None:
             continue
         c.ok(f"ubifs-{tag} facts", node["facts"].get("compression") == compr and "uncommitted_buds" not in node["facts"],
@@ -917,9 +975,58 @@ def case_ubifs(c: Check) -> None:
             c.ok("ubifs-openwrt in its UBI volume", first(j, "ubi") is not None and len(tree) > 1000, f"{len(tree)} names")
 
 
+def lzma_soup(seed: int, size: int) -> bytes:
+    """Random chunks, byte runs and word soup: what the proofread's 24 MB
+    stream was cut short on."""
+    import random
+    r = random.Random(seed)
+    words = [bytes(r.randrange(97, 123) for _ in range(r.randrange(2, 9))) for _ in range(200)]
+    out = bytearray()
+    while len(out) < size:
+        k = r.randrange(3)
+        if k == 0:
+            out += r.randbytes(r.randrange(1, 400))
+        elif k == 1:
+            out += bytes([r.randrange(256)]) * r.randrange(1, 3000)
+        else:
+            out += b" ".join(r.choice(words) for _ in range(r.randrange(1, 200)))
+    return bytes(out[:size])
+
+
+def case_lzma(c: Check) -> None:
+    """.lzma streams of unknown size, whole: megabytes of generated data
+    through xz with several lc/lp/pb and dictionary settings, each
+    unpacked to the bytes `xz -dc` gives; the committed stream whose
+    range coder's code is 0 long before its end (run-literals.lzma: a
+    decoder that takes that for the end returns 4 bytes of 6009); and
+    one with no end marker, refused as `xz -t` refuses it."""
+    d = c.dir("lzma")
+    for i, opts in enumerate(["dict=4096", "dict=65536,lc=0,lp=2,pb=0", "dict=5000,lc=1,lp=3,pb=1", "dict=1048576,lc=4,lp=0,pb=4"]):
+        src = lzma_soup(5 + i, 3 << 20)
+        p = os.path.join(d, f"soup{i}.lzma")
+        with open(p, "wb") as f:
+            f.write(subprocess.run(["xz", "--format=lzma", f"--lzma1={opts}", "-c"], input=src, stdout=subprocess.PIPE,
+                                   check=True).stdout)
+        ref = subprocess.run(["xz", "--format=lzma", "-dc", p], stdout=subprocess.PIPE, check=True).stdout
+        j = c.unpack(p, os.path.join(d, f"out{i}"))
+        got = [(n["files"][0].get("sha256"), n["files"][0].get("size")) for n in j["found"] if n["format"] == "lzma"]
+        c.ok(f"lzma {opts}", ref == src and got == [(sha(ref), len(ref))], f"{got} for xz's {len(ref)} bytes")
+    fx = os.path.join(ROOT, "src", "analysis", "unpack", "testdata")
+    p = os.path.join(fx, "run-literals.lzma")
+    ref = subprocess.run(["xz", "--format=lzma", "-dc", p], stdout=subprocess.PIPE, check=True).stdout
+    j = c.unpack(p, os.path.join(d, "out-run"))
+    got = [(n["files"][0].get("sha256"), n["files"][0].get("size")) for n in j["found"] if n["format"] == "lzma"]
+    c.ok("lzma run-literals", ref == images.RUN_LITERALS and got == [(sha(ref), len(ref))], f"{got} for xz's {len(ref)} bytes")
+    p = os.path.join(fx, "run-nomarker.lzma")
+    xz_ok = subprocess.run(["xz", "--format=lzma", "-t", "-q", "-q", p]).returncode == 0
+    j = c.unpack(p, os.path.join(d, "out-nomarker"))
+    c.ok("lzma no end marker", not xz_ok and not [n for n in j["found"] if n["format"] == "lzma"],
+         f"xz -t accepts {xz_ok}; unpack found {[n['format'] for n in j['found']]}")
+
+
 CASES = {
     "cpio": case_cpio, "hostile": case_hostile, "dfu": case_dfu, "mcuboot": case_mcuboot, "esp": case_esp,
-    "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams, "xz-check": case_xz_check,
+    "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams, "xz-check": case_xz_check, "lzma": case_lzma,
     "bcmtag": case_bcmtag, "squashfs": case_squashfs, "squashfs3": case_squashfs3, "jffs2": case_jffs2, "ubi": case_ubi, "ubifs": case_ubifs,
     "otadata": case_otadata, "adversarial": case_adversarial,
 }

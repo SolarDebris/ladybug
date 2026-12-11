@@ -85,6 +85,8 @@ const Data = struct {
     bad: bool = false,
 };
 
+const Built = struct { data: []const u8, bad: ?[]const u8 };
+
 const Ref = struct { lnum: u32, offs: u32, len: u32, level: ?u16 };
 
 const Fs = struct {
@@ -97,6 +99,11 @@ const Fs = struct {
     data: std.ArrayList(Data) = .empty,
     seen_idx: std.AutoHashMapUnmanaged(u64, void) = .empty,
     seen_dir: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The last leaf's key: the index is in key order, and only an
+    /// entry's key (a name's hash) may repeat.
+    last_key: ?u64 = null,
+    /// A file's bytes, built once however many names it has.
+    files: std.AutoHashMapUnmanaged(u32, Built) = .empty,
     scratch: [block_size]u8 = undefined,
 
     /// The node of `len` bytes at lnum:offs, of type `want`: inside its
@@ -163,6 +170,13 @@ const Fs = struct {
         const inum = std.mem.readInt(u32, key[0..4], .little);
         const word = std.mem.readInt(u32, key[4..8], .little);
         if (r.len > max_leaf) return Error.Corrupt;
+        // Every branch is charged, whatever it names.
+        try fs.ctx.budget.take(branch_len);
+        const kv = @as(u64, inum) << 32 | word;
+        if (fs.last_key) |last| {
+            if (kv < last or (kv == last and word >> 29 < 2)) return Error.Corrupt;
+        }
+        fs.last_key = kv;
         switch (word >> 29) {
             0 => {
                 if (r.len < ino_len) return Error.Corrupt;
@@ -185,14 +199,15 @@ const Fs = struct {
                     // Its file is listed as bad, the rest read.
                     else => return fs.data.append(a, .{ .inum = inum, .block = word & 0x1fffffff, .payload = "", .size = 0, .compr = 0, .bad = true }),
                 };
-                const size = std.mem.readInt(u32, n[40..44], .little);
+                // Shorter than a data node's own header: no size to read.
+                const size = if (n.len >= data_len) std.mem.readInt(u32, n[40..44], .little) else 0;
                 const good = n.len >= data_len and std.mem.eql(u8, n[24..32], key) and size <= block_size;
                 try fs.data.append(a, .{
                     .inum = inum,
                     .block = word & 0x1fffffff,
                     .payload = if (good) n[data_len..] else "",
                     .size = if (good) @intCast(size) else 0,
-                    .compr = std.mem.readInt(u16, n[44..46], .little),
+                    .compr = if (good) std.mem.readInt(u16, n[44..46], .little) else 0,
                     .bad = !good,
                 });
             },
@@ -223,7 +238,15 @@ const Fs = struct {
     }
 
     /// A regular file's bytes from its data nodes, or why not.
-    fn file(fs: *Fs, inum: u32, size: u64) Error!struct { data: []const u8, bad: ?[]const u8 } {
+    fn file(fs: *Fs, inum: u32, size: u64) Error!Built {
+        if (fs.files.get(inum)) |built| return built;
+        const built = try fs.build(inum, size);
+        try fs.ctx.budget.take(@sizeOf(Built) + 16);
+        try fs.files.put(fs.ctx.arena, inum, built);
+        return built;
+    }
+
+    fn build(fs: *Fs, inum: u32, size: u64) Error!Built {
         try fs.ctx.budget.take(size);
         const out = try fs.ctx.arena.alloc(u8, @intCast(size));
         // A block no node holds is a hole.
@@ -536,6 +559,87 @@ test "UBIFS: every byte, word and long of every node at its extremes, the CRCs m
     }
     try testing.expect(fields.items.len > 500);
     try types.sweep(parse, img, fields.items, fixCrcs);
+}
+
+test "UBIFS: every leaf shortened together with its branch -- an error or a tree, never a read past the node" {
+    // Proofreading (PLAN.md M33 FT-1): a data node of the common header
+    // alone, named by a branch of that length, was read at its size field.
+    const img = fixtures[3];
+    const leb: usize = std.mem.readInt(u32, img[36..40], .little);
+    const copy = try testing.allocator.alloc(u8, img.len);
+    defer testing.allocator.free(copy);
+    var tried: usize = 0;
+    var base: usize = 0;
+    while (base + leb <= img.len) : (base += leb) {
+        var off: usize = 0;
+        while (off + ch_len <= leb and std.mem.eql(u8, img[base + off ..][0..4], magic)) {
+            const len: usize = std.mem.readInt(u32, img[base + off + 16 ..][0..4], .little);
+            const n = img[base + off ..][0..len];
+            if (n[20] == node_idx and std.mem.readInt(u16, n[26..28], .little) == 0) {
+                for (0..std.mem.readInt(u16, n[24..26], .little)) |k| {
+                    const br = base + off + idx_len + k * branch_len;
+                    const lnum: usize = std.mem.readInt(u32, img[br..][0..4], .little);
+                    const offs: usize = std.mem.readInt(u32, img[br + 4 ..][0..4], .little);
+                    const full = std.mem.readInt(u32, img[br + 8 ..][0..4], .little);
+                    for ([_]u32{ 0, 8, 23, 24, 25, 32, 40, 43, 44, 45, 46, 47, 48, 49, 50, 52, 55, 56, 57, 58, 112, 116, 159, 160, 161 }) |short| {
+                        if (short >= full) continue;
+                        @memcpy(copy, img);
+                        std.mem.writeInt(u32, copy[br + 8 ..][0..4], short, .little);
+                        std.mem.writeInt(u32, copy[lnum * leb + offs + 16 ..][0..4], short, .little);
+                        if (short >= ch_len) std.mem.writeInt(u32, copy[lnum * leb + offs + 4 ..][0..4], crc(copy[lnum * leb + offs + 8 ..][0 .. short - 8]), .little);
+                        // The index node's own CRC, its branch changed.
+                        std.mem.writeInt(u32, copy[base + off + 4 ..][0..4], crc(copy[base + off + 8 ..][0 .. len - 8]), .little);
+                        try types.runOnce(parse, copy);
+                        tried += 1;
+                    }
+                }
+            }
+            off += std.mem.alignForward(usize, len, 8);
+        }
+    }
+    try testing.expect(tried > 200);
+}
+
+test "UBIFS: an inode or data key twice in the index is an error; a name's key may repeat" {
+    const img = fixtures[3];
+    // The first leaf-level index node's second branch made its first: the
+    // root inode's key twice.
+    try testing.expectError(Error.Corrupt, parseCopy(img, struct {
+        fn edit(b: []u8) void {
+            const leb: usize = std.mem.readInt(u32, b[36..40], .little);
+            var off: usize = 8 * leb;
+            while (!(std.mem.eql(u8, b[off..][0..4], magic) and b[off + 20] == node_idx and b[off + 26] == 0 and b[off + 27] == 0)) off += 8;
+            @memcpy(b[off + idx_len + branch_len ..][0..branch_len], b[off + idx_len ..][0..branch_len]);
+        }
+    }.edit));
+    // Keys out of order.
+    try testing.expectError(Error.Corrupt, parseCopy(img, struct {
+        fn edit(b: []u8) void {
+            const leb: usize = std.mem.readInt(u32, b[36..40], .little);
+            var off: usize = 8 * leb;
+            while (!(std.mem.eql(u8, b[off..][0..4], magic) and b[off + 20] == node_idx and b[off + 26] == 0 and b[off + 27] == 0)) off += 8;
+            var t: [branch_len]u8 = undefined;
+            @memcpy(&t, b[off + idx_len ..][0..branch_len]);
+            @memcpy(b[off + idx_len ..][0..branch_len], b[off + idx_len + branch_len ..][0..branch_len]);
+            @memcpy(b[off + idx_len + branch_len ..][0..branch_len], &t);
+        }
+    }.edit));
+}
+
+test "UBIFS: a file with many names is built once (300 entries of one key to one inode)" {
+    // Proofreading: file() walked the inode's data nodes again for every
+    // entry naming it, and charged its size each time.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var budget = types.Budget{ .left = 400 << 10 };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
+    const f = try parse(&ctx, @embedFile("testdata/fs-names.ubifs"), 0);
+    try testing.expectEqual(300, f.entries.len);
+    for (f.entries) |e| {
+        try testing.expectEqualStrings("f", e.path);
+        try testing.expectEqual(4096, e.data.len);
+        try testing.expectEqual(f.entries[0].data.ptr, e.data.ptr);
+    }
 }
 
 fn parseCopy(img: []const u8, comptime edit: fn ([]u8) void) Error!usize {

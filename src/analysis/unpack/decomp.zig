@@ -307,9 +307,13 @@ fn lzmaParams(gpa: Allocator, r: *Io.Reader, max: usize, params: std.compress.lz
     defer unused.deinit();
     var n_read: u64 = 0;
     while (true) {
+        // A stream of unknown size ends at its end marker and nowhere
+        // else: the range coder's code is 0 there, but it can be 0
+        // between any two symbols (std ends on that; a valid stream was
+        // then cut short and called good).
         if (params.unpacked_size) |size| {
             if (out.len >= size) break;
-        } else if (rc.isFinished()) break;
+        }
         const status = dec.process(r, &unused, &out, &rc, &n_read) catch |e| return switch (e) {
             error.OutOfMemory => Error.OutOfMemory,
             else => if (out.over) Error.TooLarge else Error.Corrupt,
@@ -669,6 +673,24 @@ test "an .lzma stream longer than its dictionary (std's buffer asserted once it 
     try testing.expectEqualStrings(text, o);
     try testing.expectError(Error.TooLarge, stream(testing.allocator, .lzma, @embedFile("testdata/text-dict4k.lzma"), text.len - 1, null));
     try mutateBlock(.lzma, @embedFile("testdata/text-dict4k.lzma"), text.len);
+}
+
+test "an .lzma stream of unknown size ends at its end marker, not where the range coder's code is 0" {
+    // Proofreading (PLAN.md M33 FT-1): the loop (as std's) took a code of
+    // 0 between two symbols for the end, so a valid stream was cut there
+    // and reported good -- 1.4 MB of 24 MB with xz's own output. In
+    // images.py's lzma_literals a run of zero bytes coded as literals
+    // holds the code at 0 from the fifth byte on: 4 bytes were returned.
+    var want: [6009]u8 = @splat(0);
+    @memcpy(want[0..4], "run ");
+    @memcpy(want[6004..], " end\n");
+    const o = try stream(testing.allocator, .lzma, @embedFile("testdata/run-literals.lzma"), 1 << 20, null);
+    defer testing.allocator.free(o);
+    try testing.expectEqualSlices(u8, &want, o);
+    // The same without its marker: `xz -t` says "Unexpected end of
+    // input", and so it is refused here.
+    try testing.expectError(Error.Corrupt, stream(testing.allocator, .lzma, @embedFile("testdata/run-nomarker.lzma"), 1 << 20, null));
+    try mutateBlock(.lzma, @embedFile("testdata/run-literals.lzma"), want.len);
 }
 
 test "a bare LZMA stream: to its end marker, an error without one or past the room" {

@@ -8443,6 +8443,9 @@ and are kept, so they have gaps.
   over its own flat output (`LzmaOut`: bounded by the caller's maximum,
   a distance checked against the output and the dictionary size); test
   "an .lzma stream longer than its dictionary" on a committed stream.
+  (That driver kept std's end test for a stream of unknown size, which
+  was wrong: see the proofreading below. "Long streams decode" was true
+  of that 20 kB one only.)
   Fuzzing through the command (Debug build, byte flips and cuts,
   `--max-bytes` 64 MiB): 1200 runs over the Kamikaze image, the four
   fixtures and the small-dictionary stream, every exit 0 or 1, the
@@ -8522,6 +8525,65 @@ and are kept, so they have gaps.
   three-master fixture is unit-tested only. The writer's volumes are for
   readers, not for mounting: their LEB properties tree and orphan area
   are erased.
+
+  *Proofreading (2026-12-11).* Five findings on the leftovers, each
+  with a test that failed first.
+  (1) **A UBIFS data node shorter than its header panicked** (index out
+  of bounds, exit 134): leaf() read the size at 40..44 before asking
+  whether the node had 48 bytes. Fixed (the size and compressor are
+  read only from a node long enough; a short one is its file's `bad`).
+  The audit: the inode (160), entry (58) and index (28) reads were
+  already behind their minimum, the superblock and master are read at
+  their fixed lengths. The sweep had missed it because it changed a
+  node's length but not its branch's, so the two disagreed: a new test
+  shortens every leaf of the stored fixture to 25 lengths together
+  with its branch, both CRCs made good (it panicked before).
+  (2) **A valid `.lzma` of unknown size was cut short and reported
+  good.** lzmaParams ended the loop, as std does, when the range
+  coder's code was 0 between two symbols; that is true at the end
+  marker but can be true anywhere (the proofread's 24 MB stream: 1.4 MB
+  written, exit 0). A stream of unknown size now ends at its end
+  marker only; without one the input runs out and the stream is
+  refused, which is what `xz -t` does ("Unexpected end of input").
+  lzmaRaw (SquashFS 3.x blocks) is the same function. The xz path
+  (std's lzma2) has no such test: each chunk is decoded to its declared
+  size. Fixtures: images.py's `lzma_literals`, an encoder of literals
+  only -- a run of zero bytes is a run of zero bits, the coder's `low`
+  stands still and the code is 0 from the fifth byte on --
+  run-literals.lzma (210 bytes for 6009; the old decoder returned 4)
+  and run-nomarker.lzma, both checked against xz. Gate `unpack`, case
+  `lzma`: four generated 3 MiB streams (seeded; dict 4096 / lc0 lp2
+  pb0 / lc1 lp3 pb1 / lc4 pb4) byte for byte with `xz -dc`, and the two
+  fixtures. (No seed of forty 2 MB streams hit a zero code with xz's
+  own encoder: the generated streams guard the settings, the fixture
+  the bug.)
+  (3) **UBIFS work was quadratic in names.** A file was built again,
+  and its size charged again, for every entry naming its inode. A file
+  is now built once (`files`, by inode); every index branch is charged;
+  and the index must be in key order with no inode or data key twice
+  (UBIFS keys are unique; an entry's key may repeat, as colliding names
+  do), so 20 000 branches to one data node are Corrupt. Tests: the
+  fixture fs-names.ubifs (300 entries to one inode: 300 names, one
+  buffer, inside 400 KiB of budget), a repeated and a misordered key;
+  gate `adversarial` ubifs-names and ubifs-dup (2 MiB, 20 000
+  branches: 0.55 s and 0.08 s under the default budget; 40 s before).
+  (4) **SquashFS charged nothing for what a data block decompresses
+  to**, and decompressed a block again for every entry naming its
+  inode (3.x and 4.0 alike: 76 s for a 4 KiB image). data() now charges
+  the bytes made, TooLarge passes through, and a regular file is read
+  once per inode (`files`). Metadata and fragment blocks were charged
+  and cached already. Test: fs3-names.sqfs (50 entries to one inode of
+  size 1 over a megabyte of zeros: TooLarge under 512 KiB, one megabyte
+  charged under 3 MiB); gate `adversarial` squashfs3-names (4000
+  entries, LZMA: 0.18 s).
+  (5) **The gate did not compare modes.** It now does, for files and
+  directories: SquashFS 4.0 against `unsquashfs -lls`, 3.x against
+  7-Zip's listing, UBIFS against `ubireader_list_files` (a run a
+  directory, so every directory of one writer image and five of the
+  OpenWrt image's). Owners are not compared: unpack records none.
+  *Checked, no change:* UBIFS inside UBI makes no assumption about
+  ubi.zig's output -- the volume ubi.zig assembles is walked as any
+  blob is, every offset checked against its length.
 - **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
   No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
   region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's

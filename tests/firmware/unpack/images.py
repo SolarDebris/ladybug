@@ -684,6 +684,32 @@ def hostile_ubifs() -> bytes:
     return u.image()
 
 
+def ubifs_names(k: int, data_too: bool = False, leb_size: int = 8064, fanout: int = 8) -> bytes:
+    """One file of 4096 bytes with `k` directory entries under one key
+    (as colliding names are) -- and, with data_too, `k` branches to its
+    one data node, which no UBIFS index holds: keys of inodes and data
+    are unique."""
+    u = Ubifs(leb_size=leb_size, compr="none", fanout=fanout)
+    u.inode(1, 0o040755, 160, nlink=2)
+    u.inode(65, 0o100644, 4096)
+    u.dent(1, b"f", 65, 0)
+    u.data(65, 0, bytes(range(256)) * 16)
+    ino1, ino65, dent, data = u.leaves
+    u.leaves = [ino1, ino65] + [dent] * k + [data] * (k if data_too else 1)
+    return u.image()
+
+
+def adv_ubifs_names(n: int) -> bytes:
+    """20 000 names for one inode in 2 MiB: the file was built again for
+    each (40 s; hours at 64 MiB)."""
+    return ubifs_names(n // 200, leb_size=0x1F000, fanout=6000)
+
+
+def adv_ubifs_dup(n: int) -> bytes:
+    """And 20 000 branches to its one data node beside them."""
+    return ubifs_names(n // 200, True, leb_size=0x1F000, fanout=6000)
+
+
 def adv_ubifs(n: int) -> bytes:
     """An index whose every branch names the same data node: without a
     charge for each read, n / 20 nodes of 4 KiB are checked for a file
@@ -953,6 +979,10 @@ def fixtures() -> dict:
         "fs-zstd.ubifs": ubifs_small("zstd"),
         "fs-none.ubifs": ubifs_small("none"),
         "fs-masters.ubifs": ubifs_small("lzo", masters=3, stale_root=True),
+        "fs-names.ubifs": ubifs_names(300),
+        "fs3-names.sqfs": squashfs3_names(50),
+        "run-literals.lzma": lzma_literals(RUN_LITERALS),
+        "run-nomarker.lzma": lzma_literals(RUN_LITERALS, marker=False),
         "fs3-be.sqfs": squashfs3_small(">"),
         "fs3-le.sqfs": squashfs3_small("<", long=True, minor=1),
         "fs3-be-lzma.sqfs": squashfs3_small(">", comp="lzma", check=True),
@@ -1093,8 +1123,104 @@ def adv_xz(n: int, each: int = 64 << 20) -> bytes:
     return bytes(one) * max(1, n // len(one))
 
 
+def lzma_literals(data: bytes, marker: bool = True) -> bytes:
+    """An .lzma file (lc 0, lp 0, pb 0, a 4 KiB dictionary, the size
+    unknown) of `data` coded as literals only, then the end marker
+    (without `marker`: none, which no decoder may accept). A run of zero
+    bytes is then a run of zero bits: the range coder's `low` stands
+    still, so the decoder's `code` is 0 between its symbols long before
+    the end -- where a decoder that takes that for the end stops."""
+    low, rng, cache, pending, out = 0, 0xFFFFFFFF, 0, 1, bytearray()
+
+    def shift():
+        nonlocal low, cache, pending
+        if low < 0xFF000000 or low >= 1 << 32:
+            carry = low >> 32
+            out.append((cache + carry) & 0xFF)
+            out.extend([(0xFF + carry) & 0xFF] * (pending - 1))
+            pending, cache = 0, (low >> 24) & 0xFF
+        pending += 1
+        low = (low & 0x00FFFFFF) << 8
+
+    def bit(probs, i, b):
+        nonlocal low, rng
+        bound = (rng >> 11) * probs[i]
+        if b == 0:
+            rng = bound
+            probs[i] += (2048 - probs[i]) >> 5
+        else:
+            low += bound
+            rng -= bound
+            probs[i] -= probs[i] >> 5
+        while rng < 1 << 24:
+            rng <<= 8
+            shift()
+
+    def direct(v, n):
+        nonlocal low, rng
+        for k in range(n - 1, -1, -1):
+            rng >>= 1
+            if (v >> k) & 1:
+                low += rng
+            while rng < 1 << 24:
+                rng <<= 8
+                shift()
+
+    is_match, is_rep, lit = [1024] * 12, [1024] * 12, [1024] * 0x300
+    len_choice, len_low, slot, align = [1024], [1024] * 8, [1024] * 64, [1024] * 16
+    state = 0
+    for byte in data:
+        bit(is_match, state, 0)
+        m = 1
+        for k in range(7, -1, -1):
+            b = (byte >> k) & 1
+            bit(lit, m, b)
+            m = (m << 1) | b
+        state = 0 if state < 4 else state - 3 if state < 10 else state - 6
+    if marker:
+        # A match of length 2 at distance 0xFFFFFFFF.
+        bit(is_match, state, 1)
+        bit(is_rep, state, 0)
+        bit(len_choice, 0, 0)
+        m = 1
+        for _ in range(3):
+            bit(len_low, m, 0)
+            m <<= 1
+        m = 1
+        for _ in range(6):
+            bit(slot, m, 1)
+            m = (m << 1) | 1
+        direct((1 << 26) - 1, 26)
+        m = 1
+        for _ in range(4):
+            bit(align, m, 1)
+            m = (m << 1) | 1
+    for _ in range(5):
+        shift()
+    return bytes([0]) + struct.pack("<IQ", 4096, (1 << 64) - 1) + bytes(out)
+
+
+RUN_LITERALS = b"run " + bytes(6000) + b" end\n"
+
+
+def squashfs3_names(k: int, comp: str = "zlib") -> bytes:
+    """`k` directory entries for one inode of size 1 whose data block is
+    1 MiB of zeros: a megabyte decompressed for each, and none charged."""
+    s = Squashfs3(endian=">", block=1 << 20, comp=comp, fragments=False, long=True)
+    start = len(s.data)
+    w = s._block_word(b"\0" * (1 << 20))
+    ref = s._meta_ref(s.inodes)
+    s._meta_put(s.inodes, s._hdr(2, 0o644) + struct.pack(">QIII", start, 0xFFFFFFFF, 0, 1) + struct.pack(">I", w))
+    kid = (ref, 2, s.count)
+    s.root = s._dir(0o755, [("%06d" % i, kid) for i in range(k)])
+    return s.image()
+
+
 ADVERSARIAL = {
+    "squashfs3-names": lambda n: squashfs3_names(n // 1000, "lzma"),
     "ubifs": adv_ubifs,
+    "ubifs-names": adv_ubifs_names,
+    "ubifs-dup": adv_ubifs_dup,
     "zip": adv_zip, "cpio": adv_cpio, "uf2": adv_uf2, "jffs2": adv_jffs2, "ubi": adv_ubi, "trx": adv_trx,
     "squashfs": adv_squashfs, "mcuboot": adv_mcuboot, "esp-partitions": adv_esp, "gzip": adv_gzip, "xz": adv_xz,
 }

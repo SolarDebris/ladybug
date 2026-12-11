@@ -63,6 +63,8 @@ fn method(id: u16) ?decomp.Method {
     };
 }
 
+const Built = struct { data: []const u8, bad: ?[]const u8 };
+
 const Fs = struct {
     ctx: *Ctx,
     c: Cur,
@@ -72,6 +74,9 @@ const Fs = struct {
     frags: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     b: types.Builder,
     visited: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// A regular file's bytes by its inode's place: read once however
+    /// many entries name it.
+    files: std.AutoHashMapUnmanaged(u64, Built) = .empty,
     /// One data block's worth, shared by every file.
     scratch: []u8 = &.{},
     /// 3.x names no compressor: what its blocks turned out to be.
@@ -182,6 +187,8 @@ const Fs = struct {
             return;
         }
         const n = try fs.unz(raw, out);
+        // What the decompressor made, whatever the inode says its size is.
+        try fs.ctx.budget.take(n);
         if (n < want) return Error.Corrupt;
     }
 
@@ -208,7 +215,15 @@ const Fs = struct {
     }
 
     /// A regular file's contents, or why not.
-    fn file(fs: *Fs, s: *Stream, ext: bool) Error!struct { data: []const u8, bad: ?[]const u8 } {
+    fn file(fs: *Fs, s: *Stream, ext: bool, ref: u64) Error!Built {
+        if (fs.files.get(ref)) |built| return built;
+        const built = try fs.read(s, ext);
+        try fs.ctx.budget.take(@sizeOf(Built) + 16);
+        try fs.files.put(fs.ctx.arena, ref, built);
+        return built;
+    }
+
+    fn read(fs: *Fs, s: *Stream, ext: bool) Error!Built {
         var start: u64 = 0;
         var size: u64 = 0;
         var frag: u32 = 0;
@@ -253,7 +268,7 @@ const Fs = struct {
         for (words, 0..) |w, i| {
             const want: usize = @intCast(@min(bs, size - pos));
             fs.data(at, w, want, scratch) catch |e| switch (e) {
-                error.OutOfMemory => return e,
+                error.OutOfMemory, Error.TooLarge => return e,
                 else => {
                     bad = try fs.b.print("block {d} corrupt", .{i});
                     break;
@@ -323,7 +338,7 @@ const Fs = struct {
                 try fs.dir(block_index, block_off, size, path, depth);
             },
             2, 9 => {
-                const f = try fs.file(&s, ty == 9);
+                const f = try fs.file(&s, ty == 9, ref);
                 try fs.b.add(.{ .path = path, .data = f.data, .bad = f.bad, .mode = mode & 0o7777 });
             },
             3, 10 => {
@@ -378,7 +393,7 @@ const Fs = struct {
                 try fs.dir(block_index, block_off, size, path, depth);
             },
             2, 9 => {
-                const f = try fs.file(s, ty == 9);
+                const f = try fs.file(s, ty == 9, ref);
                 try fs.b.add(.{ .path = path, .data = f.data, .bad = f.bad, .mode = mode });
             },
             3 => {
@@ -762,6 +777,27 @@ const fixtures3 = [_][]const u8{
     @embedFile("testdata/fs3-be-lzma.sqfs"),
     @embedFile("testdata/fs3-le-none.sqfs"),
 };
+
+test "squashfs: what a data block decompresses to is charged, and a file with many names is read once" {
+    // Proofreading (PLAN.md M33 FT-1): 50 entries name one inode of size
+    // 1 whose block is 1 MiB of zeros. Only the size was charged, and
+    // the block was decompressed for every entry.
+    const img = @embedFile("testdata/fs3-names.sqfs");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    {
+        var budget = types.Budget{ .left = 512 << 10 };
+        var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
+        try testing.expectError(Error.TooLarge, parse(&ctx, img, 0));
+    }
+    var budget = types.Budget{ .left = 3 << 20 };
+    var ctx = Ctx{ .arena = arena.allocator(), .gpa = testing.allocator, .budget = &budget };
+    const f = try parse(&ctx, img, 0);
+    try testing.expectEqual(50, f.entries.len);
+    for (f.entries) |e| try testing.expectEqualSlices(u8, &.{0}, e.data);
+    // The megabyte once (and the scratch block), not fifty times.
+    try testing.expect(budget.left < 2 << 20);
+}
 
 test "squashfs 3.x in both byte orders, zlib, lzma and stored: the same tree, the 4.0 fixture's bytes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
