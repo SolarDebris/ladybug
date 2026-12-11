@@ -3548,6 +3548,76 @@ const CanBench = struct {
     }
 };
 
+test "stm32 WB RCC and PWR: the ready bits, the prescaler-applied flags and VOSF the HAL waits on; the channel DMA through DMAMUX1 (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4",
+        \\  "memory": [ { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "4K" } ],
+        \\  "peripherals": [
+        \\    { "name": "rcc", "plugin": "lib-stm32", "model": "rcc", "base": "0x58000000", "size": "0x400", "args": { "family": "wb" } },
+        \\    { "name": "pwr", "plugin": "lib-stm32", "model": "pwr", "base": "0x58000400", "size": "0x400", "args": { "family": "wb" } },
+        \\    { "name": "usart1", "plugin": "lib-stm32", "model": "usart", "base": "0x40013800", "size": "0x400", "irq": 36,
+        \\      "args": { "layout": "v2", "rx": "none", "dma_rx": 14, "dma_tx": 15 } },
+        \\    { "name": "dma1", "plugin": "lib-stm32", "model": "dma_ch", "base": "0x40020000", "size": "0x400",
+        \\      "irqs": [11, 12, 13, 14, 15, 16, 17], "args": { "mux": 0 } },
+        \\    { "name": "dma2", "plugin": "lib-stm32", "model": "dma_ch", "base": "0x40020400", "size": "0x400",
+        \\      "irqs": [55, 56, 57, 58, 59, 60, 61], "args": { "mux": 7 } },
+        \\    { "name": "dmamux1", "plugin": "lib-stm32", "model": "dmamux", "base": "0x40020800", "size": "0x400" } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    // RCC (stm32wb55xx.h): MSI on and ready at reset, range 6; the
+    // prescaler-applied flags read set whatever is written.
+    try testing.expectEqual(0x63, try ts.load(0x5800_0000));
+    try testing.expectEqual(0x0007_0000, try ts.load(0x5800_0008));
+    try testing.expectEqual(0x0003_0000, try ts.load(0x5800_0108));
+    try ts.store(0x5800_0000, 0x61 | (1 << 8) | (1 << 16) | (1 << 24)); // HSION, HSEON, PLLON
+    try testing.expectEqual(0x63 | (5 << 8) | (3 << 16) | (3 << 24), try ts.load(0x5800_0000));
+    try ts.store(0x5800_0008, 0x3 | (0x8 << 4)); // SW = PLL, HPRE /2: the flags written 0
+    try testing.expectEqual(0x0007_0000 | 0xf | (0x8 << 4), try ts.load(0x5800_0008));
+    try ts.store(0x5800_0108, 0x8); // SHDHPRE
+    try testing.expectEqual(0x0003_0008, try ts.load(0x5800_0108));
+    try ts.store(0x5800_0094, 0x0c00_0005); // LSI1ON, LSI2ON (SET_BIT: the reset flags are storage)
+    try testing.expectEqual(0x0c00_000f, try ts.load(0x5800_0094));
+    try ts.store(0x5800_0090, 1); // LSEON
+    try testing.expectEqual(3, try ts.load(0x5800_0090));
+    try ts.store(0x5800_0098, 1); // HSI48ON
+    try testing.expectEqual(3, try ts.load(0x5800_0098));
+    // Bit 28/29 of CR are nothing on the WB (the L4's PLLSAI2).
+    try ts.store(0x5800_0000, 1 << 28);
+    try testing.expectEqual(1 << 28, try ts.load(0x5800_0000));
+    // PWR: range 1 at reset, CR5's SMPS settings; SR2: VOSF never set,
+    // SMPSF set, REGLPF following CR1.LPR.
+    try testing.expectEqual(0x200, try ts.load(0x5800_0400));
+    try testing.expectEqual(0x4270, try ts.load(0x5800_041c));
+    try testing.expectEqual(0x2, try ts.load(0x5800_0414));
+    try ts.store(0x5800_0400, 0x400 | (1 << 14));
+    try testing.expectEqual(0x202, try ts.load(0x5800_0414));
+    // DMA1 channel 3 (DMAMUX1 channel 2) serves USART1's TX once its
+    // CxCR names request 15; DMA2's channel 3 is DMAMUX1 channel 9.
+    try ts.store(0x2000_0000, 0x0021_6968); // "hi!"
+    try ts.store(0x4001_3800, 1 | 8); // USART1 CR1: UE, TE
+    try ts.store(0x4001_3808, 0x80); // CR3.DMAT
+    try ts.store(0x4002_0000 + 0x08 + 20 * 2 + 0x8, 0x4001_3828); // CPAR: TDR
+    try ts.store(0x4002_0000 + 0x08 + 20 * 2 + 0xc, 0x2000_0000);
+    try ts.store(0x4002_0000 + 0x08 + 20 * 2 + 0x4, 3);
+    try ts.store(0x4002_0000 + 0x08 + 20 * 2, 0x10 | 0x80 | 2 | 1); // DIR, MINC, TCIE, EN
+    try testing.expectEqualStrings("", ts.out.buffered());
+    try ts.store(0x4002_0800 + 4 * 9, 15); // DMA2's channel 3: not this one
+    try testing.expectEqualStrings("", ts.out.buffered());
+    try ts.store(0x4002_0800 + 4 * 2, 15);
+    try testing.expectEqualStrings("hi!", ts.out.buffered());
+    try testing.expectEqual(0x7 << 8, try ts.load(0x4002_0000)); // GIF3, TCIF3, HTIF3
+    try testing.expect(IrqLevels.level[13] and !IrqLevels.level[12] and !IrqLevels.level[57]);
+    try ts.store(0x4002_0004, 1 << 8); // CGIF3
+    try testing.expect(!IrqLevels.level[13]);
+    // DMA2 channel 3 with the same request: the next three bytes.
+    try ts.store(0x4002_0400 + 0x08 + 20 * 2 + 0x8, 0x4001_3828);
+    try ts.store(0x4002_0400 + 0x08 + 20 * 2 + 0xc, 0x2000_0000);
+    try ts.store(0x4002_0400 + 0x08 + 20 * 2 + 0x4, 2);
+    try ts.store(0x4002_0400 + 0x08 + 20 * 2, 0x10 | 0x80 | 2 | 1);
+    try testing.expectEqualStrings("hi!hi", ts.out.buffered());
+    try testing.expect(IrqLevels.level[57]);
+}
 test "stm32 bxCAN: only normal mode, not silent, transmits; leaving the bus or an abort takes a frame back; reset drops it (M33 FT-12)" {
     var b: CanBench = undefined;
     try b.init();

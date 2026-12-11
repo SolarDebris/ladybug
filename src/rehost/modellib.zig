@@ -601,6 +601,50 @@ test "the shipped manifest knows the STM32L0: its SVD's LPUSART1, the IOPORT's G
     try testing.expectEqualStrings("l0", (try lib.match(aa, "stm32l0", "Flash", 0x4002_2000, 0x400, &amb))[0].args.?.object.get("family").?.string);
 }
 
+test "the shipped manifest knows the STM32WB: ST's SVD names, not the WB0x or WBA, its DMA through DMAMUX1 (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    // ST's STM32WB55_CM4.svd; a HAL build's stm32wbxx_hal_rcc.c.
+    try testing.expectEqualStrings("stm32wb", lib.familyOfDevice("STM32WB55_CM4").?);
+    try testing.expectEqualStrings("stm32wb", lib.familyOfDevice("STM32WB35_CM4").?);
+    try testing.expectEqualStrings("stm32wb", lib.familyOfImage("..stm32wbxx_hal_rcc.c..").?.id);
+    // The STM32WB0x (Cortex-M0+) and the STM32WBA (Cortex-M33) are other
+    // parts with other register maps: no family here.
+    try testing.expect(lib.familyOfDevice("STM32WB09") == null);
+    try testing.expect(lib.familyOfDevice("STM32WBA52") == null);
+    try testing.expect(lib.familyOfImage("..stm32wbaxx_hal_rcc.c..stm32wb0x_hal_rcc.c..") == null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    // No SVD: the RCC's page has RCC, PWR and EXTI (0x58000000-0x58000bff).
+    const page = try lib.match(aa, "stm32wb", null, 0x5800_0000, 0x1000, &amb);
+    try testing.expectEqual(3, page.len);
+    try testing.expectEqualStrings("stm32wb.rcc", page[0].model.id);
+    try testing.expectEqualStrings("wb", page[0].args.?.object.get("family").?.string);
+    // The SVD's names: "Flash" (the L4's layout, the WB's ACR reset),
+    // "SYSCFG_VREFBUF".
+    const f = try lib.match(aa, "stm32wb", "Flash", 0x5800_4000, 0x400, &amb);
+    try testing.expectEqualStrings("l4", f[0].args.?.object.get("family").?.string);
+    try testing.expectEqualStrings("0x600", f[0].args.?.object.get("acr").?.string);
+    try testing.expectEqualStrings("stm32wb.storage", (try lib.match(aa, "stm32wb", "SYSCFG_VREFBUF", 0x4001_0000, 0x400, &amb))[0].model.id);
+    // DMA2: the channel DMA from DMAMUX1's channel 7 on, a line a channel.
+    const d = try lib.match(aa, "stm32wb", "DMA2", 0x4002_0400, 0x400, &amb);
+    try testing.expectEqualStrings("dma_ch", d[0].model.model.?);
+    try testing.expectEqual(7, d[0].args.?.object.get("mux").?.integer);
+    try testing.expectEqual(7, d[0].irqs.?.array.items.len);
+    // USART1 at the WB's interrupt with its DMAMUX request ids; TIM17
+    // (no interrupt in the SVD) on TIM1_TRG_COM_TIM17.
+    const u = try lib.match(aa, "stm32wb", "USART1", 0x4001_3800, 0x400, &amb);
+    try testing.expectEqual(36, u[0].irq.?);
+    try testing.expectEqual(15, u[0].args.?.object.get("dma_tx").?.integer);
+    try testing.expectEqual(26, (try lib.match(aa, "stm32wb", "TIM17", 0x4001_4800, 0x400, &amb))[0].irq.?);
+    // The L4's USART1 is as it was.
+    try testing.expectEqual(37, (try lib.match(aa, "stm32l4", "USART1", 0x4001_3800, 0x400, &amb))[0].irq.?);
+}
 test "an instance's several interrupt lines, a family's note and machine keys (M31 RE-3, M32 RE-6)" {
     var diag: []const u8 = "";
     var lib = try parse(testing.allocator, "/lib",

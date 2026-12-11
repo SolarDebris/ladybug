@@ -68,6 +68,21 @@
 #                                tick from TIM6's interrupt
 #   stm32l0/STM32L0x3.svd        cmsis-svd-data's
 #
+# And the STM32WB's (PLAN.md M33 FT-7): STM32CubeWB v1.25.0's
+# P-NUCLEO-WB55.Nucleo examples built unchanged as their STM32CubeIDE
+# projects list them (the Release configuration), from the Cube's commit
+# file by file and its submodules' tarballs, as the others:
+#
+#   stm32wb/uart_printf.elf      UART/UART_Printf: printf on USART1 after
+#                                the 64 MHz clock tree
+#   stm32wb/uart_dma.elf         UART/UART_HyperTerminal_DMA: USART1 through
+#                                DMA1 and DMAMUX1, ten characters received
+#                                and sent back
+#   stm32wb/timebase_tim.elf     HAL/HAL_TimeBase_TIM: the HAL tick from
+#                                TIM17's interrupt
+#   stm32wb/STM32WB55_CM4.svd    ST's own (modm-io/cmsis-svd-stm32's copy,
+#                                Apache-2.0): cmsis-svd-data has no WB
+#
 #   firmware/build_library.sh           build them
 #   firmware/build_library.sh --verify  only check what is present
 #
@@ -161,6 +176,21 @@ STM32L0_EXAMPLES=(
     "timebase_tim 4d7e38ec1004c24c9a1159aeef699c61c9c53c365887a364aa2bde53be1f90e3"
 )
 
+CUBEWB_COMMIT=30b9c8a589b231ea648c81d80fd0cf1ab92472b9   # STM32CubeWB v1.25.0
+CUBEWB_SUBS=(
+    "Drivers/STM32WBxx_HAL_Driver stm32wbxx_hal_driver 6d4bac1990af2325c2158cb87d3a639d3b7c4c07 fff64ce1e25ad5f6069dc714189f34d8cbcdc257f84ca27151a034e3b9e016ce"
+    "Drivers/CMSIS/Device/ST/STM32WBxx cmsis_device_wb 05abd6a79e6529765bd10a08cc74553dae7f5da6 79895d54147a4a44d691fb9bb6cbbae61fd686dfc5ba70f5611e60a2d13b9c80"
+    "Drivers/BSP/P-NUCLEO-WB55.Nucleo p-nucleo-wb55-nucleo-bsp ab57f80fa23df7c551953c43f30c3e48b0c606b4 2631673228cb24e271f10968a461cac2dca5c6fb779891b582b8807e2181a665"
+)
+# ST's own SVD (cmsis-svd-data has none for the WB): modm-io/cmsis-svd-stm32.
+STSVD_COMMIT=e79021accd49bf19bd0b16065f5471fb073ff3ac
+WB55_SVD_SHA=cc5d40a8f9fa55398078609561b92b51d405d219a67ff951c8f2c6b6803d7b5a
+STM32WB_EXAMPLES=(
+    "uart_printf 14a7ce6bdbf5519e9793f7843d79eeddb0e1cac2a1a527a473999cba332a2582"
+    "uart_dma f41b7d1a6e9bcdec79a939649053bb7c29e3e693f730097fe7bbf9817a47f1d3"
+    "timebase_tim 367ab7f662d405fb13d8fdbea41719fb7ac6422f44a87dfec6a7f12de47fabbd"
+)
+
 say() { printf '==> %s\n' "$*" >&2; }
 
 fetch() {
@@ -218,7 +248,13 @@ verify() {
         check "${2:-}" "$DEST/stm32l0/$1.elf"
     done
     check "$L0X3_SVD_SHA" "$DEST/stm32l0/STM32L0x3.svd"
+    for e in "${STM32WB_EXAMPLES[@]}"; do
+        set -- $e
+        check "${2:-}" "$DEST/stm32wb/$1.elf"
+    done
+    check "$WB55_SVD_SHA" "$DEST/stm32wb/STM32WB55_CM4.svd"
 }
+
 
 arm_toolchain() {
     local t="$TOOLS/arm-gnu-toolchain-$ARMGCC_VER-x86_64-arm-none-eabi"
@@ -459,12 +495,74 @@ build_stm32l0() {
     "$tc/bin/arm-none-eabi-size" "$DEST"/stm32l0/*.elf >&2
 }
 
+# One example as its STM32CubeIDE project's Release configuration builds
+# it, for the Cubes whose projects keep their files in STM32CubeIDE/
+# Application/ (the WB's and the U5's; PLAN.md M33 FT-7): the toolchain,
+# the tree, the family's directory, the example's name, its project
+# directory, the CPU's flags, the defines, the BSP directories (under
+# Drivers/BSP), the linker script (in STM32CubeIDE/), the startup file,
+# then its sources (Src/ ones in the project, the rest in the tree; the
+# project's syscalls.c and sysmem.c are added). -Os, as the projects'.
+build_cubeide_example() {
+    local tc="$1" t="$2" fam="$3" name="$4" dir="$5" cpu="$6" defs="$7" bsps="$8" ld="$9" start="${10}"; shift 10
+    local pj="$t/Projects/$dir" b="$WORK/build/$fam/$name"
+    rm -rf "$b"; mkdir -p "$b"
+    local mcu=($cpu -mthumb)
+    local up; up="$(echo "${fam:5:2}" | tr a-z A-Z)"
+    local cflags=("${mcu[@]}" -std=gnu11 -Os -ffunction-sections -fdata-sections -Wall --specs=nano.specs
+        -DUSE_HAL_DRIVER $defs
+        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=.
+        -I"$pj/Inc" -I"$t/Drivers/CMSIS/Device/ST/STM32${up}xx/Include" -I"$t/Drivers/CMSIS/Include"
+        -I"$t/Drivers/STM32${up}xx_HAL_Driver/Inc" -I"$t/Drivers/STM32${up}xx_HAL_Driver/Inc/Legacy")
+    local objs=() f src o
+    for f in $bsps; do cflags+=(-I"$t/Drivers/BSP/$f"); done
+    for f in "$@" STM32CubeIDE/Application/User/syscalls.c STM32CubeIDE/Application/User/sysmem.c; do
+        case "$f" in
+            Src/*|STM32CubeIDE/*) src="$pj/$f" ;;
+            *) src="$t/$f" ;;
+        esac
+        o="$b/$(basename "${f%.*}").o"
+        "$tc/bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$src" -o "$o"
+        objs+=("$o")
+    done
+    "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -x assembler-with-cpp -c \
+        "$pj/STM32CubeIDE/Application/Startup/$start" -o "$b/startup.o"
+    "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -T "$pj/STM32CubeIDE/$ld" \
+        --specs=nosys.specs --specs=nano.specs -static -Wl,--gc-sections -Wl,--build-id=none \
+        -Wl,--no-warn-rwx-segments -Wl,-Map="$b/$name.map" "$b/startup.o" "${objs[@]}" \
+        -Wl,--start-group -lc -lm -Wl,--end-group -o "$b/$name.elf"
+    mkdir -p "$DEST/$fam"
+    cp "$b/$name.elf" "$DEST/$fam/$name.elf"
+}
+
+build_stm32wb() {
+    local tc; tc="$(arm_toolchain)" || exit 1
+    local t; t="$(cube_tree STM32CubeWB "$CUBEWB_COMMIT" stm32wb "${CUBEWB_SUBS[@]}")" || exit 1
+    local hal=Drivers/STM32WBxx_HAL_Driver/Src/stm32wbxx_hal
+    local cpu="-mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard"
+    local core=(Drivers/BSP/P-NUCLEO-WB55.Nucleo/stm32wbxx_nucleo.c "$hal.c" "${hal}_cortex.c" "${hal}_dma.c" "${hal}_dma_ex.c"
+        "${hal}_exti.c" "${hal}_flash.c" "${hal}_flash_ex.c" "${hal}_gpio.c" "${hal}_hsem.c" "${hal}_pwr.c" "${hal}_pwr_ex.c"
+        "${hal}_rcc.c" "${hal}_rcc_ex.c" "${hal}_tim.c" "${hal}_tim_ex.c")
+    local app=(Src/main.c Src/stm32wbxx_hal_msp.c Src/stm32wbxx_it.c Src/system_stm32wbxx.c)
+    local d=P-NUCLEO-WB55.Nucleo/Examples
+    build_cubeide_example "$tc" "$t" stm32wb uart_printf "$d/UART/UART_Printf" "$cpu" -DSTM32WB55xx P-NUCLEO-WB55.Nucleo \
+        STM32WB55RGVX_FLASH.ld startup_stm32wb55rgvx.s "${core[@]}" "${hal}_uart.c" "${hal}_uart_ex.c" "${app[@]}"
+    build_cubeide_example "$tc" "$t" stm32wb uart_dma "$d/UART/UART_HyperTerminal_DMA" "$cpu" -DSTM32WB55xx P-NUCLEO-WB55.Nucleo \
+        STM32WB55RGVX_FLASH.ld startup_stm32wb55rgvx.s "${core[@]}" "${hal}_uart.c" "${hal}_uart_ex.c" "${app[@]}"
+    build_cubeide_example "$tc" "$t" stm32wb timebase_tim "$d/HAL/HAL_TimeBase_TIM" "$cpu" -DSTM32WB55xx P-NUCLEO-WB55.Nucleo \
+        STM32WB55RGVX_FLASH.ld startup_stm32wb55rgvx.s "${core[@]}" "${app[@]}" Src/stm32wbxx_hal_timebase_tim.c
+    fetch "https://raw.githubusercontent.com/modm-io/cmsis-svd-stm32/$STSVD_COMMIT/stm32wb/STM32WB55_CM4.svd" "$WB55_SVD_SHA" "$DL/stm32wb/STM32WB55_CM4.svd"
+    cp "$DL/stm32wb/STM32WB55_CM4.svd" "$DEST/stm32wb/STM32WB55_CM4.svd"
+    "$tc/bin/arm-none-eabi-size" "$DEST"/stm32wb/*.elf >&2
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; build_stm32wb; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     rp2040) build_rp2040 ;;
     stm32h7) build_stm32h7 ;;
     stm32f0) build_stm32f0 ;;
     stm32l0) build_stm32l0 ;;
-    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0]" >&2; exit 2 ;;
+    stm32wb) build_stm32wb ;;
+    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0|stm32wb]" >&2; exit 2 ;;
 esac

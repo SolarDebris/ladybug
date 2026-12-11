@@ -4,14 +4,14 @@
 -- register file) and AG-7's STM32G4 trial model (the G4 RCC); PWR, FLASH,
 -- GPIO and TIM are new.
 --
---   rcc    args.family f1 | f4 (F2/F4/F7) | l4 (L4/L4+/WB) | g4 | h7 | f0 | l0:
+--   rcc    args.family f1 | f4 (F2/F4/F7) | l4 (L4/L4+) | g4 | h7 | f0 | l0 | wb:
 --          reset values from the reference manuals, every ready bit
 --          following its enable bit (HSI, HSE, PLL, PLLI2S/SAI1, PLLSAI/SAI2,
 --          LSE, LSI, HSI48, MSI; the H7's CSI and PLL1-3; the F0's HSI14,
 --          the L0's HSI16 and its divider), CFGR.SWS following SW
 --   pwr    args.family f4: CSR ODRDY/ODSWRDY follow CR ODEN/ODSWEN, VOSRDY
---          and BRR set; l4 (L4/G4/WB): SR2.VOSF clear, REGLPF following
---          CR1.LPR; h7: CR3's supply configuration kept, D3CR.VOSRDY and
+--          and BRR set; l4 (L4/G4) and wb: SR2.VOSF clear, REGLPF following
+--          CR1.LPR (wb: its own reset values, SR2.SMPSF); h7: CR3's supply configuration kept, D3CR.VOSRDY and
 --          CSR1.ACTVOSRDY set, CSR1.ACTVOS following D3CR.VOS; l0:
 --          CSR.VOSF clear, VREFINTRDYF set, REGLPF following CR.LPRUN; f1
 --          (and the F0): storage
@@ -40,8 +40,9 @@
 --          the H7's DMAMUX1 (dmamux) and this script's USARTs (args.dma_rx,
 --          args.dma_tx: the request ids), served at once
 --   dmamux the H7's DMAMUX1: each stream's request id
---   dma_ch the channel DMA (F0/L0): seven channels, each serving a fixed
---          request (args.map) or the one CSELR selects (args.csel), by name
+--   dma_ch the channel DMA (F0/L0/WB): seven channels, each serving a fixed
+--          request (args.map) or the one CSELR selects (args.csel), by name,
+--          or the one its DMAMUX1 channel selects (args.mux), by id
 --   exti   IMR/EMR/RTSR/FTSR storage, SWIER setting PR, PR write-1-to-clear,
 --          the interrupt lines over groups of lines (args.lines)
 --   spi    args.layout v1 | v2 (the RX FIFO, FRXTH, DS): full-duplex master
@@ -195,8 +196,30 @@ local rcc = rule_model(function(s, args)
     mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27); mir(s, 0x00, 28, 29)
     fld(s, 0x10, 0, 3, 3); mir(s, 0x70, 0, 1); mir(s, 0x74, 0, 1)
     return
+  elseif fam == "wb" then
+    -- The WB55 (stm32wb55xx.h's RCC_TypeDef and _Pos; RM0434 8.4; reset
+    -- values from ST's STM32WB55_CM4.svd): the L4's offsets for CR, CFGR,
+    -- PLLCFGR, BDCR, CSR and CRRCR, without a PLLSAI2. CR 0x61 (MSION,
+    -- MSIRANGE 6: 4 MHz) with MSIRDY (1) <- MSION (0), HSIRDY 10 <- HSION
+    -- 8, HSERDY 17 <- 16, PLLRDY 25 <- 24, PLLSAI1RDY 27 <- 26; CFGR
+    -- (0x08) SWS <- SW, and its HPREF/PPRE1F/PPRE2F (16-18: "prescaler
+    -- applied") always set, as EXTCFGR's (0x108) SHDHPREF/C2HPREF (16,
+    -- 17): HAL_RCC_ClockConfig waits on each after writing the prescaler.
+    -- BDCR (0x90) LSERDY 1 <- LSEON 0; CSR (0x94) LSI1RDY 1 <- LSI1ON 0,
+    -- LSI2RDY 3 <- LSI2ON 2, the power-on reset's flags; CRRCR (0x98)
+    -- HSI48RDY 1 <- HSI48ON 0. AHB3ENR (0x50) FLASHEN and HSEMEN, APB1ENR1
+    -- (0x58) RTCAPBEN at reset. (The SVD's AHB1ENR reset 0x100 is the
+    -- L4's FLASHEN: the WB's header has no such bit, so it is 0 here.)
+    ini(s, 0x00, 0x61); ini(s, 0x04, 0x40000000); ini(s, 0x08, 0x00070000)
+    ini(s, 0x0c, 0x22040100); ini(s, 0x10, 0x22040100); ini(s, 0x24, 0x301)
+    ini(s, 0x50, 0x02080000); ini(s, 0x58, 0x400); ini(s, 0x94, 0x0c000000); ini(s, 0x9c, 0x30)
+    ini(s, 0x108, 0x00030000)
+    s.set[0x08] = 0x00070000; s.set[0x108] = 0x00030000
+    mir(s, 0x00, 0, 1); mir(s, 0x00, 8, 10); mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27)
+    fld(s, 0x08, 0, 2); mir(s, 0x90, 0, 1); mir(s, 0x94, 0, 1); mir(s, 0x94, 2, 3); mir(s, 0x98, 0, 1)
+    return
   else
-    return "rcc: args.family must be f1, f4, l4, g4, h7, f0 or l0, not " .. tostring(fam)
+    return "rcc: args.family must be f1, f4, l4, g4, h7, f0, l0 or wb, not " .. tostring(fam)
   end
   mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27); mir(s, 0x00, 28, 29)
   fld(s, cfgr, 0, 2); mir(s, bdcr, 0, 1); mir(s, csr, 0, 1)
@@ -216,6 +239,13 @@ local pwr = rule_model(function(s, args)
     -- REGLPF following CR1.LPR (14); G4 CR5 (0x80) R1MODE (0x100).
     ini(s, 0x00, 0x200); ini(s, 0x80, 0x100)
     s.clear[0x14] = 1 << 10
+  elseif fam == "wb" then
+    -- The WB55 (stm32wb55xx.h; RM0434 6.6; resets from ST's SVD): CR1 VOS
+    -- range 1 (0x200), CR3 EIWUL (0x8000), CR5 at 0x1c (0x4270: the SMPS
+    -- step-down's settings), C2CR3 (0x84) 0x8000; SR2 (0x14) as the L4's:
+    -- VOSF (10) clear, REGLPF (9) following CR1.LPR (14), and SMPSF (1:
+    -- the step-down converter ready, the SVD's reset state) set.
+    ini(s, 0x00, 0x200); ini(s, 0x08, 0x8000); ini(s, 0x1c, 0x4270); ini(s, 0x84, 0x8000)
   elseif fam == "h7" then
     -- RM0433 6.8: CR1 0xf000c000; CR3 0x6 (SCUEN, LDOEN: the LDO, the
     -- supply configuration not yet locked) kept as written -- what
@@ -233,7 +263,7 @@ local pwr = rule_model(function(s, args)
     -- (14); the rest of CSR (WUF, SBF, PVDO, EWUPn) as written.
     ini(s, 0x00, 0x1000)
   elseif fam ~= "f1" then
-    return "pwr: args.family must be f1, f4, l4, g4, h7 or l0, not " .. tostring(fam)
+    return "pwr: args.family must be f1, f4, l4, g4, h7, l0 or wb, not " .. tostring(fam)
   end
   s.family = fam
   s.no_fast = true
@@ -250,6 +280,10 @@ function pwr.read(self, dev, offset, size)
   end
   if (self.family == "l4" or self.family == "g4") and w == 0x14 then
     local v = ((self.regs[0] or 0) >> 14 & 1) << 9
+    return extract(v, offset, size)
+  end
+  if self.family == "wb" and w == 0x14 then
+    local v = 0x2 | (((self.regs[0] or 0) >> 14 & 1) << 9)
     return extract(v, offset, size)
   end
   if self.family == "h7" and w == 0x4 then
@@ -1196,7 +1230,10 @@ end
 -- the part has it (args.csel). A channel serves a request by name: the
 -- ones wired to it (args.map[c], a list: the F0's fixed mapping) or the one
 -- CSELR's 4-bit field selects (args.csel[c][sel]); REQ answers them (this
--- script's USARTs' dma_tx/dma_rx). An enabled channel moves its items at
+-- script's USARTs' dma_tx/dma_rx) -- or, on a part with a DMAMUX (the
+-- WB; args.mux: this DMA's first DMAMUX1 channel, 0 for DMA1, 7 for the
+-- WB's DMA2), the request id in the channel's DMAMUX CxCR, as the stream
+-- DMA's. An enabled channel moves its items at
 -- once while its request is active, memory-to-memory (MEM2MEM) always;
 -- source read at its size, destination written at its, PINC/MINC, normal
 -- (EN stays set, CNDTR 0) and circular mode, TCIF/HTIF. Interrupt line
@@ -1209,7 +1246,12 @@ function dmac.reset(self, dev, kind)
 end
 local function dmac_req(self, c)
   local names
-  if self.csel then
+  if self.mux then
+    -- The channel's DMAMUX1 channel names the request (the WB, L4+, G4).
+    if not MUX then return false end
+    local f = REQ[(MUX.self.ccr[self.mux + c - 1] or 0) & 0x7f]
+    return f ~= nil and f()
+  elseif self.csel then
     local t = self.csel[c]
     local n = t and t[tostring((self.cselr >> (4 * (c - 1))) & 0xf)]
     names = n and { n } or {}
@@ -1265,7 +1307,7 @@ local function dmac_run(self, dev)
   dmac_irq(self, dev)
 end
 function dmac.create(dev, args)
-  local s = { n = num(args.channels) or 7, map = {}, line = {}, nlines = 0, ch = {} }
+  local s = { n = num(args.channels) or 7, map = {}, line = {}, nlines = 0, ch = {}, mux = num(args.mux) }
   for c = 1, s.n do
     s.map[c] = args.map and args.map[c] or nil
     local l = (args.lines and num(args.lines[c])) or (c - 1)

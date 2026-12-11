@@ -9567,6 +9567,43 @@ and are kept, so they have gaps.
   machine, so the reference is again the example's console and the HAL's
   own arithmetic; cmsis-svd-data's STM32U575.svd at the pin.
   Staging: this design; the WB; the U5; then the next design.
+
+  *Done, the STM32WB (2026-12-11).* As designed. Family `stm32wb` (24
+  instances on scaffold's first round); in stm32.lua `rcc` and `pwr`
+  family `wb`, and `dma_ch`'s `args.mux` (a channel's request from its
+  DMAMUX1 channel, the stream DMA's lookup); FLASH is the `l4` layout
+  with the WB's ACR reset as args; GPIO, USART, TIM, I2C, SPI and DMAMUX
+  are the existing models, each after its struct in stm32wb55xx.h was
+  compared field by field with the header of a family that already uses
+  it (USART, I2C, DMAMUX_Channel: the H7's, equal; GPIO, DMA,
+  DMA_Channel: the F0's, equal; SPI: the F0's less I2S; TIM: the H7's
+  core registers at the same offsets, OR/AF1/AF2 instead of TISEL, left
+  as storage). The WB branch is needed, not a convenience: with the
+  `l4` RCC and PWR in the same machine UART_Printf prints nothing
+  (HAL_RCC_ClockConfig waits on HPREF). The reference: the examples' own
+  consoles and verdicts, QEMU having no WB board -- wb-printf (the two
+  lines, stop at the end marker), wb-uart-dma (banner, ten characters
+  echoed, "Example Finished", LED2 on and LED3 never from --mmio-log;
+  also on machines/nucleo-wb55rg.json), wb-timebase (TIM17: PSC 63, ARR
+  999, an interrupt every 64000 instructions) in library_check.py, on
+  scaffold's first round with ST's SVD; from the image alone scaffold
+  names the family too (`stm32wbxx`, 12 times). build_library.sh pins
+  the Cube's files, three submodule tarballs, the SVD and each ELF; two
+  clean builds in different directories gave the same bytes. The existing
+  families did not move: the H7's, F0's and L0's examples, the G474 and
+  P2IM PLC and CNC on scaffold's first round with the base commit's
+  plugins/lib and with the new one gave byte-identical machine files,
+  consoles, stops and --mmio-log over 0x40000000-0x60000000 (3.2M lines
+  for the H7's DMA example at the gate's budget). Unit tests: the WB RCC,
+  PWR and the DMA through DMAMUX1 (lua_plugin.zig), the shipped
+  manifest's WB (modellib.zig: ST's SVD names; the WB0x and WBA are not
+  this family). Not done: CPU2, IPCC, HSEM (out of scope, as designed);
+  EXTI is storage (the WB's layout is not the `exti` model's), so
+  BSP_PB_Init's interrupt never fires; no ADC model. Findings: (1) ST's STM32WB55_CM4.svd gives AHB1ENR the
+  reset 0x100 (the L4's FLASHEN; stm32wb55xx.h has no such bit: 0 in the
+  model) and TIM16/TIM17 no interrupt (the manifest's are used, as for
+  the L0); (2) stm32.lua's header said the `l4` RCC and PWR covered the
+  WB, which they do not: corrected.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

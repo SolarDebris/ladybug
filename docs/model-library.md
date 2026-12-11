@@ -45,6 +45,7 @@ says).
 | STM32H7 (M33 FT-7) | RCC (PLL1-3, CSI, HSI48; the clock tree as the HAL reads it back), PWR (the LDO supply, D3CR/CSR1 voltage-scaling ready), FLASH (two banks, ACR's mirror, OPTCR's key), GPIOA-K, USART/UART/LPUART v2, TIM2-7, I2C v2 (I2C1-4), the stream DMA (DMA1/DMA2: a USART's DMAT/DMAR requests through DMAMUX1, memory to memory) and DMAMUX1, EXTI/SYSCFG as storage, DBGMCU's IDCODE (an H743, revision V); the memory map (ITCM at 0, DTCM, AXI SRAM, SRAM1-4, backup SRAM, 2 MiB flash). machines/nucleo-h743zi.json is the family's first round. Not the H7's SPI: a block of its own (CFG1/CFG2, TXDR/RXDR), which spi_v2 is not |
 | STM32F0 (M33 FT-7) | RCC (HSI/HSE/HSI14/HSI48, the PLL; the clock tree as the HAL reads it back), PWR and FLASH (the F1's: storage; the key sequence, ACR at RM0091's reset), GPIOA-F, USART1-4 (v2), TIM1/2/3/6/7/14-17, the channel DMA (`dma_ch`: seven channels, USART1/2's DMAT/DMAR requests on their fixed channels, memory to memory, the NVIC's three shared lines), EXTI (`exti`: SWIER/PR and the EXTI0_1/2_3/4_15 lines), SYSCFG as storage, I2C v2, SPI v2. machines/nucleo-f072rb.json is the family's first round; cmsis-svd-data's STM32F0 SVDs have no `<cpu>`, so scaffold takes the core from the device's name |
 | STM32L0 (M33 FT-7) | RCC (MSI with its range, HSI16, HSE, the PLL, HSI48, LSI/LSE; the clock tree as the HAL reads it back), PWR (the voltage range: VOSF never busy), FLASH (ACR's latency, PECR's three key pairs, SR ready), GPIOA-E/H on the IOPORT bus, USART1/2/4/5 and LPUART1 (v2; cmsis-svd-data's `LPUSART1`), TIM2/3/6/7/21/22, the channel DMA with CSELR choosing each channel's request (USART1/2's and LPUART1's), EXTI, SYSCFG as storage, I2C v2, SPI v1. machines/nucleo-l073rz.json is the family's first round (its data EEPROM as RAM). cmsis-svd-data's STM32L0x3.svd has wrong interrupt numbers: the manifest's are used |
+| STM32WB (M33 FT-7) | the WB55's application core: RCC (MSI/HSI16/HSE/HSI48, the PLL and PLLSAI1, LSI1/LSI2/LSE; the prescaler-applied flags of CFGR and EXTCFGR; the clock tree as the HAL reads it back), PWR (VOSF never busy, the SMPS ready), FLASH (the L4's layout at 0x58004000), GPIOA-E/H, USART1 and LPUART1 (v2), TIM1/2/16/17, the channel DMA (`dma_ch`: DMA1/DMA2, each channel's request chosen by DMAMUX1 -- the USARTs' DMAT/DMAR) and DMAMUX1, EXTI/SYSCFG as storage, I2C v2, SPI v2. machines/nucleo-wb55rg.json is the family's first round. The family is matched by `stm32wbxx`, `stm32wb5`/`3`/`1`, not by `stm32wb`: the STM32WB0x and STM32WBA are other parts. Not the radio's core (CPU2), IPCC or HSEM: a BLE or Thread application stops where it waits for CPU2. cmsis-svd-data has no WB SVD; ST's own names FLASH `Flash` and SYSCFG `SYSCFG_VREFBUF`, which the models' globs match |
 | nRF51/nRF52 | CLOCK/POWER, UART/UARTE, RTC, TIMER, RNG, TWI, GPIOTE/TEMP/ECB/ADC (events at once), NVMC (with the flash's stores routed to it), the PPI (an `nrf.lua` model's event triggers the tasks its channels name: Zephyr's UARTE driver waits for TXSTOPPED through ENDTX -> STOPTX; M31 RE-3), GPIO/WDT as storage, nRF51 FICR, an nRF52 UICR with PSELRESET programmed (M31 RE-3) |
 | ESP32-C3 | UART, TIMG, SYSTIMER, AES, SHA, RSA, HMAC, DS, GDMA (`plugins/esp32c3.lua`'s) |
 | ESP32-S3 (M29 CV-2) | AES, SHA (with the SHA-512 family), RSA and DS (4096 bits), HMAC, GDMA (the S3's map): `plugins/esp32c3.lua`'s with the S3's args |
@@ -170,4 +171,14 @@ range, USART2's baud rate, printf) and `UART_LowPower_HyperTerminal_DMA`
 characters echoed back, its LEDs on two ports; also on
 machines/nucleo-l073rz.json), and NUCLEO-L053R8's `HAL_TimeBase_TIM`
 (TIM6 at PSC 1, the HAL's 2097152 / 1000000 - 1, a tick every 2000
+instructions).
+
+The STM32WB's are STM32CubeWB v1.25.0's P-NUCLEO-WB55.Nucleo examples,
+built as their STM32CubeIDE projects list them, run with ST's own SVD;
+QEMU has no WB board. `UART_Printf` (MSI and the PLL to 64 MHz, the
+prescaler flags `HAL_RCC_ClockConfig` waits on, USART1, printf),
+`UART_HyperTerminal_DMA` (USART1 through DMA1's channels as DMAMUX1
+selects them, ten characters echoed back, "Example Finished", its LEDs;
+also on machines/nucleo-wb55rg.json) and `HAL_TimeBase_TIM` (TIM17's
+prescaler 63 from the 64 MHz the HAL reads back, a tick every 64000
 instructions).

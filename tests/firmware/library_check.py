@@ -95,6 +95,22 @@ and STM32CubeL0 v1.12.4's examples as their SW4STM32 projects build them
                      MSI range 5 (PSC 1: the HAL's 2097152 / 1000000 - 1),
                      its interrupt every 2000 instructions
 
+And the STM32WB's (PLAN.md M33 FT-7), STM32CubeWB v1.25.0's P-NUCLEO-
+WB55.Nucleo examples as their STM32CubeIDE projects build them, with ST's
+own SVD. QEMU has no WB board:
+
+  wb-printf          UART_Printf: MSI and the PLL to 64 MHz (the prescaler
+                     flags HAL_RCC_ClockConfig waits on), USART1, printf to
+                     its "Test finished successfully" line
+  wb-uart-dma        UART_HyperTerminal_DMA: USART1 through DMA1's channels
+                     as DMAMUX1 selects them, its banner, ten characters
+                     echoed back and "Example Finished"; LED2 (PB0, active
+                     high) on, LED3 (PB1, the error) never; also on
+                     machines/nucleo-wb55rg.json
+  wb-timebase        HAL_TimeBase_TIM: TIM17 as the HAL tick, PSC 63 and ARR
+                     999 from the 64 MHz the HAL reads back, its interrupt
+                     every 64000 instructions
+
 Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
 images in firmware/images/agent-trial/; firmware/build_library.sh's).
 """
@@ -182,6 +198,16 @@ EXAMPLES = {
                                   "using keyboard :\n\r0123456789"]),
     "l0-timebase": (os.path.join(LIB, "stm32l0/timebase_tim.elf"), os.path.join(LIB, "stm32l0/STM32L0x3.svd"), None,
                     3_000_000, []),
+    "wb-printf": (os.path.join(LIB, "stm32wb/uart_printf.elf"), os.path.join(LIB, "stm32wb/STM32WB55_CM4.svd"), None,
+                  3_000_000, ["\n\r UART Printf Example: retarget the C library printf function to the UART\n\r",
+                              "** Test finished successfully. **"]),
+    # The example idles in a loop the run skips through: a small budget
+    # keeps the LEDs' --mmio-log (SysTick's entries are in it) short.
+    "wb-uart-dma": (os.path.join(LIB, "stm32wb/uart_dma.elf"), os.path.join(LIB, "stm32wb/STM32WB55_CM4.svd"), None,
+                    300_000, ["\n\r ****UART-Hyperterminal communication based on DMA****\n\r Enter 10 characters "
+                              "using keyboard :\n\r0123456789\n\r Example Finished\n\r"]),
+    "wb-timebase": (os.path.join(LIB, "stm32wb/timebase_tim.elf"), os.path.join(LIB, "stm32wb/STM32WB55_CM4.svd"), None,
+                    3_000_000, []),
 }
 
 
@@ -211,10 +237,11 @@ def tim_tick(base, psc, arr, exc, period, handlers):
 timebase_tim = tim_tick(0x40001000, 199, 999, 70, 200_000, ("TIM6_DAC_IRQHandler",))
 
 
-def leds(base, on, never):
-    """An EVAL board's verdict LEDs (active low) from --mmio-log of their
-    GPIO port: the pins switched on (a BRR write, or BSRR's reset half)
-    must include `on` and none of `never`."""
+def leds(base, on, never, active_high=False):
+    """A board's verdict LEDs from --mmio-log of their GPIO port: the pins
+    switched on (active low, an EVAL board's: a BRR write, or BSRR's reset
+    half; active high, a Nucleo's: BSRR's set half) must include `on` and
+    none of `never`."""
     def check(log, stop):
         lines = [json.loads(x) for x in open(log)][1:] if os.path.exists(log) else []
         lit = set()
@@ -222,7 +249,10 @@ def leds(base, on, never):
             if x.get("op") != "w":
                 continue
             r, v = x["addr"] - base, x["value"]
-            bits = v if r == 0x28 else (v >> 16) if r == 0x18 else 0
+            if active_high:
+                bits = (v & 0xffff) if r == 0x18 else 0
+            else:
+                bits = v if r == 0x28 else (v >> 16) if r == 0x18 else 0
             lit |= {p for p in range(16) if bits >> p & 1}
         ok = set(on) <= lit and not (set(never) & lit)
         return ok, f"LEDs on: pins {sorted(lit)} (want {sorted(on)}, never {sorted(never)})"
@@ -247,6 +277,13 @@ EXAMPLE_RUNS = {
                       "shipped": os.path.join(ROOT, "machines", "nucleo-l073rz.json")},
     "l0-timebase": {"mmio_log": "0x40001000+0x400",
                     "check": tim_tick(0x40001000, 1, 999, 33, 2_000, ("TIM6_DAC_IRQHandler",))},
+    "wb-printf": {"end": "Test finished successfully. **"},
+    "wb-uart-dma": {"console_in": "0123456789", "mmio_log": "0x48000400+0x400",
+                    "check": leds(0x48000400, (0,), (1,), active_high=True),
+                    "shipped": os.path.join(ROOT, "machines", "nucleo-wb55rg.json")},
+    # TIM17 (exception 16 + 26, TIM1_TRG_COM_TIM17) at 64 MHz.
+    "wb-timebase": {"mmio_log": "0x40014800+0x400",
+                    "check": tim_tick(0x40014800, 63, 999, 42, 64_000, ("TIM1_TRG_COM_TIM17_IRQHandler",))},
 }
 
 
