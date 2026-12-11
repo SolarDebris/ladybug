@@ -57,6 +57,7 @@ The same with and without `--json`; stable.
 | 3 | ladybug could not set up or run the machine: a bad machine file, a plugin that would not load or raised an error (`plugin_error`), an image that does not fit, an internal error. Never the guest's doing. |
 | 4 | `emu --stop-on unmodelled`: the run stopped at the first access that no device or memory region claims. |
 | 5 | `emu --sym-flip`: the query was not answered `sat`, or its answer's replay did not take the branch the other way; `emu --sym-target`: no input reached the target (`ladybug.solve/1`). |
+| 6 | `emu --sym-flip`/`--sym-target`: an answer cannot be trusted -- a solver's answer failed ladybug's own check (`failed`), or a `sat` answer's replay did not take the branch the other way (`sound` false in `ladybug.solve/1`). A bug, the solver's or ladybug's; over 0 and 5, whatever else was found. |
 
 When `emu --json` ends before it has a stop to report (exit 2 or 3 at
 setup), stdout is still one object:
@@ -838,6 +839,7 @@ below).
 ```json
 {
   "schema": "ladybug.solve/1", "image": "fz-sym-cm.elf", "sources": ["fuzz"],
+  "sound": true, "unsound": [],
   "path": { "branches": 2, "pins": 0, "variables": 16, "nodes": 1468,
             "stale": 0, "lost": 0, "helper_reads": 2, "device_writes": 0,
             "inconsistent": 0, "unexplained_reads": 0, "unexplained_bytes": 0,
@@ -849,7 +851,7 @@ below).
                  "query": "DIR/query-0.smt2", "variables": 4, "constraints": 1,
                  "input": "DIR/input-0.bin", "console": null,
                  "changed": [ { "source": "fuzz[2]", "from": 0, "to": 124 } ],
-                 "pins": [], "generation": 0,
+                 "mem": null, "pins": [], "generation": 0, "parent": null,
                  "replay": { "verdict": "reached", "taken": true, "retired": 112, "diverged": null } } ],
   "search": null
 }
@@ -858,6 +860,15 @@ below).
 - `sources`: `fuzz` (the fuzz input's bytes, `fuzz[i]` by offset),
   `console` (console input bytes, matched to the device read whose value
   each is), `mem:ADDR+LEN` (memory as the run began, a variable per byte).
+  The `fuzz` source needs a machine whose unmapped reads take the fuzz
+  input (`"unmapped": "fuzz"`): on any other it is refused (exit 2;
+  the C API's setup error).
+- `sound`: no answer is untrustworthy; `unsound`: the indexes in
+  `queries` of those that are -- `failed` (the solver's answer does not
+  satisfy the query under ladybug's own evaluator, or could not be read)
+  and `sat` answers whose replay `missed`. Either is a bug, whatever else
+  the command found: `emu` exits 6, MCP's `solve` says `sound` false and
+  a `warning`.
 - `path`: the run's symbolic branches (`occurrence` counts every run of
   the branch at that pc) and pins: values a source reached that the run
   used concretely (`why`: an address, a jump target, a helper's or a
@@ -892,7 +903,11 @@ below).
   any other command runs once per query on its `.smt2` file. Every
   query's script is kept, whoever answers it.
 - `input`/`console`: the answer as a whole input file (the original with
-  the changed bytes); `replay`: the answer run from the start again,
+  the changed bytes); `mem` (null without a `mem` source, or without an
+  answer): each `mem` source's bytes as the answer has them, whole --
+  `[{"source": "mem:0x20000000+2", "hex": "4142"}]`; `changed` is against
+  the input whose run the query was asked in (the seed's, or `parent`'s
+  answer: a search's query, null for the seed's run); `replay`: the answer run from the start again,
   `reached` when the branch went the other way (`diverged`: the first
   branch on the path that went otherwise than the answer predicted).
 - `search` (`--sym-target`, else null): SAGE's generational search. The
@@ -909,12 +924,15 @@ below).
   target's check (an instruction boundary at ADDR, inside a block or
   not; `sequence`: `--sym-target A,B,...,T`'s addresses, reached when
   they run in that order, and a run's score is first how far along them
-  it got). The machine is left stopped on the target. The best-scoring input not yet expanded is expanded next (only
+  it got). The machine is left stopped on the target; one already stopped
+  there when the search starts is reached by the seed at 0 instructions
+  and stays. The best-scoring input not yet expanded is expanded next (only
   past the branch its answer flipped). `stopped`: `reached`,
   `exhausted` (nothing left to flip) or `max-queries`
   (`--sym-max-queries`, default 1000). `by_query`: the index in
   `queries` of the answer that reached it (null: the seed); `input`
-  (`DIR/target-input.bin`), `console`: the reaching input; `runs`: the
+  (`DIR/target-input.bin`), `console`, `mem` (as a query's): the
+  reaching input, every source of it; `runs`: the
   inputs run, `expanded`: the inputs expanded; `flips`: the queries by
   outcome (`sat_reached`, `sat_missed`, `unsat`, `unknown`, `timeout`,
   `no_solver`, `failed`). Every answer is run, those after the target
@@ -922,7 +940,7 @@ below).
 
 ```json
 "search": { "target": "0x00000090", "symbol": "win_lin", "sequence": ["0x00000090"], "reached": true, "stopped": "reached",
-            "by_query": 0, "generation": 1, "input": "DIR/target-input.bin", "console": null,
+            "by_query": 0, "generation": 1, "input": "DIR/target-input.bin", "console": null, "mem": null,
             "retired": 151, "runs": 7, "expanded": 1, "loop_bound": 8, "max_queries": 1000,
             "flips": { "sat_reached": 5, "sat_missed": 0, "unsat": 0, "unknown": 0, "timeout": 0,
                        "no_solver": 0, "failed": 0 } }

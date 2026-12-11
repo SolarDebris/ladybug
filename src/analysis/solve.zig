@@ -150,6 +150,12 @@ pub const Query = struct {
     /// A target search's: the generation of the input the answer makes
     /// (the seed's is 0).
     generation: u32 = 0,
+    /// A target search's: the query whose answer's run this one flipped a
+    /// branch of (null: the seed's run). `changed` is against that input.
+    parent: ?usize = null,
+    /// The `mem` sources' bytes the answer sets, whole input (the bytes
+    /// of the start with these put in).
+    mem: []const Concolic.MemByte = &.{},
     script: []const u8 = "",
     input_file: []const u8 = "",
     console_file: []const u8 = "",
@@ -202,6 +208,8 @@ pub const Concolic = struct {
     /// The run's inputs, for the answers.
     input: []const u8 = "",
     console: []const u8 = "",
+    /// Each `mem` source's bytes where the run starts, in `specs`' order.
+    mem_seed: std.ArrayList([]const u8) = .empty,
     queries: std.ArrayList(Query) = .empty,
     /// The first run's path and what the tracker counted in it.
     first_path: std.ArrayList(Seen) = .empty,
@@ -268,6 +276,7 @@ pub const Concolic = struct {
         }
         self.x.deinit();
         self.specs.deinit(self.gpa);
+        self.mem_seed.deinit(self.gpa);
         self.pending.deinit(self.gpa);
         self.takes.deinit(self.gpa);
         self.queries.deinit(self.gpa);
@@ -281,12 +290,25 @@ pub const Concolic = struct {
     }
 
     /// Ready the tracker and keep where the run starts (for the replays).
+    /// The `fuzz` source needs a machine whose unmapped reads take the fuzz
+    /// input (`"unmapped": "fuzz"`): on any other no load would take it,
+    /// and every search would end with nothing to flip.
     pub fn prepare(self: *Concolic) !void {
         if (self.specs.items.len == 0) try self.specs.append(self.gpa, .fuzz);
-        for (self.specs.items) |sp| switch (sp) {
-            .fuzz => self.has_fuzz = true,
+        const sp = &self.s.sys.space;
+        for (self.specs.items) |spec| switch (spec) {
+            .fuzz => {
+                if (sp.policy != .fuzz) return error.FuzzWithoutFuzzPolicy;
+                self.has_fuzz = true;
+            },
             .console => self.has_console = true,
-            else => {},
+            .mem => |m| {
+                // The source's bytes where the run starts: an answer's
+                // input is these with the answer's bytes put in.
+                const bytes = try self.arena.allocator().alloc(u8, m.len);
+                sp.readBytes(m.addr, bytes) catch return error.MemSourceUnreadable;
+                try self.mem_seed.append(self.gpa, bytes);
+            },
         };
         const n = self.s.stateBytes().len;
         self.state_ids = try self.gpa.alloc(Id, n);
@@ -319,7 +341,18 @@ pub const Concolic = struct {
             // A target that starts a block is stopped before by the
             // engine (the tracker sees the ones inside a block); the
             // sequence's earlier addresses are only passed.
-            if (seq.len == 1) self.s.setStopAt(t);
+            if (seq.len == 1) {
+                self.s.setStopAt(t);
+                // Already on the target, the run about to go straight into
+                // the block there (the last stopped on it: `lb_run_to`, the
+                // MCP's `run until_pc`): neither the engine's stop-at
+                // check nor the tracker (which cannot stop before a run's
+                // first instruction) would stop it, and the block would
+                // run on. Reached at 0 instructions: the run stops before
+                // anything (`detach` sees the pc on the target). After the
+                // between-blocks work at a fresh start, `stop_at` does it.
+                if (self.s.resumesInBlock() and self.s.programCounter() == t) self.s.requestStop();
+            }
         }
         for (self.specs.items) |spec| switch (spec) {
             .mem => |m| {
@@ -777,6 +810,7 @@ pub const Concolic = struct {
             q.console_file = try std.fmt.allocPrint(a, "{s}/console-{d}.bin", .{ dir, nq });
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = q.console_file, .data = new_console });
         }
+        q.mem = mem_bytes.items;
         return .{ .input = new_input, .console = new_console, .mem = mem_bytes.items };
     }
 
@@ -933,7 +967,7 @@ pub const Concolic = struct {
                     res.stopped = .max_queries;
                     break;
                 }
-                try self.queries.append(self.gpa, .{ .branch = .{ .pc = it.pc, .occ = it.occ }, .generation = e.gen + 1 });
+                try self.queries.append(self.gpa, .{ .branch = .{ .pc = it.pc, .occ = it.occ }, .generation = e.gen + 1, .parent = e.query });
                 const nq = self.queries.items.len - 1;
                 _ = try self.ask(io, dir, nq, k, choice, timeout_ms, err) orelse {
                     // Asked before, word for word (SAGE's dedupe): not
@@ -1206,6 +1240,15 @@ pub const Concolic = struct {
             try jw.write(fw.buffered());
         }
         try jw.endArray();
+        // Whether every answer can be trusted, and which cannot: a solver's
+        // answer that failed ladybug's check, a sat answer that did not
+        // replay (`unsoundQuery`).
+        try jw.objectField("sound");
+        try jw.write(self.sound());
+        try jw.objectField("unsound");
+        try jw.beginArray();
+        for (self.queries.items, 0..) |*q, i| if (unsoundQuery(q)) try jw.write(i);
+        try jw.endArray();
 
         // The first run's path: its symbolic branches, what was pinned,
         // and what the tracker could not follow.
@@ -1306,6 +1349,8 @@ pub const Concolic = struct {
             try jw.write(if (r.input_file.len > 0) r.input_file else null);
             try jw.objectField("console");
             try jw.write(if (r.console_file.len > 0) r.console_file else null);
+            try jw.objectField("mem");
+            if (r.reached()) try self.writeMem(&jw, r.mem) else try jw.write(null);
             try jw.objectField("retired");
             try jw.write(if (r.reached()) r.retired else null);
             try jw.objectField("runs");
@@ -1342,6 +1387,35 @@ pub const Concolic = struct {
         failed: u64 = 0,
     };
 
+    /// A query whose answer cannot be trusted: the solver's answer failed
+    /// ladybug's own check or could not be read (`failed`), or a sat
+    /// answer's replay did not take the branch the other way. Either is a
+    /// bug -- the solver's or ladybug's -- whatever else the command found.
+    pub fn unsoundQuery(q: *const Query) bool {
+        return q.outcome == .failed or (q.outcome == .sat and (q.replay == null or q.replay.?.verdict != .reached));
+    }
+
+    /// No query was unsound (`unsoundQuery`).
+    pub fn sound(self: *const Concolic) bool {
+        for (self.queries.items) |*q| if (unsoundQuery(q)) return false;
+        return true;
+    }
+
+    /// What the command comes to: `unsound` over everything (a lying
+    /// solver caught, an answer that did not replay), then `unsolved` (the
+    /// flip not answered and replayed, the target not reached), else `ok`.
+    pub const Status = enum { ok, unsolved, unsound };
+
+    pub fn status(self: *const Concolic) Status {
+        if (!self.sound()) return .unsound;
+        if (self.result) |r| return if (r.reached()) .ok else .unsolved;
+        if (self.flip != null) {
+            const q = if (self.queries.items.len > 0) &self.queries.items[0] else return .unsolved;
+            return if (q.outcome == .sat and q.replay != null and q.replay.?.verdict == .reached) .ok else .unsolved;
+        }
+        return .ok;
+    }
+
     pub fn tally(self: *const Concolic) Tally {
         var t: Tally = .{};
         for (self.queries.items) |q| switch (q.outcome) {
@@ -1360,7 +1434,40 @@ pub const Concolic = struct {
         return t;
     }
 
-    fn writeQuery(_: *Concolic, jw: *Stringify, q: *const Query, syms: ?*const agent_json.Symbols) !void {
+    /// The `mem` sources' bytes of an input whole (null without a `mem`
+    /// source): each source's bytes at the start with `set` put in.
+    fn writeMem(self: *Concolic, jw: *Stringify, set: []const MemByte) !void {
+        if (self.mem_seed.items.len == 0) return jw.write(null);
+        try jw.beginArray();
+        var k: usize = 0;
+        for (self.specs.items) |spec| switch (spec) {
+            .mem => |m| {
+                const seed = self.mem_seed.items[k];
+                k += 1;
+                const bytes = try self.gpa.dupe(u8, seed);
+                defer self.gpa.free(bytes);
+                for (set) |b| if (b.addr >= m.addr and b.addr - m.addr < m.len) {
+                    bytes[@intCast(b.addr - m.addr)] = b.b;
+                };
+                try jw.beginObject();
+                try jw.objectField("source");
+                var buf: [96]u8 = undefined;
+                var fw = Io.Writer.fixed(&buf);
+                spec.format(&fw) catch {};
+                try jw.write(fw.buffered());
+                try jw.objectField("hex");
+                const hex = try self.gpa.alloc(u8, bytes.len * 2);
+                defer self.gpa.free(hex);
+                for (bytes, 0..) |b, i| _ = std.fmt.bufPrint(hex[2 * i ..][0..2], "{x:0>2}", .{b}) catch unreachable;
+                try jw.write(hex);
+                try jw.endObject();
+            },
+            else => {},
+        };
+        try jw.endArray();
+    }
+
+    fn writeQuery(self: *Concolic, jw: *Stringify, q: *const Query, syms: ?*const agent_json.Symbols) !void {
         try jw.beginObject();
         try jw.objectField("kind");
         try jw.write("flip");
@@ -1374,6 +1481,8 @@ pub const Concolic = struct {
         try jw.write(q.taken);
         try jw.objectField("generation");
         try jw.write(q.generation);
+        try jw.objectField("parent");
+        try jw.write(q.parent);
         try jw.objectField("result");
         try jw.write(q.outcome.name());
         try jw.objectField("solver");
@@ -1390,6 +1499,8 @@ pub const Concolic = struct {
         try jw.write(if (q.input_file.len > 0) q.input_file else null);
         try jw.objectField("console");
         try jw.write(if (q.console_file.len > 0) q.console_file else null);
+        try jw.objectField("mem");
+        if (q.outcome == .sat) try self.writeMem(jw, q.mem) else try jw.write(null);
         try jw.objectField("changed");
         try jw.beginArray();
         for (q.changed) |c| {
@@ -1571,9 +1682,14 @@ pub fn runSolver(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u
         .pgid = 0,
     });
     const pgid = child.id.?;
-    // Whatever is left of the group goes, however this ends.
-    defer std.posix.kill(-pgid, .KILL) catch {};
-    defer child.kill(io);
+    // Whatever is left of the group goes, however this ends -- the group
+    // first, while its leader is not yet reaped (until then its id cannot
+    // be another group's), then the leader reaped. Once `wait` has reaped
+    // it the group is not signalled again: the id may be reused.
+    defer if (child.id != null) {
+        std.posix.kill(-pgid, .KILL) catch {};
+        child.kill(io);
+    };
 
     var mr_buf: Io.File.MultiReader.Buffer(2) = undefined;
     var mr: Io.File.MultiReader = undefined;
@@ -1583,14 +1699,13 @@ pub fn runSolver(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u
         if (mr.reader(0).buffered().len > 1 << 20 or mr.reader(1).buffered().len > 1 << 20) return error.StreamTooLong;
     } else |e| switch (e) {
         error.EndOfStream => {},
-        error.Timeout => {
-            // Before `child.kill`'s wait: the group, grandchildren too.
-            std.posix.kill(-pgid, .KILL) catch {};
-            return error.Timeout;
-        },
+        // The group, grandchildren too, goes in the `defer`.
+        error.Timeout => return error.Timeout,
         else => |x| return x,
     }
     try mr.checkAnyError();
+    // The answer is in: what the solver left running goes before it is
+    // reaped.
     std.posix.kill(-pgid, .KILL) catch {};
     const term = try child.wait(io);
     const out = try mr.toOwnedSlice(0);
@@ -1684,6 +1799,54 @@ test "a load is credited with its own takes only, through a model's transform" {
     try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .set }}, 4, 7) == null);
 }
 
+/// A process's state letter from `/proc/PID/stat` (`R`, `S`, `Z`, ...), or
+/// null if there is no such process. Read with `read` until the end: a
+/// proc file's size is 0, so a read sized by it (`readFileAlloc`) gets
+/// nothing -- which the test below once took for a live process whenever
+/// the zombie had not been reaped yet (a loaded host).
+fn procState(pid: std.posix.pid_t) ?u8 {
+    const linux = std.os.linux;
+    var pbuf: [64]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pbuf, "/proc/{d}/stat", .{pid}) catch return null;
+    const rc = linux.open(path.ptr, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [1024]u8 = undefined;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = linux.read(fd, buf[n..].ptr, buf.len - n);
+        switch (linux.errno(r)) {
+            .SUCCESS => if (r == 0) break else {
+                n += r;
+            },
+            .INTR => continue,
+            // Gone between the open and the read.
+            else => return null,
+        }
+    }
+    const st = buf[0..n];
+    const close = std.mem.lastIndexOfScalar(u8, st, ')') orelse return null;
+    return if (st.len > close + 2) st[close + 2] else null;
+}
+
+test "procState reads a live process's and a zombie's state" {
+    const io = testing.io;
+    try testing.expect(procState(std.os.linux.getpid()) != null);
+    var child = try std.process.spawn(io, .{ .argv = &.{ "sh", "-c", "exit 0" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    const pid = child.id.?;
+    // Exited, not yet reaped: a zombie (up to 30 s on a loaded host).
+    var st: ?u8 = null;
+    for (0..3000) |_| {
+        st = procState(pid);
+        if (st == 'Z') break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqual(@as(?u8, 'Z'), st);
+    _ = try child.wait(io);
+    try testing.expectEqual(@as(?u8, null), procState(pid));
+}
+
 test "the solver's timeout is range-checked, and a timed-out wrapper's children die with it" {
     const io = testing.io;
     try testing.expectError(error.BadTimeout, runSolver(testing.allocator, io, &.{"true"}, 0));
@@ -1702,38 +1865,47 @@ test "the solver's timeout is range-checked, and a timed-out wrapper's children 
     // timeout: then try once more with a long one (the pid is what is
     // tested, not how soon the shell starts).
     const text = for ([_]u64{ 2000, 20000 }) |ms| {
-        // Each step fails with its own error: the gate's error trace is
-        // cut short before the test's own frame.
+        // Each step fails with its own error, said on stderr: the test
+        // runner prints neither the error's name nor the test's own frame.
         if (runSolver(testing.allocator, io, &.{ "sh", "-c", script }, ms)) |res| {
             testing.allocator.free(res.stdout);
             testing.allocator.free(res.stderr);
+            std.debug.print("the wrapper ({d} ms): not timed out\n", .{ms});
             return error.WrapperNotTimedOut;
-        } else |e| if (e != error.Timeout) return e;
+        } else |e| if (e != error.Timeout) {
+            std.debug.print("the wrapper ({d} ms): runSolver: {t}\n", .{ ms, e });
+            return e;
+        }
         const t = tmp.dir.readFileAlloc(io, "pid", testing.allocator, .limited(64)) catch continue;
         if (std.mem.trim(u8, t, " \n").len != 0) break t;
         testing.allocator.free(t);
-    } else return error.WrapperNeverStarted;
+    } else {
+        std.debug.print("the wrapper never wrote its child's pid\n", .{});
+        return error.WrapperNeverStarted;
+    };
     defer testing.allocator.free(text);
-    const pid = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10) catch return error.WrapperPidUnreadable;
+    const pid = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10) catch {
+        std.debug.print("the wrapper's pid file: '{s}'\n", .{text});
+        return error.WrapperPidUnreadable;
+    };
     // Gone, or a zombie waiting for its new parent to reap it (up to 30 s
     // on a loaded host; the loop ends as soon as it is).
     var dead = false;
     for (0..3000) |_| {
-        var buf: [64]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buf, "/proc/{d}/stat", .{pid});
-        const st = Io.Dir.cwd().readFileAlloc(io, path, testing.allocator, .limited(4096)) catch {
+        const st = procState(pid) orelse {
             dead = true;
             break;
         };
-        defer testing.allocator.free(st);
-        const close = std.mem.lastIndexOfScalar(u8, st, ')') orelse break;
-        if (st.len > close + 2 and (st[close + 2] == 'Z' or st[close + 2] == 'X')) {
+        if (st == 'Z' or st == 'X') {
             dead = true;
             break;
         }
         try io.sleep(.fromMilliseconds(10), .awake);
     }
-    if (!dead) return error.WrapperChildSurvived;
+    if (!dead) {
+        std.debug.print("the wrapper's child {d} is still running (state {c})\n", .{ pid, procState(pid) orelse '?' });
+        return error.WrapperChildSurvived;
+    }
 
     // An answer in time.
     const r = runSolver(testing.allocator, io, &.{ "sh", "-c", "echo sat" }, 60000) catch |e| {
@@ -1997,4 +2169,179 @@ test "an incremental solver answers each query between push and pop, and is kill
     const gone = try Incremental.start(testing.allocator, io, &.{ "sh", "-c", "read l; exit 0" });
     defer gone.stop(io);
     try testing.expectError(error.SolverExited, gone.ask(io, "(check-sat)\n", far));
+}
+
+/// 0x100 ldr r3, =0x40000000
+/// 0x102 ldrb r0, [r3]         ; fuzz[0]
+/// 0x104 cmp r0, #0x41
+/// 0x106 bne 0x10a             ; a check the target does not need
+/// 0x108 nop
+/// 0x10a ldrb r1, [r3]         ; fuzz[1]
+/// 0x10c cmp r1, #0x42
+/// 0x10e bne 0x114
+/// 0x110 b 0x116
+/// 0x112 nop
+/// 0x114 b .                   ; fail
+/// 0x116 b .                   ; the target
+/// 0x118 .word 0x40000000
+const independent_checks = thumb(&.{ 0x4B05, 0x7818, 0x2841, 0xD100, 0xBF00, 0x7819, 0x2942, 0xD101, 0xE001, 0xBF00, 0xE7FE, 0xE7FE, 0x0000, 0x4000 });
+
+test "a solver that lies is caught as failed, and the search that still reaches its target is not sound" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    // A stand-in solver (a process per query, the script its argument):
+    // its first answer sets every variable to 0x00 -- the seed's values,
+    // which cannot take the flipped branch the other way -- the rest to
+    // 0x42, the second check's byte.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "liar.sh", .data =
+        \\d=$(dirname "$1"); n=$(cat "$d/count" 2>/dev/null || echo 0); echo $((n+1)) > "$d/count"
+        \\if [ "$n" = 0 ]; then v=00; else v=42; fi
+        \\printf 'sat\n('
+        \\for x in $(grep -o 'declare-const v[0-9]*' "$1" | cut -d' ' -f2); do printf '(%s #x%s)' "$x" "$v"; done
+        \\printf ')\n'
+        \\
+    });
+    const cmd = try std.fmt.allocPrint(gpa, "sh {s}/liar.sh", .{dir});
+    defer gpa.free(cmd);
+    const input = [_]u8{0} ** 4;
+    const s = try testSession(&tmp, &independent_checks, &input);
+    defer s.destroy();
+    var c = try Concolic.init(gpa, s);
+    defer c.deinit();
+    try c.addSource(.fuzz);
+    c.target = 0x116;
+    c.input = &input;
+    try c.prepare();
+    try c.attach();
+    _ = try s.run(40);
+    try c.ranFirst();
+    try testing.expect(c.sound());
+    var ebuf: [512]u8 = undefined;
+    var ew = Io.Writer.fixed(&ebuf);
+    const res = try c.searchTarget(testing.io, dir, .{ .cmd = cmd }, 10_000, 40, &ew);
+    // Reached by the second answer; the first, the lie, caught.
+    try testing.expect(res.reached());
+    const t = c.tally();
+    try testing.expectEqual(@as(u64, 1), t.failed);
+    try testing.expectEqual(@as(u64, 1), t.sat_reached);
+    try testing.expect(!c.sound());
+    try testing.expectEqual(Concolic.Status.unsound, c.status());
+    // The report says so at its top.
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try c.writeJson(&out.writer, null, "fw.bin");
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    try testing.expectEqual(false, o.get("sound").?.bool);
+    const un = o.get("unsound").?.array.items;
+    try testing.expectEqual(@as(usize, 1), un.len);
+    try testing.expectEqual(@as(i64, 0), un[0].integer);
+}
+
+test "a search from a machine already stopped on its target is reached by the seed at 0 instructions, the machine left there" {
+    // The machine stopped on 0x108 by a stop at a pc (as the C API's
+    // `lb_run_to` and the MCP's `run until_pc` leave it): the engine's
+    // next run goes straight into the block there.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = [_]u8{ 0x41, 0x42, 0, 0 };
+    const s = try testSession(&tmp, &two_checks, &input);
+    defer s.destroy();
+    s.setStopAt(0x108);
+    _ = try s.run(40);
+    s.setStopAt(null);
+    try testing.expectEqual(@as(u64, 0x108), s.programCounter());
+    const before = s.retired();
+    var c = try Concolic.init(testing.allocator, s);
+    defer c.deinit();
+    try c.addSource(.fuzz);
+    c.target = 0x108;
+    c.input = s.sys.space.input.data;
+    try c.prepare();
+    try c.attach();
+    _ = try s.run(40);
+    try c.ranFirst();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir);
+    var ebuf: [512]u8 = undefined;
+    var ew = Io.Writer.fixed(&ebuf);
+    const res = try c.searchTarget(testing.io, dir, .none, 1000, 40, &ew);
+    try testing.expect(res.reached());
+    try testing.expectEqual(@as(?usize, null), res.by);
+    try testing.expectEqual(before, res.retired);
+    try testing.expectEqual(before, s.retired());
+    try testing.expectEqual(@as(u64, 0x108), s.programCounter());
+}
+
+test "a mem source's reaching input is reported whole, and each query names its parent" {
+    // `two_checks` over RAM: the bytes at 0x20000000 and 0x20000001.
+    var code = two_checks;
+    std.mem.writeInt(u16, code[0x08..0x0a], 0x7859, .little); // ldrb r1, [r3, #1]
+    std.mem.writeInt(u16, code[0x1a..0x1c], 0x2000, .little); // .word 0x20000000
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    const input = [_]u8{0} ** 4;
+    const s = try testSession(&tmp, &code, &input);
+    defer s.destroy();
+    var c = try Concolic.init(gpa, s);
+    defer c.deinit();
+    try c.addSource(.{ .mem = .{ .addr = 0x2000_0000, .len = 2 } });
+    c.target = 0x114;
+    c.input = &input;
+    try c.prepare();
+    try c.attach();
+    _ = try s.run(40);
+    try c.ranFirst();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    var ebuf: [512]u8 = undefined;
+    var ew = Io.Writer.fixed(&ebuf);
+    const res = try c.searchTarget(testing.io, dir, .none, 1000, 40, &ew);
+    try testing.expect(res.reached());
+    try testing.expectEqual(@as(u32, 2), res.generation);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try c.writeJson(&out.writer, null, "fw.bin");
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    const search = o.get("search").?.object;
+    // The reaching input: the source's bytes whole.
+    const mem = search.get("mem").?.array.items;
+    try testing.expectEqual(@as(usize, 1), mem.len);
+    try testing.expectEqualStrings("mem:0x20000000+2", mem[0].object.get("source").?.string);
+    try testing.expectEqualStrings("4142", mem[0].object.get("hex").?.string);
+    // Generation 2's answer: its parent the first answer, whose parent is
+    // the seed (null); each answer's mem input whole.
+    const qs = o.get("queries").?.array.items;
+    const by: usize = @intCast(search.get("by_query").?.integer);
+    const q2 = qs[by].object;
+    const parent: usize = @intCast(q2.get("parent").?.integer);
+    try testing.expect(qs[parent].object.get("parent").? == .null);
+    try testing.expectEqualStrings("4142", q2.get("mem").?.array.items[0].object.get("hex").?.string);
+    try testing.expectEqualStrings("4100", qs[parent].object.get("mem").?.array.items[0].object.get("hex").?.string);
+}
+
+test "the fuzz source on a machine whose unmapped reads do not take the fuzz input is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = [_]u8{0} ** 4;
+    const s = try testSession(&tmp, &two_checks, &input);
+    defer s.destroy();
+    s.sys.space.policy = .log;
+    var c = try Concolic.init(testing.allocator, s);
+    defer c.deinit();
+    try c.addSource(.fuzz);
+    c.input = &input;
+    try testing.expectError(error.FuzzWithoutFuzzPolicy, c.prepare());
+    // A mem source is not.
+    var c2 = try Concolic.init(testing.allocator, s);
+    defer c2.deinit();
+    try c2.addSource(.{ .mem = .{ .addr = 0x2000_0000, .len = 2 } });
+    try c2.prepare();
 }

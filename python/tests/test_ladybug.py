@@ -750,3 +750,84 @@ def test_threads_refuses_an_input_stream(lb, tmp_path):
     """A fuzz input stream is refused at open, as `emu --input` refuses it."""
     with pytest.raises(lb.SetupError, match='input stream is not available with "schedule": "threads"'):
         _threads_machine(lb, tmp_path, [0x0000006F], input=b"abc")
+
+
+# -- concolic queries (C API version 4, PLAN.md M33 FT-13) --------------------
+
+SYM_IMAGE = os.path.join(REPO, "tests", "firmware", "fuzz", "arch", "build", "fz-sym-cm.elf")
+SYM_MACHINE = os.path.join(REPO, "tests", "firmware", "fuzz", "machines", "fz-heap-cm.json")
+
+# A stand-in solver (a process per query, the script its argument): its
+# first answer sets every variable to 0x00 -- the all-zero seed's values,
+# which cannot take the flipped branch the other way: a lie -- and every
+# later query is unsat.
+LIAR = """d=$(dirname "$1"); n=$(cat "$d/count" 2>/dev/null || echo 0); echo $((n+1)) > "$d/count"
+if [ "$n" != 0 ]; then echo unsat; exit 0; fi
+printf 'sat\\n('
+for x in $(grep -o 'declare-const v[0-9]*' "$1" | cut -d' ' -f2); do printf '(%s #x00)' "$x"; done
+printf ')\\n'
+"""
+
+
+def _sym_machine(lb):
+    if lb.api_version() < 4:
+        pytest.skip("the library is older than C API version 4")
+    if not os.path.exists(SYM_IMAGE):
+        pytest.skip("no fz-sym-cm.elf: make in tests/firmware/fuzz/arch")
+    return lb.Machine(SYM_MACHINE, SYM_IMAGE, input=b"\0" * 16)
+
+
+def test_solve_from_a_machine_stopped_on_its_target(lb, tmp_path):
+    """M33 FT-13 S3's proofreading: a machine already stopped on the target
+    (`run_to`, the engine's next run going straight into the block there)
+    is reached by the seed at 0 instructions and left there -- not run on
+    into the block and said reached with the pc past it."""
+    with _sym_machine(lb) as m:
+        main = _sym_symbol(m, "main")
+        m.run_to(main, 1_000_000)
+        assert m.pc == main
+        before = m.retired
+        rep = m.solve(str(tmp_path / "q"), target=main, solver="none")
+        s = rep["search"]
+        assert s["reached"] and s["by_query"] is None and s["generation"] == 0, s
+        assert s["retired"] == before and m.retired == before and m.pc == main
+        assert rep["sound"] and rep["unsound"] == []
+
+
+def test_solve_a_lying_solver_is_unsound(lb, tmp_path):
+    """A solver whose answer fails ladybug's own check: `failed`, and the
+    report's `sound` false naming it."""
+    liar = tmp_path / "liar.sh"
+    liar.write_text(LIAR)
+    with _sym_machine(lb) as m:
+        m.run_to(_sym_symbol(m, "main"), 1_000_000)
+        rep = m.solve(str(tmp_path / "q"), target=_sym_symbol(m, "win_lin"), solver=f"sh {liar}", max_insns=200_000)
+        assert rep["search"]["flips"]["failed"] == 1, rep["search"]
+        assert rep["sound"] is False and len(rep["unsound"]) == 1
+        q = rep["queries"][rep["unsound"][0]]
+        assert q["result"] == "failed" and "evaluator" in q["message"]
+
+
+def test_solve_refuses_what_it_cannot_do(lb, tmp_path):
+    """Bad specs are refused, each saying so once (no doubled prefix), and
+    the fuzz source on a machine whose unmapped reads do not take the fuzz
+    input is refused rather than searched to nothing."""
+    d = str(tmp_path / "q")
+    with _sym_machine(lb) as m:
+        for bad, what in ((dict(max_insns=0), "max_insns"), (dict(max_insns=-1), "max_insns")):
+            with pytest.raises(lb.LadybugError, match=what) as e:
+                m.solve(d, target=0x100, **bad)
+            assert str(e.value).count("lb_solve") == 1, str(e.value)
+        # A flip that is not a string, beside a target: not ignored.
+        with pytest.raises(lb.LadybugError, match="flip") as e:
+            m._json_call("lb_solve", b'{"dir": "%s", "flip": 256, "target": "0x100"}' % d.encode(), what="lb_solve")
+        assert str(e.value).count("lb_solve") == 1, str(e.value)
+    if lb.api_version() >= 4:
+        with lb.Machine(MACHINE, IMAGE, plugin_dirs=[PLUGINS]) as m:
+            with pytest.raises(lb.SetupError, match='"unmapped" is not "fuzz"'):
+                m.solve(d, target=0x100, sources=["fuzz"])
+
+
+def _sym_symbol(m, name):
+    """A Thumb function's address, bit 0 dropped."""
+    return m.symbol(name) & ~1

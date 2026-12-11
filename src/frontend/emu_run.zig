@@ -155,6 +155,14 @@ pub fn run(
 /// answer's replay did not take the branch the other way (docs/json.md).
 pub const EXIT_UNSOLVED: u8 = 5;
 
+/// `emu --solve`'s status when an answer cannot be trusted, whatever else
+/// was found: a solver's answer failed ladybug's own check (`failed`), or
+/// a sat answer's replay did not take the branch the other way -- a bug,
+/// the solver's or ladybug's (docs/json.md).
+pub const EXIT_UNSOUND: u8 = 6;
+
+const fuzz_policy_refusal = "ladybug: --sym fuzz: the machine's unmapped reads do not take the fuzz input (its \"unmapped\" is not \"fuzz\"), so no load would: give the machine \"unmapped\": \"fuzz\", or another source (console, mem:ADDR+LEN)\n";
+
 const OutputWatch = ladybug.emu.output_watch.OutputWatch;
 const InputLog = ladybug.emu.input_log;
 
@@ -769,9 +777,15 @@ pub const Run = struct {
                 try err.print("ladybug: --solve {s}: {t}\n", .{ opts.solve, e });
                 return EXIT_SETUP;
             };
-            c.prepare() catch |e| {
-                try err.print("ladybug: --sym: cannot keep the start of the run: {t}\n", .{e});
-                return EXIT_SETUP;
+            c.prepare() catch |e| switch (e) {
+                error.FuzzWithoutFuzzPolicy => {
+                    try err.writeAll(fuzz_policy_refusal);
+                    return 2;
+                },
+                else => {
+                    try err.print("ladybug: --sym: cannot keep the start of the run: {t}\n", .{e});
+                    return EXIT_SETUP;
+                },
             };
             c.attach() catch |e| {
                 try err.print("ladybug: --sym: {t}\n", .{e});
@@ -1016,13 +1030,12 @@ pub const Run = struct {
 
     /// A concolic run is over (its stop said): answer the query, replay
     /// the answer, write the report. The status is the run's, or
-    /// `EXIT_UNSOLVED`.
+    /// `EXIT_UNSOLVED`, or -- over both -- `EXIT_UNSOUND`.
     fn solveAfter(self: *Run, c: *ladybug.solve.Concolic, code: u8) !u8 {
         const opts = self.opts;
         const err = self.err;
         const io = self.io;
         try c.ranFirst();
-        var ok = true;
         const choice: ladybug.solve.SolverChoice = if (opts.solver.len == 0)
             .{ .auto = if (std.c.getenv("LADYBUG_SMT")) |v| std.mem.span(v) else null }
         else if (std.mem.eql(u8, opts.solver, "none")) .none else .{ .cmd = opts.solver };
@@ -1048,13 +1061,6 @@ pub const Run = struct {
                 if (r.input_file.len > 0) try err.print(" -> {s}", .{r.input_file});
                 try err.writeByte('\n');
             }
-            // An answer that does not replay is a bug, said as one.
-            for (c.queries.items) |q| if (q.outcome == .sat and (q.replay == null or q.replay.?.verdict != .reached)) {
-                try err.print("solve: query 0x{x}#{d}: its answer did not take the branch the other way", .{ q.branch.pc, q.branch.occ });
-                if (q.replay) |rp| if (rp.diverged) |d| try err.print(" (first branch otherwise than predicted: 0x{x}#{d})", .{ d.pc, d.occ });
-                try err.writeByte('\n');
-            };
-            ok = r.reached();
         }
         if (c.flip) |f| {
             // The replay's console is not this run's.
@@ -1075,8 +1081,20 @@ pub const Run = struct {
                 if (r.diverged) |d| try err.print(", first branch otherwise than predicted: 0x{x}#{d}", .{ d.pc, d.occ });
                 try err.writeByte('\n');
             }
-            ok = q.outcome == .sat and q.replay != null and q.replay.?.verdict == .reached;
         }
+        // An answer that cannot be trusted is a bug, said as one, each by
+        // name, in either mode.
+        for (c.queries.items, 0..) |*q, i| if (ladybug.solve.Concolic.unsoundQuery(q)) {
+            try err.print("solve: query {d} (0x{x}#{d}): ", .{ i, q.branch.pc, q.branch.occ });
+            if (q.outcome == .failed) {
+                try err.print("failed: {s}", .{if (q.message.len > 0) q.message else "the solver's answer cannot be used"});
+            } else {
+                try err.writeAll("its answer did not take the branch the other way");
+                if (q.replay) |rp| if (rp.diverged) |d| try err.print(" (first branch otherwise than predicted: 0x{x}#{d})", .{ d.pc, d.occ });
+                if (q.message.len > 0) try err.print(": {s}", .{q.message});
+            }
+            try err.writeByte('\n');
+        };
         var bytes: Io.Writer.Allocating = .init(self.gpa);
         defer bytes.deinit();
         var syms = try AgentJson.Symbols.init(self.gpa, &self.sess().image, std.mem.eql(u8, self.sess().traceArch().arch, "arm-m"));
@@ -1093,7 +1111,11 @@ pub const Run = struct {
             if (it.kind == .branch) nb += 1;
         }
         try err.print("solve: {d} symbolic branch(es), {d} pin(s) on the path -> {s}\n", .{ nb, c.first_path.items.len - nb, path });
-        return if (ok) code else EXIT_UNSOLVED;
+        return switch (c.status()) {
+            .ok => code,
+            .unsolved => EXIT_UNSOLVED,
+            .unsound => EXIT_UNSOUND,
+        };
     }
 
     /// Take down what `setup` built, last first.

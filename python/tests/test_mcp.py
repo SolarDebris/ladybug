@@ -404,6 +404,46 @@ def test_solve_flip_and_target(hub, lb):
     assert "source" in err
 
 
+LIAR = """d=$(dirname "$1"); n=$(cat "$d/count" 2>/dev/null || echo 0); echo $((n+1)) > "$d/count"
+if [ "$n" != 0 ]; then echo unsat; exit 0; fi
+printf 'sat\\n('
+for x in $(grep -o 'declare-const v[0-9]*' "$1" | cut -d' ' -f2); do printf '(%s #x00)' "$x"; done
+printf ')\\n'
+"""
+
+
+def test_solve_on_the_target_unsound_and_refused(hub, lb, tmp_path):
+    """M33 FT-13 S3's proofreading: `run until_pc=X` then `solve reach=X`
+    is reached by the seed at 0 instructions, the machine left on X; a
+    solver whose first answer is a lie (every variable the seed's 0x00)
+    makes the result `sound: false` with a warning naming the query; and
+    what solve cannot do is refused, said once."""
+    if lb.api_version() < 4:
+        pytest.skip("the library is older than C API version 4")
+    if not os.path.exists(SYM_IMAGE):
+        pytest.skip("no fz-sym-cm.elf: make in tests/firmware/fuzz/arch")
+    ok(hub, "open", machine=SYM_MACHINE, image=SYM_IMAGE, input_hex="00" * 16, report=False)
+    at = ok(hub, "run", until_pc="main")
+    assert at["stop"]["symbol"] == "main"
+    before = ok(hub, "status")
+    r = ok(hub, "solve", reach="main", solver="none")
+    se = r["solve"]["search"]
+    assert se["reached"] and se["by_query"] is None and se["generation"] == 0, se
+    assert r["sound"] is True and r["retired"] == before["retired"] and r["pc"] == before["pc"]
+    # A lying solver: caught, and said at the top.
+    liar = tmp_path / "liar.sh"
+    liar.write_text(LIAR)
+    r = ok(hub, "solve", reach="win_lin", solver=f"sh {liar}", max_insns=200000)
+    assert r["sound"] is False and "failed" in r["warning"], r.get("warning")
+    assert r["solve"]["search"]["flips"]["failed"] == 1
+    # Refused, the call named once.
+    _, err = call(hub, "solve", reach="win_lin", max_insns=0)
+    assert "max_insns" in err and err.count("lb_solve") <= 1, err
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    _, err = call(hub, "solve", reach="main")
+    assert '"unmapped" is not "fuzz"' in err and err.count("lb_solve") <= 1, err
+
+
 def test_fork_compare_keep(hub):
     if not hasattr(os, "fork"):
         pytest.skip("no os.fork")

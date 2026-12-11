@@ -962,6 +962,15 @@ pub const Session = struct {
         };
     }
 
+    /// The next run goes straight into the block at the pc, skipping the
+    /// between-blocks work and the stop-at check there (the last run
+    /// stopped on a stop at a pc, a breakpoint, or inside a block).
+    pub fn resumesInBlock(self: *Session) bool {
+        return switch (self.cur().*) {
+            inline else => |c| c.engine.resume_at == .after_hooks,
+        };
+    }
+
     /// A register the core composes rather than stores: the M profile's
     /// `xpsr`, the A profile's `cpsr`. Read-only -- the pieces are the
     /// state, and writing the whole would have to take it apart -- and
