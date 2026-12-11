@@ -10775,6 +10775,93 @@ and are kept, so they have gaps.
   skipped -- traces 127 identical each, sym 143, sym-z3 158, sym-p2im 47,
   sym-p2im-z3 48, python 166 (its console-input flake did not show; a fix
   is in hand).
+
+  *Design (2026-12-11): S5, `ladybug fuzz --solve-stalled N`.* The
+  standalone loop (fuzz_cli.zig; not `--afl`, whose queue is AFL's)
+  hands a queue entry to S3's generational expansion when it has
+  stalled, and the answers come back as inputs it runs.
+  **Stalled:** N executions in a row without new coverage (the
+  campaign's own `new_edges`, every exec counted: havoc's, the cmplog
+  stage's, a hand-off's). The count starts again after a find and after
+  a hand-off.
+  **The entry handed off:** the oldest queue entry whose path is not
+  yet all asked about (as the cmplog stage takes them). Nothing pending:
+  nothing is done.
+  **The hand-off** (`solve.Concolic.expand`): (1) the entry is run once
+  with the tracker attached -- through `Fuzzer.exec`, so from the
+  fuzzer's own snapshot and with its console markers, sanitizer and
+  budget: the concolic run is the run the fuzzer would make, in the exact
+  form, and there is no second way to restore the machine; (2) each
+  symbolic branch on its path from the entry's bound on (0 for a seed or
+  a mutator's find; past the flipped branch for a solver's) is negated
+  under its prefix, by S3's rules as they are: a branch's iteration past
+  the loop bound (8) is not asked, a branch side is asked at most twice
+  in an expansion (a visit's first iteration, a later one), a query whose
+  script was asked before in this campaign, word for word, is neither
+  asked nor counted; (3) every sat answer is the entry's input with the
+  answer's bytes put in, run at once -- with the tracker again, so the
+  run is also its replay: the flipped branch must go the other way
+  (`sat+reached`) or the answer is counted `sat+missed` and said on
+  stderr (a bug, as in `emu --sym-target`; the campaign goes on, the
+  input is still judged by its coverage). An answer's run that reaches
+  new coverage joins the queue as any find does (`queue/id-N`), bound
+  past its flipped branch; a crash is a crash.
+  **The budget per hand-off:** `--solve-queries Q` (64) queries asked;
+  the path's rest waits for the entry's next turn (the next stall). Each
+  run of a hand-off -- the entry's, each answer's -- is an exec of the
+  campaign and counts against `--iters`, so a budget is a budget with or
+  without the option; a hand-off stops where `--iters` does.
+  **Which solver, and determinism.** The in-tree enumeration, unless
+  `--solver CMD` asks for another (`fuzz --solver z3`; `--sym-timeout
+  MS` per query, as `emu`'s). Neither the PATH nor `$LADYBUG_SMT` is
+  looked at: the same seed, corpus, image and options give the same
+  campaign on a host with z3 and on one without, exec for exec (the
+  hand-offs take no random numbers and no time: the enumeration is
+  bounded by its 16 demanded bits, not by a clock). With `--solver` the
+  campaign is as reproducible as the solver: the same z3 gives the same
+  models, but a query that hits `--sym-timeout` on a loaded host is
+  answered on an idle one, so its timeouts are counted and reported
+  (`timeout`: 0 means the run can be repeated). Without `--solve-stalled`
+  nothing of this is built or run: the campaign is bit for bit the one
+  it was (the gate's `fuzz`, `fuzz-bugs`, `fuzz-bus` and `fuzz-boot`
+  hold their recorded execs and inputs).
+  **Sources, and FT-5's streams.** What the campaign feeds: the fuzz
+  input where the machine's unmapped reads take it (`"unmapped":
+  "fuzz"`, the MMIO models' transforms as S2 has them), the console
+  with `--console-input`, and a typed input's named streams. A variable
+  of a typed input is numbered by its byte's offset in the container, so
+  an answer is written into its own record and nowhere else (the default
+  record's bytes, a named record's; lengths and headers are never
+  variables), and is named `fuzz[i]` (the default stream) or
+  `fuzz:STREAM[i]` in the report. A named stream's bytes reach the guest
+  through a device, which keeps its own position in it: the device says
+  which byte it hands over (`dev:fuzz_took(name, offset)`, a new call
+  busdev.lua's sensor makes for each reply byte; it does nothing on a
+  run with no tracker), and the byte waits for the device read that
+  returns it, as a console byte does. `emu --sym fuzz` no longer refuses
+  a typed input, and `--sym fuzz:STREAM` (or `fuzz:*`) is a source.
+  Storage patches (at24c, spinor: an overlay keyed by address) and
+  interrupt gaps (`deltas`: time, not data) are not symbolic.
+  **The report:** `done:` gains nothing; a `solve:` line on stderr and
+  `ladybug.fuzz/1`'s `solve` object (hand-offs, entries done, execs,
+  queries by outcome, finds) say what the hand-offs did.
+  **Where:** src/fuzz/fuzz_cli.zig (the stall count, the hand-off, the
+  queue's bounds), src/analysis/solve.zig (`expand`, a runner in place
+  of the session's capture and apply, typed offsets, stream bytes),
+  src/emu/space.zig (`InputStream.Take.stream`), the Lua host call.
+  **The reference and the checks.** Unit: solve.zig (an expansion
+  through a stand-in runner; a typed input's answer lands in its record;
+  a stream byte credited to the device read), cli.zig. Gate `fuzz-solve`
+  (gate/fuzz.py, the enumeration only) and `fuzz-solve-z3` (requires
+  z3): sym.c's images, a fixed seed and budget, with and without
+  `--solve-stalled` -- with, a queue entry reaches each win_* the
+  solver path can answer (replayed alone under `emu --input`); without,
+  none does in the same budget; the campaign twice gives the same queue;
+  0 sat+missed. The measure on P2IM/uEmu apps (coverage in a fixed
+  budget, with and without) is recorded here, not gated.
+  **Out of scope:** `--afl`; symbolic addresses; the interrupt trigger's
+  soundness (S4's finding: a fuzzed campaign whose interrupts move with
+  the input can show `sat+missed`, counted, not fatal).
 - **SP. `ladybug diff --console-in` against a `qemu-m:` board depended
   on host timing** (S; the finding above, and two full gates since).
   QEMU read the file chardev's input-path on its main loop, while the
