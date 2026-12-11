@@ -113,6 +113,9 @@ pub const Options = struct {
     /// Where `saveModels` writes discovered/inferred sites. Empty = don't
     /// write (a replay must not edit the input model file).
     mmio_models_out: []const u8 = "",
+    /// A model registry without a file (a concolic run's `--sym-mmio`
+    /// writes models into it).
+    mmio_registry: bool = false,
     /// Stop at a SYSRESETREQ instead of performing a warm reset.
     stop_on_reset: bool = false,
     /// Where a raw image goes, instead of the machine's flash (`--base`).
@@ -623,7 +626,7 @@ pub const Session = struct {
         // discover into).
         self.models = null;
         self.models_path = opts.mmio_models_out;
-        if (opts.mmio_models.len > 0 or opts.mmio_models_out.len > 0) {
+        if (opts.mmio_models.len > 0 or opts.mmio_models_out.len > 0 or opts.mmio_registry) {
             self.models = emu.mmio_model.Registry.init(gpa);
             if (opts.mmio_models.len > 0) {
                 self.models.?.loadFile(io, opts.mmio_models) catch |e| {

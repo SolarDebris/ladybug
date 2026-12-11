@@ -76,6 +76,9 @@ const Site = struct {
     /// How many reads and writes hit this site; for the model file and stats.
     reads: u64 = 0,
     writes: u64 = 0,
+    /// Set by a concolic run's `--sym-mmio` (src/analysis/solve.zig): the
+    /// file says `"by": "sym"`.
+    sym: bool = false,
 };
 
 pub const Key = struct { pc: u64, addr: u64 };
@@ -95,6 +98,11 @@ pub const Registry = struct {
     /// Infer a model for a newly seen site from the lifted IR (M10f iv). When
     /// on, a new site is queued in `pending` for the engine to analyse.
     infer: bool = true,
+    /// Whether that inference may give a value model (`set`, `bitextract`,
+    /// `masked`), or only `passthrough`: a concolic run's `--sym-mmio`
+    /// models the values from what the code tests of them, across blocks
+    /// (PLAN.md M33 FT-13 S4).
+    infer_values: bool = true,
     /// Sites seen this run with no model yet, awaiting IR inference.
     pending: std.ArrayList(Key) = .empty,
     /// The bits a site's branch tests, where `mmio_infer.inferTested`
@@ -123,9 +131,28 @@ pub const Registry = struct {
     /// Set the model for a site the engine inferred, and copy a `set` model's
     /// values into the registry's arena.
     pub fn setInferred(self: *Registry, key: Key, model: Model) Allocator.Error!void {
+        if (!self.infer_values and model != .passthrough) return;
         var m = model;
         if (m == .set) m = .{ .set = try self.arena.allocator().dupe(u64, model.set) };
         try self.put(key, m);
+    }
+
+    /// Set a model a concolic run inferred (`--sym-mmio`), its values copied.
+    pub fn setSym(self: *Registry, key: Key, model: Model) Allocator.Error!void {
+        var m = model;
+        if (m == .set) m = .{ .set = try self.arena.allocator().dupe(u64, model.set) };
+        try self.put(key, m);
+        self.sites.getPtr(key).?.sym = true;
+    }
+
+    /// The model of a site, if it has one.
+    pub fn modelOf(self: *const Registry, key: Key) ?Model {
+        return if (self.sites.get(key)) |s| s.model else null;
+    }
+
+    /// Whether a concolic run set the site's model.
+    pub fn bySym(self: *const Registry, key: Key) bool {
+        return if (self.sites.get(key)) |s| s.sym else false;
     }
 
     pub fn put(self: *Registry, key: Key, model: Model) Allocator.Error!void {
@@ -157,7 +184,7 @@ pub const Registry = struct {
             .passthrough => self.last_write.get(addr) orelse 0,
             .set => |values| blk: {
                 if (values.len == 0) break :blk 0;
-                const idx = self.fuzzBytes(1, input, .set);
+                const idx = self.fuzzBytes(1, input, .{ .set = values });
                 break :blk values[@intCast(idx % values.len)];
             },
             .bitextract => |b| blk: {
@@ -257,6 +284,9 @@ pub const Registry = struct {
             };
             const model = try self.parseModel(kind, s);
             try self.put(.{ .pc = pc, .addr = addr }, model);
+            if (s.get("by")) |by| if (by == .string and std.mem.eql(u8, by.string, "sym")) {
+                self.sites.getPtr(.{ .pc = pc, .addr = addr }).?.sym = true;
+            };
         }
     }
 
@@ -324,6 +354,7 @@ pub const Registry = struct {
                 .fuzz => |f| try w.print(", \"width\": {d}", .{f.width}),
                 .passthrough => {},
             }
+            if (kv.value_ptr.sym) try w.writeAll(", \"by\": \"sym\"");
             try w.print(", \"reads\": {d}, \"writes\": {d} }}", .{ kv.value_ptr.reads, kv.value_ptr.writes });
         }
         try w.writeAll("\n  ]\n}\n");
@@ -454,6 +485,34 @@ test "a masked model scatters fuzzed bits onto non-contiguous positions" {
     // 0b10 -> the higher set position (bit 7).
     input.reset(&.{0x02});
     try testing.expectEqual(0x80, r.read(0x100, 0x4000, 4, &input));
+}
+
+test "a set model's take names its values; a concolic run's model says so in the file and back" {
+    var r = Registry.init(testing.allocator);
+    defer r.deinit();
+    try r.setSym(.{ .pc = 0x100, .addr = 0x4000 }, .{ .set = &.{ 0x20, 0 } });
+    try r.put(.{ .pc = 0x104, .addr = 0x4004 }, .{ .bitextract = .{ .bits = 1, .shift = 3 } });
+    const Seen = struct {
+        var last: InputStream.Take = undefined;
+        fn took(_: *anyopaque, t: InputStream.Take) void {
+            last = t;
+        }
+    };
+    var input = InputStream{};
+    input.reset(&.{3});
+    var dummy: u8 = 0;
+    input.watch = .{ .ctx = &dummy, .took = Seen.took };
+    try testing.expectEqual(0, r.read(0x100, 0x4000, 4, &input)); // 3 % 2 == 1
+    try testing.expectEqualSlices(u64, &.{ 0x20, 0 }, Seen.last.xform.set);
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try r.writeJson(&w);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"model\": \"set\", \"values\": [\"0x20\", \"0x0\"], \"by\": \"sym\"") != null);
+    var r2 = Registry.init(testing.allocator);
+    defer r2.deinit();
+    try r2.loadJson(w.buffered());
+    try testing.expect(r2.bySym(.{ .pc = 0x100, .addr = 0x4000 }));
+    try testing.expect(!r2.bySym(.{ .pc = 0x104, .addr = 0x4004 }));
 }
 
 test "a masked model round-trips through the JSON file" {

@@ -69,7 +69,7 @@ pub const Kind = enum(u8) {
     ule,
     sle,
 
-    fn arity(k: Kind) u8 {
+    pub fn arity(k: Kind) u8 {
         return switch (k) {
             .konst, .variable => 0,
             .bnot, .neg, .extract, .zext, .sext => 1,
@@ -1099,6 +1099,10 @@ pub const Item = struct {
     /// A branch: whether it was taken. A pin: true.
     taken: bool = true,
     why: ?Why = null,
+    /// The instructions the run had started when it was met
+    /// (`Tracker.insns`): how far it is from a read, for `--sym-mmio`'s
+    /// window.
+    at: u64 = 0,
 
     /// The 1-bit expression that holds on this path.
     pub fn holds(it: Item, x: *Exprs) Error!Id {
@@ -1135,6 +1139,9 @@ pub const Tracker = struct {
     occ: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// The instruction being run (set at each boundary).
     pc: u64 = 0,
+    /// The instructions started since the tracker was reset (each
+    /// boundary).
+    insns: u64 = 0,
     /// Where the program counter is in the state (a store there with an
     /// expression is a computed jump); size 0: unknown.
     pc_off: u64 = 0,
@@ -1186,6 +1193,7 @@ pub const Tracker = struct {
         self.path.clearRetainingCapacity();
         self.occ.clearRetainingCapacity();
         self.stats = .{};
+        self.insns = 0;
     }
 
     /// Give the memory bytes `[addr, addr+len)` expressions (a `mem:`
@@ -1228,6 +1236,7 @@ pub const Tracker = struct {
     /// `stop_at`'s to stop before.
     pub inline fn boundary(self: *Tracker, pc: u64) bool {
         self.pc = pc;
+        self.insns += 1;
         if (pc != self.watch_pc) return false;
         const h = self.on_watch orelse return false;
         return h.func(h.ctx, pc);
@@ -1418,7 +1427,7 @@ pub const Tracker = struct {
         defer self.x.force = saved;
         const k = self.x.konst(self.x.width(e), self.x.cur(e)) catch return self.noteLost();
         const c = self.x.cmp(.eq, e, k) catch return self.noteLost();
-        self.path.append(self.gpa, .{ .kind = .pin, .pc = self.pc, .cond = c, .why = why }) catch self.noteLost();
+        self.path.append(self.gpa, .{ .kind = .pin, .pc = self.pc, .cond = c, .why = why, .at = self.insns }) catch self.noteLost();
     }
 
     fn noteLost(self: *Tracker) void {
@@ -1498,7 +1507,7 @@ pub const Tracker = struct {
                 self.stats.inconsistent += 1;
                 break :blk;
             }
-            self.path.append(self.gpa, .{ .kind = .branch, .pc = self.pc, .occ = occ, .cond = c, .taken = taken }) catch break :blk self.noteLost();
+            self.path.append(self.gpa, .{ .kind = .branch, .pc = self.pc, .occ = occ, .cond = c, .taken = taken, .at = self.insns }) catch break :blk self.noteLost();
             item = self.path.items.len - 1;
         }
         if (self.on_branch) |h| h.func(h.ctx, self.pc, occ, taken, item);

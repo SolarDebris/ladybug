@@ -17,6 +17,7 @@ flipped with `--sym-flip`, and every answer is replayed: in the run
 finds the input, every query counted (none sat+missed or failed), and
 the reaching input, run alone, reaches the function -- with the
 enumeration check_crc's is not found (its query no-solver, exit 5).
+Then (S4) sym_mmio.c's peripheral waits with `--sym-mmio` (mmio_cases).
 
   (default)  the in-tree enumeration (`--solver none`), from an all-zero
              seed: check_lin's two bytes and check_rec's checksum byte
@@ -33,11 +34,11 @@ enumeration check_crc's is not found (its query no-solver, exit 5).
   --p2im     Fuzzware's own targets (groundtruth.csv) on its P2IM unit
              tests, every file checked against sym_p2im.sha256: each
              image booted on a machine from its config.yml ("unmapped":
-             "fuzz", no interrupts), from an all-0x00 and an all-0xff seed,
-             searched by flipping (`--sym-flip`) each symbolic branch whose
-             other side no run has taken yet (occurrences past 8 not
-             offered), every flipped answer that replays queued as an
-             input, at most P2IM_RUNS runs per image. A case is reached
+             "fuzz", its regions in 4 KiB pages, no interrupts), from an
+             all-0x00 and an all-0xff seed, each requirement searched
+             with `--sym-target` and `--sym-mmio` (S4: the peripheral
+             reads modelled from what the code tests, waits solved; the
+             models replayed with the answer). A case is reached
              when one input's instruction trace, run alone (`emu --input`,
              no --sym), meets its requirement (`A -> B` in that order, `||`
              either). The cases recorded below must be reached (more is
@@ -323,6 +324,145 @@ def model_cases(lb, machine, image, snap, tmp, solver, flip):
                       f"cm bitextract {bits}<<{shift} from the {sname} seed: the answer alone reaches win_lin")
 
 
+# -- S4: the MMIO waits (sym_mmio.c) -------------------------------------------
+
+MMIO_SEED = 64
+# What --sym-mmio must make of sym_mmio.c's three read sites, by function.
+MMIO_WANT = {
+    "sr_poll": ("set", [0x20, 0x0], True),
+    "sr_check": ("masked", 0x9, False),
+    "dr_read": ("set", [0x3c, 0xa5], False),
+}
+MMIO_WIN = {0x3c: "win_alt", 0xa5: "win_hs"}
+
+
+def model_of(m):
+    """A report's or a model file's site as (kind, params)."""
+    if m["model"] == "set":
+        return "set", [int(v, 16) for v in m["values"]]
+    if m["model"] == "masked":
+        return "masked", int(m.get("bits_mask") or m.get("mask"), 16)
+    if m["model"] == "bitextract":
+        return "bitextract", (m["bits"], m["shift"])
+    return m["model"], None
+
+
+def mmio_image(image):
+    """sym_mmio.c's image beside sym.c's."""
+    return image.replace("fz-sym-", "fz-symmmio-")
+
+
+def mmio_cases(lb, tag, machine, image, tmp, z3, solver):
+    """FT-13 S4 (PLAN.md M33): sym_mmio.c's reads, each in a function of
+    its own and tested by its caller, are what M24's in-block inference
+    leaves at `fuzz`. `--sym-mmio` from the all-zero seed models them from
+    what the code after each read tests: SR's poll a wait (a set whose
+    first value, 0x20, leaves it, then 0), SR's error bits a `masked` 0x9,
+    DR's reply the set of the two constants it is compared with -- each
+    `"by": "sym"` in the model file. With those models the zero seed alone
+    passes the wait (without them it spins until the input runs out) and
+    reaches the reply the set gives first; the other is a target the
+    search reaches through the set's index (its expression in the tracker:
+    the byte modulo the count), the answer alone reaching it with the
+    models. With z3 also from the all-0xff seed, whose reads pass the poll
+    at once: no wait, SR's poll a bitextract of bit 5."""
+    sv = solver if z3 else "none"
+    snap = os.path.join(tmp, f"mm-{tag}.snap")
+    p = emu(lb, machine, image, ["--snapshot-at", "pc=main", "--snapshot-out", snap])
+    if not check(p.returncode == 0 and os.path.exists(snap), f"mmio {tag}: a snapshot at main ({p.returncode})"):
+        return
+    seeds = {}
+    for name, byte in (("zero", 0), ("ff", 0xff)):
+        seeds[name] = os.path.join(tmp, f"mm-{tag}-{name}.bin")
+        open(seeds[name], "wb").write(bytes([byte]) * MMIO_SEED)
+    base = ["--restore", snap, "--max-insns", "200000"]
+
+    def sym_run(seed, name, extra=()):
+        d = os.path.join(tmp, f"mm-{tag}-{name}")
+        models = os.path.join(tmp, f"mm-{tag}-{name}-models.json")
+        p = emu(lb, machine, image, [*base, "--input", seeds[seed], "--sym-mmio", "--mmio-models-out", models,
+                                     "--solve", d, "--solver", sv, *extra])
+        try:
+            return p, json.load(open(os.path.join(d, "solve.json"))), models
+        except (OSError, ValueError):
+            check(False, f"mmio {tag} {name}: no report ({p.returncode}) {p.stderr[-300:]}")
+            return p, None, models
+
+    p, rep, models = sym_run("zero", "models")
+    if rep is None:
+        return
+    got = {}
+    for m in rep["mmio"]["models"]:
+        fn = (m["symbol"] or "").split("+")[0]
+        got[fn] = m
+    for fn, (kind, params, wait) in MMIO_WANT.items():
+        m = got.get(fn)
+        k = model_of(m) if m else None
+        if k and k[0] == "set" and fn == "dr_read":
+            k = ("set", sorted(k[1]))
+        check(m is not None and k == (kind, params) and m["wait"] == wait,
+              f"mmio {tag}: {fn}'s read modelled {kind} {params if not isinstance(params, int) else hex(params)}"
+              f"{' (a wait)' if wait else ''}: {k} wait {m and m['wait']}")
+    filed = {int(s["pc"], 16): s for s in json.load(open(models))["sites"]}
+    ok = all(m and filed.get(int(m["pc"], 16), {}).get("by") == "sym"
+             and model_of(filed[int(m["pc"], 16)]) == model_of(m) for m in got.values())
+    check(p.returncode == 0 and rep["sound"] and len(got) == 3 and ok,
+          f"mmio {tag}: the three models in the file, \"by\": \"sym\", in {rep['mmio']['rounds']} round(s) "
+          f"(exit {p.returncode})")
+    # M24 leaves them at fuzz: the value crosses a return before a test.
+    m24 = os.path.join(tmp, f"mm-{tag}-m24.json")
+    emu(lb, machine, image, [*base, "--input", seeds["zero"], "--mmio-models-out", m24])
+    try:
+        plain = {int(s["pc"], 16): s["model"] for s in json.load(open(m24))["sites"]}
+    except (OSError, ValueError):
+        plain = {}
+    first = [plain.get(int(m["pc"], 16)) for m in got.values()]
+    check(first and all(x in ("fuzz", None) for x in first),
+          f"mmio {tag}: M24's in-block inference alone leaves them at fuzz (or unread): {first}")
+    mm = ["--mmio-models", models]
+    check(not reaches(lb, machine, image, snap, seeds["zero"], "win_wait", tmp),
+          f"mmio {tag}: without the models the zero seed spins in the wait (win_wait not reached)")
+    check(reaches(lb, machine, image, snap, seeds["zero"], "win_wait", tmp, mm),
+          f"mmio {tag}: with them it passes the wait (win_wait reached)")
+    dr = got.get("dr_read")
+    if not dr:
+        return
+    vals = model_of(dr)[1]
+    win_first, win_other = MMIO_WIN.get(vals[0]), MMIO_WIN.get(vals[-1])
+    if not check(win_first and win_other, f"mmio {tag}: the reply's set names both replies ({vals})"):
+        return
+    check(reaches(lb, machine, image, snap, seeds["zero"], win_first, tmp, mm),
+          f"mmio {tag}: the zero seed alone with the models reaches {win_first} (the set's first value)")
+    for seed in (("zero", "ff") if z3 else ("zero",)):
+        p, rep, sm = sym_run(seed, f"target-{seed}", ["--sym-target", win_other])
+        if rep is None:
+            continue
+        s = rep["search"]
+        fl = s["flips"]
+        summary = (f"{s['stopped']} after {s['runs']} run(s), {len(rep['queries'])} query(ies): "
+                   + ", ".join(f"{v} {k}" for k, v in fl.items() if v) + f" (exit {p.returncode})")
+        ok = check(p.returncode == 0 and rep["sound"] and s["reached"] and s["by_query"] is not None
+                   and fl["sat_missed"] == 0 and fl["failed"] == 0,
+                   f"mmio {tag} target {win_other} from the {seed} seed with --sym-mmio: reached by a solved input "
+                   f"(generation {s['generation']}): {summary}")
+        if ok:
+            check(reaches(lb, machine, image, snap, s["input"], win_other, tmp, ["--mmio-models", sm]),
+                  f"mmio {tag} target {win_other} from the {seed} seed: the input alone, with the models, reaches it")
+        if seed == "ff":
+            poll = [m for m in rep["mmio"]["models"] if (m["symbol"] or "").startswith("sr_poll+")]
+            check(poll and model_of(poll[0]) == ("bitextract", (1, 5)) and not poll[0]["wait"],
+                  f"mmio {tag} from the 0xff seed: the poll passes at once, no wait: sr_poll "
+                  f"{poll and model_of(poll[0])}")
+    if tag == "cm":
+        # S3's finding: the snapshot's stop-at replaced the target's.
+        p = emu(lb, machine, image, [*base, "--input", seeds["zero"], "--sym-target", win_other,
+                                     "--solve", os.path.join(tmp, "mm-cm-snapat"), "--solver", "none",
+                                     "--snapshot-at", "pc=win_wait", "--snapshot-out", os.path.join(tmp, "x.snap")])
+        check(p.returncode == 2 and "--snapshot-at pc=" in p.stderr,
+              f"mmio cm: --sym-target with --snapshot-at pc= refused, exit 2 (exit {p.returncode}: "
+              f"{p.stderr.strip()[-160:]})")
+
+
 # -- the P2IM unit tests ------------------------------------------------------
 
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -335,6 +475,13 @@ P2IM_QUERIES = 80
 P2IM_QUERIES_FF = 5
 # `flip`: S2's coverage-guided flip loop in this script instead (to compare).
 P2IM_MODE = os.environ.get("SYM_P2IM_MODE", "target")
+# S4: each search with --sym-mmio on the machine as Fuzzware maps it (4
+# KiB pages); SYM_P2IM_MMIO=0 is S3's run, to compare. SYM_P2IM_IRQ=1 adds
+# its interrupt trigger (round-robin every every_nth_tick): measured, not
+# the default -- its answers do not all replay (PLAN.md M33 FT-13 S4).
+P2IM_MMIO = os.environ.get("SYM_P2IM_MMIO", "1") != "0" and P2IM_MODE == "target"
+P2IM_IRQ = os.environ.get("SYM_P2IM_IRQ", "0") == "1"
+mmio_note: list[str] = []
 P2IM_SEED = 2048
 P2IM_INSNS = "3000000"
 LOOP_BOUND = 8
@@ -380,6 +527,20 @@ P2IM_REACHED = {
     ("SAM3-RIOT-TIMER", "Read"),
     ("SAM3-RIOT-USART", "Write"),
 }
+# S4: --sym-mmio's waits solved on the machine with 4 KiB pages
+# (kinetis_mcg_init's polls among them; PLAN.md M33 FT-13).
+P2IM_REACHED_MMIO = {
+    ("K64F-RIOT-ADC", "Read"),
+    ("K64F-RIOT-GPIO", "Read"),
+    ("K64F-RIOT-GPIO", "Set/Clear"),
+    ("K64F-RIOT-PWM", "Write"),
+    ("K64F-RIOT-SPI", "Read"),
+    ("K64F-RIOT-SPI", "Write"),
+    ("K64F-RIOT-TIMER", "Read"),
+    ("K64F-RIOT-USART", "Write"),
+}
+if P2IM_MMIO:
+    P2IM_REACHED = P2IM_REACHED | P2IM_REACHED_MMIO
 P2IM_EXPECT = {"none": P2IM_REACHED, "z3": P2IM_REACHED | {("ARDUINO-F103-ADC", "Read")}}
 if P2IM_MODE != "target":
     P2IM_EXPECT = {k: v - {("ARDUINO-SAM3-I2C", "Read"), ("ARDUINO-F103-ADC", "Read")} for k, v in P2IM_EXPECT.items()}
@@ -427,13 +588,37 @@ def memory_map(cfg_path):
     return out
 
 
-def p2im_machine(cfg_path, out):
-    mem = [{"name": r["name"], "kind": "rom" if r["file"] else "ram", "base": hex(r["base"]), "size": hex(r["size"])}
+def irq_every(cfg_path):
+    """config.yml's interrupt trigger: every_nth_tick (all 47 are
+    `time_based_fuzzed`, 0x3e8)."""
+    for l in open(cfg_path):
+        k, _, v = l.strip().partition(":")
+        if k == "every_nth_tick":
+            return int(v.strip(), 0)
+    return None
+
+
+def p2im_machine(cfg_path, out, fuzzware=False):
+    """The machine of a config.yml. `fuzzware` (S4, PLAN.md M33 FT-13):
+    as Fuzzware's emulator runs it -- each region mapped in whole 4 KiB
+    pages (unicorn's granularity: K64F's .stack region of 0xc94 bytes holds
+    newlib's heap past its end) and, with SYM_P2IM_IRQ=1, its interrupt
+    trigger, every every_nth_tick instructions, round-robin over the
+    enabled interrupts (Fuzzware draws which from the input; that byte
+    would be no variable of a concolic run's, so the choice is made
+    without one)."""
+    page = 0xfff if fuzzware else 0
+    mem = [{"name": r["name"], "kind": "rom" if r["file"] else "ram", "base": hex(r["base"]),
+             "size": hex((r["size"] + page) & ~page)}
            for r in memory_map(cfg_path) if r["name"] not in ("irq_ret", "mmio", "nvic")]
     flash = [m for m in mem if m["kind"] == "rom"][0]
-    json.dump({"name": "p2im-unittest", "arch": "armv7m", "cpu": "cortex-m3", "memory": mem,
-               "flash": flash["name"], "vector_table": flash["base"], "peripherals": [],
-               "nvic_irqs": 64, "unmapped": "fuzz"}, open(out, "w"), indent=1)
+    m = {"name": "p2im-unittest", "arch": "armv7m", "cpu": "cortex-m3", "memory": mem,
+         "flash": flash["name"], "vector_table": flash["base"], "peripherals": [],
+         "nvic_irqs": 64, "unmapped": "fuzz"}
+    every = irq_every(cfg_path)
+    if fuzzware and every and P2IM_IRQ:
+        m["interrupts"] = {"mode": "round-robin", "every": every}
+    json.dump(m, open(out, "w"), indent=1)
 
 
 def nm(elf):
@@ -469,11 +654,13 @@ def meets(alts, hit):
     return False
 
 
-def trace_meets(lb, machine, elf, inp, alts):
-    """The answer alone, no --sym: its instruction trace meets the case."""
+def trace_meets(lb, machine, elf, inp, alts, models=None):
+    """The answer alone, no --sym (with the MMIO models it was found
+    under, if any): its instruction trace meets the case."""
     want = {a for s in alts for a in s}
     seen = []
-    p = proc.popen([lb, "emu", "-M", machine, "--trace", "--input", inp, "--max-insns", P2IM_INSNS, elf], 600,
+    p = proc.popen([lb, "emu", "-M", machine, "--trace", "--input", inp, "--max-insns", P2IM_INSNS,
+                    *(["--mmio-models", models] if models else []), elf], 600,
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     for l in p.stderr:
         if l.startswith(b"pc="):
@@ -545,7 +732,7 @@ def search(lb, machine, elf, cases, tmp, solver, counts, bad):
             # Block coverage is unordered: a candidate counts once the
             # input alone, traced, meets the case in order.
             if tc not in found and meets(alts, hit) and trace_meets(lb, machine, elf, inp, alts):
-                found[tc] = inp
+                found[tc] = (inp, None)
         brs = [x for x in listed if x["kind"] == "branch"]
         for x in brs:
             cov.add((x["pc"], x["taken"]))
@@ -609,9 +796,11 @@ def target_search(lb, machine, elf, cases, tmp, solver, counts, bad):
             for sname, seed in seeds:
                 d = os.path.join(tmp, f"{tag}-t{searches}")
                 searches += 1
+                models = os.path.join(d, "models.json") if P2IM_MMIO else None
                 p = proc.run([lb, "emu", "-M", machine, elf, "--input", seed, "--max-insns", P2IM_INSNS, "--sym", "fuzz",
                               "--sym-target", t, "--sym-max-queries",
                               str(P2IM_QUERIES if sname == "00" else P2IM_QUERIES_FF), "--solve", d,
+                              *(["--sym-mmio", "--mmio-models-out", models] if models else []),
                               "--solver", solver], 900, text=True, errors="replace")
                 try:
                     rep = json.load(open(os.path.join(d, "solve.json")))
@@ -633,11 +822,15 @@ def target_search(lb, machine, elf, cases, tmp, solver, counts, bad):
                 if s["reached"]:
                     # The search watched the sequence at every instruction
                     # boundary: its input's own trace must agree.
-                    if not trace_meets(lb, machine, elf, s["input"], [alt]):
+                    if not trace_meets(lb, machine, elf, s["input"], [alt], models):
                         bad.append(f"{tag} {tc}: target {t} said reached from {sname}, but its input's trace "
                                    "does not meet it")
                         continue
-                    found[tc] = s["input"] if s["by_query"] is not None else seed
+                    found[tc] = (s["input"] if s["by_query"] is not None else seed, models)
+                    if models:
+                        mm = rep["mmio"]
+                        mmio_note.append(f"{tag} {tc}: {len(mm['models'])} model(s) in {mm['rounds']} round(s), "
+                                         f"{sum(1 for x in mm['models'] if x['wait'])} wait(s)")
                     break
     return found, runs, searches
 
@@ -657,7 +850,7 @@ def run_p2im(lb, tmp, z3, solver):
         elf = os.path.join(d, os.path.basename(f))
         tag = os.path.basename(f)[:-4]
         machine = os.path.join(tmp, f"{tag}.json")
-        p2im_machine(os.path.join(d, "config.yml"), machine)
+        p2im_machine(os.path.join(d, "config.yml"), machine, fuzzware=P2IM_MMIO)
         sy = nm(elf)
         alts = {}
         for tc, req in cases:
@@ -666,9 +859,9 @@ def run_p2im(lb, tmp, z3, solver):
         found, runs, inputs = (target_search if P2IM_MODE == "target" else search)(
             lb, machine, elf, alts, tmp, solver if z3 else "none", counts, bad)
         got = []
-        for tc, inp in sorted(found.items()):
+        for tc, (inp, models) in sorted(found.items()):
             # Again from the file the report names: what a user would run.
-            ok = trace_meets(lb, machine, elf, inp, alts[tc])
+            ok = trace_meets(lb, machine, elf, inp, alts[tc], models)
             check(ok, f"p2im {tag} {tc}: reached; its input alone ({os.path.relpath(inp, tmp)}) meets "
                       f"{dict(cases)[tc]}")
             if ok:
@@ -685,6 +878,8 @@ def run_p2im(lb, tmp, z3, solver):
     check(True, f"p2im ({which}): {len(reached)} of {total} cases reached, {len(solved)} by a solved input "
                 f"(the rest by a seed), {time.time() - t0:.0f} s"
                 + (f"; beyond the record (to record): {more}" if more else ""))
+    for n in mmio_note:
+        print(f"  --sym-mmio: {n}")
     # Every flip: an answer that does not replay is a bug (the concrete
     # run is the truth), and so is a failed query.
     for b in bad[:20]:
@@ -774,6 +969,7 @@ def main():
                              "LLVM's binutils, an AGENTS.md prerequisite)")
     else:
         missing = [img for _, _, img in ARCHES if not os.path.exists(img)]
+        missing += [mmio_image(img) for _, _, img in ARCHES if not os.path.exists(mmio_image(img))]
         if missing:
             return proc.skip(f"{name}: skipped (no {os.path.relpath(missing[0], HERE)}: make in tests/firmware/fuzz/arch)")
     solver = a.solver
@@ -790,6 +986,7 @@ def main():
         else:
             for tag, machine, image in ARCHES:
                 run_arch(lb, tag, machine, image, tmp, a.z3, solver)
+                mmio_cases(lb, tag, machine, mmio_image(image), tmp, a.z3, solver)
     finally:
         if not a.keep:
             shutil.rmtree(tmp, ignore_errors=True)

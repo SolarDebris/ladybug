@@ -354,6 +354,7 @@ pub const Run = struct {
             .vector_table = opts.vector_table,
             .mmio_models = opts.mmio_models,
             .mmio_models_out = opts.mmio_models_out,
+            .mmio_registry = opts.sym_mmio,
             .stop_on_reset = opts.stop_on_reset,
             .schedule = opts.schedule,
         }, &sdiag) catch |e| switch (e) {
@@ -699,15 +700,22 @@ pub const Run = struct {
 
         // A concolic run (PLAN.md M33 FT-13): the symbolic tracker over the
         // exact interpreter, from where the run starts (kept for replays).
-        if (opts.sym_len > 0 or opts.sym_flip.len > 0 or opts.sym_target.len > 0 or opts.solve.len > 0) {
+        if (opts.sym_len > 0 or opts.sym_flip.len > 0 or opts.sym_target.len > 0 or opts.sym_mmio or opts.solve.len > 0) {
             if (opts.solve.len == 0) {
-                try err.writeAll("ladybug: --sym, --sym-flip and --sym-target need --solve DIR for the answers and the report\n");
+                try err.writeAll("ladybug: --sym, --sym-flip, --sym-target and --sym-mmio need --solve DIR for the answers and the report\n");
                 return 2;
             }
             if (opts.sym_flip.len > 0 and opts.sym_target.len > 0) {
                 try err.writeAll("ladybug: --sym-flip and --sym-target are one at a time\n");
                 return 2;
             }
+            // The engine has one stop-at address: a search's runs stop on
+            // the target with it, and `--snapshot-at pc=` would take it
+            // over (the target at a block start then not stopped on).
+            if (opts.sym_target.len > 0) if (opts.snapshot_at) |at| if (at == .pc) {
+                try err.writeAll("ladybug: --sym-target and --snapshot-at pc= are one at a time: both stop the run at an address\n");
+                return 2;
+            };
             if (opts.sym_loop_bound) |k| if (k == 0 or k > std.math.maxInt(u32)) {
                 try err.print("ladybug: --sym-loop-bound {d}: expected 1 to {d}\n", .{ k, std.math.maxInt(u32) });
                 return 2;
@@ -758,6 +766,7 @@ pub const Run = struct {
                 c.target = seq.items[seq.items.len - 1];
                 if (seq.items.len > 1) c.seq = seq.items;
             }
+            c.mmio = opts.sym_mmio;
             if (opts.sym_loop_bound) |k| c.loop_bound = @intCast(k);
             if (opts.sym_max_queries) |n| c.max_queries = @intCast(n);
             for (c.specs.items) |sp| switch (sp) {
@@ -1036,6 +1045,24 @@ pub const Run = struct {
         const err = self.err;
         const io = self.io;
         try c.ranFirst();
+        if (c.mmio) {
+            self.gate.interface.flush() catch {};
+            self.gate.muted = true;
+            defer self.gate.muted = false;
+            c.mmioRounds(self.budget) catch |e| {
+                try err.print("ladybug: --sym-mmio: {t}\n", .{e});
+                return EXIT_SETUP;
+            };
+            try err.print("solve: --sym-mmio: {d} model(s) in {d} round(s)", .{ c.mmio_models.items.len, c.mmio_rounds });
+            if (opts.mmio_models_out.len > 0) {
+                self.sess().saveModels(io) catch |e| {
+                    try err.print("\nladybug: cannot write '{s}': {t}\n", .{ opts.mmio_models_out, e });
+                    return EXIT_SETUP;
+                };
+                try err.print(" -> {s}", .{opts.mmio_models_out});
+            }
+            try err.writeByte('\n');
+        }
         const choice: ladybug.solve.SolverChoice = if (opts.solver.len == 0)
             .{ .auto = if (std.c.getenv("LADYBUG_SMT")) |v| std.mem.span(v) else null }
         else if (std.mem.eql(u8, opts.solver, "none")) .none else .{ .cmd = opts.solver };
@@ -1094,6 +1121,13 @@ pub const Run = struct {
                 if (q.message.len > 0) try err.print(": {s}", .{q.message});
             }
             try err.writeByte('\n');
+        };
+        // The models again: a search's runs met sites the rounds did not
+        // (each kept as it was first met, `fuzz`), and an input's replay
+        // alone needs every one.
+        if (c.mmio and opts.mmio_models_out.len > 0) self.sess().saveModels(io) catch |e| {
+            try err.print("ladybug: cannot write '{s}': {t}\n", .{ opts.mmio_models_out, e });
+            return EXIT_SETUP;
         };
         var bytes: Io.Writer.Allocating = .init(self.gpa);
         defer bytes.deinit();

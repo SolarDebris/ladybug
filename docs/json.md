@@ -861,7 +861,7 @@ below).
                  "changed": [ { "source": "fuzz[2]", "from": 0, "to": 124 } ],
                  "mem": null, "pins": [], "generation": 0, "parent": null,
                  "replay": { "verdict": "reached", "taken": true, "retired": 112, "diverged": null } } ],
-  "search": null
+  "search": null, "mmio": null
 }
 ```
 
@@ -890,8 +890,9 @@ below).
 - Every byte of the fuzz input is attributed to what took it: a guest
   load's own bytes (the `fuzz` policy's, or an MMIO model's, whose
   `bitextract` or `masked` transform the expression says) become its
-  variables; any other take -- a bit-band window's read of its target, a
-  `set` model's index, a device's, the fuzzed interrupt trigger's, an
+  variables (a `set` model's index byte too: its expression is the value
+  the byte modulo the count picks); any other take -- a bit-band window's
+  read of its target, a device's, the fuzzed interrupt trigger's, an
   injection's -- stays concrete (no variable: an answer keeps it) and is
   counted: `unexplained_reads` takes, `unexplained_bytes` their bytes,
   `unexplained_by` the bytes by taker (`access`, `bitband`, `model`,
@@ -952,6 +953,32 @@ below).
             "retired": 151, "runs": 7, "expanded": 1, "loop_bound": 8, "max_queries": 1000,
             "flips": { "sat_reached": 5, "sat_missed": 0, "unsat": 0, "unknown": 0, "timeout": 0,
                        "no_solver": 0, "failed": 0 } }
+```
+
+- `mmio` (`--sym-mmio`, else null; PLAN.md M33 FT-13 S4): the models the
+  seed's rounds made. Each read of a site whose model is `fuzz` (none
+  found by the in-block inference, which with `--sym-mmio` keeps only
+  `passthrough`) and fed whole by the input is a source; its window is
+  the path's branches from the read to `window` (256) instructions on or
+  the site's next read, those whose condition depends on the read.
+  `mask`: the bits they demand. All compares against constants: a `set`
+  of the constants (Fuzzware's rule); else `bitextract` (contiguous) or
+  `masked`; none when every bit is demanded and no compare says more, or
+  no branch tests it. A `wait`: the site read again inside the window, a
+  poll whose branches are its own, the same outcome twice in a row; its
+  `exit` (the value that leaves it, solved by the enumeration) is the
+  set's first value, then the constants, then `stay`, so a zero input
+  byte passes it. The seed is run again with each round's models
+  (`rounds`, at most 64) until none is new; then the models are frozen
+  and the flip or search starts from the seed's run under them. `round`:
+  the round that made it; `reads`, `conditions`: what it was made of. The
+  model file (`--mmio-models-out`) has them, `"by": "sym"`.
+
+```json
+"mmio": { "window": 256, "rounds": 2, "models": [
+  { "round": 0, "pc": "0x000000ec", "symbol": "sr_poll+0x8", "addr": "0x40004010", "reads": 16,
+    "conditions": 16, "mask": "0x00000020", "model": "set", "values": ["0x00000020", "0x00000000"],
+    "wait": true, "exit": "0x00000020", "stay": "0x00000000" } ] }
 ```
 
 ## `ladybug.timeline/1`, `ladybug.last-write/1`, `ladybug.last-change/1`

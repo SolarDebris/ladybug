@@ -457,6 +457,10 @@ pub const EmuOptions = struct {
     sym_target: []const u8 = "",
     sym_loop_bound: ?u64 = null,
     sym_max_queries: ?u64 = null,
+    /// `--sym-mmio`: each unmodelled peripheral register read a variable,
+    /// what the code around it tests of it a per-site model (`"by":
+    /// "sym"`), a wait's exit solved into one (PLAN.md M33 FT-13 S4).
+    sym_mmio: bool = false,
     solve: []const u8 = "",
     solver: []const u8 = "",
     sym_timeout: ?u64 = null,
@@ -936,6 +940,12 @@ pub const emu_table = [_]Row(EmuOptions){
     },
     .{ .names = &.{"--sym-max-queries"}, .value = true, .set = E.addr("sym_max_queries"), .help =
     \\      --sym-max-queries N  ask the solver at most N queries [default: 1000]
+    },
+    .{ .names = &.{"--sym-mmio"}, .set = E.on("sym_mmio"), .help =
+    \\      --sym-mmio         model the peripheral reads the fuzz input feeds
+    \\                         by what the code after each tests of it (a wait
+    \\                         solved to its exit), rerun until none is new;
+    \\                         with --mmio-models-out F, written there
     },
     .{ .names = &.{"--solve"}, .value = true, .set = E.str("solve"), .help =
     \\      --solve DIR        the answers, the SMT-LIB2 queries and the report
@@ -2165,6 +2175,8 @@ test "emu parses the agent options (PLAN.md M27)" {
     try testing.expectEqual(@as(?u64, 4), st.sym_loop_bound);
     try testing.expectEqual(@as(?u64, 50), st.sym_max_queries);
     try testing.expectEqual(@as(?u64, null), plain.sym_loop_bound);
+    const sm = try parseEmu(&.{ "--machine", "m", "--sym-mmio", "--mmio-models-out", "m.json", "--solve", "out", "fw" }, &diag);
+    try testing.expect(sm.sym_mmio and !plain.sym_mmio);
     const f = try parseFuzz(&.{ "--machine", "m", "--corpus", "c", "--out", "o", "--json", "fw" }, &diag);
     try testing.expect(f.json);
 }
