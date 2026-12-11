@@ -18,11 +18,13 @@ local NREGS = 0x400   -- words
 local MASKS = {[0]=0xffff,0xff,0xffffff,0xffffffff}
 
 local function newdev(kind, args)
-  -- rng (nRF52840 Product Specification v1.7, 6.19 RNG; nrf_hw_models'
-  -- NHW_RNG.c): while started the generator makes a byte every
-  -- args.period instructions from START (default insns_per_tick: a
-  -- 32768 Hz tick, 30.5 us -- the specification's tRNG,RAW is 30 us
-  -- typical, tRNG,START 128 us is not modelled), and VALRDY with each;
+  -- rng (the Product Specification's RNG chapter as nrf_hw_models'
+  -- NHW_RNG.c models it, with NHW_config.h's times for the nRF52: 30 us
+  -- a byte, tRNG,RAW; 120 with bias correction; 128 to start): while
+  -- started the generator makes a byte every args.period instructions
+  -- from START (default insns_per_tick: a 32768 Hz tick, 30.5 us; the
+  -- start-up time and the bias correction's are not modelled), and VALRDY
+  -- with each;
   -- SHORTS' VALRDY_STOP stops it at the first. The event is worked out
   -- when it is looked at and a timer runs only while it is clear, so a
   -- generator left started costs nothing. VALUE is the next byte of
@@ -1105,7 +1107,8 @@ function xt.reg_write(self, dev, w, v, t)
 end
 
 -- ---- rtc_exact: RTC at 32768 Hz / (PRESCALER + 1), 24 bits ---------------
--- (nRF52840 Product Specification v1.7, 6.22 RTC.)
+-- (The Product Specification's RTC chapter as nrf_hw_models' NHW_RTC.c
+-- models and quotes it.)
 -- START, STOP, CLEAR, TRIGOVRFLW; TICK, OVRFLW, COMPARE[0-3], each only
 -- while EVTEN or INTEN enables it; COUNTER, PRESCALER, CC.
 local xr = {}
@@ -1113,8 +1116,8 @@ function xr.new(dev, args) return { ev = {} } end
 -- The LFCLK's ticks are one grid for the machine, from its time 0 (the
 -- clock is taken as running from reset): tick k is at ceil(k * hz /
 -- 32768). START, STOP, CLEAR and TRIGOVRFLW take effect at the last tick
--- (nrf_hw_models' NHW_RTC.c does the same; hardware takes half a tick to
--- a tick and a half), the prescaler restarting there: the counter is
+-- (NHW_RTC.c acts at once on that grid too; hardware, it says, takes
+-- half a tick to a tick and a half), the prescaler restarting there: the counter is
 -- `held` at grid tick g0 and one more every PRESCALER + 1 ticks.
 local function xr_grid(self, t) return mulfloor(t, 32768, self.hz) end
 local function xr_count(self, t) return self.held + (xr_grid(self, t) - self.g0) // (self.presc + 1) end  -- unmasked

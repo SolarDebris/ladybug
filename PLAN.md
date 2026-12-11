@@ -10972,6 +10972,173 @@ and are kept, so they have gaps.
   an nRF52 machine; with the old `timer` its PPI chains fire at block
   boundaries, good enough to boot, not to hold T_IFS: a BLE controller
   wants the exact timers written in, as the two machine files here.
+  (Both (c) and (d) are overtaken by *Proofreading, stage 4*, 8 and 9:
+  (d)'s "good enough to boot" was wrong.)
+
+  *Proofreading, stage 4 (2026-12-11).* Eleven findings; each fixed
+  test first (the unit tests below failed on 5c67b6b), but where said.
+  References looked up, not remembered, and named in nrf.lua: Nordic's
+  register-level model of the part, nrf_hw_models at the revision
+  build_radio_bsim.sh pins (NHW_RADIO.c, NHW_RADIO_timings.c,
+  NHW_RADIO_utils.c, NHW_RTC.c, NHW_RNG.c, NHW_config.h -- its comments
+  quote the Product Specification where it departs from it); the MDK's
+  nrf52840.svd in the pinned hal_nordic (reset values, register access);
+  Zephyr 3.7.1's radio_nrf52840.h (times measured on the part). The
+  Product Specification itself was not fetched (no network use for a
+  document these three quote): nrf.lua names its chapters, not its
+  section numbers.
+  **1. timer_exact overflowed int64** (a count times 16000000, times
+  hz << PRESCALER): 32 bits at PRESCALER 6 or more planned a negative
+  time and the tick ran to the instruction budget; a free-running timer
+  did the same after 8858 s. Counts and times by quotient and remainder
+  (`mulfloor`, `mulceil`: only hz << 9 times 16000000 must fit). Test:
+  "nrf timer_exact: 32 bits at PRESCALER 7, and a free run of hours".
+  **2. Hardware TIFS was a receive chain long** (9.4 us at 1 Mb/s): it
+  was counted from the receiver's END event. It is from the last bit on
+  air to the first (NHW_RADIO.c's maybe_prepare_TIFS). Unit test, and a
+  gate part, `tifs`: the HR pair built with
+  CONFIG_BT_CTLR_ADVANCED_FEATURES=y and
+  CONFIG_BT_CTLR_RADIO_ENABLE_FAST=n -- the Kconfig that gives
+  CONFIG_BT_CTLR_TIFS_HW=y on the nRF52840, the script checks .config --
+  as radio/peripheral_hr_tifs.elf and central_hr_tifs.elf (SHA-256
+  d53ee065..., 3a633532...; two builds, the same bytes), against
+  BabbleSim's run of the same build
+  (radio-bsim/hrtifs.d{0,1}.Tx.csv): the reference's 63 answers are
+  each 150 us after the packet answered, ours 65 are 150.000 us, every
+  one (the proofreader measured 159.98 on 5c67b6b); ADV_IND and
+  CONNECT_IND the reference's, the connection event by event for 51
+  events, every PDU. Looking the rule up found two more errors beside
+  it, fixed with it (unit tests): the ramp-up without MODECNF0.RU was
+  140.9 us everywhere, which is TXEN to the first bit *while the TIFS
+  shortcuts are in use*; the bare one is 130.3 (radio_nrf52840.h's
+  DEFAULT against DEFAULT_NO_HW_TIFS; NHW_RADIO_timings.c has the same
+  pair) -- and the turn itself must take the bare one, or a receive
+  chain and 140.9 make 150.28; and with the fast ramp-up a DISABLED
+  shortcut enables at once, TIFS not looked at
+  (nhwra_is_HW_TIFS_enabled), where the model made it wait.
+  **3. A received packet went to RAM at END, whole, at PACKETPTR as it
+  read then.** The pointer is START's (NHW_RADIO.c: "PACKETPTR @
+  START") and the bytes are in RAM as they come: before BCMATCH,
+  DEVMATCH, PAYLOAD and END the model writes what has been received by
+  then. **4. PAYLOAD** came at END (now the CRC's length before),
+  **DEVMATCH/DEVMISS** at END (now when the 48 bits after S0, LENGTH and
+  S1 are in), **RXCRC** was the CRC computed (now received),
+  **FREQUENCY** reset to 0 (2), and **an event register written 1**
+  stayed 0: it is a register -- the write sets it and the interrupt
+  follows, no shortcut and no PPI channel runs (nrf_hw_models'
+  regw_sideeffects_EVENTS; nrf52840.svd has the event registers
+  read-write, and FREQUENCY's reset value 2). One unit test for 3 and
+  4.
+  **5. Collisions were one-sided**: a second frame corrupted a
+  reception only on a receiver that had taken the first. Each radio now
+  keeps the intervals of what is on its frequency; two frames that
+  overlap there corrupt each other in either order, whether or not the
+  other was one it would take. Unit test (both orders, and a frame on
+  another frequency that does nothing); gate part `jam`: a third radio,
+  a scripted peer (link/peer_radio_jam.lua), transmits over each of the
+  beacon's 45 frames -- the observer finds nothing; a MHz away, the same
+  frames at the same times, it finds the beacon; the same at another
+  slice. Left: a frame is given at its ADDRESS, so one whose address
+  ends after another's END event is not seen to have overlapped it by
+  its preamble (docs/link.md says so).
+  **6. The clamp was silent.** The design's counter is there, as two:
+  the link's `late` and `early` count every frame timed at the 8 us
+  bound instead of where its header said (JSON; the text line when not
+  0; docs/link.md, docs/json.md). link-radio asserts 0 for every pair,
+  and `jam` runs the peer with a header a millisecond before and after:
+  45 late, 45 early. Not in the snapshot: a restored run counts from
+  the restore (documented). So *Not as designed* (1) above is undone.
+  **7. The pcap dewhitened blind.** The header's fourth byte, a zero
+  until now, is flags: bit 0 the sender whitened, bits 1-3 the address
+  bytes, bits 4-7 the preamble bytes (0: the BLE lengths). The pcap
+  dewhitens only what was whitened on a BLE channel, writes an
+  unwhitened frame as it is, and leaves a Nordic-mode frame out (not
+  Bluetooth). The link takes the sync time from the header too, 24 us
+  at the least (the slice's bound). Unit tests in linkset.zig.
+  **8, 9, 11b. Scaffold's nRF52 machine could not run the beacon**; the
+  rng was not the specification's; rtc_exact restarted its grid.
+  *rng*: while started it makes a byte, and VALRDY, every `period`
+  (default insns_per_tick, 30.5 us on a 16 MHz machine; the nRF52
+  family's entry gives 1920, 30 us at 64 MHz: tRNG,RAW), with SHORTS'
+  VALRDY_STOP; no VALRDY at START or on a read. The event is worked out
+  when looked at and a timer runs only while it is clear, so a started
+  generator nobody reads costs nothing. The bytes: xorshift32 from
+  args.seed, a step per VALUE read as before, so the stream a seed
+  gives is the same whenever it is read (hardware would repeat a byte
+  read twice within a period: left, for that). The rng takes nothing
+  from the fuzz stream and never did. *rtc_exact*: one grid from the
+  machine's time 0; START, STOP, CLEAR and TRIGOVRFLW act at the last
+  tick (NHW_RTC.c does the same; hardware takes half a tick to a tick
+  and a half), tick times by quotient and remainder. *timer and rtc
+  against the exact ones*: the old ones count in instructions -- an RTC
+  tick is insns_per_tick instructions whole (488: 32786.9 Hz for a 16
+  MHz machine), an event acts at the block boundary after it (up to 64
+  instructions late, and so does the task PPI gives it to), and the
+  TIMER counts once in insns_per_tick << PRESCALER instructions, the
+  RTC's tick, not 16 MHz / 2^PRESCALER: a firmware that waits for a
+  compare sees a slow timer, one that measures with it reads wrong.
+  The exact ones are right on all three. **Both are kept, and why:**
+  the old pair is what the nRF51 family and four committed machine
+  files run (tests/firmware/io/nrf52840-{bus,spim3,usb}.json and the
+  agent bench's reference machine), with the host answering the TIMER's
+  COUNTER, CC and captures without a call into Lua (docs/plugins.md's
+  measured rewrite) and no clock rate to be told; the exact pair needs
+  `hz` and calls Lua for every access. So: the nRF52 family is wired
+  with `timer_exact`, `rtc_exact`, `ecb` (AES; it was the event-only
+  stub) and the 30 us rng, and its RADIO's entry gets `"net": {}` (a
+  manifest model's `"net": true`); the nRF51 keeps `timer` and `rtc`.
+  Finding (d) above was wrong: the old timers were not good enough to
+  boot a controller. Gate part `scaffold`: `ladybug scaffold
+  beacon.elf`, the machine unedited as a, the observer on b -- a prints
+  "Bluetooth initialized" and "Beacon started, advertising as
+  F2:9D:22:51:EF:D2 (random)" (no FICR address in a scaffolded machine:
+  the host draws one through the RNG and the ECB), b finds that
+  address, a's 45 frames are the sample's ADV_SCAN_IND from it with
+  every CRC right. Open: the old TIMER's rate is a bug an nRF51 image
+  can meet; retiring `timer` and `rtc` for the exact pair at `hz`
+  16000000 wants the cost of the lost host path measured first, and
+  moves the four machines above.
+  **10. PCNF outside the BLE layouts.** The packet is built and read
+  bit by bit: PCNF0.PLEN (the preamble's bytes, in the header for the
+  link), S0, LENGTH and S1 at their widths (6 + 3 bits is 9 bits on
+  air, not two bytes), PCNF1.ENDIAN (S0 to the payload most significant
+  bit first; the CRC always is), the CRC and the whitening per bit.
+  MODE Nrf_1Mbit and Nrf_2Mbit are modelled (link modes 2 and 3, the BLE
+  times of their rate). Ble_LR125Kbit, Ble_LR500Kbit, Ieee802154_250Kbit
+  and Nrf_250Kbit are not: TXEN or RXEN in one is a plugin error naming
+  the mode, so the machine stops there (`plugin-error`) where it used
+  to sit in TXIDLE for ever. Unit test: an Enhanced ShockBurst packet
+  (6-bit length, 3-bit S1, big endian, five address bytes, CRC-16)
+  between two radios, its bits against a packing and CRC written in the
+  test; then MODE 15 refused.
+  **11a. state_hash was the same for a and b.** Not a bug in the hash:
+  it is `emu --state-hash`'s, the CPU's registers, and two Zephyr
+  machines idle in the same thread at the same pc have the same; it
+  never covered RAM or a model. The check now compares what does
+  differ: the first run and its repeat save the set at their end
+  (`--snapshot-out`) and the two LBLINK files -- registers, RAM, every
+  model's state, the frames in flight -- are byte for byte the same,
+  for both pairs. (The other runs differ from the first in what a
+  snapshot names -- member order, slice -- and are compared by logs,
+  pcap, consoles, clocks, counts and traces as before; a replayed
+  member still by state_hash, which there is one machine against
+  itself.)
+  **What moved in the check.** The connection's first packet is 31.8 us
+  before its window where it was 3.5: Zephyr starts the event from an
+  RTC tick and the scan's place on the one grid decides (the
+  reference's is 24 us before); the tolerance is a tick and the
+  rounding, 33 us, not the controller's 16.
+  **Gate.** The checks this touches, Debug and ReleaseFast of this
+  code against a ReleaseFast reference (the g34 build; no reference
+  trace was re-recorded): unit, fmt, corpus (127 of 127), trace (127
+  identical, 0 differ), snapshot (127 restore exactly), library (71),
+  agent (17), agent_trial (7), agent_bench (21), python (174), io (7 of
+  7), link-uart, link-eth, link-can, link-snap, link-peer, link-radio:
+  0 failed, 0 skipped. Not the full gate: that is the merge's. Two runs
+  before it died of a full disk, not of a check (two worktrees' gates
+  on one disk, and 24 GB of `tests/firmware/.cache/percommit-*` left by
+  killed runs: a gate that is killed does not remove its scratch); the
+  one that passed had `--scratch` on a tmpfs.
 
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
