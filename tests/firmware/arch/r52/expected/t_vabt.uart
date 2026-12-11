@@ -1,0 +1,47 @@
+t_vabt: hyp isr 00000000
+t_vabt: hyp hcr 00000120
+t_vabt: hyp events 00000000
+t_vabt: cpsr 000001d3
+t_vabt: -- masked
+t_vabt: aborts 00000000
+t_vabt: dfsr 00000000
+t_vabt: spsr 00000000
+t_vabt: isr 00000100
+t_vabt: hcr 00000120
+t_vabt: -- taken
+t_vabt: aborts 00000001
+t_vabt: dfsr 00000211
+t_vabt: spsr 600000d3
+t_vabt: isr 00000000
+t_vabt: hcr 00000020
+t_vabt: -- taken at once
+t_vabt: aborts 00000002
+t_vabt: dfsr 00000211
+t_vabt: spsr 600000d3
+t_vabt: isr 00000000
+t_vabt: hcr 00000020
+t_vabt: -- no amo
+t_vabt: aborts 00000002
+t_vabt: dfsr 000000ee
+t_vabt: spsr 000000ee
+t_vabt: isr 00000000
+t_vabt: hcr 00000100
+t_vabt: -- tge
+t_vabt: aborts 00000002
+t_vabt: dfsr 000000ee
+t_vabt: spsr 000000ee
+t_vabt: isr 00000100
+t_vabt: hcr 08000120
+t_vabt: -- wfi
+t_vabt: aborts 00000002
+t_vabt: dfsr 000000ee
+t_vabt: spsr 000000ee
+t_vabt: isr 00000100
+t_vabt: hcr 00000120
+t_vabt: -- after wfi
+t_vabt: aborts 00000003
+t_vabt: dfsr 00000211
+t_vabt: spsr 600000d3
+t_vabt: isr 00000000
+t_vabt: hcr 00000020
+DONE 1216f1f7

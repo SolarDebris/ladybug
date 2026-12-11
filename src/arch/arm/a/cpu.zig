@@ -383,6 +383,7 @@ pub const HCR_IMO: u32 = 1 << 4;
 pub const HCR_AMO: u32 = 1 << 5;
 pub const HCR_VF: u32 = 1 << 6;
 pub const HCR_VI: u32 = 1 << 7;
+pub const HCR_VA: u32 = 1 << 8;
 pub const HCR_DC: u32 = 1 << 12;
 pub const HCR_TGE: u32 = 1 << 27;
 pub const HCR_TWI: u32 = 1 << 13;
@@ -828,7 +829,7 @@ pub const Cpu = struct {
                 if (self.sleeping == .wfe and self.event_reg) return true;
                 self.updateTimer(now);
                 const g = self.gic orelse return false;
-                return g.irqOut() or g.fiqOut() or self.virqLine() or self.vfiqLine();
+                return g.irqOut() or g.fiqOut() or self.virqLine() or self.vfiqLine() or self.vaLine();
             },
         }
     }
@@ -1564,10 +1565,28 @@ pub const Cpu = struct {
                 return self.takeException(.fiq, s.r[15] +% 4);
             }
         }
-        // arm_cpu_has_work: any of the four lines wakes WFI, in any mode.
-        if ((self.sleeping == .wfi or self.sleeping == .idle or self.sleeping == .wfe) and (irq or fiq or virq or vfiq)) {
+        // The virtual abort, last (EXCP_VSERR): HCR.VA under AMO and not
+        // TGE, masked by CPSR.A, is EL1's data abort -- an asynchronous
+        // external abort in DFSR, LR the next instruction + 8 -- and being
+        // taken clears HCR.VA (PLAN.md M33 FT-2's proofreading).
+        const va = self.vaLine();
+        if (va and el < 2 and hcr & HCR_AMO != 0 and self.cp15.hyp.hcr & HCR_TGE == 0 and s.ctl & CTL_A == 0) {
+            settle.run();
+            self.cp15.hyp.hcr &= ~HCR_VA;
+            self.cp15.dfsr = (1 << 9) | 0x11;
+            self.logFault(.dabt, s.r[15]);
+            return self.takeException(.dabt, s.r[15] +% 8);
+        }
+        // arm_cpu_has_work: any of the five lines wakes WFI, in any mode.
+        if ((self.sleeping == .wfi or self.sleeping == .idle or self.sleeping == .wfe) and (irq or fiq or virq or vfiq or va)) {
             self.sleeping = .awake;
         }
+    }
+
+    /// The core's virtual SError input (arm_cpu_update_vserr): HCR.VA as
+    /// written, whatever TGE.
+    fn vaLine(self: *const Cpu) bool {
+        return self.cfg.model.el2 and self.cp15.hyp.hcr & HCR_VA != 0;
     }
 
     /// The core's virtual IRQ and FIQ inputs (QEMU's arm_cpu_update_virq
@@ -1922,7 +1941,7 @@ pub const Cpu = struct {
         if (!self.cfg.model.el2) return null;
         // helper_wfi: an interrupt already there (cpu_has_work) ends it
         // before any trap.
-        if (!is_wfe) if (self.gic) |g| if (g.irqOut() or g.fiqOut() or self.virqLine() or self.vfiqLine()) return null;
+        if (!is_wfe) if (self.gic) |g| if (g.irqOut() or g.fiqOut() or self.virqLine() or self.vfiqLine() or self.vaLine()) return null;
         const el = self.curEl();
         const il: u32 = if (self.thumb() and !self.thumb32At(at)) 0 else HSR_IL;
         const syn: u32 = (EC_WFX << 26) | il | (1 << 24) | (0xe << 20) | @intFromBool(is_wfe);
@@ -3431,7 +3450,8 @@ pub const Cpu = struct {
     }
 
     /// ISR (isr_read): I and F from the GIC's IRQ and FIQ -- at EL1 under
-    /// HCR.IMO/FMO from its virtual interface's -- A never (no SError
+    /// HCR.IMO/FMO from its virtual interface's -- and A at EL1 under
+    /// HCR.AMO for a pending virtual abort (there is no physical SError
     /// source).
     fn r52Isr(self: *const Cpu) u32 {
         const g = self.gic orelse return 0;
@@ -3439,6 +3459,7 @@ pub const Cpu = struct {
         var v: u32 = 0;
         if (if (hcr & HCR_IMO != 0) self.virqLine() else g.irqOut()) v |= CTL_I;
         if (if (hcr & HCR_FMO != 0) self.vfiqLine() else g.fiqOut()) v |= CTL_F;
+        if (hcr & HCR_AMO != 0 and self.vaLine()) v |= CTL_A;
         return v;
     }
 
@@ -4265,6 +4286,58 @@ test "the Cortex-R52's virtual interrupts (QEMU's arm_cpu_exec_interrupt): HCR.V
     try std.testing.expect(!c.virqLine() and !c.vfiqLine());
 }
 
+test "the Cortex-R52's virtual abort (QEMU's EXCP_VSERR): HCR.VA under AMO is EL1's data abort, masked by CPSR.A, cleared by being taken, never Hyp mode's or under TGE; ISR.A and WFI see it (PLAN.md M33 FT-2's proofreading)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 } });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    const Nop = struct {
+        fn f(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const settle: emu.engine.Settle = .{ .ctx = &dummy, .func = Nop.f };
+    c.cp15.vbar = 0x2000_2000;
+    c.cp15.hyp.hcr = HCR_AMO | HCR_VA;
+    // Hyp mode, A open: not taken, not in ISR.
+    c.state.ctl &= ~CTL_A;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0), c.r52Isr());
+    // SVC mode, masked: pending in ISR, wakes WFI.
+    c.setMode(MODE_SVC);
+    c.state.ctl |= CTL_A;
+    c.state.r[15] = 0x2000_0100;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    try std.testing.expectEqual(CTL_A, c.r52Isr());
+    c.sleeping = .wfi;
+    try std.testing.expect(c.hasWork(0));
+    c.sleeping = .awake;
+    // Under TGE: never.
+    c.cp15.hyp.hcr |= HCR_TGE;
+    c.state.ctl &= ~CTL_A;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    c.cp15.hyp.hcr &= ~HCR_TGE;
+    // Open: the data abort vector, DFSR an asynchronous external abort
+    // in the long format, LR the next instruction + 8, VA gone.
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_ABT, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_2010), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x2000_0108), c.state.r[14]);
+    try std.testing.expectEqual(@as(u32, 0x211), c.cp15.dfsr);
+    try std.testing.expectEqual(HCR_AMO, c.cp15.hyp.hcr);
+    // Without AMO: never, and not in ISR.
+    c.setMode(MODE_SVC);
+    c.state.ctl &= ~CTL_A;
+    c.cp15.hyp.hcr = HCR_VA;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0), c.r52Isr());
+}
+
 test "the Cortex-R52's HCR.TGE (QEMU's raise_exception): what EL1 would take -- SVC, UNDEFINED, an abort -- goes to Hyp mode's trap vector with its syndrome, from SVC mode and from User mode (PLAN.md M33 FT-2)" {
     const gpa = std.testing.allocator;
     var space = AddressSpace.init(gpa);
@@ -4343,11 +4416,37 @@ test "two Cortex-R52s (QEMU's mps3-an536 -smp 2): both start at the entry in Hyp
     // An SGI from core 0's ICC_SGI1R to core 1 (target list bit 1).
     const g0 = c0.gic.?;
     const g1 = c1.gic.?;
+    try std.testing.expect(g0 != g1);
+    // Each core's redistributor frame: GICR_TYPER's processor number and
+    // affinity, Last on the second (QEMU's 0xf0100000 + 0x20000 n).
+    try std.testing.expectEqual(@as(u64, 0x0100_0000), try space.load(0xf010_0008, 4, .little));
+    try std.testing.expectEqual(@as(u64, 0), try space.load(0xf010_000c, 4, .little));
+    try std.testing.expectEqual(@as(u64, 0x0100_0110), try space.load(0xf012_0008, 4, .little));
+    try std.testing.expectEqual(@as(u64, 1), try space.load(0xf012_000c, 4, .little));
+    try space.store(0xf000_0000, 4, .little, 2); // GICD_CTLR: EnableGrp1
+    // SGI 5 group 1 and enabled in core 1's frame only.
+    try space.store(0xf013_0080, 4, .little, 1 << 5); // GICR_IGROUPR0
+    try space.store(0xf013_0100, 4, .little, 1 << 5); // GICR_ISENABLER0
+    try std.testing.expectEqual(@as(u64, 0), try space.load(0xf011_0100, 4, .little) & (1 << 5));
     g0.iccSetPmr(0xff);
     g1.iccSetPmr(0xff);
+    g0.iccSetIgrpen(true, 1);
     g1.iccSetIgrpen(true, 1);
-    try std.testing.expect(g0 != g1);
+    // ICC_SGI1R from core 0: INTID 5, target list bit 1.
+    g0.iccSgi((5 << 24) | (1 << 1), true);
+    try std.testing.expect(!g0.irqOut());
+    try std.testing.expect(g1.irqOut());
+    try std.testing.expectEqual(@as(u64, 1 << 5), try space.load(0xf013_0200, 4, .little) & (1 << 5)); // GICR_ISPENDR0
+    try std.testing.expectEqual(@as(u64, SPURIOUS_ID), g0.iccAck(true));
+    try std.testing.expectEqual(@as(u64, 5), g1.iccAck(true));
+    g1.iccEoi(true, 5);
+    try std.testing.expect(!g1.irqOut());
+    // To itself (target list bit 0) it is core 0's own frame's.
+    g0.iccSgi((5 << 24) | (1 << 0), true);
+    try std.testing.expect(!g1.irqOut());
 }
+
+const SPURIOUS_ID: u32 = 1023;
 
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
     Cpu.snap.check();

@@ -1,8 +1,8 @@
 /* t_tge: HCR.TGE on the Cortex-R52, as far as QEMU's AArch32 EL2 has it
  * (PLAN.md M33 FT-2, the R52's leftovers (5)). Every exception that would
  * go to EL1 goes to Hyp mode's trap vector with the syndrome it had
- * (raise_exception; a trapped FP access as uncategorized); EL1&0's stage 1
- * (the EL1 MPU) is off (regime_translation_disabled); HCR's VI, VF, TVM,
+ * (raise_exception; a trapped FP access as uncategorized); the EL1 MPU
+ * stays on (its faults go to Hyp mode too); HCR's VI, VF, TVM,
  * TID3, TACR, TSW, TTLB read as clear (arm_hcr_el2_eff) while TWI stays;
  * IRQ and FIQ go to Hyp mode whatever CPSR masks. QEMU lets SVC mode run
  * with TGE set, so each case is made in SVC mode and again in User mode. */
@@ -117,7 +117,10 @@ static void cases(void) {
         show("ldrex unaligned");
         report(N, "hdfar", ev_far);
     }
-    /* No EL1 MPU region covers AREA; stage 1 is off, so no fault. */
+    /* No EL1 MPU region covers AREA: QEMU keeps the EL1 MPU on under TGE
+     * on this core, so both accesses are permission faults, taken to Hyp
+     * mode's trap vector (the hook steps over them; the read leaves its
+     * register as it was). */
     REG32(AREA) = 0x600dc0deu;
     report(N, "area", rd(AREA));
     show("area");
