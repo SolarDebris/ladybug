@@ -891,8 +891,9 @@ below).
   seed's run is expanded: each symbolic branch on its path whose
   iteration -- its runs at that pc since it last went the other way, so
   a loop's every visit counts afresh -- is at most `loop_bound`
-  (`--sym-loop-bound`, default 8), is flipped, once per expansion for
-  each branch side (a query, `generation` its parent's plus one; a query
+  (`--sym-loop-bound`, default 8), is flipped, each branch side at most
+  twice per expansion -- at a visit's first iteration and at a later one
+  (a query, `generation` its parent's plus one; a query
   word for word as one asked before is not asked again); each answer
   is run at once from the start -- its replay, which must take the
   branch the other way (`replay.verdict` `missed` is a bug), its score
