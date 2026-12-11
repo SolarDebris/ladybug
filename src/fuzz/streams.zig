@@ -467,8 +467,9 @@ pub const Mutator = struct {
             const x = list[i];
             const body = data[x.at + 2 ..][0..x.n];
             if (i != e) {
-                o.int(u16, @intCast(x.n));
-                o.put(body);
+                // As it is, its length word too (a cut last frame's says
+                // more than there is).
+                o.put(data[x.at..][0 .. 2 + x.n]);
                 continue;
             }
             switch (op) {
@@ -528,6 +529,18 @@ pub const Mutator = struct {
             }
         }
         o.put(data[tailOf(2, list[0..k], data.len)..]);
+        // More than a record holds (a frame doubled or padded near the
+        // 64 KiB cap): whole frames as far as they fit, so the cut is
+        // never inside one.
+        if (o.len > 0xffff or o.room() == 0) {
+            var end: usize = 0;
+            while (end + 2 <= o.len) {
+                const n: usize = std.mem.readInt(u16, o.buf[end..][0..2], .little);
+                if (end + 2 + n > @min(o.len, 0xffff)) break;
+                end += 2 + n;
+            }
+            return o.buf[0..end];
+        }
         return o.slice();
     }
 
@@ -674,6 +687,12 @@ pub const Mutator = struct {
         }
         const last = list[k - 1];
         o.put(data[@min(last.at + last.n, data.len)..]);
+        // More than a record holds: this mutation is not made (the cut
+        // would fall inside a transfer).
+        if (o.len > 0xffff or o.room() == 0) {
+            @memcpy(self.data[0..data.len], data);
+            return self.data[0..data.len];
+        }
         return o.slice();
     }
 };
@@ -1012,4 +1031,65 @@ fn iterateNth(input: []const u8, n: usize) Record {
     var it = iterate(input);
     for (0..n) |_| _ = it.next();
     return it.next().?;
+}
+
+test "the mutator: a frames record at the 64 KiB cap stays whole frames; an unpicked cut frame is kept as it is" {
+    // Proofreading (PLAN.md M33 FT-5).
+    const m = try testing.allocator.create(Mutator);
+    defer testing.allocator.destroy(m);
+    var prng = std.Random.DefaultPrng.init(11);
+    const rand = prng.random();
+    // 43 frames of 1500 bytes: 64 586 bytes of the 65 535 a record holds.
+    var seed: [43 * 1502]u8 = undefined;
+    for (0..43) |i| {
+        std.mem.writeInt(u16, seed[i * 1502 ..][0..2], 1500, .little);
+        @memset(seed[i * 1502 + 2 ..][0..1500], @intCast(i + 1));
+    }
+    var over: usize = 0;
+    for (0..4000) |_| {
+        const out = m.frames(rand, &seed, testHavoc);
+        try testing.expect(out.len <= 0xffff);
+        var at: usize = 0;
+        while (at < out.len) {
+            try testing.expect(at + 2 <= out.len);
+            const len = std.mem.readInt(u16, out[at..][0..2], .little);
+            try testing.expect(at + 2 + len <= out.len);
+            at += 2 + len;
+        }
+        if (out.len > seed.len) over += 1;
+    }
+    try testing.expect(over > 0);
+    // A, B whole and a last frame that says 9 bytes and has 2: when A or
+    // B is the one changed, the cut frame's bytes are as they were.
+    const cut = "\x03\x00abc" ++ "\x03\x00xyz" ++ "\x09\x00de";
+    var kept: usize = 0;
+    for (0..2000) |_| {
+        const out = m.frames(rand, cut, testHavoc);
+        if (std.mem.startsWith(u8, out, cut[0..10])) continue; // the cut frame picked, or nothing changed
+        // B put after the cut frame, which then has the length it has.
+        if (std.mem.endsWith(u8, out, "\x02\x00de\x03\x00xyz")) continue;
+        try testing.expect(std.mem.endsWith(u8, out, "\x09\x00de"));
+        kept += 1;
+    }
+    try testing.expect(kept > 500);
+    // Transfers at the cap: never more than a record holds.
+    var big: [0xfff0]u8 = undefined;
+    var at: usize = 0;
+    while (at + 1027 <= big.len) : (at += 1027) {
+        big[at] = 0x02;
+        std.mem.writeInt(u16, big[at + 1 ..][0..2], 1024, .little);
+        @memset(big[at + 3 ..][0..1024], 0x55);
+    }
+    for (0..2000) |_| {
+        const out = m.transfers(rand, big[0..at], testHavoc);
+        try testing.expect(out.len <= 0xffff);
+        var list: [256]Mutator.Xfer = undefined;
+        const k = Mutator.xfers(out, &list);
+        var total: usize = 0;
+        for (list[0..k]) |x| {
+            total += x.n;
+            if (x.kind == .data and out[x.at] & 0x80 == 0) try testing.expectEqual(@as(usize, std.mem.readInt(u16, out[x.at + 1 ..][0..2], .little)), x.n - 3);
+        }
+        try testing.expectEqual(out.len, total);
+    }
 }
