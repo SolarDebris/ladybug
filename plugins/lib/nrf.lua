@@ -880,6 +880,22 @@ end
 -- that time, not at the block boundary. A machine without these models is
 -- untouched: the models above never see EVT.
 --
+-- Why `timer` and `rtc` above stay (the model library wires them for the
+-- nRF51, these for the nRF52): they count in instructions, not in time --
+-- an RTC tick is args.insns_per_tick instructions whole (488: 32786.9 Hz
+-- on a 16 MHz machine, where the tick is 488.28) -- so they need no clock
+-- rate, the TIMER's COUNTER, CC and captures are answered by the host
+-- without a call here, and the traces of the machines that have them are
+-- what they are. What they get wrong, and these do not: a tick's time is
+-- rounded to an instruction count; the TIMER counts once in
+-- insns_per_tick << PRESCALER instructions, the RTC's tick and not 16
+-- MHz / 2^PRESCALER (a firmware that only waits for a compare sees a
+-- timer that is slow, one that measures with it reads wrong); an event
+-- acts at the block boundary after it, up to 64 instructions late, and
+-- so does the task PPI gives it to. A Bluetooth controller, which starts
+-- a TIMER from an RTC compare and the RADIO from a TIMER compare and
+-- reads a captured END in microseconds, holds none of its times on them.
+--
 -- args.hz: the machine's instructions a second (its clock; default
 -- 64000000, the nRF52's HCLK), as the link file's "hz" for the member.
 local EVT = nil

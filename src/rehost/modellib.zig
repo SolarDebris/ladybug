@@ -68,6 +68,10 @@ pub const Model = struct {
     /// A flash controller: the machine's flash routes guest stores to it
     /// (the memory region's `"writes"`).
     rom_writes: bool = false,
+    /// The model needs a packet port (`"net": true`): its machine-file
+    /// entry gets `"net": {}`, a port nothing is attached to until a link
+    /// or a host backend is (the nRF52's RADIO asks it for frames).
+    net: bool = false,
     /// Why the model costs time even when nothing touches it (`"idle_cost"`:
     /// a USB or Ethernet controller polling its host port every few
     /// thousand instructions); null for one that costs nothing idle.
@@ -383,6 +387,7 @@ fn parseInto(lib: *Library, a: Allocator, root: Value, diag: *[]const u8) LoadEr
             .covers = str(o.get("covers")) orelse "",
             .leaves_out = str(o.get("leaves_out")) orelse "",
             .rom_writes = if (o.get("rom_writes")) |v| v == .bool and v.bool else false,
+            .net = if (o.get("net")) |v| v == .bool and v.bool else false,
             .idle_cost = str(o.get("idle_cost")),
         });
     }
