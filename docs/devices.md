@@ -115,11 +115,15 @@ default stream, as it always was. `src/fuzz/streams.zig` has the format.
 
 With no record for it, or once its stream is used up, a bus device answers
 as its model does, so a typed seed with empty records is the modelled run.
-A `"net"` or `"usb"` port on a named stream is silent without its record,
-and a record used up ends the run as the default stream does (the port is
-what drives the firmware). The port keeps its own place in the record and
-starts again at every input; a snapshot taken mid-run does not hold it. A
-name is at most 64 bytes. The mutator changes a frames record a frame at a
+A `"net"` or `"usb"` port on a named stream is silent without its record
+-- a record of that name and another kind is not its record -- and a
+record used up ends the run as the default stream does (the port is what
+drives the firmware). `ladybug fuzz` refuses to start (exit 3, naming the
+record) when no seed holds the record of a named port: a plain seed has to
+be wrapped as that record first. The port keeps its own place in the
+record, starts again at every input, and its place is part of a snapshot
+(as the default stream's is). Two ports cannot read one name. A name is at
+most 64 bytes. The mutator changes a frames record a frame at a
 time (havoc inside one frame, a big-endian 16-bit window at a boundary
 value, a frame cut, padded, duplicated, dropped or swapped) and a transfers
 record a transfer at a time (a SETUP's wValue, wIndex or wLength at a

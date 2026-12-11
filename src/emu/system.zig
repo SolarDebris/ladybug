@@ -312,9 +312,29 @@ pub const System = struct {
         return f;
     }
 
+    /// The port already reading the typed fuzz input's record `name`: two
+    /// ports with cursors of their own over one record would each be
+    /// given every entry (busdev.lua refuses the same for bus devices).
+    fn streamTaken(self: *const System, name: []const u8) ?[]const u8 {
+        if (name.len == 0) return null;
+        for (self.net_ports.items) |q| if (std.mem.eql(u8, q.port.streamName(), name)) return q.name;
+        for (self.usb_ports.items) |q| if (std.mem.eql(u8, q.port.streamName(), name)) return q.name;
+        return null;
+    }
+
+    fn streamRefusal(diag: *Diagnostic, port: []const u8, what: []const u8, name: []const u8, other: []const u8) void {
+        var w = std.Io.Writer.fixed(&diag.subject);
+        w.print("{s}: {s}: the fuzz stream '{s}' is {s}'s too; give each port its own", .{ port, what, name, other }) catch {};
+        diag.subject_len = w.buffered().len;
+    }
+
     fn openNet(self: *System, p: machine_file.Peripheral, opts: Options, diag: *Diagnostic) Error!?*netdev.Port {
         const spec = p.net orelse return null;
         try self.net_ports.ensureUnusedCapacity(self.gpa, 1);
+        if (spec.fuzz) if (self.streamTaken(spec.stream)) |other| {
+            streamRefusal(diag, p.name, "net", spec.stream, other);
+            return Error.NetFailed;
+        };
         const port = netdev.Port.create(self.gpa, opts.io, opts.machine_dir, spec) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -346,6 +366,10 @@ pub const System = struct {
     fn openUsb(self: *System, p: machine_file.Peripheral, opts: Options, diag: *Diagnostic) Error!?*usbdev.Port {
         const spec = p.usb orelse return null;
         try self.usb_ports.ensureUnusedCapacity(self.gpa, 1);
+        if (spec.fuzz) if (self.streamTaken(spec.stream)) |other| {
+            streamRefusal(diag, p.name, "usb", spec.stream, other);
+            return Error.UsbFailed;
+        };
         const port = usbdev.Port.create(self.gpa, opts.machine_dir, spec) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {

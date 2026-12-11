@@ -129,6 +129,8 @@ pub const Port = struct {
     stream_len: u8 = 0,
     own: InputStream = .{},
     own_epoch: u32 = 0,
+    /// The cursor a snapshot held, until `resumeFuzz` applies it.
+    restored_pos: usize = 0,
     timeout: u64 = 0,
     grace: u64 = 20000,
     events: std.ArrayList(Event) = .empty,
@@ -222,11 +224,44 @@ pub const Port = struct {
     /// record of `input`'s typed whole (empty with none).
     fn src(self: *Port, input: *InputStream) *InputStream {
         if (self.stream_len == 0) return input;
-        if (self.own_epoch != input.epoch) {
+        const rec = self.streamData(input);
+        // A new input (`setFuzz`), or its slices put in place directly (a
+        // snapshot's own input, the C API's goto): from the start.
+        if (self.own_epoch != input.epoch or self.own.data.len != rec.len or (rec.len != 0 and self.own.data.ptr != rec.ptr)) {
             self.own_epoch = input.epoch;
-            self.own = .{ .data = if (input.named(self.stream_buf[0..self.stream_len])) |r| r.data else &.{} };
+            self.own = .{ .data = rec };
         }
         return &self.own;
+    }
+
+    /// The typed input's record this port reads, "" for the default stream.
+    pub fn streamName(self: *const Port) []const u8 {
+        return self.stream_buf[0..self.stream_len];
+    }
+
+    /// The kind of record a named port reads; one of the name and another
+    /// kind is not its record (the port is then silent, as with none).
+    pub const stream_kind = .transfers;
+
+    fn streamData(self: *const Port, input: *const InputStream) []const u8 {
+        const r = input.named(self.streamName()) orelse return &.{};
+        return if (r.kind == stream_kind) r.data else &.{};
+    }
+
+    /// Before a snapshot: the cursor is the current input's.
+    pub fn settle(self: *Port, input: *InputStream) void {
+        _ = self.src(input);
+    }
+
+    /// After `restoreFrom`: the snapshot's cursor, in the input the
+    /// machine has now (the restore's caller put the snapshot's input
+    /// back first, as it does for the default stream's position). An
+    /// input given later starts from 0 again.
+    pub fn resumeFuzz(self: *Port, input: *InputStream) void {
+        if (self.stream_len == 0) return;
+        const rec = self.streamData(input);
+        self.own = .{ .data = rec, .pos = @min(self.restored_pos, rec.len) };
+        self.own_epoch = input.epoch;
     }
 
     /// A named record used up ends the run as the default stream does.
@@ -766,6 +801,8 @@ pub const Port = struct {
         var b: [STATE_LEN]u8 = @splat(0);
         b[0] = @intFromBool(self.fuzz_started);
         b[1] = @intFromBool(self.drained_at != null);
+        // A named stream's cursor (a record holds at most 65535 bytes).
+        std.mem.writeInt(u16, b[2..4], if (self.stream_len != 0) @intCast(@min(self.own.pos, 0xffff)) else 0, .little);
         std.mem.writeInt(u32, b[4..8], self.next_id, .little);
         std.mem.writeInt(u64, b[8..16], self.drained_at orelse 0, .little);
         try out.appendSlice(gpa, &b);
@@ -773,6 +810,11 @@ pub const Port = struct {
     pub fn restoreFrom(self: *Port, blob: []const u8) ?usize {
         if (blob.len < STATE_LEN) return null;
         self.fuzz_started = blob[0] != 0;
+        if (self.stream_len != 0) {
+            // Applied by `resumeFuzz`, which knows the input.
+            self.restored_pos = std.mem.readInt(u16, blob[2..4], .little);
+            self.own.pos = @min(self.restored_pos, self.own.data.len);
+        }
         self.drained_at = if (blob[1] != 0) std.mem.readInt(u64, blob[8..16], .little) else null;
         self.next_id = std.mem.readInt(u32, blob[4..8], .little);
         self.resetTransient();
@@ -960,6 +1002,45 @@ test "usbdev: \"fuzz\": \"NAME\" reads the typed input's record of that name, fr
     const spec = try parseSpec(v, &why);
     try std.testing.expect(spec.fuzz);
     try std.testing.expectEqualStrings("usb0", spec.stream);
+}
+
+test "usbdev: a named stream's place is in the port's snapshot state; a record of another kind is not transfers" {
+    const gpa = std.testing.allocator;
+    const p = try Port.create(gpa, ".", .{ .fuzz = true, .stream = "usb0", .grace = 10 });
+    defer p.destroy();
+    var input: InputStream = .{};
+    // Three OUTs on endpoint 1: "a", "b", "c".
+    const typed = "LBS1" ++ "\x04usb0\x05\x0c\x00" ++ "\x01\x01\x00a" ++ "\x01\x01\x00b" ++ "\x01\x01\x00c";
+    input.setFuzz(typed);
+    const a = drainUrb(p, 1, &input).?;
+    try std.testing.expectEqualStrings("a", a.data);
+    p.complete(2, a.id, 0, "", 1);
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(gpa);
+    p.settle(&input);
+    try p.saveInto(gpa, &snap);
+    try std.testing.expectEqual(Port.STATE_LEN, snap.items.len);
+    const b = drainUrb(p, 3, &input).?;
+    try std.testing.expectEqualStrings("b", b.data);
+    p.complete(4, b.id, 0, "", 1);
+    const c = drainUrb(p, 5, &input).?;
+    try std.testing.expectEqualStrings("c", c.data);
+    p.complete(6, c.id, 0, "", 1);
+    // Back to the snapshot: "b" again.
+    _ = p.restoreFrom(snap.items).?;
+    p.resumeFuzz(&input);
+    const b2 = drainUrb(p, 3, &input).?;
+    try std.testing.expectEqualStrings("b", b2.data);
+    p.complete(4, b2.id, 0, "", 1);
+    // "usb0" as frames (4) or replies (1): not this port's record.
+    inline for (.{ "\x04", "\x01", "\x63" }) |kind| {
+        var zero: [Port.STATE_LEN]u8 = @splat(0);
+        _ = p.restoreFrom(&zero).?;
+        p.resumeFuzz(&input);
+        input.setFuzz("LBS1" ++ "\x04usb0" ++ kind ++ "\x04\x00\x01\x01\x00a");
+        try std.testing.expect(!p.pending(0, &input) and p.next(0, &input) == null and p.next(100, &input) == null);
+        try std.testing.expect(!input.exhausted);
+    }
 }
 
 test "usbdev: an URB the model never finishes times out" {

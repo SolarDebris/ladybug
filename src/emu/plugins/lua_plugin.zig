@@ -3451,6 +3451,47 @@ test "busdev \"int\" on the nRF TWIM and SPIM and the ESP I2C and SPI: the pin p
     }
 }
 
+test "two ports on one named fuzz stream are refused (PLAN.md M33 FT-5)" {
+    const cases = [_][]const u8{
+        \\"net": { "fuzz": "s0" } }, { "name": "p1", "plugin": "lib-stm32", "model": "regfile", "base": "0x40011000", "size": "0x400", "net": { "fuzz": "s0" } } ] }
+        ,
+        \\"net": { "fuzz": "s0" } }, { "name": "p1", "plugin": "lib-stm32", "model": "regfile", "base": "0x40011000", "size": "0x400", "usb": { "fuzz": "s0" } } ] }
+        ,
+    };
+    for (cases) |tail| {
+        var jbuf: [600]u8 = undefined;
+        const json = try std.fmt.bufPrint(&jbuf,
+            \\{{ "arch": "armv7m", "memory": [],
+            \\  "peripherals": [ {{ "name": "p0", "plugin": "lib-stm32", "model": "regfile", "base": "0x40010000", "size": "0x400", {s}
+        , .{tail});
+        var mdiag = machine_file.Diagnostic{};
+        var desc = try machine_file.parse(testing.allocator, json, &mdiag);
+        defer desc.deinit();
+        var diag = system_mod.Diagnostic{};
+        var log_buf: [512]u8 = undefined;
+        var log = std.Io.Writer.fixed(&log_buf);
+        if (system_mod.System.create(testing.allocator, &desc, .{
+            .plugin_paths = &.{shippedPlugin("lib/stm32.lua")},
+            .io = testing.io,
+            .log_out = &log,
+            .console = &log,
+        }, &diag)) |sys| {
+            sys.destroy();
+            return error.TestExpectedRefusal;
+        } else |_| {}
+        const why = diag.subject[0..diag.subject_len];
+        try testing.expect(std.mem.indexOf(u8, why, "p1") != null);
+        try testing.expect(std.mem.indexOf(u8, why, "'s0' is p0's too") != null);
+    }
+    // Two names, or both on the default stream: built.
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "p0", "plugin": "lib-stm32", "model": "regfile", "base": "0x40010000", "size": "0x400", "net": { "fuzz": "s0" } },
+        \\                   { "name": "p1", "plugin": "lib-stm32", "model": "regfile", "base": "0x40011000", "size": "0x400", "usb": { "fuzz": "s1" } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    ts.deinit();
+}
+
 test "busdev \"int\" with \"hold\": a level for that long, the next rise where its gap put it or after the fall (PLAN.md M33 FT-5)" {
     const ts = try TestSys.init(
         \\{ "arch": "armv7m", "memory": [],

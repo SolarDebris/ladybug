@@ -9582,15 +9582,86 @@ and are kept, so they have gaps.
   `netframes.seed()` as the record `eth0`: exec 2997, twice the same
   input, every frame of the crash whole, replayed alone to the
   fuzzer's stop (the plain seed: exec 1223 -- typed is slower on this
-  one; why was not looked into); `io-usb` -- the F407 CDC image's overflow in
+  one, as expected: see the proofreading below); `io-usb` -- the F407 CDC image's overflow in
   run_command from the recorded session as the record `usb0`: exec 154
   on both runs (the plain seed: 501), the crash a transfers record,
   replayed alone into run_command. *Not done:* a named port's place in
-  its record is not in a snapshot (a snapshot taken mid-run and
-  restored without a new input would read on from where the port was;
-  the fuzzer and `--input` always give one); `--taint`/`--sym` sources
-  for the two kinds; a link's fuzz peer (`link.<end>`, FT-12's) is
-  still kind 0.
+  its record is not in a snapshot (wrong as it stood -- "the fuzzer and
+  `--input` always give one" does not cover `emu --restore --input`,
+  where the input is given *before* the snapshot is applied, nor the
+  library's goto or a timeline's seek, which give none: fixed in the
+  proofreading below); `--taint`/`--sym` sources for the two kinds; a
+  link's fuzz peer (`link.<end>`, FT-12's) is still kind 0.
+
+  *Proofreading (2026-12-11).* Seven findings on the typed net and usb
+  streams.
+  (5) **A named port's place in its record was lost at a restore**: the
+  crash of `io-net`'s typed case stopped at another instruction from a
+  snapshot than whole, in `emu --restore`, the library's goto and a
+  timeline seek alike. The place is now the port's snapshot state,
+  without a format change: both ports already save 16 bytes each
+  (device.zig's host state); the net port's first 8 are its one
+  cursor -- the pcap's, or now the named record's, a port having one
+  source -- and usb's two bytes that were always 0 hold it (a record
+  is at most 65 535 bytes), so an old snapshot loads and means "at the
+  start". The device layer calls `settle` before a save and
+  `resumeFuzz` after a restore, when the input the snapshot was taken
+  with is back in place (the order the default stream's position
+  relies on). The port also starts again when the input's slices were
+  swapped without `setFuzz` (the library's goto). Tests: netdev.zig
+  and usbdev.zig "a named stream's place is in the port's snapshot
+  state"; gate `io-net` and `io-usb`, `restored_alike`: the typed
+  crash whole, then `emu --restore --input` from snapshots at three
+  places, and in the library a goto from four places and a timeline
+  seek to the same four, all stopping at the whole run's instruction
+  and text.
+  (6) **The record's kind was not looked at.** A named port's record
+  is one of its name *and* its kind (frames for net, transfers for
+  usb); any other is as no record: silent, nothing ended. busdev.lua
+  goes by the name alone and reads whatever bytes are there; a port
+  that drives the firmware with them is better silent, and the fuzzer
+  says so (7). Tests: the same two unit tests.
+  (7) **A seed without the record gave a campaign of hangs and no
+  hint.** A bus device without its record answers as its model does,
+  so the run goes on; a port cannot. `ladybug fuzz` now ends at once,
+  exit 3, saying which port reads which record of which kind and how
+  to wrap a plain seed, when no seed holds it. (Not synthesised from a
+  plain seed: with two named ports the fuzzer could not say whose the
+  bytes are.) Gate: `stream_refusals`, a plain seed and the name as a
+  replies record, for both ports.
+  (8) **Two ports on one name were not refused.** They are, at machine
+  build, net and usb together (system.zig `streamTaken`), as busdev.lua
+  refuses two devices on one. Tests: lua_plugin.zig "two ports on one
+  named fuzz stream are refused"; gate `io-net`.
+  (9) **io_check asserted less than it printed.** usb: the two
+  campaigns' crash inputs are now compared. net: "every frame whole"
+  could not be asserted and was never an invariant -- the design has
+  havoc on the raw record one mutation in three, which may cut the
+  last frame, and with (10) such a frame stays; the crash at exec 844
+  has one. Asserted: the frame that overflows is whole; the line still
+  prints the other.
+  (10) **frames() against its design.** A cut last frame that was not
+  the one picked was written back with its length made good; it is
+  kept byte for byte now. A doubled or padded frame near the 64 KiB a
+  record holds left a cut frame at the cap: the result is now whole
+  frames as far as they fit, and a transfers mutation that would not
+  fit is not made. Test: "a frames record at the 64 KiB cap stays
+  whole frames; an unpicked cut frame is kept as it is" (43 frames of
+  1500 bytes; a transfers record of 63 entries of 1 KiB).
+  (11) **Why typed is slower on io-net**, from the proofread's eight
+  seeds (first crash at exec): plain 27, 37, 84, 113, 180, 581, 1223,
+  1303; typed 12, 613, 761, 782, 1048, 1584, 2371, 2997 (after (10):
+  12, 613, 761, 782, 844, 1048, 1494, 1584). The seed is one 60-byte
+  frame, so duplicating, dropping and swapping change nothing the
+  parser sees and havoc reaches the frame in about 43 % of the execs,
+  where a plain seed has it in all. Tried: for a record of one frame,
+  only the four mutations that change bytes (havoc, the 16-bit
+  window, cut or pad, a byte): 275, 316, 412, 479, 577, 1086, 1668,
+  1681 -- a better median, the same worst, inside what eight seeds can
+  tell, and it takes away the only way one frame becomes two. Not
+  kept (so `io-usb`, whose mutator it would not have touched, was not
+  measured again). Typed streams are for inputs with several sources
+  or several entries; a one-frame seed for one port is better plain.
 - **FT-7. The model library wider** (M a family). 69 models over
   STM32F1/F2/F4/F7/L4/G4, nRF51/52, the RP2040, ESP32-C3/S3 and the
   FE310. Next by what devices in the field carry: STM32H7 (the I2C and
