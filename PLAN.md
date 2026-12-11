@@ -10037,7 +10037,11 @@ and are kept, so they have gaps.
   (the defers' order, and after `wait` on success): the id could by
   then be another group's -- now the group goes before the reap only,
   never after. The test's steps print what failed (the runner prints
-  neither the error's name nor the test's frame). Tests: solve.zig ("a
+  neither the error's name nor the test's frame). After the fix, on the
+  same host: 12 `zig build test` at load 9-14 (the unit binary looping
+  4-6 wide beside them, the sym checks and a gate run too) and 4 more
+  at load 4, 0 failed; 64 runs of the unit binary in those loops, 0
+  failed (before: 1 of the first 8). Tests: solve.zig ("a
   solver that lies is caught as failed ..." -- a stand-in solver whose
   first answer is the seed's values; "a search from a machine already
   stopped on its target ..."; "a mem source's reaching input is reported
@@ -10052,6 +10056,11 @@ and are kept, so they have gaps.
   seed, the stop on main, retired unchanged; `"unmapped": "log"` --
   exit 2). Each failed on c13f880's build (13 retired for 1, no `sound`,
   the KeyError) where it could run.
+  Gate (Debug and ReleaseFast of this commit against c13f880's
+  ReleaseFast, z3 on PATH; --only unit, fmt, corpus, trace,
+  trace-opt1, trace-defer, jit, sym, sym-z3, sym-p2im, sym-p2im-z3, mcp,
+  python): 0 failed, 0 skipped; corpus 127 of 127, traces 127 identical
+  each, jit 254, sym 85, sym-z3 91, sym-p2im 39, sym-p2im-z3 40.
   - Finding: `emu --sym-target T --snapshot-at pc=X` -- the snapshot's
     `setStopAt` comes after `attach`'s and replaces the target's stop
     (a target at a block start is then found only by the tracker, which
