@@ -17,6 +17,7 @@ flipped with `--sym-flip`, and every answer is replayed: in the run
 finds the input, every query counted (none sat+missed or failed), and
 the reaching input, run alone, reaches the function -- with the
 enumeration check_crc's is not found (its query no-solver, exit 5).
+Then (S4) sym_mmio.c's peripheral waits with `--sym-mmio` (mmio_cases).
 
   (default)  the in-tree enumeration (`--solver none`), from an all-zero
              seed: check_lin's two bytes and check_rec's checksum byte
@@ -33,11 +34,11 @@ enumeration check_crc's is not found (its query no-solver, exit 5).
   --p2im     Fuzzware's own targets (groundtruth.csv) on its P2IM unit
              tests, every file checked against sym_p2im.sha256: each
              image booted on a machine from its config.yml ("unmapped":
-             "fuzz", no interrupts), from an all-0x00 and an all-0xff seed,
-             searched by flipping (`--sym-flip`) each symbolic branch whose
-             other side no run has taken yet (occurrences past 8 not
-             offered), every flipped answer that replays queued as an
-             input, at most P2IM_RUNS runs per image. A case is reached
+             "fuzz", its regions in 4 KiB pages, no interrupts), from an
+             all-0x00 and an all-0xff seed, each requirement searched
+             with `--sym-target` and `--sym-mmio` (S4: the peripheral
+             reads modelled from what the code tests, waits solved; the
+             models replayed with the answer). A case is reached
              when one input's instruction trace, run alone (`emu --input`,
              no --sym), meets its requirement (`A -> B` in that order, `||`
              either). The cases recorded below must be reached (more is
@@ -526,6 +527,20 @@ P2IM_REACHED = {
     ("SAM3-RIOT-TIMER", "Read"),
     ("SAM3-RIOT-USART", "Write"),
 }
+# S4: --sym-mmio's waits solved on the machine with 4 KiB pages
+# (kinetis_mcg_init's polls among them; PLAN.md M33 FT-13).
+P2IM_REACHED_MMIO = {
+    ("K64F-RIOT-ADC", "Read"),
+    ("K64F-RIOT-GPIO", "Read"),
+    ("K64F-RIOT-GPIO", "Set/Clear"),
+    ("K64F-RIOT-PWM", "Write"),
+    ("K64F-RIOT-SPI", "Read"),
+    ("K64F-RIOT-SPI", "Write"),
+    ("K64F-RIOT-TIMER", "Read"),
+    ("K64F-RIOT-USART", "Write"),
+}
+if P2IM_MMIO:
+    P2IM_REACHED = P2IM_REACHED | P2IM_REACHED_MMIO
 P2IM_EXPECT = {"none": P2IM_REACHED, "z3": P2IM_REACHED | {("ARDUINO-F103-ADC", "Read")}}
 if P2IM_MODE != "target":
     P2IM_EXPECT = {k: v - {("ARDUINO-SAM3-I2C", "Read"), ("ARDUINO-F103-ADC", "Read")} for k, v in P2IM_EXPECT.items()}
@@ -587,10 +602,11 @@ def p2im_machine(cfg_path, out, fuzzware=False):
     """The machine of a config.yml. `fuzzware` (S4, PLAN.md M33 FT-13):
     as Fuzzware's emulator runs it -- each region mapped in whole 4 KiB
     pages (unicorn's granularity: K64F's .stack region of 0xc94 bytes holds
-    newlib's heap past its end) and its interrupt trigger, every
-    every_nth_tick instructions, round-robin over the enabled interrupts
-    (Fuzzware draws which from the input; that byte would be no variable
-    of a concolic run's, so the choice is made without one)."""
+    newlib's heap past its end) and, with SYM_P2IM_IRQ=1, its interrupt
+    trigger, every every_nth_tick instructions, round-robin over the
+    enabled interrupts (Fuzzware draws which from the input; that byte
+    would be no variable of a concolic run's, so the choice is made
+    without one)."""
     page = 0xfff if fuzzware else 0
     mem = [{"name": r["name"], "kind": "rom" if r["file"] else "ram", "base": hex(r["base"]),
              "size": hex((r["size"] + page) & ~page)}

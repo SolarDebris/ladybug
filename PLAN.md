@@ -10147,6 +10147,148 @@ and are kept, so they have gaps.
   ReleaseFast, z3 on PATH):* 0 failed, 0 skipped -- unit too, the
   solver-timeout test's /proc read fixed. sym 85, sym-z3 91, sym-p2im 39,
   sym-p2im-z3 40, link-uart and link-eth all passed, r52 7/7.
+  *Details decided in S4 (2026-12-10).* `--sym-mmio` (with `--solve`;
+  `--sym fuzz` implied) makes per-site MMIO models rather than a new
+  symbolic source. The fuzz input already feeds every unmapped read, so a
+  read the input fed whole (the `fuzz` policy or a `fuzz` model) is
+  recorded with its expression, its position in the path, and
+  `Tracker.insns` (a new instruction count). After the seed's run, each
+  site whose model is still `fuzz` is analysed. A read's window runs
+  from the read to 256 instructions on, or to the site's next read; its
+  conditions are the path's branches in that window whose cone holds
+  the read's variables. The mask is the union of the bits they demand.
+  If every condition compares against a constant, the model is a `set`
+  of those constants (Fuzzware's rule). Otherwise it is a `bitextract`
+  or a `masked` model. There is no model when every bit is demanded or
+  nothing tests the read. Compares are recognised through each lifter's
+  form: Thumb's Z kept in a byte and tested against 0 or 1, `e - K`,
+  `e ^ K`, `e + -K`, and MIPS's and RISC-V's next-pc `ite`.
+
+  A wait is two poll steps in a row with one outcome. A poll step is
+  the next read of the site inside the window, with every symbolic
+  branch between the two reads belonging to this read. One step was not
+  enough: main's wait followed by the handshake's looked like a wait
+  from the 0xff seed. A wait's exit is solved by the enumeration over
+  the bits it demands. Its model is `set [exit, constants..., stay]`,
+  so a zero input byte leaves the wait and any other byte is a choice
+  the search can flip. A set's index is now symbolic: its expression is
+  an `ite` chain over the byte modulo the count, so `Transform.set`
+  carries the values.
+
+  One helper can read a site for several waits (NuttX's getreg32: SPI's
+  TXE, then RXNE). When a set site holds a wait that none of its values
+  leaves, the set is widened. The new exit is solved over the read's
+  value root, overriding that node: a halfword stored and loaded back
+  as bytes leaves no use of the read's own node. The new exit goes
+  first, OR-ed with the set's first value, then alone.
+
+  The models are made in rounds. The seed is rerun from the start with
+  each round's models (at most 64 rounds) until no model is new. Then
+  the registry's inference stops (`infer = false`), and the seed's run
+  under the frozen models is the one the flip or search starts from.
+  The models file is written after the rounds and again at the end.
+  With `--sym-mmio`, M24's in-block inference keeps only `passthrough`
+  (`Registry.infer_values`): its `set` from K64F's `ldrb; lsls #27; bpl`
+  is wrong (below). A model the rounds made is `"by": "sym"` in the
+  file. `ladybug.solve/1` gains `mmio` (docs/json.md).
+
+  *Done (2026-12-10): S4.* (1) `--sym-mmio`, as above (cli.md, json.md,
+  machine-file.md).
+
+  (2) S3's finding: `--sym-target` with `--snapshot-at pc=` is refused
+  with exit 2, since both stop the run at an address.
+
+  (3) S2's finding: an MMIO model's value is cut to its access width
+  (space.zig). A 1-byte load of a 7-bit bitextract shifted by 2 read
+  0x1fc. Guest-visible only under a model file (fuzzing runs), and no
+  trace in the gate has one.
+
+  (4) S2's finding: dataflow.zig's fuzz source pairs input with reads
+  through `InputStream.watch` (access and model takes only), as solve.zig
+  does. Its test: a bit-band store then an ldrb, where the decision is
+  labelled with fuzz offset 4 alone.
+
+  Tests:
+  - solve.zig: a Thumb status-bit wait solved to `set [0x20, 0]` and
+    its data register to `set [0x41]`, the last run past both; a helper
+    read shared by two waits, widened to `{3, 2, 1, 0}`; a set's index
+    credited as an expression.
+  - space.zig and dataflow.zig: as above.
+  - mmio_model.zig: `"by": "sym"` round-trips through the file.
+  - cli.zig: the option parses.
+
+  Gate `sym`/`sym-z3`: sym_mmio.c (new) on cm, rv32 and mips.
+  - M24 leaves its three read sites at `fuzz`. `--sym-mmio` makes
+    SR's poll a wait (`set [0x20, 0]`), its error bits `masked 0x9`,
+    and the reply `set {0x3c, 0xa5}`, all `"by": "sym"`.
+  - Without the models the zero seed spins in the wait. With them it
+    passes the wait and reaches the first reply's function.
+  - The other reply is a `--sym-target`, reached by a solved input
+    through the set's index (generation 1) and replayed alone with the
+    models.
+  - With z3, also from the 0xff seed: there the poll passes at once, so
+    there is no wait and SR is a bitextract of bit 5; the target is
+    reached at generation 2.
+  - cm also covers the `--snapshot-at` refusal.
+  - sym 122 and sym-z3 137 passed, 0 failed.
+
+  `sym-p2im` and `-z3` now search with `--sym-mmio` on the machine as
+  Fuzzware maps it: regions in whole 4 KiB pages, since unicorn maps
+  pages and K64F's 0xc94-byte `.stack` region holds newlib's heap
+  (`__sfp`) past its end, which read fuzz and faulted at 0x18b8. Each
+  answer replays with its models. Results, ReleaseFast:
+  - Enumeration: 41 of 66 (S3: 33), 7 by a solved input, flips 2072
+    sat+reached, 0 sat+missed, 353 unsat, 34 no-solver, 1180 s.
+  - z3: 42 of 66 (S3: 34), 2041 sat+reached, 0 sat+missed, 369 unsat,
+    1153 s.
+  - Newly reached, all K64F (kinetis_mcg_init's waits solved): ADC
+    Read, GPIO Read and Set/Clear, PWM Write, SPI Read and Write, TIMER
+    Read, USART Write, recorded as `P2IM_REACHED_MMIO`.
+  - `SYM_P2IM_MMIO=0` is S3's run.
+
+  With Fuzzware's interrupt trigger as well (`SYM_P2IM_IRQ=1`:
+  round-robin every `every_nth_tick`, 1000), the enumeration reaches 57
+  of 66, 19 by a solved input. Newly reached:
+  - the interrupt cases ARDUINO-F103-GPIO_INT, ARDUINO-SAM3-GPIO_INT,
+    NUTTX-F103-GPIO_INT, and F103-RIOT-TIMER's and SAM3-RIOT-TIMER's
+    Callback/IRQ;
+  - K64F-RIOT-I2C Read and K64F-RIOT-USART-Read;
+  - ARDUINO-F103-I2C, ARDUINO-SAM3-Serial, NUTTX-USART Read, and
+    others.
+
+  The trigger is not the default because one answer does not replay
+  (below). Out of reach either way: F103-RIOT-GPIO_INT,
+  K64F-RIOT-GPIO_INT, SAM3-RIOT-GPIO_INT, and K64F-RIOT-TIMER's
+  Callback/IRQ. With the trigger, ARDUINO-F103-ADC Read stays out of
+  reach too. Without it, so do the clock-driven F103 cases.
+
+  Not done:
+  - an `mmio` option for `lb_solve` and MCP `solve`;
+  - `fuzz:STREAM` sources;
+  - S5;
+  - the sound trigger (below).
+  - Finding: with the periodic interrupt trigger, ARDUINO-F103-ADC's
+    search has a sat+missed answer, exit 6 as it must be (0x8004daa#49,
+    memset, fuzz[222] 0 -> 1). The answer's concrete run and its
+    parent's are the same in every memset branch (1078 each), but the
+    replay's path no longer has #47 as symbolic. The path's `stale`
+    count differs (284 against 285): an exception's stacking (a write
+    the IR did not make) dropped a symbolic stack slot in one run and
+    not the other. Without the trigger: 0 sat+missed on the same
+    search. To fix with the tracker's exception entry and return (the
+    frame's expressions written and read back), before the trigger is
+    the check's default.
+  - Finding: M24's `inferSet` (mmio_infer.zig) turns K64F's
+    `ldrb; lsls #27; bpl` poll into `set [0x0]`. It takes a flag test of
+    a shifted value against 0 for a compare of the value, so the wait
+    never exits.
+  - Finding: the `fuzzed` interrupt mode with no `irqs` falls back to
+    round robin and takes no input (cpu.zig `fireTrigger`). Fuzzware's
+    `fuzz_mode fuzzed` draws from the input, and the machine file
+    documents the same.
+  - Finding: sym-p2im's run is about twice S3's time (1180 s against
+    598 s). The rounds rerun each seed up to 10 times, and seeds that
+    now pass their waits run on to the 3M-instruction budget.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
