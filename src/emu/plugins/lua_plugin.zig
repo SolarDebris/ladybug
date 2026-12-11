@@ -2287,6 +2287,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "fuzz_input", devFuzzInput },
     .{ "fuzz_active", devFuzzActive },
     .{ "fuzz_stream", devFuzzStream },
+    .{ "fuzz_took", devFuzzTook },
     .{ "shadow", devShadow },
     .{ "shadowed", devShadowed },
     .{ "counter", devCounter },
@@ -2683,6 +2684,24 @@ fn devFuzzStream(L0: ?*State) callconv(.c) c_int {
         _ = c.lua_pushlstring(L, data.ptr, data.len);
     } else c.lua_pushnil(L);
     return 1;
+}
+
+/// dev:fuzz_took(name, offset [, n]): the device hands the guest `n`
+/// (default 1) bytes at `offset` (from 0) of the stream `name`, the next
+/// device reads returning them -- what makes a named stream's bytes
+/// variables of a concolic run (PLAN.md M33 FT-13 S5). No effect on any
+/// other run.
+fn devFuzzTook(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    var n: usize = 0;
+    const p = c.luaL_checklstring(L, 2, &n);
+    const off = c.luaL_checkinteger(L, 3);
+    const count: i64 = if (c.lua_type(L, 4) <= 0) 1 else c.luaL_checkinteger(L, 4);
+    if (off < 0) return c.luaL_argerror(L, 3, "an offset from 0");
+    if (count < 1 or count > 255) return c.luaL_argerror(L, 4, "1 to 255 bytes");
+    d.inst.fuzzTook(p[0..n], @intCast(off), @intCast(count));
+    return 0;
 }
 
 fn devFuzzActive(L0: ?*State) callconv(.c) c_int {

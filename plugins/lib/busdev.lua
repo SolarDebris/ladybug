@@ -83,7 +83,9 @@ local function fz_replies(d, dev)
   local q, i = {}, 1
   while i + 1 <= #s do
     local reg, n = s:byte(i), s:byte(i + 1)
-    local bytes = {}
+    -- at: where the reply's first byte is in the stream, from 0 (what
+    -- i2c_read tells a concolic run, dev:fuzz_took).
+    local bytes = { at = i + 1 }
     for k = 1, math.min(n, #s - i - 1) do bytes[k] = s:byte(i + 1 + k) end
     local l = q[reg]
     if not l then l = { next = 1 }; q[reg] = l end
@@ -480,6 +482,7 @@ function M.i2c_read(d, dev)
     if r and d.reply_i < #r then
       d.reply_i = d.reply_i + 1
       v = r[d.reply_i]
+      if r.at and dev.fuzz_took then dev:fuzz_took(d.fz, r.at + d.reply_i - 1) end
     end
     return v
   elseif d.type == "ssd1306" then

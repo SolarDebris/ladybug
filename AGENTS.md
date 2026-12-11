@@ -108,7 +108,8 @@ worktree needs, before its first run:
   checkout's; `firmware/build_*.sh` and `fetch.sh` make it, the
   `agent_trial` check's from `build_agent_trial.sh`, the `link-eth`
   check's lwIP client from `build_io.sh an385netc`, the `link-can`
-  check's two-node CAN image from `build_io.sh f407can`);
+  check's two-node CAN image from `build_io.sh f407can`, the `fuzz-bus`
+  and `fuzz-solve` checks' bus firmware from `build_io.sh g474busfuzz`);
 - the C test plugins: `python3 -c "import sys; sys.path.insert(0,'tests/firmware'); import bench; bench.build_plugins('include')"`
   (reference traces recorded without them differ);
 - `make` in `tests/firmware` and in each of `tests/firmware/arch/*`,
@@ -123,8 +124,8 @@ worktree needs, before its first run:
 - `llvm-nm` (LLVM's binutils) on the PATH: several checks read the test
   images' symbols with it (`sym-p2im` skips without it, saying so).
 - z3 (4.13.0 is the reference) on the PATH, or `LADYBUG_SMT` naming an
-  SMT-LIB2 solver, for the `sym-z3` and `sym-p2im-z3` checks (the build
-  never links it).
+  SMT-LIB2 solver, for the `sym-z3`, `sym-p2im-z3` and `fuzz-solve-z3`
+  checks (the build never links it).
 - for the `unpack` check: the reference extractors' venv, `python3 -m
   venv .tmp/unpack-venv && .tmp/unpack-venv/bin/pip install
   --require-hashes -r tests/firmware/unpack/requirements.txt` (or

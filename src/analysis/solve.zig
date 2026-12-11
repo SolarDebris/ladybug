@@ -26,6 +26,7 @@ const agent_json = @import("../frontend/agent_json.zig");
 const space_mod = @import("../emu/space.zig");
 const InputStream = space_mod.InputStream;
 const mmio_model = @import("../emu/modelling/mmio_model.zig");
+const streams = @import("../fuzz/streams.zig");
 
 pub const schema = "ladybug.solve/1";
 const Id = sym.Id;
@@ -37,13 +38,21 @@ pub const Spec = union(enum) {
     fuzz,
     console,
     mem: struct { addr: u64, len: u64 },
+    /// A typed fuzz input's named stream (PLAN.md M33 FT-5), as far as
+    /// its device says which byte it hands the guest (`dev:fuzz_took`);
+    /// `*`: every one.
+    stream: []const u8,
 
     pub const ParseError = error{BadSource};
 
-    /// `fuzz`, `console`, `mem:ADDR+LEN`.
+    /// `fuzz`, `fuzz:STREAM`, `console`, `mem:ADDR+LEN`.
     pub fn parse(text: []const u8) ParseError!Spec {
         const t = std.mem.trim(u8, text, " ");
         if (std.mem.eql(u8, t, "fuzz")) return .fuzz;
+        if (std.mem.startsWith(u8, t, "fuzz:")) {
+            if (t.len == 5 or t.len > 5 + 255) return error.BadSource;
+            return .{ .stream = t[5..] };
+        }
         if (std.mem.eql(u8, t, "console") or std.mem.eql(u8, t, "uart")) return .console;
         if (std.mem.startsWith(u8, t, "mem:")) {
             const rest = t[4..];
@@ -61,6 +70,7 @@ pub const Spec = union(enum) {
             .fuzz => try w.writeAll("fuzz"),
             .console => try w.writeAll("console"),
             .mem => |m| try w.print("mem:0x{x}+{d}", .{ m.addr, m.len }),
+            .stream => |n| try w.print("fuzz:{s}", .{n}),
         }
     }
 };
@@ -187,6 +197,22 @@ pub const Concolic = struct {
     has_console: bool = false,
     console_seen: usize = 0,
     pending: std.ArrayList(struct { byte: u8, v: Id }) = .empty,
+    /// A named stream is a source (`fuzz:STREAM`): the bytes its device
+    /// said it handed over (`Take.stream`), each waiting for the device
+    /// read that returns it.
+    has_streams: bool = false,
+    stream_pending: std.ArrayList(Waiting) = .empty,
+    /// Stream bytes a device handed over that no device read returned
+    /// (dropped from the queue: concrete).
+    stream_dropped: u64 = 0,
+    /// The fuzzer's way to run an input from where the campaign starts
+    /// (`fuzz --solve-stalled`, PLAN.md M33 FT-13 S5): in place of the
+    /// session's capture, apply and run. The tracker is attached around
+    /// it.
+    runner: ?Runner = null,
+    /// A hand-off's queries and answers (`expandBegin` to `expandEnd`).
+    qarena: std.heap.ArenaAllocator,
+    expand_prefix: []const sym.Item = &.{},
     /// The fuzz input's takes, each with its consumer, as the stream
     /// reports them (`InputStream.watch`); `takes[0..settled]` are
     /// attributed. A guest load's own takes are those since its
@@ -257,6 +283,11 @@ pub const Concolic = struct {
     mmio_models: std.ArrayList(MmioModel) = .empty,
     mmio_rounds: u32 = 0,
     arena: std.heap.ArenaAllocator,
+    /// The model registry's inference switches as `prepare` found them
+    /// (`--sym-mmio` turns them off for the query).
+    registry_was: ?struct { infer: bool, infer_values: bool } = null,
+    /// Queries of the hand-offs before this one (their files' numbers).
+    query_base: usize = 0,
 
     pub const Unexplained = struct {
         /// Takes, and their bytes.
@@ -266,12 +297,29 @@ pub const Concolic = struct {
         by: std.EnumArray(InputStream.Consumer, u64) = .initFill(0),
     };
 
+    pub const Runner = struct {
+        ctx: *anyopaque,
+        /// Restore the start, feed `input`, run to the stop.
+        run: *const fn (ctx: *anyopaque, input: []const u8) anyerror!void,
+    };
+
+    const Waiting = struct { byte: u8, v: Id };
+
     pub fn init(gpa: Allocator, s: *Session) Allocator.Error!Concolic {
-        return .{ .gpa = gpa, .s = s, .x = try sym.Exprs.init(gpa), .arena = .init(gpa) };
+        return .{ .gpa = gpa, .s = s, .x = try sym.Exprs.init(gpa), .arena = .init(gpa), .qarena = .init(gpa) };
+    }
+
+    /// Where a query's own data is kept: a hand-off's go with it.
+    fn qa(self: *Concolic) Allocator {
+        return if (self.runner != null) self.qarena.allocator() else self.arena.allocator();
     }
 
     pub fn deinit(self: *Concolic) void {
         self.detach();
+        if (self.registry_was) |w| if (self.s.sys.space.models) |m| {
+            m.infer = w.infer;
+            m.infer_values = w.infer_values;
+        };
         if (self.inc) |p| p.stop(self.io.?);
         self.cov.deinit(self.gpa);
         self.asked.deinit(self.gpa);
@@ -286,17 +334,23 @@ pub const Concolic = struct {
         self.specs.deinit(self.gpa);
         self.mem_seed.deinit(self.gpa);
         self.pending.deinit(self.gpa);
+        self.stream_pending.deinit(self.gpa);
         self.takes.deinit(self.gpa);
         self.mmio_reads.deinit(self.gpa);
         self.mmio_models.deinit(self.gpa);
         self.queries.deinit(self.gpa);
         self.first_path.deinit(self.gpa);
         if (self.start) |*st| st.deinit();
+        self.qarena.deinit();
         self.arena.deinit();
     }
 
     pub fn addSource(self: *Concolic, spec: Spec) Allocator.Error!void {
-        try self.specs.append(self.gpa, spec);
+        try self.specs.append(self.gpa, switch (spec) {
+            // The name is kept: the caller's may be an option's text.
+            .stream => |n| .{ .stream = try self.arena.allocator().dupe(u8, n) },
+            else => spec,
+        });
     }
 
     /// Ready the tracker and keep where the run starts (for the replays).
@@ -314,6 +368,9 @@ pub const Concolic = struct {
         // `--sym-mmio` makes the value models; the registry's in-block
         // inference keeps its read-modify-writes (`passthrough`).
         if (self.mmio) if (sp.models) |m| {
+            // Given back by `deinit`: the machine's later runs infer
+            // as they did before the query.
+            if (self.registry_was == null) self.registry_was = .{ .infer = m.infer, .infer_values = m.infer_values };
             m.infer_values = false;
         };
         for (self.specs.items) |spec| switch (spec) {
@@ -322,6 +379,7 @@ pub const Concolic = struct {
                 self.has_fuzz = true;
             },
             .console => self.has_console = true,
+            .stream => self.has_streams = true,
             .mem => |m| {
                 // The source's bytes where the run starts: an answer's
                 // input is these with the answer's bytes put in.
@@ -339,7 +397,8 @@ pub const Concolic = struct {
             self.tk.pc_size = r.size;
         };
         self.tk.on_branch = .{ .ctx = self, .func = onBranch };
-        self.start = try self.s.capture();
+        // A fuzzer's runs start from its own snapshot (`runner`).
+        if (self.runner == null) self.start = try self.s.capture();
     }
 
     /// Attach the tracker: from here on the session's runs carry
@@ -348,6 +407,7 @@ pub const Concolic = struct {
         const sp = &self.s.sys.space;
         self.console_seen = sp.console_in.pos;
         self.pending.clearRetainingCapacity();
+        self.stream_pending.clearRetainingCapacity();
         self.takes.clearRetainingCapacity();
         self.mmio_reads.clearRetainingCapacity();
         self.settled = 0;
@@ -437,7 +497,44 @@ pub const Concolic = struct {
     /// The stream took input (`InputStream.watch`).
     fn took(ctx: *anyopaque, t: InputStream.Take) void {
         const self: *Concolic = @ptrCast(@alignCast(ctx));
+        if (t.stream.len > 0) return self.streamTook(t);
         self.takes.append(self.gpa, t) catch self.unattributed(t);
+    }
+
+    /// Is the named stream `name` a source of this run?
+    fn wantsStream(self: *const Concolic, name: []const u8) bool {
+        for (self.specs.items) |spec| switch (spec) {
+            .stream => |n| if (std.mem.eql(u8, n, "*") or std.mem.eql(u8, n, name)) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// A device handed the guest bytes of a named stream: each becomes a
+    /// variable -- numbered, as every variable of a typed input, by its
+    /// offset in the container -- and waits for the device read that
+    /// returns it (`source`).
+    fn streamTook(self: *Concolic, t: InputStream.Take) void {
+        if (!self.has_streams or !self.wantsStream(t.stream)) return;
+        const in = &self.s.sys.space.input;
+        const rec = in.named(t.stream) orelse return;
+        const base = @intFromPtr(rec.data.ptr) - @intFromPtr(in.typed.ptr);
+        for (0..t.len) |i| {
+            const at = t.pos + i;
+            if (at >= rec.data.len) return;
+            const v = self.x.variable(.fuzz, base + at, 8, rec.data[at]) catch return;
+            self.stream_pending.append(self.gpa, .{ .byte = rec.data[at], .v = v }) catch return;
+        }
+    }
+
+    /// Where the fuzz stream's bytes (`InputStream.data`) lie in the
+    /// input as it was given: 0 for a plain input, the default record's
+    /// data in a typed one. A fuzz variable's offset is its byte's in the
+    /// whole input, so an answer is written where its byte is.
+    fn fuzzBase(self: *const Concolic) usize {
+        const in = &self.s.sys.space.input;
+        if (in.typed.len == 0 or in.data.len == 0) return 0;
+        return @intFromPtr(in.data.ptr) - @intFromPtr(in.typed.ptr);
     }
 
     /// A guest load is about to access memory: what was taken before it
@@ -543,7 +640,8 @@ pub const Concolic = struct {
             const own = self.takes.items[self.settled..];
             self.settled = self.takes.items.len;
             if (!self.has_fuzz) return 0;
-            if (credit(x, sp.input.data, own, n, want)) |e| {
+            const base = self.fuzzBase();
+            if (credit(x, sp.input.data, base, own, n, want)) |e| {
                 // A read the input fed whole: `--sym-mmio`'s to model,
                 // by its site as the registry keys it (the physical
                 // address: MIPS's KSEG1 is not where the access landed).
@@ -552,12 +650,24 @@ pub const Concolic = struct {
                 const is_set = own.len == 1 and own[0].by == .model and own[0].xform == .set;
                 if (self.mmio and own.len == 1 and (own[0].by == .access or (own[0].by == .model and own[0].xform == .bytes) or is_set)) {
                     const pa = if (sp.identityMapped()) addr else sp.last_phys orelse addr;
-                    self.mmio_reads.append(self.gpa, .{ .pc = self.tk.pc, .addr = pa, .n = n, .e = e, .pos = own[0].pos, .at = self.tk.insns, .path = self.tk.path.items.len, .set = is_set }) catch {};
+                    self.mmio_reads.append(self.gpa, .{ .pc = self.tk.pc, .addr = pa, .n = n, .e = e, .pos = base + own[0].pos, .at = self.tk.insns, .path = self.tk.path.items.len, .set = is_set }) catch {};
                 }
                 return e;
             }
             for (own) |t| self.unattributed(t);
             return 0;
+        }
+        // A named stream's byte its device handed over: the device read
+        // that returns it. One the guest never read (a controller that
+        // fetched ahead and was stopped) is passed over, a few at most.
+        if (self.stream_pending.items.len > 0 and ramKey(self, addr) == null) {
+            const q = &self.stream_pending;
+            for (q.items[0..@min(q.items.len, 8)], 0..) |p, i| {
+                if (p.byte != want) continue;
+                self.stream_dropped += i;
+                q.replaceRangeAssumeCapacity(0, i + 1, &.{});
+                return x.zext(p.v, n * 8) catch 0;
+            }
         }
         // The console: a byte taken from the input waits for the device
         // read that hands it over (as `dataflow.zig` pairs them).
@@ -580,7 +690,7 @@ pub const Concolic = struct {
 
     /// The expression of an `n`-byte load that read `want` from the takes
     /// `own` of the input `data`, or null if they are not its value.
-    fn credit(x: *sym.Exprs, data: []const u8, own: []const InputStream.Take, n: u8, want: u64) ?Id {
+    fn credit(x: *sym.Exprs, data: []const u8, base: usize, own: []const InputStream.Take, n: u8, want: u64) ?Id {
         const e: Id = if (own.len == 1) one: {
             const t = own[0];
             const xf: InputStream.Transform = switch (t.by) {
@@ -589,7 +699,7 @@ pub const Concolic = struct {
                 else => return null,
             };
             if (t.len > 8) return null;
-            const b = bytesVar(x, data, t.pos, t.len) catch return null;
+            const b = bytesVar(x, data, base, t.pos, t.len) catch return null;
             break :one switch (xf) {
                 .bytes => b,
                 .bitextract => |be| bitextractExpr(x, b, be.bits, be.shift) catch return null,
@@ -605,7 +715,7 @@ pub const Concolic = struct {
             var i = own.len;
             while (i > 0) {
                 i -= 1;
-                const v = bytesVar(x, data, own[i].pos, 1) catch return null;
+                const v = bytesVar(x, data, base, own[i].pos, 1) catch return null;
                 e = if (e == 0) v else x.concat(e, v) catch return null;
             }
             break :many e;
@@ -614,13 +724,14 @@ pub const Concolic = struct {
         return if (x.cur(f) == want) f else null;
     }
 
-    /// The bytes `data[pos..pos+len]` as variables, little-endian.
-    fn bytesVar(x: *sym.Exprs, data: []const u8, pos: usize, len: usize) sym.Error!Id {
+    /// The bytes `data[pos..pos+len]` as variables, little-endian, each
+    /// numbered from `base` (`fuzzBase`).
+    fn bytesVar(x: *sym.Exprs, data: []const u8, base: usize, pos: usize, len: usize) sym.Error!Id {
         var e: Id = 0;
         var i = pos + len;
         while (i > pos) {
             i -= 1;
-            const v = try x.variable(.fuzz, i, 8, data[i]);
+            const v = try x.variable(.fuzz, base + i, 8, data[i]);
             e = if (e == 0) v else try x.concat(e, v);
         }
         return e;
@@ -1266,7 +1377,7 @@ pub const Concolic = struct {
     pub fn runInput(self: *Concolic, in: Input, budget: ?u64) !void {
         self.detach();
         const sp = &self.s.sys.space;
-        if (self.has_fuzz) sp.input.setFuzz(in.input);
+        if (self.has_fuzz or self.has_streams) sp.input.setFuzz(in.input);
         if (self.has_console) sp.console_in.reset(in.console);
         try self.s.apply(&self.start.?, true);
         for (in.mem) |m| sp.writeBytes(m.addr, &.{m.b}) catch {};
@@ -1292,7 +1403,7 @@ pub const Concolic = struct {
     /// -- checked under ladybug's own evaluator -- or null if there is no
     /// answer to use.
     fn ask(self: *Concolic, io: Io, dir: []const u8, nq: usize, k: usize, choice: SolverChoice, timeout_ms: u64, err: *Io.Writer) !?[]u128 {
-        const a = self.arena.allocator();
+        const a = self.qa();
         const q = &self.queries.items[nq];
         q.item = k;
         q.taken = self.tk.path.items[k].taken;
@@ -1354,8 +1465,12 @@ pub const Concolic = struct {
                 q.outcome = .duplicate;
                 return null;
             }
-            q.script = try std.fmt.allocPrint(a, "{s}/query-{d}.smt2", .{ dir, nq });
-            try Io.Dir.cwd().writeFile(io, .{ .sub_path = q.script, .data = buf.written() });
+            // A fuzzer's hand-off keeps no files unless its solver reads
+            // them (no directory: the enumeration).
+            if (dir.len > 0) {
+                q.script = try std.fmt.allocPrint(a, "{s}/query-{d}.smt2", .{ dir, self.query_base + nq });
+                try Io.Dir.cwd().writeFile(io, .{ .sub_path = q.script, .data = buf.written() });
+            }
         }
         const values = try a.alloc(u128, self.x.vars.items.len);
         for (self.x.vars.items, 0..) |v, i| values[i] = v.cur;
@@ -1373,7 +1488,7 @@ pub const Concolic = struct {
         var sets: std.ArrayList(Set) = .empty;
         for (q.vars) |vi| {
             const v = self.x.vars.items[vi];
-            if (values[vi] != v.cur) try ch.append(a, .{ .name = try std.fmt.allocPrint(a, "{f}", .{v}), .from = v.cur, .to = values[vi] });
+            if (values[vi] != v.cur) try ch.append(a, .{ .name = try self.varName(a, v), .from = v.cur, .to = values[vi] });
             try sets.append(a, .{ .source = v.source, .offset = v.offset, .b = @truncate(values[vi]) });
         }
         q.changed = ch.items;
@@ -1406,7 +1521,7 @@ pub const Concolic = struct {
                 } else try mem_bytes.append(a, .{ .addr = st.offset, .b = st.b });
             },
         };
-        if (self.has_fuzz) {
+        if (self.has_fuzz or self.has_streams) {
             q.input_file = try std.fmt.allocPrint(a, "{s}/input-{d}.bin", .{ dir, nq });
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = q.input_file, .data = new_input });
         }
@@ -1416,6 +1531,24 @@ pub const Concolic = struct {
         }
         q.mem = mem_bytes.items;
         return .{ .input = new_input, .console = new_console, .mem = mem_bytes.items };
+    }
+
+    /// A variable's name in the report: `fuzz[i]`, `console[i]`,
+    /// `mem[ADDR]`; a typed input's by its stream, `fuzz[i]` the default
+    /// record's byte i and `fuzz:STREAM[i]` a named record's (the
+    /// variable itself is numbered by its byte's offset in the input).
+    fn varName(self: *const Concolic, a: Allocator, v: sym.Var) ![]const u8 {
+        const typed = self.s.sys.space.input.typed;
+        if (v.source == .fuzz and typed.len > 0) {
+            var it = streams.iterate(typed);
+            while (it.next()) |r| {
+                const lo = @intFromPtr(r.data.ptr) - @intFromPtr(typed.ptr);
+                if (v.offset < lo or v.offset - lo >= r.data.len) continue;
+                if (r.name.len == 0) return std.fmt.allocPrint(a, "fuzz[{d}]", .{v.offset - lo});
+                return std.fmt.allocPrint(a, "fuzz:{s}[{d}]", .{ r.name, v.offset - lo });
+            }
+        }
+        return std.fmt.allocPrint(a, "{f}", .{v});
     }
 
     fn addVars(self: *Concolic, set: *std.AutoHashMapUnmanaged(u32, void), e: Id) !void {
@@ -1539,20 +1672,8 @@ pub const Concolic = struct {
             // Each branch's iteration: its runs at that pc since it last
             // went the other way (a loop's visit, counted afresh at each
             // visit: KLEE's loop bound, per context rather than per pc).
-            const iters = try self.gpa.alloc(u32, n_path);
+            const iters = try self.iterations();
             defer self.gpa.free(iters);
-            {
-                var last: std.AutoHashMapUnmanaged(u64, struct { taken: bool, n: u32 }) = .empty;
-                defer last.deinit(self.gpa);
-                for (self.tk.path.items, iters) |it, *n| {
-                    n.* = 0;
-                    if (it.kind != .branch) continue;
-                    const g = try last.getOrPut(self.gpa, it.pc);
-                    if (!g.found_existing or g.value_ptr.taken != it.taken) g.value_ptr.* = .{ .taken = it.taken, .n = 0 };
-                    g.value_ptr.n += 1;
-                    n.* = g.value_ptr.n;
-                }
-            }
             // A branch side is asked at most twice per expansion: its first
             // run past the bound that is a loop visit's first iteration,
             // and its first that is a later one (`A -> B` through a loop
@@ -1618,6 +1739,140 @@ pub const Concolic = struct {
         return res;
     }
 
+    /// Each path item's iteration, if a branch (else 0): its runs at
+    /// that pc since it last went the other way. The caller frees it.
+    fn iterations(self: *Concolic) ![]u32 {
+        const iters = try self.gpa.alloc(u32, self.tk.path.items.len);
+        errdefer self.gpa.free(iters);
+        var last: std.AutoHashMapUnmanaged(u64, struct { taken: bool, n: u32 }) = .empty;
+        defer last.deinit(self.gpa);
+        for (self.tk.path.items, iters) |it, *n| {
+            n.* = 0;
+            if (it.kind != .branch) continue;
+            const g = try last.getOrPut(self.gpa, it.pc);
+            if (!g.found_existing or g.value_ptr.taken != it.taken) g.value_ptr.* = .{ .taken = it.taken, .n = 0 };
+            g.value_ptr.n += 1;
+            n.* = g.value_ptr.n;
+        }
+        return iters;
+    }
+
+    // -- a fuzzer's hand-off (`fuzz --solve-stalled`, S5) ---------------------
+
+    /// An answer of a hand-off: the entry's input with the answer's bytes
+    /// put in, the query it answers, and where its own expansion starts
+    /// (past the branch it flipped).
+    pub const Child = struct { input: []const u8, query: usize, bound: usize };
+
+    pub const Expanded = struct {
+        /// Valid until `expandEnd`.
+        children: []const Child,
+        /// Queries asked (a duplicate is not).
+        asked: u32,
+        /// The path item the entry's next turn starts from, and whether
+        /// its path is all asked about.
+        next: usize,
+        done: bool,
+    };
+
+    /// Run `input` through the runner with the tracker attached.
+    fn runVia(self: *Concolic, input: []const u8) !void {
+        const r = self.runner.?;
+        self.detach();
+        self.clearIVars();
+        self.x.reset();
+        self.tk.reset();
+        self.unexplained = .{};
+        try self.attach();
+        defer self.detach();
+        try r.run(r.ctx, input);
+        self.settle();
+    }
+
+    /// One expansion of S3's search on a fuzzer's queue entry: `input`
+    /// is run (the runner's: one exec of the campaign), and each symbolic
+    /// branch on its path from item `from` on is negated under its
+    /// prefix by the search's rules (the loop bound, a side at most twice,
+    /// no query asked before in this campaign), `max_queries` at most.
+    /// The answers are the children, for `replayChild`; `expandEnd`
+    /// frees the hand-off. With `dir` empty no script file is kept.
+    pub fn expandBegin(self: *Concolic, io: Io, dir: []const u8, input: []const u8, from: usize, max_queries: u32, choice: SolverChoice, timeout_ms: u64, err: *Io.Writer) !Expanded {
+        const a = self.qarena.allocator();
+        self.flip = null;
+        self.stop_at_flip = false;
+        self.dedupe = true;
+        try self.runVia(input);
+        const sp = &self.s.sys.space;
+        // Where a console variable's byte is in the input (`fuzz
+        // --console-input`: the console's data is the input's, or its
+        // default record's).
+        const cdata = sp.console_in.data;
+        const cbase: ?usize = if (cdata.len > 0 and @intFromPtr(cdata.ptr) >= @intFromPtr(input.ptr) and @intFromPtr(cdata.ptr) + cdata.len <= @intFromPtr(input.ptr) + input.len)
+            @intFromPtr(cdata.ptr) - @intFromPtr(input.ptr)
+        else
+            null;
+        const n_path = self.tk.path.items.len;
+        const iters = try self.iterations();
+        defer self.gpa.free(iters);
+        var here: std.AutoHashMapUnmanaged(u128, void) = .empty;
+        defer here.deinit(self.gpa);
+        var children: std.ArrayList(Child) = .empty;
+        var asked: u32 = 0;
+        var k = @min(from, n_path);
+        while (k < n_path) : (k += 1) {
+            const it = self.tk.path.items[k];
+            if (it.kind != .branch or iters[k] > self.loop_bound) continue;
+            const key = @as(u128, @min(iters[k], 2)) << 64 | (it.pc << 1 | @intFromBool(!it.taken));
+            if (here.contains(key)) continue;
+            // The budget is spent: this branch is the next turn's first.
+            if (asked >= max_queries) break;
+            try here.put(self.gpa, key, {});
+            try self.queries.append(self.gpa, .{ .branch = .{ .pc = it.pc, .occ = it.occ } });
+            const nq = self.queries.items.len - 1;
+            _ = try self.ask(io, dir, nq, k, choice, timeout_ms, err) orelse {
+                if (self.queries.items[nq].outcome == .duplicate) _ = self.queries.pop() else asked += 1;
+                continue;
+            };
+            asked += 1;
+            const child = try a.dupe(u8, input);
+            for (self.queries.items[nq].sets) |st| switch (st.source) {
+                .fuzz => if (st.offset < child.len) {
+                    child[@intCast(st.offset)] = st.b;
+                },
+                .console => if (cbase) |cb| if (st.offset < cdata.len) {
+                    child[cb + @as(usize, @intCast(st.offset))] = st.b;
+                },
+                .mem => {},
+            };
+            try children.append(a, .{ .input = child, .query = nq, .bound = k + 1 });
+        }
+        if (children.items.len > 0) self.expand_prefix = try a.dupe(sym.Item, self.tk.path.items);
+        return .{ .children = children.items, .asked = asked, .next = k, .done = k >= n_path };
+    }
+
+    /// Run a hand-off's answer (the runner's: one exec of the campaign):
+    /// its replay, the flipped branch the other way or `missed`.
+    pub fn replayChild(self: *Concolic, child: Child) !Replay {
+        const b = self.queries.items[child.query].branch;
+        self.flip = b;
+        defer self.flip = null;
+        try self.runVia(child.input);
+        const q = &self.queries.items[child.query];
+        q.replay = self.compare(self.expand_prefix[0 .. q.item.? + 1], b);
+        q.replay.?.retired = self.s.retired();
+        return q.replay.?;
+    }
+
+    /// The hand-off is over: its queries (count them first: `tally`),
+    /// answers and children go.
+    pub fn expandEnd(self: *Concolic) void {
+        // A campaign's query files are numbered through its hand-offs.
+        self.query_base += self.queries.items.len;
+        self.queries.clearRetainingCapacity();
+        self.expand_prefix = &.{};
+        _ = self.qarena.reset(.retain_capacity);
+    }
+
     const Entry = struct {
         in: Input,
         /// Path items before this are its parent's prefix: not flipped
@@ -1636,7 +1891,7 @@ pub const Concolic = struct {
         res.by = e.query;
         res.generation = e.gen;
         res.retired = self.s.retired();
-        if (self.has_fuzz) {
+        if (self.has_fuzz or self.has_streams) {
             res.input_file = try std.fmt.allocPrint(a, "{s}/target-input.bin", .{dir});
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = res.input_file, .data = e.in.input });
         }
@@ -1721,7 +1976,7 @@ pub const Concolic = struct {
     /// `check-sat`, and if sat `get-value`; killed (and started again for
     /// the next query) past `timeout_ms`.
     fn incremental(self: *Concolic, io: Io, q: *Query, argv: []const []const u8, timeout_ms: u64, asserts: []const Id, values: []u128, err: ?*Io.Writer) !Outcome {
-        const a = self.arena.allocator();
+        const a = self.qa();
         q.solver = std.fs.path.basename(argv[0]);
         if (timeout_ms == 0 or timeout_ms > max_timeout_ms) return error.BadTimeout;
         const p = self.inc orelse Incremental.start(self.gpa, io, argv) catch |e| switch (e) {
@@ -1791,7 +2046,7 @@ pub const Concolic = struct {
 
     /// Run `cmd` on the query's script, killed past `timeout_ms`.
     fn external(self: *Concolic, io: Io, q: *Query, cmd: []const u8, timeout_ms: u64, values: []u128, err: ?*Io.Writer) !Outcome {
-        const a = self.arena.allocator();
+        const a = self.qa();
         var argv: std.ArrayList([]const u8) = .empty;
         var it = std.mem.tokenizeScalar(u8, cmd, ' ');
         while (it.next()) |w| try argv.append(a, w);
@@ -2430,26 +2685,26 @@ test "a load is credited with its own takes only, through a model's transform" {
         }
     }.f;
     // The fuzz policy: the bytes, little-endian.
-    const e1 = Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 2, .by = .access }}, 2, 0x0fa5).?;
+    const e1 = Concolic.credit(&x, &data, 0, &.{T{ .pos = 4, .len = 2, .by = .access }}, 2, 0x0fa5).?;
     const v1 = try offsets(&x, e1);
     defer testing.allocator.free(v1);
     try testing.expectEqualSlices(u64, &.{ 4, 5 }, v1);
     // Not its value: refused.
-    try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 2, .by = .access }}, 2, 0x1234) == null);
+    try testing.expect(Concolic.credit(&x, &data, 0, &.{T{ .pos = 4, .len = 2, .by = .access }}, 2, 0x1234) == null);
     // A bit-band window's, a device's, the interrupt trigger's, an
     // injection's: never a load's value.
     for ([_]InputStream.Consumer{ .bitband, .device, .irq, .inject }) |by|
-        try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 0, .len = 1, .by = by }}, 1, 0x11) == null);
+        try testing.expect(Concolic.credit(&x, &data, 0, &.{T{ .pos = 0, .len = 1, .by = by }}, 1, 0x11) == null);
     // Two takes, one a window's: refused.
-    try testing.expect(Concolic.credit(&x, &data, &.{ T{ .pos = 0, .len = 1, .by = .bitband }, T{ .pos = 1, .len = 1, .by = .access } }, 1, 0x22) == null);
+    try testing.expect(Concolic.credit(&x, &data, 0, &.{ T{ .pos = 0, .len = 1, .by = .bitband }, T{ .pos = 1, .len = 1, .by = .access } }, 1, 0x22) == null);
     // A page-crossing access, a byte a part.
-    const e2 = Concolic.credit(&x, &data, &.{ T{ .pos = 0, .len = 1, .by = .access }, T{ .pos = 1, .len = 1, .by = .access } }, 2, 0x2211).?;
+    const e2 = Concolic.credit(&x, &data, 0, &.{ T{ .pos = 0, .len = 1, .by = .access }, T{ .pos = 1, .len = 1, .by = .access } }, 2, 0x2211).?;
     try testing.expectEqual(@as(u128, 0x2211), x.cur(e2));
     // bitextract: 4 bits of 0xa5 shifted by 3 = 0x28.
-    const e3 = Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .bitextract = .{ .bits = 4, .shift = 3 } } }}, 4, 0x28).?;
+    const e3 = Concolic.credit(&x, &data, 0, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .bitextract = .{ .bits = 4, .shift = 3 } } }}, 4, 0x28).?;
     try testing.expectEqual(@as(u8, 32), x.width(e3));
     // masked 0x8101: 0xa5's low three bits (1, 0, 1) onto bits 0, 8, 15.
-    const e4 = Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .masked = 0x8101 } }}, 2, 0x8001).?;
+    const e4 = Concolic.credit(&x, &data, 0, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .masked = 0x8101 } }}, 2, 0x8001).?;
     try testing.expectEqual(@as(u128, 0x8001), x.cur(e4));
     // ... and under another input: 0x02 puts its bit 1 at bit 8.
     const ids = try x.cone(testing.allocator, &.{e4});
@@ -2467,7 +2722,7 @@ test "a load is credited with its own takes only, through a model's transform" {
     // A set model's index (S4): the byte modulo the count picks the
     // value -- 0xa5 % 3 = 0, 0x10 -- and under another input another.
     const vs3 = [_]u64{ 0x10, 7, 0x30 };
-    const e5 = Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .set = &vs3 } }}, 4, 0x10).?;
+    const e5 = Concolic.credit(&x, &data, 0, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .set = &vs3 } }}, 4, 0x10).?;
     try testing.expectEqual(@as(u128, 0x10), x.cur(e5));
     const ids5 = try x.cone(testing.allocator, &.{e5});
     defer testing.allocator.free(ids5);
@@ -2481,8 +2736,8 @@ test "a load is credited with its own takes only, through a model's transform" {
     }.f);
     try testing.expectEqual(@as(u128, 7), vals5[sym.Exprs.indexIn(ids5, e5)]);
     // Not its value, or no values: refused.
-    try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .set = &vs3 } }}, 4, 7) == null);
-    try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .set = &.{} } }}, 4, 0) == null);
+    try testing.expect(Concolic.credit(&x, &data, 0, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .set = &vs3 } }}, 4, 7) == null);
+    try testing.expect(Concolic.credit(&x, &data, 0, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .set = &.{} } }}, 4, 0) == null);
 }
 
 /// A process's state letter from `/proc/PID/stat` (`R`, `S`, `Z`, ...), or
@@ -2685,6 +2940,34 @@ test "--sym-mmio: a status-bit wait is solved to its exit, the data register to 
     try testing.expect(reg.bySym(.{ .pc = 0x102, .addr = 0x4000_0000 }) and reg.bySym(.{ .pc = 0x108, .addr = 0x4000_0004 }));
     // The last run, the models frozen, is the zero seed's: past both.
     try testing.expectEqual(@as(u64, 0x112), s.programCounter());
+}
+
+test "--sym-mmio: the registry's inference is the query's to switch off, and is given back" {
+    // The wait and compare of the test above. A machine whose registry
+    // was there before the query (`--mmio-models`, a C API machine's
+    // own) infers afterwards as it did before.
+    const code = thumb(&.{ 0x4B04, 0x6818, 0x0681, 0xD5FC, 0x6858, 0x2841, 0xD001, 0xE7FE, 0xBF00, 0xE7FE, 0x0000, 0x4000 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = [_]u8{0} ** 64;
+    const s = try testSessionWith(&tmp, &code, &input, true);
+    defer s.destroy();
+    const reg = s.sys.space.models.?;
+    try testing.expect(reg.infer and reg.infer_values);
+    {
+        var c = try Concolic.init(testing.allocator, s);
+        defer c.deinit();
+        c.mmio = true;
+        c.input = &input;
+        try c.prepare();
+        try testing.expect(!reg.infer_values);
+        try c.attach();
+        _ = try s.run(200);
+        try c.ranFirst();
+        try c.mmioRounds(200);
+        try testing.expect(!reg.infer);
+    }
+    try testing.expect(reg.infer and reg.infer_values);
 }
 
 test "--sym-mmio: a helper's read that two waits share gets each wait's exit" {
@@ -3274,4 +3557,263 @@ test "the fuzz source on a machine whose unmapped reads do not take the fuzz inp
     defer c2.deinit();
     try c2.addSource(.{ .mem = .{ .addr = 0x2000_0000, .len = 2 } });
     try c2.prepare();
+}
+
+// -- a fuzzer's hand-off (S5) --------------------------------------------------
+
+const fuzz_mod = @import("../fuzz/fuzz.zig");
+
+/// The fuzzer's exec as a hand-off's runner, the execs counted.
+const TestRunner = struct {
+    fz: *fuzz_mod.Fuzzer,
+    execs: u32 = 0,
+    new_edges: usize = 0,
+
+    fn run(ctx: *anyopaque, input: []const u8) anyerror!void {
+        const self: *TestRunner = @ptrCast(@alignCast(ctx));
+        self.execs += 1;
+        self.new_edges = (try self.fz.exec(input)).new_edges;
+    }
+};
+
+test "a hand-off expands a queue entry through the fuzzer's exec: each answer a child, replayed, bound past its branch" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    const input = [_]u8{0} ** 4;
+    const s = try testSession(&tmp, &two_checks, &input);
+    defer s.destroy();
+    const fz = try s.fuzzer(.{ .max_insns = 40 });
+    defer fz.destroy();
+    try fz.prime();
+    var run: TestRunner = .{ .fz = fz };
+    var c = try Concolic.init(gpa, s);
+    defer c.deinit();
+    c.runner = .{ .ctx = &run, .run = TestRunner.run };
+    try c.addSource(.fuzz);
+    try c.prepare();
+    // No capture of the session: the runs start from the fuzzer's snapshot.
+    try testing.expect(c.start == null);
+    var ebuf: [512]u8 = undefined;
+    var ew = Io.Writer.fixed(&ebuf);
+
+    // The seed: one symbolic branch (the first check; the second byte is
+    // read only past it), one answer.
+    const ex = try c.expandBegin(testing.io, "", &input, 0, 64, .none, 1000, &ew);
+    try testing.expectEqual(@as(u32, 1), run.execs);
+    try testing.expectEqual(@as(u32, 1), ex.asked);
+    try testing.expect(ex.done);
+    try testing.expectEqual(@as(usize, 1), ex.children.len);
+    const ch = ex.children[0];
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0, 0, 0 }, ch.input);
+    // No query file is kept without a directory.
+    try testing.expectEqualStrings("", c.queries.items[ch.query].script);
+    // Its run is its replay, and an exec of the fuzzer's with new coverage.
+    const rp = try c.replayChild(ch);
+    try testing.expectEqual(Verdict.reached, rp.verdict);
+    try testing.expectEqual(@as(u32, 2), run.execs);
+    try testing.expect(run.new_edges > 0);
+    try testing.expectEqual(@as(u64, 1), c.tally().sat_reached);
+    const child = try gpa.dupe(u8, ch.input);
+    defer gpa.free(child);
+    const bound = ch.bound;
+    c.expandEnd();
+    try testing.expectEqual(@as(usize, 0), c.queries.items.len);
+
+    // The child, from its bound on: the second check alone (the first is
+    // its parent's prefix), answered into the second byte.
+    const ex2 = try c.expandBegin(testing.io, "", child, bound, 64, .none, 1000, &ew);
+    try testing.expectEqual(@as(usize, 1), ex2.children.len);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x42, 0, 0 }, ex2.children[0].input);
+    try testing.expectEqual(Verdict.reached, (try c.replayChild(ex2.children[0])).verdict);
+    try testing.expectEqual(@as(u64, 0x114), s.programCounter());
+    c.expandEnd();
+
+    // The seed again: its query was asked before in this campaign, word
+    // for word -- not asked, not counted; its run is still an exec.
+    const ex3 = try c.expandBegin(testing.io, "", &input, 0, 64, .none, 1000, &ew);
+    try testing.expectEqual(@as(u32, 0), ex3.asked);
+    try testing.expectEqual(@as(usize, 0), ex3.children.len);
+    try testing.expect(ex3.done);
+    c.expandEnd();
+    try testing.expectEqual(@as(u32, 5), run.execs);
+}
+
+test "a hand-off's budget: the path's rest waits for the entry's next turn" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    // Both checks pass: two symbolic branches on the path.
+    const input = [_]u8{ 0x41, 0x42, 0, 0 };
+    const s = try testSession(&tmp, &two_checks, &input);
+    defer s.destroy();
+    const fz = try s.fuzzer(.{ .max_insns = 40 });
+    defer fz.destroy();
+    try fz.prime();
+    var run: TestRunner = .{ .fz = fz };
+    var c = try Concolic.init(gpa, s);
+    defer c.deinit();
+    c.runner = .{ .ctx = &run, .run = TestRunner.run };
+    try c.addSource(.fuzz);
+    try c.prepare();
+    var ebuf: [512]u8 = undefined;
+    var ew = Io.Writer.fixed(&ebuf);
+    const ex = try c.expandBegin(testing.io, "", &input, 0, 1, .none, 1000, &ew);
+    try testing.expectEqual(@as(u32, 1), ex.asked);
+    try testing.expect(!ex.done);
+    try testing.expectEqual(@as(usize, 1), ex.children.len);
+    try testing.expect(ex.children[0].input[0] != 0x41);
+    const next = ex.next;
+    c.expandEnd();
+    const ex2 = try c.expandBegin(testing.io, "", &input, next, 1, .none, 1000, &ew);
+    try testing.expectEqual(@as(u32, 1), ex2.asked);
+    try testing.expect(ex2.done);
+    try testing.expectEqual(@as(usize, 1), ex2.children.len);
+    try testing.expect(ex2.children[0].input[0] == 0x41 and ex2.children[0].input[1] != 0x42);
+    c.expandEnd();
+}
+
+test "a typed input's answer is written into its own record: the default stream's bytes, by their place in the container" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    var buf: [64]u8 = undefined;
+    const typed = streams.build(&.{
+        .{ .name = "i2c1.sensor", .kind = .replies, .data = &.{ 0x41, 0x42, 0x43 } },
+        .{ .name = "", .kind = .bytes, .data = &.{ 0, 0, 0, 0 } },
+    }, &buf);
+    const s = try testSession(&tmp, &two_checks, typed);
+    defer s.destroy();
+    const fz = try s.fuzzer(.{ .max_insns = 40 });
+    defer fz.destroy();
+    try fz.prime();
+    var run: TestRunner = .{ .fz = fz };
+    var c = try Concolic.init(gpa, s);
+    defer c.deinit();
+    c.runner = .{ .ctx = &run, .run = TestRunner.run };
+    try c.addSource(.fuzz);
+    try c.addSource(.{ .stream = "*" });
+    try c.prepare();
+    var ebuf: [512]u8 = undefined;
+    var ew = Io.Writer.fixed(&ebuf);
+    const ex = try c.expandBegin(testing.io, "", typed, 0, 64, .none, 1000, &ew);
+    try testing.expectEqual(@as(usize, 1), ex.children.len);
+    const child = ex.children[0].input;
+    // Still the container, every byte but the default record's first as
+    // it was.
+    const at = @intFromPtr(streams.defaultOf(typed).ptr) - @intFromPtr(typed.ptr);
+    try testing.expectEqual(typed.len, child.len);
+    for (typed, child, 0..) |a, b, i| try testing.expectEqual(if (i == at) @as(u8, 0x41) else a, b);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0, 0, 0 }, streams.defaultOf(child));
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x42, 0x43 }, streams.find(child, "i2c1.sensor").?.data);
+    const q = c.queries.items[ex.children[0].query];
+    try testing.expectEqualStrings("fuzz[0]", q.changed[0].name);
+    try testing.expectEqual(@as(u64, at), q.sets[0].offset);
+    try testing.expectEqual(Verdict.reached, (try c.replayChild(ex.children[0])).verdict);
+    c.expandEnd();
+}
+
+test "a named stream's byte is the variable of the device read that returns it (fuzz:STREAM), its answer in that record" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    // A device that hands out its stream a byte a read, saying which.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sens.lua", .data =
+        \\local m = {}
+        \\function m.create(dev, args) return { i = 0 } end
+        \\function m.reset(self, dev, kind) self.i = 0 end
+        \\function m.read(self, dev, offset, size)
+        \\  local s = dev:fuzz_stream("sens")
+        \\  if not s or self.i >= #s then return 0 end
+        \\  self.i = self.i + 1
+        \\  dev:fuzz_took("sens", self.i - 1)
+        \\  return s:byte(self.i)
+        \\end
+        \\function m.write(self, dev, offset, size, value) end
+        \\return { name = "sens", models = { sens = m } }
+        \\
+    });
+    var flash: [0x200]u8 = @splat(0);
+    @memcpy(flash[0x100..][0..two_checks.len], &two_checks);
+    std.mem.writeInt(u32, flash[0..4], 0x2000_1000, .little);
+    std.mem.writeInt(u32, flash[4..8], 0x101, .little);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fw.bin", .data = &flash });
+    const img_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/fw.bin", .{tmp.sub_path});
+    defer gpa.free(img_path);
+    const lua_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/sens.lua", .{tmp.sub_path});
+    defer gpa.free(lua_path);
+    var d = session_mod.Diagnostic{};
+    const s = Session.create(gpa, testing.io, .{
+        .machine_path = "solve.json",
+        .machine_text = "{\"name\": \"t\", \"arch\": \"armv7m\", \"cpu\": \"cortex-m3\", \"memory\": [{\"name\": \"flash\", \"kind\": \"rom\", \"base\": \"0x0\", \"size\": \"0x10000\"}, {\"name\": \"ram\", \"kind\": \"ram\", \"base\": \"0x20000000\", \"size\": \"0x10000\"}], \"flash\": \"flash\", \"vector_table\": \"0x0\", \"unmapped\": \"fuzz\", \"peripherals\": [{\"name\": \"sens0\", \"plugin\": \"sens\", \"model\": \"sens\", \"base\": \"0x40000000\", \"size\": \"0x1000\"}]}",
+        .image_path = img_path,
+        .plugins = &.{lua_path},
+    }, &d) catch |e| {
+        std.debug.print("session: {s}\n", .{d.message()});
+        return e;
+    };
+    defer s.destroy();
+    var buf: [64]u8 = undefined;
+    const typed = streams.build(&.{
+        .{ .name = "", .kind = .bytes, .data = &.{ 9, 9 } },
+        .{ .name = "sens", .kind = .bytes, .data = &.{ 0, 0, 7 } },
+    }, &buf);
+    s.sys.space.input.setFuzz(typed);
+    try testing.expect(s.boot() == null);
+
+    const c = try gpa.create(Concolic);
+    defer gpa.destroy(c);
+    c.* = try Concolic.init(gpa, s);
+    defer c.deinit();
+    try c.addSource(.{ .stream = "sens" });
+    c.target = 0x114;
+    c.input = typed;
+    try c.prepare();
+    try c.attach();
+    _ = try s.run(40);
+    try c.ranFirst();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    var ebuf: [512]u8 = undefined;
+    var ew = Io.Writer.fixed(&ebuf);
+    const res = try c.searchTarget(testing.io, dir, .none, 1000, 40, &ew);
+    try testing.expect(res.reached());
+    try testing.expectEqual(@as(u32, 2), res.generation);
+    const t = c.tally();
+    try testing.expectEqual(@as(u64, 2), t.sat_reached);
+    try testing.expectEqual(@as(u64, 0), t.sat_missed + t.failed);
+    try testing.expectEqualStrings("fuzz:sens[0]", c.queries.items[0].changed[0].name);
+    // The reaching input: the container, the stream's two bytes answered,
+    // nothing else touched.
+    const got = try tmp.dir.readFileAlloc(testing.io, "target-input.bin", gpa, .limited(64));
+    defer gpa.free(got);
+    try testing.expectEqual(typed.len, got.len);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x42, 7 }, streams.find(got, "sens").?.data);
+    try testing.expectEqualSlices(u8, &.{ 9, 9 }, streams.defaultOf(got));
+
+    // The stream not asked for: its bytes stay concrete, nothing to flip.
+    const c2 = try gpa.create(Concolic);
+    defer gpa.destroy(c2);
+    c2.* = try Concolic.init(gpa, s);
+    defer c2.deinit();
+    try c2.addSource(.{ .stream = "other" });
+    c2.input = typed;
+    s.sys.space.input.setFuzz(typed);
+    try s.apply(&c.start.?, true);
+    try c2.prepare();
+    try c2.attach();
+    _ = try s.run(40);
+    try c2.ranFirst();
+    for (c2.tk.path.items) |it| try testing.expect(it.kind != .branch);
+}
+
+test "sources: fuzz:STREAM parses, and is printed as it is spelled" {
+    const sp = try Spec.parse("fuzz:i2c1.sensor");
+    try testing.expectEqualStrings("i2c1.sensor", sp.stream);
+    try testing.expectEqualStrings("*", (try Spec.parse("fuzz:*")).stream);
+    try testing.expectError(error.BadSource, Spec.parse("fuzz:"));
+    var b: [64]u8 = undefined;
+    var w = Io.Writer.fixed(&b);
+    try sp.format(&w);
+    try testing.expectEqualStrings("fuzz:i2c1.sensor", w.buffered());
 }

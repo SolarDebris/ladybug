@@ -449,8 +449,8 @@ TOOLS = [
     _tool("solve", "Solve for an input",
           "Which input takes a branch the other way, or reaches an address -- where comparing the input with a "
           "constant does not (a checksum, arithmetic on the input). From where the machine is, run with "
-          "`sources` symbolic (fuzz: the fuzz input the machine was opened with; console; mem:ADDR+LEN; default "
-          "fuzz), then either `flip` (\"ADDR\" or \"ADDR#N\": the N-th run of the conditional branch at ADDR "
+          "`sources` symbolic (fuzz: the fuzz input the machine was opened with; fuzz:STREAM: a typed input's "
+          "named stream; console; mem:ADDR+LEN; default fuzz), then either `flip` (\"ADDR\" or \"ADDR#N\": the N-th run of the conditional branch at ADDR "
           "taken the other way) or `reach` (an address: a generational search, every branch of each run "
           "flipped and each answer run, until one reaches it). Every answer is checked by ladybug's own "
           "evaluator and replayed from the same start. Returns a ladybug.solve/1 report: `queries` (each "
@@ -461,8 +461,13 @@ TOOLS = [
           "branch the other way: a bug, whatever else was found. The machine moves on: it is left where the "
           "last run stopped -- at the target "
           "when reached, with the reaching input as its fuzz input. Snapshot first to ask again from the same "
-          "place. Runs in the exact interpreter, several times slower than `run`.",
+          "place. With `mmio` the unmodelled peripheral reads (status polls, replies compared with constants) "
+          "are modelled first from what the code after each read tests (`solve.mmio`: the models, which are "
+          "waits); the models are the query's and are gone after it. Runs in the exact interpreter, several "
+          "times slower than `run`.",
           {"sources": {"type": "array", "items": {"type": "string"}},
+           "mmio": {"type": "boolean", "description": "Model the unmodelled peripheral reads first (needs "
+                                                      '"unmapped": "fuzz").'},
            "flip": {"type": "string", "description": 'A branch: "0x8000400", "check+0x1c#3" (its 3rd run).'},
            "reach": ADDR,
            "max_insns": {"type": "integer", "minimum": 1, "description": "Per run (default 1000000)."},
@@ -1406,6 +1411,10 @@ class Session:
                 kw[k] = parse_int(a[k], k)
         if a.get("solver"):
             kw["solver"] = str(a["solver"])
+        if a.get("mmio") is not None:
+            if not isinstance(a["mmio"], bool):
+                raise ToolError("mmio: true or false")
+            kw["mmio"] = a["mmio"]
         self.solves = getattr(self, "solves", 0) + 1
         d = os.path.join(self.dir, f"solve-{self.solves}")
         try:

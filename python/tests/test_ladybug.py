@@ -808,6 +808,118 @@ def test_solve_a_lying_solver_is_unsound(lb, tmp_path):
         assert q["result"] == "failed" and "evaluator" in q["message"]
 
 
+MMIO_IMAGE = SYM_IMAGE.replace("fz-sym-", "fz-symmmio-")
+
+
+def test_solve_mmio_models_the_waits(lb, tmp_path):
+    """M33 FT-13: `mmio=True` is `emu --sym-mmio`. Without it no read is
+    modelled (the report's `mmio` null); with it sym_mmio.c's three reads
+    are modelled first (the status poll a wait) and the search reaches
+    either reply through the models."""
+    if lb.api_version() < 4:
+        pytest.skip("the library is older than C API version 4")
+    if not os.path.exists(MMIO_IMAGE):
+        pytest.skip("no fz-symmmio-cm.elf: make in tests/firmware/fuzz/arch")
+
+    def at_main():
+        m = lb.Machine(SYM_MACHINE, MMIO_IMAGE, input=b"\0" * 64)
+        m.run_to(_sym_symbol(m, "main"), 1_000_000)
+        return m
+
+    with at_main() as m:
+        wins = [_sym_symbol(m, n) for n in ("win_alt", "win_hs")]
+        rep = m.solve(str(tmp_path / "plain"), target=wins[1], solver="none", max_insns=200_000, max_queries=10)
+        assert rep["mmio"] is None and rep["sound"]
+    reached = 0
+    for i, win in enumerate(wins):
+        with at_main() as m:
+            rep = m.solve(str(tmp_path / f"mmio{i}"), target=win, solver="none", max_insns=200_000, mmio=True)
+            fns = sorted((x["symbol"] or "").split("+")[0] for x in rep["mmio"]["models"])
+            assert fns == ["dr_read", "sr_check", "sr_poll"], rep["mmio"]
+            assert [x["wait"] for x in rep["mmio"]["models"] if x["symbol"].startswith("sr_poll")] == [True]
+            s = rep["search"]
+            assert rep["sound"] and s["reached"] and m.pc == win, s
+            assert s["flips"]["sat_missed"] == 0 and s["flips"]["failed"] == 0
+            reached += s["by_query"] is not None
+    # One of the two replies is the set's first value (the seed's own);
+    # the other takes a solved input.
+    assert reached >= 1
+    with at_main() as m:
+        with pytest.raises(lb.LadybugError, match="mmio"):
+            m._json_call("lb_solve", b'{"dir": "%s", "target": "0x100", "mmio": 1}' % str(tmp_path).encode(),
+                         what="lb_solve")
+    with lb.Machine(MACHINE, IMAGE, plugin_dirs=[PLUGINS]) as m:
+        with pytest.raises(lb.SetupError, match="no peripheral read to model"):
+            m.solve(str(tmp_path / "q"), target=0x100, sources=["mem:0x20000000+4"], mmio=True)
+
+
+def test_solve_leaves_the_machine_as_it_found_it(lb, tmp_path):
+    """M33 FT-13's proofreading: a solve's models are the query's, and a
+    snapshot brings back the input it was taken with. After
+    `solve(mmio=True)` and `goto`, a plain run and a plain solve are a
+    fresh machine's: the same instructions, the same queries."""
+    if lb.api_version() < 4:
+        pytest.skip("the library is older than C API version 4")
+    if not os.path.exists(MMIO_IMAGE):
+        pytest.skip("no fz-symmmio-cm.elf: make in tests/firmware/fuzz/arch")
+
+    def summary(rep):
+        s = rep["search"]
+        return (s["reached"], s["runs"], len(rep["queries"]), s["flips"], [q["changed"] for q in rep["queries"]])
+
+    def at_main():
+        m = lb.Machine(SYM_MACHINE, MMIO_IMAGE, input=b"\0" * 64)
+        m.run_to(_sym_symbol(m, "main"), 1_000_000)
+        return m
+
+    with at_main() as m:
+        win = _sym_symbol(m, "win_wait")
+        start = m.retired
+        m.run(100_000)
+        fresh_run = (m.retired - start, m.pc)
+    with at_main() as m:
+        fresh_solve = summary(m.solve(str(tmp_path / "fresh"), target=win, solver="none", max_insns=200_000))
+    with at_main() as m:
+        m.snapshot("main")
+        rep = m.solve(str(tmp_path / "mmio"), target=win, solver="none", max_insns=200_000, mmio=True)
+        assert rep["search"]["reached"] and len(rep["mmio"]["models"]) == 3
+        m.goto("main")
+        m.run(100_000)
+        assert (m.retired - start, m.pc) == fresh_run
+        m.goto("main")
+        again = summary(m.solve(str(tmp_path / "again"), target=win, solver="none", max_insns=200_000))
+        assert again == fresh_solve
+        # A plain solve's answer is not the next run's input either.
+        m.goto("main")
+        m.run(100_000)
+        assert (m.retired - start, m.pc) == fresh_run
+
+
+def test_solve_a_typed_input(lb, tmp_path):
+    """M33 FT-13 S5: a typed input (FT-5's container) is solved whole: the
+    answer is the container with bytes of its default record changed, the
+    other record kept, and the machine is left with it as its input."""
+    if lb.api_version() < 4:
+        pytest.skip("the library is older than C API version 4")
+    if not os.path.exists(SYM_IMAGE):
+        pytest.skip("no fz-sym-cm.elf: make in tests/firmware/fuzz/arch")
+    other = b"\x05other\x00\x03\x00abc"
+    seed = b"LBS1" + other + b"\x00\x00\x10\x00" + b"\0" * 16
+    with lb.Machine(SYM_MACHINE, SYM_IMAGE, input=seed) as m:
+        m.run_to(_sym_symbol(m, "main"), 1_000_000)
+        win = _sym_symbol(m, "win_lin")
+        rep = m.solve(str(tmp_path / "q"), target=win, solver="none", max_insns=200_000)
+        s = rep["search"]
+        assert s["reached"] and s["by_query"] is not None and m.pc == win and rep["sound"], s
+        ans = open(s["input"], "rb").read()
+        assert len(ans) == len(seed) and ans[:-16] == seed[:-16] and ans[-16:] != seed[-16:]
+        assert all(c["source"].startswith("fuzz[") for c in rep["queries"][s["by_query"]]["changed"])
+        # Still a usable machine, its input the answer.
+        before = m.retired
+        m.run(1000)
+        assert m.retired > before
+
+
 def test_solve_refuses_what_it_cannot_do(lb, tmp_path):
     """Bad specs are refused, each saying so once (no doubled prefix), and
     the fuzz source on a machine whose unmapped reads do not take the fuzz

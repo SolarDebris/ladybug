@@ -404,6 +404,39 @@ def test_solve_flip_and_target(hub, lb):
     assert "source" in err
 
 
+def test_solve_mmio(hub, lb):
+    """M33 FT-13: `solve` with `mmio` (emu's --sym-mmio): sym_mmio.c's
+    poll is modelled a wait and win_wait behind it is reached. The models
+    are the query's: after a snapshot restore a plain `solve` is the one
+    a machine never asked with `mmio` gives (the proofreading's finding:
+    the registry outlived the query, and the answer stayed the input)."""
+    image = SYM_IMAGE.replace("fz-sym-", "fz-symmmio-")
+    if lb.api_version() < 4:
+        pytest.skip("the library is older than C API version 4")
+    if not os.path.exists(image):
+        pytest.skip("no fz-symmmio-cm.elf: make in tests/firmware/fuzz/arch")
+    ok(hub, "open", machine=SYM_MACHINE, image=image, input_hex="00" * 64, report=False)
+    assert ok(hub, "run", until_pc="main")["stop"]["symbol"] == "main"
+    ok(hub, "snapshot", action="save", name="main")
+
+    def plain():
+        s = ok(hub, "solve", reach="win_wait", solver="none", max_insns=200000)["solve"]
+        assert s["mmio"] is None
+        se = s["search"]
+        return se["reached"], se["runs"], len(s["queries"]), se["flips"], [q["changed"] for q in s["queries"]]
+
+    before = plain()
+    assert before[2] > 0, before
+    ok(hub, "snapshot", action="restore", name="main")
+    r = ok(hub, "solve", reach="win_wait", solver="none", max_insns=200000, mmio=True)
+    s = r["solve"]
+    assert s["search"]["reached"] and r["symbol"] == "win_wait" and r["sound"], s["search"]
+    polls = [x for x in s["mmio"]["models"] if (x["symbol"] or "").startswith("sr_poll")]
+    assert polls and polls[0]["wait"], s["mmio"]
+    ok(hub, "snapshot", action="restore", name="main")
+    assert plain() == before
+
+
 LIAR = """d=$(dirname "$1"); n=$(cat "$d/count" 2>/dev/null || echo 0); echo $((n+1)) > "$d/count"
 if [ "$n" != 0 ]; then echo unsat; exit 0; fi
 printf 'sat\\n('

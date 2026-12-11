@@ -218,9 +218,301 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         try err.writeByte('\n');
         return 2;
     };
+    if (opts.solve_stalled == 0 and (opts.solver.len > 0 or opts.sym_timeout != null or opts.solve_queries != null)) {
+        try err.writeAll("ladybug: --solver, --solve-queries and --sym-timeout are --solve-stalled's\n");
+        return 2;
+    }
+    if (opts.solve_stalled > 0) {
+        if (opts.afl) {
+            try err.writeAll("ladybug: --solve-stalled is the standalone loop's (--corpus, --out): under --afl the queue is AFL's\n");
+            return 2;
+        }
+        if (opts.solve_queries) |q| if (q == 0 or q > std.math.maxInt(u32)) {
+            try err.print("ladybug: --solve-queries {d}: expected 1 or more\n", .{q});
+            return 2;
+        };
+        // A solver that is not there would answer every query `failed`
+        // and the campaign run to its end as if asked: said now.
+        if (opts.solver.len > 0 and !std.mem.eql(u8, opts.solver, "none") and !solverThere(io, opts.solver)) {
+            try err.print("ladybug: --solver {s}: no such command\n", .{opts.solver});
+            return 2;
+        }
+        if (opts.sym_timeout) |ms| if (ms == 0 or ms > solve.max_timeout_ms) {
+            try err.print("ladybug: --sym-timeout {d}: expected 1 to {d} (milliseconds, a week)\n", .{ ms, solve.max_timeout_ms });
+            return 2;
+        };
+    }
     if (opts.afl) return runAfl(gpa, io, opts, err);
     return runStandalone(gpa, io, opts, out, err);
 }
+
+// -- the solver's hand-offs (--solve-stalled, PLAN.md M33 FT-13 S5) -----------
+
+/// Is `cmd`'s first word a file: as it is spelled when it has a '/', on
+/// the PATH otherwise? (The PATH is read for a solver that was asked
+/// for by name, never to choose one.)
+fn solverThere(io: Io, cmd: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, cmd, ' ');
+    const prog = it.next() orelse return false;
+    const cwd = Io.Dir.cwd();
+    if (std.mem.indexOfScalar(u8, prog, '/') != null) return if (cwd.access(io, prog, .{})) |_| true else |_| false;
+    const path = if (std.c.getenv("PATH")) |v| std.mem.span(v) else return false;
+    var dirs = std.mem.tokenizeScalar(u8, path, ':');
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    while (dirs.next()) |d| {
+        const full = std.fmt.bufPrint(&buf, "{s}/{s}", .{ d, prog }) catch continue;
+        if (cwd.access(io, full, .{})) |_| return true else |_| {}
+    }
+    return false;
+}
+
+const solve = ladybug.solve;
+
+/// What the hand-offs of a campaign did.
+const SolveStats = struct {
+    hand_offs: u64 = 0,
+    /// Queue entries whose path is all asked about.
+    entries_done: u64 = 0,
+    /// The campaign's execs the hand-offs made: the entries' runs and
+    /// the answers'.
+    execs: u64 = 0,
+    queries: u64 = 0,
+    /// Answers that reached new coverage (queue finds) or crashed anew.
+    finds: u64 = 0,
+    tally: solve.Concolic.Tally = .{},
+
+    fn add(self: *SolveStats, t: solve.Concolic.Tally) void {
+        inline for (@typeInfo(solve.Concolic.Tally).@"struct".fields) |f| @field(self.tally, f.name) += @field(t, f.name);
+    }
+};
+
+/// A queue entry as the solver sees it: where its own expansion starts
+/// (past the branch a solver's answer flipped; 0 for a seed or a
+/// mutator's find), where its next turn goes on, and whether its path is
+/// all asked about.
+const SolveEntry = struct { next: usize = 0, done: bool = false };
+
+/// How the concolic runs are made: the fuzzer's own exec, so from its
+/// snapshot, with its markers, sanitizer and budget.
+const SolveRunner = struct {
+    fz: *fuzz.Fuzzer,
+    result: ?fuzz.ExecResult = null,
+    /// The exec's own error (a plugin's, a restore's): the campaign ends.
+    failed: ?anyerror = null,
+
+    fn run(ctx: *anyopaque, input: []const u8) anyerror!void {
+        const self: *SolveRunner = @ptrCast(@alignCast(ctx));
+        self.result = null;
+        self.result = self.fz.exec(input) catch |e| {
+            self.failed = e;
+            return e;
+        };
+    }
+};
+
+/// The standalone loop's bookkeeping of one exec: the first crash, the
+/// triage's note, the saved case.
+const Campaign = struct {
+    gpa: Allocator,
+    io: Io,
+    opts: *const cli.FuzzOptions,
+    err: *Io.Writer,
+    queue_path: []const u8,
+    crash_path: []const u8,
+    /// The queue: seed inputs, plus every input that found new coverage.
+    queue: std.ArrayList([]u8) = .empty,
+    stage: *ladybug.emu.i2s.Stage,
+    triage: *?FuzzTriage,
+    saved: u64 = 0,
+    crashes: u64 = 0,
+    /// The first crashing exec, counting from 1, and how it ended: what a
+    /// replay of its input from the start point must give again.
+    first_crash: ?u64 = null,
+    first_result: fuzz.ExecResult = undefined,
+    i2s_finds: u64 = 0,
+
+    /// Exec number `n` (from 1) ran `input` and ended as `r`. `replay`:
+    /// a run of a queue entry, no find. Returns whether the campaign
+    /// ends here (--stop-on-crash).
+    fn account(self: *Campaign, n: u64, input: []const u8, r: fuzz.ExecResult, replay: bool, from_i2s: bool) !bool {
+        const opts = self.opts;
+        // Save a crash or a queue input only when it reached new code, so
+        // the output dirs hold distinct paths rather than thousands of
+        // near-identical mutations (and, with --stop-on-crash, the crash).
+        const first = r.outcome == .crash and self.first_crash == null;
+        if (first) {
+            self.first_crash = n;
+            self.first_result = r;
+        }
+        if (r.outcome == .crash) if (self.triage.*) |*t| try t.note(n, input, r);
+        if ((r.new_edges > 0 and !(replay and r.outcome != .crash)) or (first and opts.stop_on_crash)) {
+            if (r.outcome == .crash) {
+                self.crashes += 1;
+                try writeCase(self.io, self.crash_path, self.crashes, input, self.err);
+            } else {
+                self.saved += 1;
+                if (from_i2s) self.i2s_finds += 1;
+                try self.queue.append(self.gpa, try self.gpa.dupe(u8, input));
+                try writeCase(self.io, self.queue_path, self.saved, input, self.err);
+                if (opts.cmplog) try self.stage.add(self.queue.items[self.queue.items.len - 1]);
+            }
+        }
+        return first and opts.stop_on_crash;
+    }
+};
+
+/// The solver side of a campaign.
+const Solver = struct {
+    conc: *solve.Concolic,
+    runner: *SolveRunner,
+    entries: std.ArrayList(SolveEntry) = .empty,
+    stats: SolveStats = .{},
+    choice: solve.SolverChoice,
+    /// Where an external solver's query files go ("" with the
+    /// enumeration: none are kept).
+    dir: []const u8,
+    timeout_ms: u64,
+    /// Execs in a row without new coverage.
+    stale: u64 = 0,
+
+    const Ended = enum { go_on, stop, failed };
+
+    /// The campaign has stalled: queue entries not yet done are
+    /// expanded, the newest first (a find is the entry whose path has
+    /// the most that was never asked about; a solver's own find is
+    /// taken up at once, as the generational search does), one after
+    /// another until the hand-off's queries (`--solve-queries`) are
+    /// spent or none is left. `i` is the index of the last exec made
+    /// (the loop's), advanced by each exec made here; none is made at
+    /// or past `limit`.
+    fn handOff(self: *Solver, camp: *Campaign, io: Io, i: *u64, limit: u64) !Ended {
+        var budget: u64 = camp.opts.solve_queries orelse 64;
+        var first = true;
+        while (budget > 0) {
+            while (self.entries.items.len < camp.queue.items.len) try self.entries.append(camp.gpa, .{});
+            var ei = self.entries.items.len;
+            while (ei > 0 and self.entries.items[ei - 1].done) ei -= 1;
+            if (ei == 0) break;
+            if (limit != 0 and i.* + 1 >= limit) break;
+            if (first) self.stats.hand_offs += 1;
+            first = false;
+            var asked: u64 = 0;
+            const ended = try self.expandEntry(camp, io, i, limit, ei - 1, @intCast(budget), &asked);
+            if (ended != .go_on) return ended;
+            // An entry not done with nothing asked: the exec budget ran
+            // out under it.
+            if (asked == 0 and !self.entries.items[ei - 1].done) break;
+            budget -|= asked;
+        }
+        return .go_on;
+    }
+
+    /// One entry's turn: its run, at most `max_queries` queries from
+    /// where its last turn stopped, and each answer's run.
+    fn expandEntry(self: *Solver, camp: *Campaign, io: Io, i: *u64, limit: u64, ei: usize, max_queries: u32, asked: *u64) !Ended {
+        const gpa = camp.gpa;
+        const err = camp.err;
+        const cc = self.conc;
+        const input = camp.queue.items[ei];
+        i.* += 1;
+        self.stats.execs += 1;
+        self.runner.result = null;
+        const ex = cc.expandBegin(io, self.dir, input, self.entries.items[ei].next, max_queries, self.choice, self.timeout_ms, err) catch |e| {
+            if (self.runner.failed != null) return .failed;
+            // The solver's side failed (its process, a file): this entry
+            // is given up, the campaign goes on.
+            try err.print("  solve: queue entry {d}: {t}\n", .{ ei + 1, e });
+            self.entries.items[ei].done = true;
+            self.stats.entries_done += 1;
+            self.stats.add(cc.tally());
+            cc.expandEnd();
+            if (self.runner.result) |r| {
+                if (try camp.account(i.* + 1, input, r, true, false)) return .stop;
+            } else {
+                // No run was made: no exec to count.
+                i.* -= 1;
+                self.stats.execs -= 1;
+            }
+            return .go_on;
+        };
+        defer cc.expandEnd();
+        asked.* = ex.asked;
+        self.stats.queries += ex.asked;
+        self.entries.items[ei].next = ex.next;
+        self.entries.items[ei].done = ex.done;
+        if (ex.done) self.stats.entries_done += 1;
+        var ended: Ended = .go_on;
+        if (try camp.account(i.* + 1, input, self.runner.result.?, true, false)) ended = .stop;
+        if (ended == .go_on) for (ex.children) |ch| {
+            if (limit != 0 and i.* + 1 >= limit) break;
+            i.* += 1;
+            self.stats.execs += 1;
+            const rp = cc.replayChild(ch) catch {
+                if (self.runner.failed != null) {
+                    ended = .failed;
+                    break;
+                }
+                continue;
+            };
+            if (rp.verdict == .missed) {
+                const q = cc.queries.items[ch.query];
+                try err.print("  solve: exec {d}: the answer for 0x{x}#{d} did not take it the other way (sat+missed)\n", .{ i.* + 1, q.branch.pc, q.branch.occ });
+            }
+            const had = camp.queue.items.len;
+            const had_crashes = camp.crashes;
+            const stop = try camp.account(i.* + 1, ch.input, self.runner.result.?, false, false);
+            if (camp.queue.items.len > had) {
+                // A find: its own expansion starts past the branch its
+                // answer flipped (the generational search's bound).
+                while (self.entries.items.len < camp.queue.items.len) try self.entries.append(gpa, .{});
+                self.entries.items[self.entries.items.len - 1] = .{ .next = ch.bound };
+                self.stats.finds += 1;
+            } else if (camp.crashes > had_crashes) self.stats.finds += 1;
+            if (stop) {
+                ended = .stop;
+                break;
+            }
+        };
+        self.stats.add(cc.tally());
+        return ended;
+    }
+
+    fn writeText(self: *const Solver, err: *Io.Writer) !void {
+        const s = self.stats;
+        const t = s.tally;
+        try err.print(
+            "  solve: {d} hand-off(s), {d} entries done, {d} execs, {d} queries ({d} sat+reached, {d} sat+missed, {d} unsat, {d} unknown, {d} timeout, {d} no-solver, {d} failed), {d} finds\n",
+            .{ s.hand_offs, s.entries_done, s.execs, s.queries, t.sat_reached, t.sat_missed, t.unsat, t.unknown, t.timeout, t.no_solver, t.failed, s.finds },
+        );
+    }
+
+    fn writeJson(self: *const Solver, jw: *std.json.Stringify, opts: *const cli.FuzzOptions) !void {
+        const s = self.stats;
+        try jw.beginObject();
+        try jw.objectField("stalled");
+        try jw.write(opts.solve_stalled);
+        try jw.objectField("solver");
+        try jw.write(if (self.choice == .none) "enumeration" else opts.solver);
+        try jw.objectField("hand_offs");
+        try jw.write(s.hand_offs);
+        try jw.objectField("entries_done");
+        try jw.write(s.entries_done);
+        try jw.objectField("execs");
+        try jw.write(s.execs);
+        try jw.objectField("queries");
+        try jw.write(s.queries);
+        try jw.objectField("flips");
+        try jw.beginObject();
+        inline for (@typeInfo(solve.Concolic.Tally).@"struct".fields) |f| {
+            try jw.objectField(f.name);
+            try jw.write(@field(s.tally, f.name));
+        }
+        try jw.endObject();
+        try jw.objectField("finds");
+        try jw.write(s.finds);
+        try jw.endObject();
+    }
+};
 
 // -- standalone --------------------------------------------------------------
 
@@ -251,18 +543,58 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
     defer fz.destroy();
     defer session.destroy();
 
-    // The queue: seed inputs, plus every input that found new coverage.
-    var queue: std.ArrayList([]u8) = .empty;
+    // Input-to-state (FZ-3): each queue entry, oldest first, through the
+    // stage (ladybug.emu.i2s.Stage), every other exec while it has work --
+    // the rest are havoc, so a check the stage cannot see past (a bit
+    // test) is still mutated at.
+    var stage = ladybug.emu.i2s.Stage.init(gpa, I2S_CAP);
+    defer stage.deinit();
+    var triage: ?FuzzTriage = null;
+    defer if (triage) |*t| t.deinit();
+    var camp: Campaign = .{ .gpa = gpa, .io = io, .opts = &opts, .err = err, .queue_path = queue_path, .crash_path = crash_path, .stage = &stage, .triage = &triage };
+    const queue = &camp.queue;
     defer {
         for (queue.items) |q| gpa.free(q);
         queue.deinit(gpa);
     }
-    try loadCorpus(gpa, io, opts.corpus, &queue);
+    try loadCorpus(gpa, io, opts.corpus, queue);
     if (queue.items.len == 0) {
         // Without a seed, start from a single zero byte.
         try queue.append(gpa, try gpa.dupe(u8, &.{0}));
     }
     try err.print("ladybug fuzz: {d} seed input(s), start {s}\n", .{ queue.items.len, @tagName(opts.start) });
+
+    // --solve-stalled: the tracker over the session, its runs the
+    // fuzzer's own.
+    var runner: SolveRunner = .{ .fz = fz };
+    var solve_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var solver: ?Solver = null;
+    defer if (solver) |*sv| {
+        sv.entries.deinit(gpa);
+        sv.conc.deinit();
+        gpa.destroy(sv.conc);
+    };
+    if (opts.solve_stalled > 0) {
+        const external = opts.solver.len > 0 and !std.mem.eql(u8, opts.solver, "none");
+        const dir: []const u8 = if (external) std.fmt.bufPrint(&solve_dir_buf, "{s}/solve", .{opts.out}) catch return 3 else "";
+        if (external) cwd.createDirPath(io, dir) catch |e| {
+            try err.print("ladybug: cannot create '{s}': {t}\n", .{ dir, e });
+            return 3;
+        };
+        const cc = try gpa.create(solve.Concolic);
+        cc.* = try solve.Concolic.init(gpa, session);
+        solver = .{ .conc = cc, .runner = &runner, .choice = if (external) .{ .cmd = opts.solver } else .none, .dir = dir, .timeout_ms = opts.sym_timeout orelse 10_000 };
+        cc.runner = .{ .ctx = &runner, .run = SolveRunner.run };
+        // What the campaign feeds: the console, or the fuzz input where
+        // unmapped reads take it; a typed input's streams either way.
+        const sp = &session.sys.space;
+        if (opts.console_input) try cc.addSource(.console) else if (sp.policy == .fuzz) try cc.addSource(.fuzz);
+        try cc.addSource(.{ .stream = "*" });
+        cc.prepare() catch |e| {
+            try err.print("ladybug: --solve-stalled: {t}\n", .{e});
+            return 3;
+        };
+    }
 
     var prng = std.Random.DefaultPrng.init(opts.seed);
     const rand = prng.random();
@@ -272,31 +604,17 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
     const typed = try gpa.create(ladybug.emu.streams.Mutator);
     defer gpa.destroy(typed);
 
-    var saved: u64 = 0;
-    var crashes: u64 = 0;
-    // The first crashing exec, counting from 1, and how it ended: what a
-    // replay of its input from the start point must give again.
-    var first_crash: ?u64 = null;
-    var first_result: fuzz.ExecResult = undefined;
     const start_ns = monoNs();
     const limit = opts.iters;
 
-    // Input-to-state (FZ-3): each queue entry, oldest first, through the
-    // stage (ladybug.emu.i2s.Stage), every other exec while it has work --
-    // the rest are havoc, so a check the stage cannot see past (a bit
-    // test) is still mutated at.
-    var stage = ladybug.emu.i2s.Stage.init(gpa, I2S_CAP);
-    defer stage.deinit();
     if (opts.cmplog) for (queue.items) |q| try stage.add(q);
     var havoc_turn = false;
     var i2s_execs: u64 = 0;
-    var i2s_finds: u64 = 0;
 
     // Crash triage (FZ-5): the image's code, for telling a wild pc.
     const code = try ladybug.emu.sanitizer.codeRanges(gpa, session.image.bytes);
     defer gpa.free(code);
-    var triage: ?FuzzTriage = if (opts.triage or opts.json) FuzzTriage.init(gpa, fz, session, code) else null;
-    defer if (triage) |*t| t.deinit();
+    if (opts.triage or opts.json) triage = FuzzTriage.init(gpa, fz, session, code);
 
     var i: u64 = 0;
     while (limit == 0 or i < limit) : (i += 1) {
@@ -323,35 +641,34 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
         const replay = if (step) |st| st.kind == .baseline or st.kind == .log else false;
         const from_i2s = if (step) |st| st.kind == .candidate else false;
 
-        // Save a crash or a queue input only when it reached new code, so
-        // the output dirs hold distinct paths rather than thousands of
-        // near-identical mutations (and, with --stop-on-crash, the crash).
-        const first = r.outcome == .crash and first_crash == null;
-        if (first) {
-            first_crash = i + 1;
-            first_result = r;
-        }
-        if (r.outcome == .crash) if (triage) |*t| try t.note(i + 1, input, r);
-        if ((r.new_edges > 0 and !(replay and r.outcome != .crash)) or (first and opts.stop_on_crash)) {
-            if (r.outcome == .crash) {
-                crashes += 1;
-                try writeCase(io, crash_path, crashes, input, err);
-            } else {
-                saved += 1;
-                if (from_i2s) i2s_finds += 1;
-                try queue.append(gpa, try gpa.dupe(u8, input));
-                try writeCase(io, queue_path, saved, input, err);
-                if (opts.cmplog) try stage.add(queue.items[queue.items.len - 1]);
-            }
-        }
-        if (first and opts.stop_on_crash) {
+        if (try camp.account(i + 1, input, r, replay, from_i2s)) {
             i += 1;
             break;
         }
         if (i != 0 and i % 2000 == 0) try report(err, i, fz, monoNs() - start_ns);
+        if (solver) |*sv| {
+            sv.stale = if (r.new_edges > 0) 0 else sv.stale + 1;
+            if (sv.stale >= opts.solve_stalled) {
+                sv.stale = 0;
+                switch (try sv.handOff(&camp, io, &i, limit)) {
+                    .go_on => {},
+                    .stop => {
+                        i += 1;
+                        break;
+                    },
+                    .failed => return execFailed(err, fz, runner.failed.?),
+                }
+            }
+        }
     }
     try report(err, i, fz, monoNs() - start_ns);
+    const saved = camp.saved;
+    const crashes = camp.crashes;
+    const first_crash = camp.first_crash;
+    const first_result = camp.first_result;
+    const i2s_finds = camp.i2s_finds;
     if (opts.cmplog) try err.print("  cmplog: {d} input-to-state execs, {d} of them finds\n", .{ i2s_execs, i2s_finds });
+    if (solver) |*sv| try sv.writeText(err);
     // Persist any MMIO models discovered during the run.
     session.saveModels(io) catch |e| try err.print("  could not write MMIO models: {t}\n", .{e});
     // The campaign's numbers, before triage runs anything.
@@ -387,6 +704,10 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
             try jw.objectField("finds");
             try jw.write(i2s_finds);
             try jw.endObject();
+        }
+        if (solver) |*sv| {
+            try jw.objectField("solve");
+            try sv.writeJson(&jw, &opts);
         }
         if (triage) |*t| {
             try jw.objectField("triage_execs");

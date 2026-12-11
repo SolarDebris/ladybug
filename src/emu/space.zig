@@ -200,7 +200,16 @@ pub const InputStream = struct {
         set: []const u64,
     };
 
-    pub const Take = struct { pos: usize, len: u8, by: Consumer, xform: Transform = .none };
+    pub const Take = struct {
+        pos: usize,
+        len: u8,
+        by: Consumer,
+        xform: Transform = .none,
+        /// A typed input's named stream the bytes are of, `pos` in its
+        /// record's data (a device saying what it hands the guest:
+        /// `dev:fuzz_took`); empty: this stream's own `data`.
+        stream: []const u8 = "",
+    };
     pub const Watch = struct { ctx: *anyopaque, took: *const fn (ctx: *anyopaque, t: Take) void };
 
     pub const Live = struct {

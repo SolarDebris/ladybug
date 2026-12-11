@@ -1110,6 +1110,18 @@ pub const FuzzOptions = struct {
     /// `--triage`: deduplicate, minimise and classify the crashes after
     /// the campaign (PLAN.md M28 FZ-5). On under `--json`.
     triage: bool = false,
+    /// `--solve-stalled N`: after N execs in a row without new coverage,
+    /// a queue entry goes to the solver and the answers are run (PLAN.md
+    /// M33 FT-13 S5). 0: never -- the campaign is the one it was.
+    solve_stalled: u64 = 0,
+    /// `--solve-queries Q`: the queries one hand-off asks, at most.
+    solve_queries: ?u64 = null,
+    /// `--solver CMD`: who answers them. Empty (or `none`): the in-tree
+    /// enumeration, whatever is installed -- a campaign does not depend
+    /// on the host's PATH.
+    solver: []const u8 = "",
+    /// `--sym-timeout MS`: per query, for `--solver`.
+    sym_timeout: ?u64 = null,
     plugin_buf: [MAX_PLUGINS][]const u8 = undefined,
     plugin_len: usize = 0,
 
@@ -1242,6 +1254,33 @@ pub const fuzz_table = [_]Row(FuzzOptions){
     \\                         crashes (stop kind, backtrace), minimise and
     \\                         classify each, into <out>/triage/ (always with
     \\                         --json, as its "crashes")
+    },
+    .{ .names = &.{"--solve-stalled"}, .value = true, .set = F.addr("solve_stalled"), .help =
+    \\      --solve-stalled N  standalone: after N execs in a row without new
+    \\                         coverage, the queue entries not yet done are
+    \\                         run concolically, the newest first, and the
+    \\                         branches on their paths solved the other way
+    \\                         (--solve-queries); each answer is an input,
+    \\                         run at once (every such run counts against
+    \\                         --iters); the input on "unmapped": "fuzz", the
+    \\                         console with --console-input, a typed input's
+    \\                         streams
+    },
+    .{ .names = &.{"--solve-queries"}, .value = true, .set = F.addr("solve_queries"), .help =
+    \\      --solve-queries Q  ask at most Q queries per hand-off [default: 64]
+    },
+    .{ .names = &.{"--solver"}, .value = true, .set = F.str("solver"), .help =
+    \\      --solver CMD       the SMT solver for --solve-stalled (z3: one
+    \\                         process; another: its query file appended)
+    \\                         [default: none, the in-tree enumeration (queries
+    \\                         over at most 16 bits) -- never the PATH's or
+    \\                         $LADYBUG_SMT's, so a campaign is the same
+    \\                         wherever it runs]
+    },
+    .{ .names = &.{"--sym-timeout"}, .value = true, .set = F.addr("sym_timeout"), .help =
+    \\      --sym-timeout MS   --solver's time per query [default: 10000]; a
+    \\                         query that times out is counted, and makes the
+    \\                         campaign depend on the host's speed
     },
     .{ .names = &.{"--json"}, .set = F.on("json"), .help =
     \\      --json             standalone: the result as one JSON object on stdout
@@ -2201,6 +2240,14 @@ test "fuzz parses its modes and start points" {
     try testing.expect(!seeded.cmplog and !seeded.sanitize and !seeded.triage);
     const fz3 = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--cmplog", "--sanitize", "--triage", "fw.elf" }, &diag);
     try testing.expect(fz3.cmplog and fz3.sanitize and fz3.triage);
+    try testing.expectEqual(0, a.solve_stalled);
+    const sv = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--solve-stalled", "200", "--solve-queries", "16", "--solver", "z3", "--sym-timeout", "500", "fw.elf" }, &diag);
+    try testing.expectEqual(200, sv.solve_stalled);
+    try testing.expectEqual(@as(?u64, 16), sv.solve_queries);
+    try testing.expectEqualStrings("z3", sv.solver);
+    try testing.expectEqual(@as(?u64, 500), sv.sym_timeout);
+    try testing.expectEqual(@as(?u64, null), a.solve_queries);
+    try testing.expectEqualStrings("", a.solver);
     const b = try parseFuzz(&.{ "--machine", "m.json", "--afl", "--start", "mmio=uart0", "fw.elf", "@@" }, &diag);
     try testing.expect(b.afl);
     try testing.expectEqualStrings("uart0", b.start.mmio);

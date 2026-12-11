@@ -1607,6 +1607,30 @@ pub const Session = struct {
 
     /// Write discovered/edited models back to the model file, so new sites
     /// persist across runs like Fuzzware's config.yml.
+    /// The MMIO model registry, made now if the session was created
+    /// without one (the C API's machines: `lb_solve`'s `mmio`, which
+    /// drops it again with `dropModels`). While it is there, unmapped
+    /// reads under the `fuzz` policy go through its sites' models, as
+    /// with `--mmio-models`.
+    pub fn ensureModels(self: *Session) *emu.mmio_model.Registry {
+        if (self.models == null) {
+            self.models = emu.mmio_model.Registry.init(self.gpa);
+            self.sys.space.models = &self.models.?;
+        }
+        return &self.models.?;
+    }
+
+    /// Undo `ensureModels`: the registry and every model in it go, and
+    /// unmapped reads take the fuzz input directly again. Only for a
+    /// registry `ensureModels` made (the caller knows).
+    pub fn dropModels(self: *Session) void {
+        if (self.models) |*m| {
+            self.sys.space.models = null;
+            m.deinit();
+            self.models = null;
+        }
+    }
+
     pub fn saveModels(self: *Session, io: Io) !void {
         if (self.models) |*m| {
             if (self.models_path.len > 0) try m.saveFile(io, self.models_path);
