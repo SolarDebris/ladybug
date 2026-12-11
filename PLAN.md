@@ -8817,6 +8817,18 @@ and are kept, so they have gaps.
   table); ISR from the GIC's lines; `hypInterrupts` (HCR.IMO/FMO routing,
   written and unit-free so far) then gets its test; t_gic and t_timer as
   designed, and t_cp15 drops its CRn 12/14 exclusions.
+  *Stage 3 A-B's merge gate and proofreading (2026-12-10):* the full gate
+  on a63ec03 (FT-12 Ethernet, the R52's stages A-B, the solver-timeout
+  test naming its step; against 9ffb434's ReleaseFast, z3 on PATH): 0
+  failed, 0 skipped, r52 6/6 (unit passed this time). Proofreading
+  confirmed, a fix in hand: a stale s2_fault sends an EL1 alignment fault
+  to Hyp; run_arch.py's new fold hides an extra traceless instruction on
+  every suite; LDRT/STRT in Hyp refused by stage 2 report EC 0x24, QEMU
+  0x25; MRRC/MCRR never UNDEF on the R52 (about 220 encodings read 0,
+  HTTBR/VTTBR from SVC among them); PMUSERENR, PMCNTENSET/PMINTENSET bit
+  31 read 0 where QEMU keeps them; the snapshot layout of every A-profile
+  core changed (earlier snapshots refused, cleanly). The PMSAv8 lookup,
+  Hyp's vectors and syndromes, and the shared paths on other cores held.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
