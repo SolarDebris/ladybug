@@ -1,0 +1,89 @@
+t_mpu2: hmpuir 00000010
+t_mpu2: hsctlr 00000001
+t_mpu2: nobg rd fb000010
+t_mpu2: hsr 9600000c
+t_mpu2: hfar 28000000
+t_mpu2: hpfar 00000000
+t_mpu2: nobg wr fb000010
+t_mpu2: hsr 9600004c
+t_mpu2: hfar 28000000
+t_mpu2: hpfar 00000000
+t_mpu2: nobg ex fb00000c
+t_mpu2: hsr 8600000c
+t_mpu2: hfar 28002000
+t_mpu2: hpfar 00000000
+t_mpu2: ro rd 11111111
+t_mpu2: ro wr fb000010
+t_mpu2: hsr 9600004c
+t_mpu2: hfar 28000000
+t_mpu2: hpfar 00000000
+t_mpu2: xn ex fb00000c
+t_mpu2: hsr 8600000c
+t_mpu2: hfar 28000000
+t_mpu2: hpfar 00000000
+t_mpu2: ap0 ex 00000001
+t_mpu2: ap0 wr 00000000
+t_mpu2: bg rd 00000000
+t_mpu2: hprenr 0000001f
+t_mpu2: hprenr2 0000000f
+t_mpu2: hprlar4 28002fc0
+t_mpu2: off rd fb000010
+t_mpu2: hsr 9600000c
+t_mpu2: hfar 28002000
+t_mpu2: hpfar 00000000
+t_mpu2: hprbar5 28005003
+t_mpu2: hprlar5n 28005fc1
+t_mpu2: r5 rd 00000000
+t_mpu2: hprselr 00000005
+t_mpu2: s2 rd 11111111
+t_mpu2: s2 ldrt 22222222
+t_mpu2: s2 none fb000014
+t_mpu2: hsr 9181000c
+t_mpu2: hfar 28008000
+t_mpu2: hpfar 00280080
+t_mpu2: s2 none r9 fb000014
+t_mpu2: hsr 9389000c
+t_mpu2: hfar 28008008
+t_mpu2: hpfar 00280080
+t_mpu2: s2 ldrsh fb000014
+t_mpu2: hsr 9361000c
+t_mpu2: hfar 28008002
+t_mpu2: hpfar 00280080
+t_mpu2: s2 ldr16 fb000014
+t_mpu2: hsr 9181000c
+t_mpu2: hfar 28008004
+t_mpu2: hpfar 00280080
+t_mpu2: s2 strb fb000014
+t_mpu2: hsr 9100004c
+t_mpu2: hfar 28008001
+t_mpu2: hpfar 00280080
+t_mpu2: s2 wb fb000014
+t_mpu2: hsr 9200000c
+t_mpu2: hfar 28008000
+t_mpu2: hpfar 00280080
+t_mpu2: s2 ex fb000014
+t_mpu2: hsr 8200000c
+t_mpu2: hfar 28002000
+t_mpu2: hpfar 00280020
+t_mpu2: s2 ap0 fb000014
+t_mpu2: hsr 9181000c
+t_mpu2: hfar 28002000
+t_mpu2: hpfar 00280020
+t_mpu2: s1 ro wr fad00000
+t_mpu2: fsr 00000a0c
+t_mpu2: far 28000000
+t_mpu2: s1 none fad00000
+t_mpu2: fsr 0000020c
+t_mpu2: far 28008000
+t_mpu2: s1 ok s2 no fb000014
+t_mpu2: hsr 9381000c
+t_mpu2: hfar 28008000
+t_mpu2: hpfar 00280080
+t_mpu2: dc s1off fb000014
+t_mpu2: hsr 9381000c
+t_mpu2: hfar 28008000
+t_mpu2: hpfar 00280080
+t_mpu2: dc rd 22222222
+t_mpu2: no s2 00000000
+t_mpu2: counts 00160200
+DONE 24ee6fc2

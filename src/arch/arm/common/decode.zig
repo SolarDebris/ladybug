@@ -291,6 +291,17 @@ pub const Op = enum {
     /// op2 (`imm` the field mask, bit 0 c, 1 x, 2 s, 3 f).
     mrs_psr,
     msr_psr,
+    /// Banked MRS/MSR (ARMv8, or ARMv7 with the Virtualization
+    /// Extensions): `rd` (MRS) or op2's register (MSR) with the register R
+    /// (`imm2`) and SYSm (`list`) name -- another mode's r8-r14 or SPSR,
+    /// ELR_hyp. `imm` keeps bits 19:16 (MSR's mask field), which is what
+    /// the A32 forms meant when ladybug decoded them as `mrs_psr` /
+    /// `msr_psr`, as it still lifts them on a core without Hyp mode.
+    mrs_bank,
+    msr_bank,
+    /// ERET (A32; ARMv7VE on): SUBS PC, LR, #0 everywhere but Hyp mode,
+    /// where it returns to ELR_hyp. Lifted only for a core with Hyp mode.
+    eret,
     /// BLX <label>: a call that switches between ARM and Thumb state.
     blx_i,
     /// Advanced SIMD: a data-processing instruction or a core-register
@@ -588,6 +599,34 @@ fn systemA(hw1: u16, hw2: u16) ?Insn {
     const raw = (@as(u32, hw1) << 16) | hw2;
     var i = Insn{ .op = .undefined, .len = 4, .raw = raw };
     // MRS Rd, <psr>: 1111 0011 111R 1111 | 1000 Rd 00x0 0000.
+    // MRS Rd, <banked>: 1111 0011 111R M1 | 1000 Rd 001M 0000 (QEMU's
+    // MRS_bank; SYSm M:M1). Lifted only for a core with Hyp mode.
+    if (hw1 & 0xffe0 == 0xf3e0 and hw2 & 0xf0ef == 0x8020) {
+        i.op = .mrs_bank;
+        i.rd = reg(hw2, 8);
+        i.imm2 = bit(hw1, 4);
+        i.list = @intCast((@as(u32, bit(hw2, 4)) << 4) | bits(hw1, 3, 0));
+        if (i.rd == 15) i.op = .undefined;
+        return i;
+    }
+    // MSR <banked>, Rn: 1111 0011 100R Rn | 1000 M1 001M 0000.
+    if (hw1 & 0xffe0 == 0xf380 and hw2 & 0xf0ef == 0x8020) {
+        const rn = reg(hw1, 0);
+        if (rn == 15) return i;
+        i.op = .msr_bank;
+        i.imm2 = bit(hw1, 4);
+        i.list = @intCast((@as(u32, bit(hw2, 4)) << 4) | bits(hw2, 11, 8));
+        i.op2 = .{ .reg = .{ .rm = rn } };
+        return i;
+    }
+    // HVC #imm16: 1111 0111 1110 imm4 | 1000 imm12. Lifted only for a
+    // core with Hyp mode (UNDEFINED otherwise, as before).
+    if (hw1 & 0xfff0 == 0xf7e0 and hw2 & 0xf000 == 0x8000) {
+        i.op = .hvc;
+        i.imm = (bits(hw1, 3, 0) << 12) | bits(hw2, 11, 0);
+        i.imm2 = 1; // T32's: the lifter's mark
+        return i;
+    }
     if (hw1 & 0xffef == 0xf3ef and hw2 & 0xf000 == 0x8000 and hw2 & 0xdf == 0) {
         if (bit(hw2, 5) == 1) return i;
         i.op = .mrs_psr;

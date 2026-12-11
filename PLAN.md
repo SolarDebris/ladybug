@@ -8675,6 +8675,148 @@ and are kept, so they have gaps.
   on the new and the previous build all match QEMU. render and arch
   rerun on the same build: render 127 identical, every arch suite full,
   0 failed, 0 skipped. t_el2c kept as a possible flake under load.
+
+  *Design, stage 3 in detail (2026-12-10).* The reference is QEMU 11.1.1's
+  mps3-an536 (hw/arm/mps3r.c) and cortex_r52_initfn, with ptw.c's
+  pmsav8_mpu_lookup / get_phys_addr_twostage, helper.c's pmsav8r_cp_reginfo,
+  el2 registers, take_aarch32_exception and arm_cpu_do_interrupt_aarch32_hyp,
+  op_helper.c's msr_banked/mrs_banked and pre_hvc, and arm_gicv3_cpuif.c's
+  AArch32 views; compared by tests/firmware/arch/r52 (`arch-r52`) through
+  oracle_a32.py on `qemu-system-arm -M mps3-an536` (one core), traced
+  instruction for instruction as the r5 suite is.
+  **The core.** Still the A-profile frontend: `Model.named("cortex-r52")`
+  is ARMv8 AArch32 (arch .v8a, SDIV/UDIV, CRC32; VFPv5/NEON D32 with QEMU's
+  FPSID/MVFR0-2) with three new fields every other model leaves zero:
+  `pmsa8` (the EL1 MPU is PMSAv8-32, `pmsa` = 16 regions), `hregions`
+  (the EL2 MPU, 16) and `el2` (Hyp mode). Every new branch is behind one of
+  them, so the A-profile and R5 traces cannot move. Hyp mode (0x1a) is a
+  seventh bank (SP_hyp, SPSR_hyp; LR is User's, as QEMU's r14_bank_number),
+  with ELR_hyp beside the banks; reset is in Hyp with A, I, F masked and the
+  QEMU reset values (SCTLR 0x30c50838, HSCTLR 0). Exceptions taken to Hyp
+  as arm_cpu_do_interrupt_aarch32_hyp: HVBAR + 0x04 UNDEF, 0x08 SVC/HVC,
+  0x0c/0x10 aborts (HIFAR/HDFAR), 0x18/0x1c IRQ/FIQ, and 0x14 for any
+  synchronous exception from below EL2; ELR_hyp the preferred return
+  address (offset 0), SPSR_hyp, A/I/F set, T from HSCTLR.TE, E from
+  HSCTLR.EE, HSR the syndrome QEMU builds (EC/IL/ISS: uncategorized,
+  SVC/HVC with imm16, WFx, aborts with WnR and the long-format FSC). What
+  goes to Hyp: anything raised in Hyp mode, HVC (pre_hvc: HCR.HCD makes it
+  UNDEFINED), WFI/WFE from EL1/EL0 under HCR.TWI/TWE, and EL2 MPU (stage
+  2) faults; everything else is taken at EL1 as on the R5. ERET (A32, and
+  T32's SUBS PC, LR, #0) in Hyp returns to ELR_hyp with SPSR_hyp; a CPSR
+  write by MSR or CPS into or out of Hyp is ignored (bad_mode_switch; QEMU
+  also sets PSTATE.IL, which ladybug does not model: finding (12)).
+  Banked MRS/MSR (ELR_hyp, SPSR_<mode>, r8-r14 of another mode) decode in
+  A32 and T32 for the R52 alone, with msr_mrs_banked_exc_checks' UNDEFs
+  (QEMU also takes them on `-cpu max`; ladybug's v8a32 keeps UNDEFing
+  them, noted under this item).
+  **The MPUs.** A new src/arch/arm/a/pmsa8.zig: PRBAR/PRLAR[16] with
+  PRSELR, HPRBAR/HPRLAR[16] with HPRSELR and HPRENR, as QEMU stores them,
+  and pmsav8_mpu_lookup for the A/R profile -- 64-byte granule, two hits
+  a permission fault, AP by simple_ap_to_rw_prot (EL0 by PL0, EL2's by
+  `mmu_idx != E2`), XN, SCTLR.WXN, UWXN as PXN at EL1, the default map
+  under BR (EL1: SCTLR, EL2: HSCTLR; never for stage 2), MAIR/HMAIR
+  stored only. The regime is the core's: Hyp uses the EL2 MPU (HSCTLR.M);
+  EL1/EL0 the EL1 MPU (SCTLR.M; HCR.DC turns it off), then, with HCR.VM
+  (or DC), the EL2 MPU as stage 2 on the same address, permissions ANDed
+  (get_phys_addr_twostage). A stage-1 fault is an EL1 abort with
+  DFSR/IFSR in the long format (PMSAv8 is always LPAE-format: 0x20c,
+  permission level 0); a stage-2 fault goes to Hyp with HPFAR (the
+  address's page << 4), HDFAR/HIFAR and HSR, whose ISS for a single
+  load/store without writeback has QEMU's ISV/SAS/SSE/SRT (decoded again
+  from the faulting instruction at the abort). Pages: QEMU's PMSA 1 KiB
+  split as the R5's; `probe` caches a data page only where neither MPU
+  has an edge inside it; any MPU, SCTLR/HSCTLR or HCR write flushes the
+  fast path and the block cache, and the privilege key gains Hyp.
+  **CP15.** A table for the R52, built as t_cp15 on QEMU reads and writes
+  it (the R5's way): the ID space (MIDR 0x411fd133, CTR, MPUIR, HMPUIR,
+  QEMU's ID registers, VPIDR/VMPIDR), SCTLR/HSCTLR, ACTLR/HACTLR (0),
+  CPACR, HCR/HCR2, HSTR, HCPTR, HDCR, HACR (stored), DFSR/IFSR/DFAR/IFAR,
+  HSR/HDFAR/HIFAR/HPFAR, MAIR0/1, HMAIR0/1, AMAIR/HAMAIR, VBAR/HVBAR, the
+  thread IDs and HTPIDR, PRSELR/PRBAR/PRLAR and the PRBARn/PRLARn
+  aliases, the EL2 set and its HPRBARn/HPRLARn, the barriers and cache
+  maintenance as NOPs, the IMP_ registers QEMU's cortex_r52_cp_reginfo
+  has (RAZ/WI). PL1 registers at EL0 and PL2 registers below EL2 UNDEF.
+  **Interrupts and time.** The GICv3 the AArch64 frontend has
+  (gic.zig's `createV3`), allowed on the A profile for the R52: the
+  distributor at 0xf0000000 and the redistributor at 0xf0100000 with
+  QEMU's 96 SPIs (GICD_TYPER as QEMU's for 128 interrupts), and the CPU
+  interface through CP15's AArch32 encodings of the ICC_* registers
+  (c12's IAR/EOIR/HPPIR/BPR/CTLR/SRE/IGRPEN/RPR/DIR/AP, c4,c6 PMR, MCRR
+  c12 SGI0R/SGI1R/ASGI1R, ICC_HSRE), calling the same `icc*` functions.
+  IRQ/FIQ are taken at EL1, or at Hyp with HCR.IMO/FMO (masked by CPSR.I
+  only at Hyp then). The generic timer is the A profile's (timer.zig) at
+  QEMU's CNTFRQ (0x03b9aca0 as reset), its PPIs 30 (physical), 27
+  (virtual) and 26 (Hyp) as mps3r.c wires them, with CNTHCTL, CNTVOFF and
+  the Hyp timer registers.
+  **Board.** tests/firmware/machines/mps3-an536.json: ATCM (32 KiB at 0),
+  BRAM (512 KiB at 0x10000000), DDR (64 MiB of QEMU's 3 GiB at
+  0x20000000, where the tests load), the per-CPU RAM page at 0xe7c01000,
+  the per-CPU CMSDK UART0 at 0xe7c00000 (plugins/cmsdk_uart.lua, polled),
+  the GICv3; the rest unmapped (logged). One core: the second is powered
+  off in QEMU unless -smp 2, and is out of scope here (written down).
+  **The suite.** tests/firmware/arch/r52, an r5-style runtime that starts
+  in Hyp, sets HVBAR, and either stays (EL2 tests) or drops to SVC with
+  ELR_hyp/SPSR_hyp and ERET: t_hyp (reset state, Hyp's exceptions: UNDEF,
+  SVC, HVC from Hyp and from SVC, HCR.HCD, HCR.TWI, banked MRS/MSR, ERET
+  to SVC/System/User in ARM and Thumb), t_mpu (EL1 PMSAv8: regions,
+  overlap, AP 0-3 at EL1 and EL0, XN, WXN, UWXN, BR, disabled regions,
+  the PRBARn aliases, MAIR stored, fault status), t_mpu2 (EL2's MPU for
+  Hyp; HCR.VM's stage 2 under EL1: a stage-2 data and prefetch abort to
+  Hyp with HSR/HPFAR/HDFAR, permissions ANDed), t_gic (an SPI and an SGI
+  through the AArch32 ICC registers at EL1, and at Hyp under HCR.IMO) and
+  t_timer (the physical and virtual timers' PPIs). Staged and committed
+  in that order: Hyp and the EL1 MPU; EL2's MPU; the GIC and timer.
+  Out of scope: the second core, the TCMs as TCMs (plain RAM, as QEMU),
+  HSTR/HCPTR/HCR trap bits beyond the ones named (stored only), the
+  virtual GIC interface and HCR's virtual interrupts, the dual timer,
+  watchdog, SCC, FPGAIO, the shared UARTs' interrupts.
+
+  *Stages A and B done (2026-12-10).* The cortex-r52 model, Hyp mode and
+  both MPUs as designed above; the board without its GIC (256 MiB of DDR
+  rather than 64). The CP15 table was read off QEMU rather than its
+  source: t_cp15 writes each of the 16384 MRC encodings into RAM and runs
+  it in Hyp and in SVC mode, then writes each readable register back
+  (writable or not), each other CRn 7/8/12 encoding with 0 (the
+  operations), and in Hyp mode all ones and zero into each writable one
+  (the bits kept); its 734 lines are QEMU's. The GIC's registers (CRn 12
+  CRm 8 up, ICC_PMR) and the timer's (CRn 14) are left to stage C's
+  tests. The suite: t_cp15, t_hyp, t_mpu and t_mpu2, the MPU ones also as
+  Thumb (t_mpu_t, t_mpu2_t: a 16-bit load's stage-2 syndrome has IL
+  clear); every one's UART is QEMU's and its trace QEMU's instruction for
+  instruction (`arch-r52`). ATS1C*/ATS12NSO*/ATS1H* fill PAR as
+  do_ats_write does for PMSAv8 (always the long format: the page, NS,
+  MAIR's attribute and SH, or F with the permission status). Findings:
+  (a) QEMU takes a region's SH from PRLAR bits 4:3 (overlapping
+  AttrIndx's top bit), where the architecture has PRBAR[4:3]; ladybug
+  does as QEMU (t_mpu's `par cpr` shows it). (b) PSTATE.IL is not
+  modelled: a refused mode switch into or out of Hyp leaves the mode, as
+  QEMU, but QEMU then takes the next instruction as an Illegal State
+  UNDEF; t_hyp does not exercise it. (c) QEMU's `-cpu max` (v8a32) and
+  A15 accept banked MRS/MSR and ERET (and T32 HVC on max); ladybug lifts
+  them only for a core with `el2` -- elsewhere A32's banked forms lift as
+  the plain MRS/MSR they always did and T32's stay UNDEFINED, so no trace
+  moved. (d) The performance monitors read as zero, writes ignored:
+  QEMU's R52 has no PMU feature (PMCR 0, no event counters), but its
+  cycle counter would count after PMCR.E and PMCNTENSET.C. (e) Trap bits
+  stored only: HSTR, HCPTR, HDCR, and HCR's but VM, FMO, IMO, DC, TWI,
+  TWE, HCD (TGE, TSC, TID*, TVM, TPC, ... are not acted on). (f) A
+  stage-2 abort of LDA/STL and the like carries no AR/ISS (QEMU's
+  ISSIsAcqRel). (g) ATS12NSO* under stage 2 reports stage 1's
+  attributes (QEMU combines both stages').
+  *Left for stage C* (not started; the board has no GIC, so ISR reads 0
+  and CRn 14 reads as the A profile's timer without one, zero): gic.zig's
+  GICv3 with QEMU's 128 interrupts (`N` is 288 today: GICD_TYPER and
+  the SPI registers past 128, RAZ/WI in QEMU, need a per-board count)
+  allowed on the A profile (frontend.zig refuses it); the AArch32 ICC
+  encodings (c12 CRm 8-12, c4 c6 0, MCRR c12 SGIs, ICC_HSRE) onto the
+  `icc*` calls a64/cpu.zig makes, and QEMU's ICH_* registers at Hyp (the
+  virtual interface reads as t_cp15's scan showed: ICH_VTR 0x90b80003,
+  ICH_VMCR 0x004c0008, ICC_HSRE 0xf; read them off QEMU as t_cp15 does);
+  the Hyp timer (CNTHP_TVAL/CTL/CVAL, PPI 26) and CNTHCTL (0xfff kept)
+  and CNTVOFF; CNTFRQ readable at EL1, writable at Hyp only (done in the
+  table); ISR from the GIC's lines; `hypInterrupts` (HCR.IMO/FMO routing,
+  written and unit-free so far) then gets its test; t_gic and t_timer as
+  designed, and t_cp15 drops its CRn 12/14 exclusions.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console

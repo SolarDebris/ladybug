@@ -620,18 +620,20 @@ fn misc(arch: Arch, x: u32) Insn {
     switch (op2) {
         0b000 => {
             if (bit(x, 21) == 0) {
-                // MRS Rd, CPSR/SPSR
-                i.op = .mrs_psr;
+                // MRS Rd, CPSR/SPSR (or, with bit 9, a banked register)
+                i.op = if (bit(x, 9) == 1) .mrs_bank else .mrs_psr;
                 i.rd = reg(x, 12);
                 i.imm2 = bit(x, 22);
                 if (i.rd == PC) return undef(x);
             } else {
-                // MSR <psr>_<fields>, Rm
-                i.op = .msr_psr;
+                // MSR <psr>_<fields>, Rm (or, with bit 9, a banked register)
+                i.op = if (bit(x, 9) == 1) .msr_bank else .msr_psr;
                 i.imm2 = bit(x, 22);
                 i.imm = bits(x, 19, 16);
                 i.op2 = .{ .reg = .{ .rm = reg(x, 0) } };
             }
+            // SYSm: bit 8 above bits 19:16 (QEMU's %sysm).
+            i.list = @intCast((@as(u32, bit(x, 8)) << 4) | bits(x, 19, 16));
         },
         0b001 => {
             if (op == 0b01) {
@@ -675,6 +677,10 @@ fn misc(arch: Arch, x: u32) Insn {
             i.rm = reg(x, 0);
             i.rn = reg(x, 16);
             if (i.rd == PC or i.rm == PC or i.rn == PC) return undef(x);
+        },
+        0b110 => {
+            // ERET: cond 0001 0110 0000 0000 0000 0110 1110.
+            if (op == 0b11 and arch.atLeast(.v7a) and x & 0x0fff_ffff == 0x0160_006e) i.op = .eret;
         },
         0b111 => {
             if (op == 0b10 and arch.atLeast(.v7a) and bits(x, 31, 28) == 0xe) {
@@ -1298,4 +1304,30 @@ test "ARMv8-A's AArch32 additions decode on ARMv8 alone and print as capstone do
         }
     }
     try testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "A32 and T32 banked MRS/MSR, ERET and T32 HVC (the Virtualization Extensions)" {
+    // mrs r5, sp_svc: R 0, SYSm 0x13 (bit 8 and bits 19:16).
+    var i = decodeA32(.v8a, 0xe1035300);
+    try testing.expectEqual(Op.mrs_bank, i.op);
+    try testing.expectEqual(.{ 5, 0, 0x13 }, .{ i.rd, i.imm2, i.list });
+    // msr spsr_fiq, r1: R 1, SYSm 0x0e; the mask field kept for the old lifting.
+    i = decodeA32(.v8a, 0xe16ef201);
+    try testing.expectEqual(Op.msr_bank, i.op);
+    try testing.expectEqual(.{ 1, 0x0e, 0xe }, .{ i.imm2, i.list, i.imm });
+    // mrs r1, elr_hyp: R 0, SYSm 0x1e.
+    i = decodeA32(.v8a, 0xe10e1300);
+    try testing.expectEqual(.{ Op.mrs_bank, 0x1e }, .{ i.op, i.list });
+    // eret, from ARMv7 on; a plain MRS stays one.
+    try testing.expectEqual(Op.eret, decodeA32(.v8a, 0xe160006e).op);
+    try testing.expectEqual(Op.undefined, decodeA32(.v5te, 0xe160006e).op);
+    try testing.expectEqual(Op.mrs_psr, decodeA32(.v8a, 0xe10f0000).op);
+    // T32: mrs r1, lr_irq (f3e0 8130); msr sp_und, r2 (f382 8730); hvc #0x1234.
+    i = decode.decodeWith(.a_v7a, null, 0xf3e0, 0x8130, false);
+    try testing.expectEqual(.{ Op.mrs_bank, 1, 0x10 }, .{ i.op, i.rd, i.list });
+    i = decode.decodeWith(.a_v7a, null, 0xf382, 0x8730, false);
+    try testing.expectEqual(.{ Op.msr_bank, 0x17 }, .{ i.op, i.list });
+    try testing.expectEqual(2, i.op2.reg.rm);
+    i = decode.decodeWith(.a_v7a, null, 0xf7e1, 0x8234, false);
+    try testing.expectEqual(.{ Op.hvc, 0x1234, 1 }, .{ i.op, i.imm, i.imm2 });
 }

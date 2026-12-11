@@ -42,6 +42,7 @@ BOARD_UART = {
     "realview-pb-a8": 0x10009000,
     "virt": 0x09000000,
     "xlnx-zcu102": 0xFF000000,
+    "mps3-an536": 0xE7C00000,
 }
 
 STATE_RE = re.compile(

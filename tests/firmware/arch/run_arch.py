@@ -4,7 +4,7 @@ run them on the right QEMU board, and diff UART against the recorded expected/
 output. A companion to the Cortex-M ../run.py; once ladybug grows each
 frontend, point --ladybug at it and this compares its output/trace instead.
 
-    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|v8a32|r5|a64|mips|mipsel|riscv|riscv64|xtensa|xtensa-lx106|x86|all] [--ladybug BIN]
+    arch/run_arch.py [--arch v6m|dspvfp|a32|v7a|v8a32|r5|r52|a64|mips|mipsel|riscv|riscv64|xtensa|xtensa-lx106|x86|all] [--ladybug BIN]
 
 Each arch declares its QEMU board, CPU and (proposed) ladybug trace format.
 With --ladybug, every test is also run through `ladybug emu` and its UART is
@@ -286,6 +286,15 @@ ARCHES = {
         oflags=["--mem", "256M", "--qemu", "qemu-system-aarch64",
                 "--qemu-args", "-smp 6 -global xlnx-zynqmp.boot-cpu=rpu-cpu[0]"],
         lmachine="../machines/zcu102-rpu.json"),
+    # ARMv8-R AArch32 (PLAN.md M33 FT-2 stage 3): the Cortex-R52, QEMU's
+    # mps3-an536 entering the ELF in Hyp mode on its first core.
+    "r52": dict(
+        dir="r52", make=["make", "-s"],
+        board="mps3-an536", qemu="qemu-system-arm", cpu=None, mem="3G",
+        elfs="build/*.elf",
+        trace="pc r0-r12 sp lr cpsr  (as A32)",
+        oracle="oracle_a32.py", omachine="mps3-an536", unicorn=False, oflags=["--mem", "3G"],
+        lmachine="../machines/mps3-an536.json"),
     # The M-profile MPU (PLAN.md M33 FT-2): one source tree, built for each
     # core QEMU has an MPU on, on the board that has it -- PMSAv7 on the
     # M3/M4/M7, PMSAv8 on the M33 and M55 (Secure state).
@@ -415,7 +424,11 @@ def fold_fetch_faults(ref, got):
     was taken). QEMU's oracle writes a line per instruction it executes,
     with the state before the next one -- so the branch's line already
     shows the abort taken, and the fetch has none. Where ladybug has that
-    pair and the oracle the one line, fold the pair into it."""
+    pair and the oracle the one line, fold the pair into it. An abort that
+    changes nothing a line shows (Hyp mode's own on the Cortex-R52: same
+    mode, A/I/F already set, ELR_hyp and HSR not traced) leaves the branch
+    lines equal and ladybug's fault line extra, its state the same as the
+    oracle's next line: drop it."""
     def split(line):
         pc, _, rest = line.partition(" ")
         return pc, rest
@@ -433,6 +446,11 @@ def fold_fetch_faults(ref, got):
             npc, nrest = split(got[j + 1])
             nxt = split(ref[i + 1])[0] if i + 1 < len(ref) else None
             if gpc == wpc and nrest == wrest and npc != nxt:
+                out.append(want)
+                j += 2
+                continue
+            _, grest = split(got[j])
+            if got[j + 1] == want and grest == wrest and gpc != wpc:
                 out.append(want)
                 j += 2
                 continue
