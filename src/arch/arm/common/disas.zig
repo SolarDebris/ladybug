@@ -48,9 +48,9 @@ fn bankedName(r: bool, sysm: u32) []const u8 {
         else => "?",
     };
     const names = [32][]const u8{
-        "r8_usr", "r9_usr", "r10_usr", "r11_usr", "r12_usr", "sp_usr", "lr_usr", "?",
-        "r8_fiq", "r9_fiq", "r10_fiq", "r11_fiq", "r12_fiq", "sp_fiq", "lr_fiq", "?",
-        "lr_irq", "sp_irq", "lr_svc", "sp_svc", "lr_abt", "sp_abt", "lr_und", "sp_und",
+        "r8_usr", "r9_usr", "r10_usr", "r11_usr", "r12_usr", "sp_usr", "lr_usr",  "?",
+        "r8_fiq", "r9_fiq", "r10_fiq", "r11_fiq", "r12_fiq", "sp_fiq", "lr_fiq",  "?",
+        "lr_irq", "sp_irq", "lr_svc",  "sp_svc",  "lr_abt",  "sp_abt", "lr_und",  "sp_und",
         "?",      "?",      "?",       "?",       "lr_mon",  "sp_mon", "elr_hyp", "sp_hyp",
     };
     return names[sysm & 31];

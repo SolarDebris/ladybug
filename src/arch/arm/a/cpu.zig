@@ -3064,7 +3064,6 @@ pub const Cpu = struct {
         return true;
     }
 
-
     /// The write side (false: UNDEFINED).
     fn pmsaCpWrite(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32, v: u32) bool {
         const c = &self.cp15;
