@@ -519,6 +519,8 @@ pub const Cpu = struct {
     unalign_trap: bool = false,
     exit_request: bool = false,
     last_retired: u64 = 0,
+    /// `takeExtraTicks`: zero between boundaries.
+    extra_ticks: u64 = 0,
 
     /// Everything that changes as the guest runs, with no pointers: what a
     /// snapshot captures (the M profile's `Core`).
@@ -570,6 +572,8 @@ pub const Cpu = struct {
             // Engine polls: set by a write inside a block, read at its end
             // (the session checks every block again after a restore).
             "tb_flush",
+            // Taken by the engine at the boundary that set it.
+            "extra_ticks",
             "remap",
             // The translation cache, flushed by `afterRestore`.
             "mmu_tlb",
@@ -1372,7 +1376,14 @@ pub const Cpu = struct {
             self.hypAbort(f);
             return null;
         }
-        if (self.cfg.model.arch.atLeast(.v7a)) self.setFaultRegs(f);
+        if (self.cfg.model.arch.atLeast(.v7a)) {
+            self.setFaultRegs(f);
+        } else if (f.kind == .fetch and at & 3 != 0 and self.state.ctl & CTL_T == 0) {
+            // Below ARMv7 no other abort writes its status here (a
+            // finding, PLAN.md M33 FT-2): QEMU's IFSR has the PC
+            // alignment fault's.
+            self.cp15.ifsr = mmu_mod.Fs.alignment & 0xf;
+        }
         if (f.kind == .fetch) {
             self.logFault(.pabt, at);
             self.takeException(.pabt, at +% 4);
@@ -1718,6 +1729,13 @@ pub const Cpu = struct {
     fn pcAlignment(self: *Cpu) ?Stop {
         const at = self.state.r[15];
         if (self.cfg.stop_on_fault) return .{ .unmapped_fetch = at };
+        // QEMU's block for it holds one instruction and the helper raises
+        // without rewinding: icount has it, though no instruction ran and
+        // the trace has no line (`takeExtraTicks`).
+        if (self.cfg.exact_time) {
+            self.extra_ticks += 1;
+            self.last_retired +%= 1;
+        }
         if (self.atHyp() or self.tge()) {
             self.logFault(.pabt, at);
             self.cp15.hyp.hifar = at;
@@ -1725,6 +1743,15 @@ pub const Cpu = struct {
             return null;
         }
         return self.onMemFault(.{ .kind = .fetch, .va = at, .pa = null, .pc = at, .err = error.Unaligned });
+    }
+
+    /// Time QEMU counts for an instruction that did not run (the PC
+    /// alignment fault's): the engine adds it to the clock at the boundary
+    /// that took the fault.
+    pub fn takeExtraTicks(self: *Cpu) u64 {
+        const k = self.extra_ticks;
+        self.extra_ticks = 0;
+        return k;
     }
 
     fn hBxWritePc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -2191,6 +2218,9 @@ pub const Cpu = struct {
                 else => if (crm == 0) self.cfg.model.midr else 0,
             },
             1 => self.sctlr,
+            // IFSR: the PC alignment fault's status (`onMemFault`); the
+            // other fault registers are not kept below ARMv7.
+            5 => if (crm == 0 and op2 == 1) self.cp15.ifsr else 0,
             // Test-and-clean the data cache: always clean (Z set in APSR).
             7 => if (crm == 10 or crm == 14) @as(u64, 1 << 30) else 0,
             else => 0,
@@ -2544,6 +2574,9 @@ pub const Cpu = struct {
                 // ARM926: V (13), I (12), R/S (9:8), B (7), C (2), A (1), M (0).
                 self.sctlr = v & 0x0000_3387;
                 self.syncUnalign();
+            },
+            5 => if (crm == 0 and op2 == 1) {
+                self.cp15.ifsr = v;
             },
             7 => if (crm == 0 and op2 == 4) {
                 self.sleeping = .wfi; // wait for interrupt
@@ -4397,13 +4430,20 @@ test "a PC that is not a multiple of four in ARM state is a PC alignment fault (
     try std.testing.expectEqual(@as(u32, 0x221), c.cp15.ifsr);
     try std.testing.expectEqual(@as(u32, 0x2800_0006), c.cp15.ifar);
     try std.testing.expectEqual(@as(u32, 0x2800_000a), c.state.r[14]);
-    // Under HCR.TGE: Hyp mode's trap vector.
+    // Under HCR.TGE: Hyp mode's trap vector. With exact time the fault
+    // takes one instruction's (QEMU's icount has its block), which the
+    // engine collects; without, none.
+    try std.testing.expectEqual(@as(u64, 0), c.takeExtraTicks());
+    c.cfg.exact_time = true;
     c.setMode(MODE_SVC);
     c.cp15.hyp.hcr = HCR_TGE;
     c.bxWritePc(0x2800_0002);
-    try std.testing.expect(c.beforeBlock(&space, 0, settle) == null);
+    try std.testing.expect(c.beforeBlock(&space, 100, settle) == null);
     try std.testing.expectEqual(@as(u32, 0x2000_1014), c.state.r[15]);
     try std.testing.expectEqual(@as(u32, 0x8a00_0000), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u64, 101), c.last_retired);
+    try std.testing.expectEqual(@as(u64, 1), c.takeExtraTicks());
+    try std.testing.expectEqual(@as(u64, 0), c.takeExtraTicks());
     // Thumb: bit 1 is an address.
     c.bxWritePc(0x2800_0003);
     try std.testing.expectEqual(@as(u32, 0x2800_0002), c.state.r[15]);

@@ -5,13 +5,17 @@
  * Hyp mode a prefetch abort at HVBAR + 0x0c with HSR 0x8a000000 (EC 0x22)
  * and HIFAR and ELR_hyp the PC; in SVC mode EL1's prefetch abort with
  * IFSR an alignment fault (long format) and IFAR the PC; in SVC mode
- * under HCR.TGE Hyp mode's trap vector with EC 0x22. */
+ * under HCR.TGE Hyp mode's trap vector with EC 0x22. QEMU's icount has
+ * the block that only faults as one instruction: CNTPCT across each case
+ * ("cnt") holds that. */
 #include "rt.h"
 
 #define N "t_pcalign"
+#define CNT() ({ u32 l_, h_; __asm__ volatile("mrrc p15, 0, %0, %1, c14" : "=r"(l_), "=r"(h_)); l_; })
 #define AREA 0x28000000u
 #define HCR_TGE (1u << 27)
 
+static u32 base;
 static volatile u32 ev_n, ev_off, ev_hsr, ev_elr, ev_far, ev_mode;
 static volatile u32 p_n, p_pc, p_ifsr, p_ifar, p_spsr;
 
@@ -62,6 +66,9 @@ static u32 go(u32 a) {
 }
 
 static void show(const char *what, u32 r) {
+    u32 c_ = CNT();
+    report(N, "cnt", c_ - base);
+    base = CNT();
     puts_(N ": -- ");
     puts_(what);
     putc_('\n');

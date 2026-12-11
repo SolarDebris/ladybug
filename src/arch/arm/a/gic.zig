@@ -3131,6 +3131,20 @@ test "the virtual CPU interface: a list register signalled, acknowledged, EOI ma
     try testing.expectEqual(@as(u64, 0x9000_0003), hr(&g, 0x04, 4));
 }
 
+test "GICV's registers are their exact offsets, as GICC's (QEMU's gic_thisvcpu_read is gic_cpu_read)" {
+    var g = testGic();
+    Gic.vcpuWrite(&g, 0x04, 4, 0xf8);
+    try testing.expectEqual(@as(u64, 0xf8), Gic.vcpuRead(&g, 0x04, 4));
+    // Off the register's first byte: reads zero, writes nothing.
+    for ([_]u64{ 0x05, 0x06, 0x07 }) |off| {
+        try testing.expectEqual(@as(u64, 0), Gic.vcpuRead(&g, off, 1));
+        Gic.vcpuWrite(&g, off, 1, 0x10);
+    }
+    try testing.expectEqual(@as(u64, 0xf8), Gic.vcpuRead(&g, 0x04, 4));
+    try testing.expectEqual(@as(u64, 0), Gic.vcpuRead(&g, 0xfd, 1)); // GICV_IIDR + 1
+    try testing.expectEqual(@as(u64, 0x0002_043b), Gic.vcpuRead(&g, 0xfc, 4));
+}
+
 test "GICv3 virtual interface: list registers by priority, the APRs, EOIcount, a HW deactivation, maintenance" {
     var g = testGicV3();
     // Out of reset: VFIQEn, VBPR0 2, VBPR1 3; four free list registers.

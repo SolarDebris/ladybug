@@ -1,3 +1,4 @@
+t_pcalign: cnt 00000089
 t_pcalign: -- hyp aligned
 t_pcalign: ran 00000001
 t_pcalign: hyp events 00000000
@@ -11,6 +12,7 @@ t_pcalign: pc 00000000
 t_pcalign: ifsr 00000000
 t_pcalign: ifar 00000000
 t_pcalign: spsr 00000000
+t_pcalign: cnt 00000833
 t_pcalign: -- hyp +2
 t_pcalign: ran 00000000
 t_pcalign: hyp events 00000001
@@ -24,6 +26,7 @@ t_pcalign: pc 000000ee
 t_pcalign: ifsr 000000ee
 t_pcalign: ifar 000000ee
 t_pcalign: spsr 000000ee
+t_pcalign: cnt 000007dc
 t_pcalign: -- svc aligned
 t_pcalign: ran 00000001
 t_pcalign: hyp events 00000001
@@ -37,6 +40,7 @@ t_pcalign: pc 000000ee
 t_pcalign: ifsr 000000ee
 t_pcalign: ifar 000000ee
 t_pcalign: spsr 000000ee
+t_pcalign: cnt 00000820
 t_pcalign: -- svc +2
 t_pcalign: ran 00000000
 t_pcalign: hyp events 00000001
@@ -50,6 +54,7 @@ t_pcalign: pc 28000002
 t_pcalign: ifsr 00000221
 t_pcalign: ifar 28000002
 t_pcalign: spsr 000001d3
+t_pcalign: cnt 0000085c
 t_pcalign: -- svc tge +2
 t_pcalign: ran 00000000
 t_pcalign: hyp events 00000002
@@ -63,6 +68,7 @@ t_pcalign: pc 000000ee
 t_pcalign: ifsr 000000ee
 t_pcalign: ifar 000000ee
 t_pcalign: spsr 000000ee
+t_pcalign: cnt 00000857
 t_pcalign: -- svc +6
 t_pcalign: ran 00000000
 t_pcalign: hyp events 00000002
@@ -76,4 +82,4 @@ t_pcalign: pc 28000006
 t_pcalign: ifsr 00000221
 t_pcalign: ifar 28000006
 t_pcalign: spsr 000001d3
-DONE b8ad55e7
+DONE 03f28ccc

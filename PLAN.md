@@ -9291,6 +9291,42 @@ and are kept, so they have gaps.
   it must and must not let through. Result: core 0 13,603 and core 1 565
   instructions equal in eleven runs of eleven; QEMU ran core 1 first in
   three of six counted.
+  *Second proofreading (2026-12-11).* Two divergences, both fixed with
+  their tests, and three smaller ones.
+  (1) The PC alignment fault took no time; QEMU's icount has the block
+  that only faults as one instruction (the helper raises without
+  rewinding). `pcAlignment` now gives the engine one tick with exact time
+  (`takeExtraTicks`, taken right after `beforeBlock`; the trace still has
+  no line for it). r52's t_pcalign prints CNTPCT across each case (QEMU
+  0x763, 0x750, 0x78c, 0x787; ladybug was one less in each); a unit test.
+  (2) Below ARMv7 IFSR read zero after the fault (QEMU's ARM926: 1).
+  The cause is wider than the fault: a/cpu.zig's CP15 below ARMv7 is a
+  stub -- ID, SCTLR and the cache operations only; DFSR, FAR, TTBR and
+  DACR read zero and writes are dropped, and `onMemFault` sets no fault
+  status there. Fixed for this fault only: IFSR is kept, read and written
+  on those cores and the PC alignment fault sets it. a32 t_pcalign (v5te;
+  BX, POP {pc}, and MOV pc, which aligns and runs). **Finding, not
+  fixed:** the rest of the pre-v7 fault registers -- not cheap, and a
+  guest that reads DFSR/FAR on versatilepb sees zeros where QEMU has the
+  fault; with it the "every A-profile core" of (5) above holds for the
+  exception and IFSR, not for a pre-v7 IFAR (the ARM926 has none).
+  (3) GICV's exact offsets: a unit test in gic.zig; no bare-metal test
+  against QEMU (the suites' GICv2 guests do not read GICV off a
+  register's first byte).
+  (4) `per_core_diff`: with a whole run each core's two sequences must
+  now agree to the end of both -- what one has past the other must be
+  lines of its own last sixteen (stopped elsewhere in the same last
+  loop), plus ladybug's one line for the core's last instruction, which
+  QEMU's log cannot have (a line is the next state's); a ladybug core
+  ending a few lines early, or going on past QEMU's end, is a difference
+  (self-tested). `collapse_waits` collapses *any* immediate repeat of up
+  to 16 lines with equal registers, on both sides -- a wait on the other
+  core, a device poll, the idle loop -- not only "the other core's
+  timing": the wording here and in the result line now says so. The
+  self-test's failure line no longer says "fold".
+  (5) `trace_lines`: a logged prefetch abort with no trace line of its
+  own (the PC alignment fault) no longer stays pending for a later visit
+  to that address: it is dropped after the two lines that can be its.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
