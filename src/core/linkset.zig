@@ -1057,10 +1057,12 @@ pub const Set = struct {
                 e.log_failed = true;
             };
         };
-        // Ethernet: the pcaps' last frames (all left before the end); the
-        // logs' arrivals the members could still see (a frame arriving
-        // after the end never reached its member), then the end.
-        for (self.eth_links) |l| l.flush(null);
+        // Ethernet: the pcaps' last frames, those that left before the end
+        // (one still queued behind a busy line never went on the wire in
+        // a slice the set ran); the logs' arrivals the members could still
+        // see (a frame arriving after the end never reached its member),
+        // then the end.
+        for (self.eth_links) |l| l.flush(self.now_ns);
         for (self.eth_ends) |e| if (e.log) |w| {
             e.flushLog(self.now_ns + 1);
             if (!e.log_failed) input_log.writeSetEnd(w, se) catch {
@@ -1303,6 +1305,30 @@ test "an Ethernet hub: a frame's order at its receiver and in its log do not dep
     // Three 'A' records, keyed by b's ticks of arrival.
     try testing.expectEqual(@as(usize, 3 * (17 + 4) + 1514 + 7 + 7), logs[0].len);
     try testing.expectEqual(@as(u64, 3218), std.mem.readInt(u64, logs[0][21 + 1514 + 1 ..][0..8], .little));
+}
+
+test "a set's end writes to an Ethernet link's pcap only the frames that left before it" {
+    // PLAN.md M33 FT-12 (Ethernet's proofreading): a frame queued behind a
+    // long one leaves after the set's end, so it never went on the wire.
+    const gpa = testing.allocator;
+    var d: Diagnostic = .{};
+    var lf = try LinkFile.parse(gpa,
+        \\{"link": 1, "members": {"a": {"machine": "m", "image": "i", "hz": 25000000}, "b": {"machine": "m", "image": "j", "hz": 25000000}},
+        \\ "links": [{"kind": "ethernet", "ends": ["a:eth", "b:eth"]}]}
+    , "", &d);
+    defer lf.deinit();
+    const set = try Set.init(gpa, &lf, &.{ null, null }, .{}, &d);
+    defer set.deinit();
+    var pcap: Io.Writer.Allocating = .init(gpa);
+    defer pcap.deinit();
+    const l = set.eth_links[0];
+    try l.pcapTo(&pcap.writer);
+    const big = [_]u8{0xaa} ** 1514;
+    try l.depart(l.ends[0], 0, &big); // leaves at 0, the line busy to 123040
+    try l.depart(l.ends[0], 10, "a-short"); // leaves at 123040
+    try set.step(100_000);
+    set.endLogs(.max_time);
+    try testing.expectEqual(@as(usize, 24 + 16 + 1514), pcap.written().len);
 }
 
 test "a UART link: each byte leaves when the line is free, arrives a character later" {
