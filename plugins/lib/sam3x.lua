@@ -287,13 +287,20 @@ local function t_tick(self, n, depth)
   local st = t_tick(self, m, depth + 1)
   return st and 2 * s.rc * st or nil
 end
--- BMR's TCnXCnS, as Atmel's header numbers them (sam3xa component_tc.h:
--- TC_BMR_TC0XC0S_TIOA1 2, _TIOA2 3; TC1XC1S_TIOA0 2, _TIOA2 3; TC2XC2S_TIOA1
--- 2, _TIOA2 3). For XC2 the datasheet's block diagram draws TIOA0 and
--- TIOA1, its field table and the SVD TIOA1 and TIOA2; the model follows
--- the header and the table, so XC2 = 3 is channel 2's own output, which
--- cannot clock it: the counter stands.
-TC_XC = { [0] = { [2] = 1, [3] = 2 }, [1] = { [2] = 0, [3] = 2 }, [2] = { [2] = 1, [3] = 2 } }
+-- BMR's TCnXCnS: values 2 and 3 are the other two channels' TIOA (XC0:
+-- TIOA1, TIOA2; XC1: TIOA0, TIOA2; XC2: TIOA0, TIOA1).
+-- TC2XC2S is UNRESOLVED: the sources disagree and no SAM3X was at hand.
+-- The SAM3X's own header and SVD (sam3xa component_tc.h; so do the sam3n,
+-- sam3s, sam3u and first sam4s headers of ArduinoCore-sam) name 2 TIOA1
+-- and 3 TIOA2. The datasheet's block diagram draws TIOA0 and TIOA1, and
+-- Atmel's later headers for the same timer block say so too (ASF's sam4e,
+-- samg55, same70, samv71 component/tc.h: TC_BMR_TC2XC2S_TIOA0 2, _TIOA1
+-- 3). The model follows the diagram and the later headers, because the
+-- other reading has value 3 clock channel 2 from its own output and
+-- breaks the pattern of the other two fields -- it reads as an error
+-- Atmel corrected. Firmware written to the SAM3X header's names
+-- (TC_BMR_TC2XC2S_TIOA1 = 2) gets TIOA0 here.
+TC_XC = { [0] = { [2] = 1, [3] = 2 }, [1] = { [2] = 0, [3] = 2 }, [2] = { [2] = 0, [3] = 1 } }
 local function t_n(c, dev) return (dev:icount() - c.base) // c.tick end
 local function t_count(c, dev)
   if not c.run then return c.frozen end
@@ -316,17 +323,19 @@ local function t_watch(c)
   return w
 end
 -- The flags of the counts passed since the channel was last looked at.
-local function t_events(c, dev)
+-- `at`: the time to account up to (now, or the moment the channel's clock
+-- source stopped).
+local function t_events(c, dev, at)
   if not c.run then return end
-  local n1 = t_n(c, dev)
+  local n1 = at and (at - c.base) // c.tick or t_n(c, dev)
   if n1 <= c.last then return end
   -- A waveform with CPCSTOP (6) or CPCDIS (7): the first RC compare stops
   -- the clock, and nothing after it happens.
   local stop
   if (c.cmr >> 15) & 1 == 1 and c.cmr & 0xc0 ~= 0 then
-    local at = (t_uprc(c) and c.rc > 0) and 0 or c.rc
-    local k = t_next(c, at)
-    if k and k <= n1 then stop, n1 = at, k end
+    local v = (t_uprc(c) and c.rc > 0) and 0 or c.rc
+    local k = t_next(c, v)
+    if k and k <= n1 then stop, n1 = v, k end
   end
   for _, e in ipairs(t_watch(c)) do
     local k = t_next(c, e[2])
@@ -334,16 +343,45 @@ local function t_events(c, dev)
   end
   c.last = n1
   if stop then
+    c.stop_at = c.base + n1 * c.tick
     c.frozen, c.run, c.started = stop, false, false
     if c.cmr & 0x80 ~= 0 then c.en = false end
   end
 end
+-- The channel whose TIOA clocks channel n through BMR, or nil.
+local function t_src(self, n)
+  local sel = self.ch[n].cmr & 7
+  if sel < 5 then return nil end
+  local x = sel - 5
+  local m = TC_XC[x][(self.bmr >> (2 * x)) & 3]
+  if m ~= n then return m end
+end
+-- A clock source first, then what it clocks: a source that a CPCSTOP or
+-- CPCDIS stopped since the last look gave no edge after its stop, so the
+-- channel it clocks is accounted (its flags, its count) up to that moment
+-- and no further, however late the stop is noticed.
 local function t_sync(self, dev)
-  for n = 0, 2 do
-    local c = self.ch[n]
-    t_events(c, dev)
-    c.frozen = t_count(c, dev)
-    c.o_run, c.o_tick, c.o_per = c.run, c.tick, c.per
+  local now = dev:icount()
+  local done = {}
+  for n = 0, 2 do self.ch[n].stop_at = nil end
+  for pass = 1, 4 do
+    for n = 0, 2 do
+      local m = t_src(self, n)
+      if not done[n] and (m == nil or done[m] or pass == 4) then
+        local c = self.ch[n]
+        local at = now
+        if m and self.ch[m].stop_at and self.ch[m].stop_at < at then at = self.ch[m].stop_at end
+        t_events(c, dev, at)
+        if c.run then
+          c.frozen = ((at - c.base) // c.tick) % c.per
+          -- Its own stop time, for a channel it clocks in turn: when its
+          -- source stopped.
+          if at < now then c.stop_at = at end
+        end
+        c.o_run, c.o_tick, c.o_per = c.run, c.tick, c.per
+        done[n] = true
+      end
+    end
   end
 end
 -- `touched`: the channel a write changed (its timer is set again); any

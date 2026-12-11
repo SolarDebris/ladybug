@@ -59,7 +59,13 @@ int main(void)
     usart_transmit_config(USART0, USART_TRANSMIT_ENABLE);
     usart_enable(USART0);
 
+    /* PLAIN: no part name in the image's text, for the check that a stripped
+     * image is not recognised by family and needs scaffold's --family. */
+#ifdef PLAIN
+    printf("USART0: CK_SYS %lu AHB %lu APB1 %lu APB2 %lu\r\n",
+#else
     printf("GD32F10x USART0: CK_SYS %lu AHB %lu APB1 %lu APB2 %lu\r\n",
+#endif
            (unsigned long)rcu_clock_freq_get(CK_SYS), (unsigned long)rcu_clock_freq_get(CK_AHB),
            (unsigned long)rcu_clock_freq_get(CK_APB1), (unsigned long)rcu_clock_freq_get(CK_APB2));
     printf("RCU_CFG0 %08lx BAUD %04lx\r\n", (unsigned long)RCU_CFG0, (unsigned long)USART_BAUD(USART0));
@@ -91,7 +97,7 @@ int main(void)
             _write(1, &c, 1);
         }
     }
-    printf("\r\nGD32 test finished\r\n");
+    printf("\r\ntest finished\r\n");
     for (;;) {
     }
 }

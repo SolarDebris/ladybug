@@ -1,9 +1,12 @@
 /* The model library's ADC check on the GD32F10x (PLAN.md M33 FT-7):
  * GigaDevice's standard peripheral library calibrates ADC0, then converts
  * PA0, PA1, the temperature sensor and the reference by software trigger,
- * a channel at a time, and once as a scanned group of two with the
- * end-of-conversion interrupt. ladybug's own source: BSD-3-Clause as the
- * library it links. */
+ * a channel at a time, then a left-aligned conversion of PA1 and a scanned
+ * group of two (PA0, then PA1), each ending in the end-of-conversion
+ * interrupt. It prints what it computes from the results (the difference
+ * of the two pins, the left-aligned result shifted back), so the console
+ * is not only the samples themselves. ladybug's own source: BSD-3-Clause
+ * as the library it links. */
 #include <stdio.h>
 #include "gd32f10x.h"
 
@@ -64,7 +67,8 @@ int main(void)
     adc_calibration_enable(ADC0);
     printf("GD32F10x ADC0 calibrated: STAT %lx CTL1 %06lx\r\n", (unsigned long)ADC_STAT(ADC0), (unsigned long)ADC_CTL1(ADC0));
 
-    printf("PA0 %u PA1 %u\r\n", sample(ADC_CHANNEL_0), sample(ADC_CHANNEL_1));
+    uint16_t pa0 = sample(ADC_CHANNEL_0), pa1 = sample(ADC_CHANNEL_1);
+    printf("PA0 %u PA1 %u\r\n", pa0, pa1);
     printf("temperature %u reference %u\r\n", sample(ADC_CHANNEL_16), sample(ADC_CHANNEL_17));
     printf("PA0 again %u, STAT %lx\r\n", sample(ADC_CHANNEL_0), (unsigned long)ADC_STAT(ADC0));
 
@@ -77,6 +81,21 @@ int main(void)
     while (0U == eoc_irqs) {
     }
     printf("interrupts %lu, PA1 left-aligned %04x\r\n", (unsigned long)eoc_irqs, irq_value);
+    printf("shifted back %u, less PA0 %d\r\n", irq_value >> 4, (int)(irq_value >> 4) - (int)pa0);
+
+    /* A scanned group of two, PA0 then PA1, right-aligned: one end of
+     * conversion for the group (the F1's and the GD32F10x's EOC), so one
+     * more interrupt, and the data register holds the last, PA1. */
+    adc_data_alignment_config(ADC0, ADC_DATAALIGN_RIGHT);
+    adc_special_function_config(ADC0, ADC_SCAN_MODE, ENABLE);
+    adc_channel_length_config(ADC0, ADC_REGULAR_CHANNEL, 2U);
+    adc_regular_channel_config(ADC0, 0U, ADC_CHANNEL_0, ADC_SAMPLETIME_55POINT5);
+    adc_regular_channel_config(ADC0, 1U, ADC_CHANNEL_1, ADC_SAMPLETIME_55POINT5);
+    adc_software_trigger_enable(ADC0, ADC_REGULAR_CHANNEL);
+    while (1U == eoc_irqs) {
+    }
+    printf("scan of two: interrupts %lu, last %u, CTL0 %lx RSQ0 %lx RSQ2 %lx STAT %lx\r\n", (unsigned long)eoc_irqs, irq_value,
+           (unsigned long)ADC_CTL0(ADC0), (unsigned long)ADC_RSQ0(ADC0), (unsigned long)ADC_RSQ2(ADC0), (unsigned long)ADC_STAT(ADC0));
     printf("GD32 ADC test finished\r\n");
     for (;;) {
     }

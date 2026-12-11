@@ -301,22 +301,56 @@ EXAMPLES = {
     # 1 kHz updates against SysTick's 100 ms.
     "gd32-usart-timer": (os.path.join(LIB, "gd32f1/usart_timer.elf"), None, None, 30_000_000,
                          ["GD32F10x USART0: CK_SYS 108000000 AHB 108000000 APB1 54000000 APB2 108000000\r\n"
-                          "RCU_CFG0 082b040a BAUD 03aa\r\n100 ms of SysTick: TIMER1 99 updates\r\necho: hello\r\nGD32 test finished\r\n"]),
-    # The ADC: the library's calibration (both waits end; CTL1 reads back
-    # without the command bits), its conversions of two pins' values, the
-    # internal channels' defaults, EOC cleared by the read (STAT 10: STRT),
-    # the interrupt on a left-aligned conversion (3000 << 4).
+                          "RCU_CFG0 082b040a BAUD 03aa\r\n100 ms of SysTick: TIMER1 99 updates\r\necho: hello\r\ntest finished\r\n"]),
+    # Family detection is by a "gd32f10" in the image: here the banner's
+    # own, and in any unstripped ELF of the library its file names in the
+    # symbol table. This build has neither (-DPLAIN, stripped): alone it
+    # must get no family and no library model; with --family gd32f1 the
+    # same console and core.
+    "gd32-stripped": (os.path.join(LIB, "gd32f1/usart_timer_stripped.elf"), None, None, 30_000_000,
+                      ["USART0: CK_SYS 108000000 AHB 108000000 APB1 54000000 APB2 108000000\r\n"
+                       "RCU_CFG0 082b040a BAUD 03aa\r\n100 ms of SysTick: TIMER1 99 updates\r\necho: hello\r\ntest finished\r\n"]),
+    # The ADC. Two kinds of assertion, kept apart. What the model was
+    # told, echoed (weak: it shows the value reaches the firmware through
+    # DR, no more): PA0 1000, PA1 3000 (the case's args), 1775 and 1489
+    # (the model's defaults for the internal channels). What the firmware
+    # or the model's behaviour decides (independent of those values'
+    # choice): the calibration's two waits end and CTL1 reads back 9e0001
+    # (ADCON, the trigger selection, TSVREN; RSTCLB and CLB gone); STAT 0
+    # before a conversion and 10 after a read (STRT left, EOC cleared);
+    # exactly one interrupt for the left-aligned conversion, whose result
+    # bb80 the firmware shifts back to 3000 and subtracts PA0 from (2000);
+    # exactly one more interrupt for the scanned group of two, whose data
+    # register holds the last rank (PA1, not PA0), with CTL0 120 (SCAN,
+    # EOCIE), RSQ0 100000 (length 2) and RSQ2 20 (rank 1 = channel 1).
     "gd32-adc": (os.path.join(LIB, "gd32f1/adc.elf"), None, None, 3_000_000,
                  ["GD32F10x ADC0 calibrated: STAT 0 CTL1 9e0001\r\nPA0 1000 PA1 3000\r\ntemperature 1775 reference 1489\r\n"
-                  "PA0 again 1000, STAT 10\r\ninterrupts 1, PA1 left-aligned bb80\r\nGD32 ADC test finished\r\n"]),
+                  "PA0 again 1000, STAT 10\r\ninterrupts 1, PA1 left-aligned bb80\r\nshifted back 3000, less PA0 2000\r\n"
+                  "scan of two: interrupts 2, last 3000, CTL0 120 RSQ0 100000 RSQ2 20 STAT 10\r\nGD32 ADC test finished\r\n"]),
     # The STM32F1's ADC under real STM32F103 firmware (P2IM's unit tests):
-    # Arduino's analogRead polls EOC after SWSTART and prints volts of 5
-    # (1000 / 4095 * 5); NuttX's driver starts each conversion by writing 1
+    # Arduino's analogRead polls EOC after SWSTART, returns ten bits and the
+    # sketch prints volts of 5 ((1000 >> 2) * 5 / 1023 = 1.22); NuttX's driver starts each conversion by writing 1
     # to a set ADON and takes the sample in the EOC interrupt.
     "f103-arduino-adc": (os.path.join(P2IM_UNIT, "F103/ARDUINO-F103-ADC/ARDUINO-F103-ADC.elf"), None, None, 3_000_000,
                          ["1.22\r\n1.22\r\n"]),
     "f103-nuttx-adc": (os.path.join(P2IM_UNIT, "F103/NUTTX-F103-ADC/NUTTX-F103-ADC.elf"), None, None, 20_000_000,
                        ["Opening the ADC device: /dev/adc0\r\nSample:\r\n1: channel: 0 value: 1000\r\n"]),
+    # The same two with the ADC's samples from the fuzz input ("source":
+    # "fuzz": two bytes a sample, little-endian, twelve bits): the samples
+    # the firmware prints are the input's, in order, and the run ends when
+    # the input does. Arduino: 1000, 3000, 4095, then 0x2710 & 0xfff = 1808,
+    # as volts of ten bits (750 * 5 / 1023 = 3.67). NuttX, given 100, 200,
+    # ... 1600: its driver's set-up writes ADON three times over (each a
+    # conversion nobody reads, taking 100 to 300), and the samples its
+    # interrupt hands to the test start at 400.
+    "f103-arduino-adc-fuzz": (os.path.join(P2IM_UNIT, "F103/ARDUINO-F103-ADC/ARDUINO-F103-ADC.elf"), None, None, 3_000_000,
+                              ["1.22\r\n3.67\r\n5.00\r\n2.21\r\n"]),
+    "f103-nuttx-adc-fuzz": (os.path.join(P2IM_UNIT, "F103/NUTTX-F103-ADC/NUTTX-F103-ADC.elf"), None, None, 20_000_000,
+                            ["channel: 0 value: 400\r\n", "channel: 0 value: 500\r\n", "channel: 0 value: 600\r\n"]),
+    # The F2/F4's ADC under STM32CubeF4's own examples (build_library.sh
+    # stm32f4), from the image alone.
+    "f4-adc-polling": (os.path.join(LIB, "stm32f4/adc_polling.elf"), None, None, 300_000, []),
+    "f4-adc-interrupt": (os.path.join(LIB, "stm32f4/adc_interrupt.elf"), None, None, 300_000, []),
     "sam3-usart": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART/SAM3-RIOT-USART.elf"), SAM3_SVD, None, 300_000, SAM3_HELLO),
     "sam3-usart-image": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART/SAM3-RIOT-USART.bin"), None, None, 300_000, SAM3_HELLO),
     "sam3-usart-read": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART-Read/SAM3-RIOT-USART-Read.elf"), SAM3_SVD, None, 300_000,
@@ -343,6 +377,30 @@ def sam3_usart(brgr, mr):
                 w[off] = v
         ok = w.get(0x20) == brgr and w.get(0x04) == mr and w.get(0, 0) & 0x50 == 0x50
         return ok, f"UART BRGR {w.get(0x20)} MR {w.get(0x04):#x} CR {w.get(0, 0):#x}"
+    return check
+
+
+def f4_adc(interrupt):
+    """STM32CubeF4's ADC_RegularConversion_Polling / _Interrupt on the
+    STM324xG-EVAL: ADC3 (the page's third ADC, at 0x200) converts channel 7
+    (SQR3 = 7), started by HAL_ADC_Start's SWSTART (CR2 bit 30) with ADON.
+    Polling: HAL_ADC_PollForConversion sees EOC and HAL_ADC_GetValue reads
+    DR once. Interrupt: continuous (CONT) with EOCIE, and
+    HAL_ADC_ConvCpltCallback reads DR in the ADC's handler (exception 16 +
+    18) every time. The value read is the model's for channel 7; that it
+    is ADC3's DR, read once per EOC and nowhere else, is the HAL's doing."""
+    def check(log, stop):
+        acc, exc = mmio(log, 0x40012000)
+        dr = [v for op, off, v in acc if op == "r" and off == 0x24C]
+        other = [off for op, off, v in acc if off < 0x200]
+        sq = [v for op, off, v in acc if op == "w" and off == 0x234]
+        cr2 = [v for op, off, v in acc if op == "w" and off == 0x208]
+        start = (0x40000003 if interrupt else 0x40000001) in cr2
+        n = exc.count(34)
+        sym = str(stop.get("symbol"))
+        ok = (bool(dr) and set(dr) == {2345} and not other and sq[-1:] == [7] and start and "Error_Handler" not in sym
+              and ((n - len(dr) in (0, 1) and len(dr) >= 3) if interrupt else (len(dr) == 1 and n == 0 and sym.startswith("main"))))
+        return ok, f"ADC3 DR read {len(dr)} time(s) {sorted(set(dr))}, {n} ADC interrupts, SWSTART {start}, stop at {sym}"
     return check
 
 
@@ -551,7 +609,13 @@ EXAMPLE_RUNS = {
     # From the image alone the core is the family's too (machine_file's
     # cpu_aliases: k64f, sam3x).
     "k64-usart-image": {"cpu": "cortex-m4"},
-    "gd32-usart-timer": {"cpu": "cortex-m3", "console_in": "hello\n", "end": "GD32 test finished\r\n"},
+    "gd32-usart-timer": {"cpu": "cortex-m3", "console_in": "hello\n", "end": "\ntest finished\r\n"},
+    "gd32-stripped": {"family": "gd32f1", "undetected": True, "cpu": "cortex-m3", "console_in": "hello\n", "end": "\ntest finished\r\n"},
+    "f103-arduino-adc-fuzz": {"family": "stm32f1", "args": {"adc1": {"source": "fuzz"}}, "input": bytes.fromhex("e803b80bff0f1027")},
+    "f103-nuttx-adc-fuzz": {"family": "stm32f1", "args": {"adc1": {"source": "fuzz"}},
+                            "input": b"".join((100 * i).to_bytes(2, "little") for i in range(1, 17))},
+    "f4-adc-polling": {"cpu": "cortex-m4", "args": {"adc1": {"channels": {"7": 2345}}}, "mmio_log": "0x40012000+0x400", "check": f4_adc(False)},
+    "f4-adc-interrupt": {"cpu": "cortex-m4", "args": {"adc1": {"channels": {"7": 2345}}}, "mmio_log": "0x40012000+0x400", "check": f4_adc(True)},
     "gd32-adc": {"cpu": "cortex-m3", "end": "GD32 ADC test finished\r\n", "args": {"adc0": {"channels": {"0": 1000, "1": 3000}}}},
     "f103-arduino-adc": {"family": "stm32f1", "args": {"adc1": {"value": 1000}}},
     "f103-nuttx-adc": {"family": "stm32f1", "args": {"adc1": {"channels": {"0": 1000}}}},
@@ -733,6 +797,12 @@ def example(lb, name, tmp):
     t0 = time.time()
     out = os.path.join(tmp, name)
     fam = EXAMPLE_RUNS.get(name, {}).get("family")
+    if EXAMPLE_RUNS.get(name, {}).get("undetected"):
+        # The image alone names no family: scaffold must say so, not guess.
+        rc, sj, err = jrun(lb, ["scaffold", image, "--out", out + "-alone", "--force"])
+        if rc != 0 or sj.get("family") is not None or sj.get("plugins"):
+            return name, [(False, f"{name}: without --family scaffold found family {sj.get('family')!r}, "
+                                  f"{len(sj.get('plugins', []))} library models (exit {rc}); expected none")], time.time() - t0
     rc, sj, err = jrun(lb, ["scaffold", image, "--out", out, "--force"] + (["--svd", svd] if svd else [])
                        + (["--family", fam] if fam else []))
     mpath = os.path.join(out, "machine.json")
@@ -766,6 +836,10 @@ def example(lb, name, tmp):
         cin = os.path.join(out, "console-in.txt")
         open(cin, "w").write(extra["console_in"])
         args += ["--console-in", cin]
+    if extra.get("input") is not None:
+        fin = os.path.join(out, "fuzz-input.bin")
+        open(fin, "wb").write(extra["input"])
+        args += ["--input", fin]
     log = os.path.join(out, "mmio.jsonl")
     if extra.get("mmio_log"):
         args += ["--mmio-log", log, "--mmio-log-range", extra["mmio_log"]]

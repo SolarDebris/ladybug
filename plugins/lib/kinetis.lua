@@ -268,7 +268,21 @@ end
 local function p_count(self, dev, n)
   local c = self.ch[n]
   if not c.run then return c.frozen end
-  return c.cur - ((dev:icount() - c.base) // c.tick) % (c.cur + 1)
+  -- From the time alone: a new LDVAL whose expiry has passed counts from
+  -- that expiry, whether or not the tick that loads it was delivered yet
+  -- (the tick's own arithmetic, below).
+  local t = dev:icount()
+  local cur, base = c.cur, c.base
+  local old = (cur + 1) * c.tick
+  if c.ldval ~= cur and t >= base + old then
+    local k = ((c.ld_at or base) - base) // old + 1
+    local load = base + (k < 1 and 1 or k) * old
+    if load <= t then
+      local per = (c.ldval + 1) * c.tick
+      cur, base = c.ldval, load + ((t - load) // per) * per
+    end
+  end
+  return cur - ((t - base) // c.tick) % (cur + 1)
 end
 -- Before a change: every channel's count as a number, and what it ran at.
 local function p_sync(self, dev)

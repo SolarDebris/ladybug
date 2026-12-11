@@ -9825,15 +9825,18 @@ and are kept, so they have gaps.
   firmware: the GD32 library (gd32-adc) and P2IM's two STM32F103 tests
   (f103-arduino-adc, f103-nuttx-adc -- NuttX's driver relies on RM0008's
   "1 written to a set ADON starts a conversion", which the model has).
-  The F4 layout is unit-tested only (RM0090 and the header): no F4 image
-  with an ADC is in the gate. library_check.py's cases can now name a
+  The F4 layout was unit-tested only (RM0090 and the header) until
+  round 2 of the proofreading, below, added STM32CubeF4's two examples
+  (and a DMA entry for the F1 and the GD32, an eleventh). library_check.py's cases can now name a
   family and set a model's arguments. **bxCAN**: stm32f7 (28 banks) and
   stm32l4 (14) added to stm32.bxcan, gd32f1.can; a modellib test for the
   wiring and for its absence on the FDCAN families. No F7, L4 or GD32
   CAN image is in the gate: the model's behaviour is FT-12's F407 check.
 
   *Left in FT-7 (2026-12-11):* the GD32F4xx (its RCU and PMU differ from
-  the STM32F4's in more than names: not started); the newer STM32 ADC
+  the STM32F4's in more than names: not started); a DMA for the F2/F4
+  (the stream DMA with CHSEL, no DMAMUX) and with it the ADC's; the
+  newer STM32 ADC
   for F0/L0/L4/G4/H7/WB/U5, and an ADC for the K64F and the SAM3X
   (K64F-RIOT-ADC spins in kinetis_adc_calibrate reading ADC0 at
   0x4003b000; SAM3-RIOT-ADC and ARDUINO-SAM3-ADC are ready-made images);
@@ -9861,9 +9864,8 @@ and are kept, so they have gaps.
   the scaffold change: it now lists every family (above). (5) BMR's
   TC2XC2S: the model had the datasheet's block diagram (2, 3 = TIOA0,
   TIOA1); the datasheet's field table, the SVD and Atmel's header
-  (sam3xa component_tc.h) say TIOA1, TIOA2. The model follows the
-  header, and says so; XC2 = 3 is then the channel's own output and the
-  counter stands. Not checkable against silicon here. (6) Minor: the
+  (sam3xa component_tc.h) say TIOA1, TIOA2. The model was turned to the
+  header (round 2, below, turned it back: unresolved). (6) Minor: the
   PIT's MCR bit 2 reads 1 after a write too (set in the SVD's reset
   value, no field; the manual was not at hand -- the SVD is the source);
   the Kinetis UART's S2 flags (RXEDGIF, LBKDIF: w1c; RAF: read-only)
@@ -9871,6 +9873,62 @@ and are kept, so they have gaps.
   own (`icache`): CACHEINV a command that reads 0, BSYENDF set by an
   invalidation and cleared through FCR; the WB RCC's sleep-mode enables
   reset to ST's SVD values, both cores'. Unit tests for each.
+
+  *Proofreading, round 2 (2026-12-11).* Of 3643646..82da3a5; the PIT,
+  the TC's stop, the F1 ADC, the GD32 header comparison, the bxCAN
+  wiring, the WB resets and ICACHE were found sound. (1) Bug: the F4
+  ADC's CCR kept reserved bit 12 and dropped DDS (13); the mask is the
+  SVD's fields now (0x00c3ef1f). Unit test. (2) Bug: a TC channel
+  clocked through BMR by another's TIOA went on counting after that
+  one's CPCSTOP, until the next access, and froze at "now". t_sync now
+  accounts a clock source first and what it clocks only up to the
+  source's stop. Unit test (the proofreader's: 25 at t=1000, now 0).
+  Finding, not changed: the model counts a rising edge of a toggling
+  TIOA per two periods from the start, so the one toggle before a
+  CPCSTOP gives no edge where the part, if TIOA starts low, would give
+  one. (3) TC2XC2S is **unresolved**, and the file's header and the
+  manifest now say so instead of "fixed". The sources: 2, 3 = TIOA1,
+  TIOA2 in the SAM3X's header and SVD and in the sam3n/3s/3u/first
+  sam4s headers (ArduinoCore-sam 790ff2c); TIOA0, TIOA1 in the
+  datasheet's block diagram and in Atmel's later headers for the same
+  block (ASF 68cddb4: sam4e, samg55, same70, samv71). The datasheet's
+  field text was not re-read (no pinned copy). The model follows the
+  diagram and the later headers, because the other reading clocks
+  channel 2 from its own output and breaks the other two fields'
+  pattern; a SAM3X would settle it. Round 1's test turned with it. (4)
+  The ADC has a fuzz source: `"source": "fuzz"` takes each sample from
+  dev:fuzz_input (the default stream; FT-5's named streams are the bus
+  devices', and no MMIO model of the library declares one -- the usart's
+  rx "fuzz" is the precedent followed). f103-arduino-adc-fuzz and
+  f103-nuttx-adc-fuzz run `emu --input` on fixed bytes and assert the
+  readings printed are the input's, in order; `ladybug fuzz` feeds the
+  same stream, and was not run as a campaign here. DMA: implemented for
+  the F1 layout -- the ADC is a DMA peer (args.dma) and stm32f1.dma /
+  gd32f1.dma wire DMA1 as `dma_ch` with channel 1 on it; unit test, no
+  image. Not for the F4: its stream DMA model (`dma`) resolves requests
+  through a DMAMUX only and no F2/F4 DMA is wired; the manifest says so,
+  and a scan with DMA set overruns as an unserved request would. (5)
+  The F4 layout with EOCS gives an EOC per channel (one every
+  args.period instructions) and sets OVR when a conversion is done with
+  the last unread (EOCS or DMA), stopping until OVR is cleared; OVRIE.
+  Unit test. And real firmware: STM32CubeF4 v1.28.1's
+  ADC_RegularConversion_Polling and _Interrupt for the STM324xG-EVAL
+  (`firmware/build_library.sh stm32f4`, pinned), gate cases
+  f4-adc-polling and f4-adc-interrupt on the ADC page's access log.
+  Both examples set EOCSelection DISABLE and no scan, so the EOCS scan
+  and OVR have the unit test only. (6) gd32-stripped: the same program
+  without its banner, stripped, gets no family alone and the right
+  machine with --family gd32f1; the docs say when detection works. The
+  gd32-adc case's comment separates the model's values echoed from what
+  the firmware or the model decides, and adc.c now does the scanned
+  group of two with its interrupt that its header claimed (9). (7) The
+  gd32f1.* entries' Reference each say what was compared -- map only,
+  bits, or the library running -- and the can, fmc, i2c, pmu and spi
+  headers are pinned in firmware/library/gd32f1/SHA256SUMS. (8) TIM5
+  (stm32f1) and TIMER4 (gd32f1) at 0x40000c00, interrupt 50, wired;
+  manifest test. (10) "the F4's overrun flag" gone from the F1 entries.
+  (11) The PIT's CVAL applies a pending LDVAL from the time, not from
+  the tick's delivery (79 for 49 with the tick 30 late). Unit test.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

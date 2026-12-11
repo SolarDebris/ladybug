@@ -717,6 +717,22 @@ test "the GD32F10x family, the ADC and bxCAN where the parts have them (M33 FT-7
     try testing.expectEqualStrings("stm32.adc_f1", (try lib.match(aa, "stm32f1", "ADC1", 0x4001_2400, 0x400, &amb))[0].model.id);
     try testing.expectEqualStrings("stm32.adc_f4", (try lib.match(aa, "stm32f4", "ADC1", 0x4001_2000, 0x400, &amb))[0].model.id);
     try testing.expectEqualStrings("stm32.adc_f4", (try lib.match(aa, "stm32f2", null, 0x4001_2000, 0x400, &amb))[0].model.id);
+    // TIM5 / TIMER4 on the F1s too (high-density parts; interrupt 50).
+    try testing.expectEqual(50, (try lib.match(aa, "stm32f1", "TIM5", 0x4000_0c00, 0x400, &amb))[0].irq.?);
+    const t4 = try lib.match(aa, "gd32f1", "TIMER4", 0x4000_0c00, 0x400, &amb);
+    try testing.expectEqualStrings("gd32f1.timer", t4[0].model.id);
+    try testing.expectEqual(50, t4[0].irq.?);
+    // The F1's ADC1 raises DMA1's channel 1 request; ADC3 none here.
+    const a1 = try lib.match(aa, "stm32f1", "ADC1", 0x4001_2400, 0x400, &amb);
+    try testing.expectEqualStrings("adc1", a1[0].args.?.object.get("dma").?.string);
+    try testing.expectEqualStrings("f1", a1[0].args.?.object.get("layout").?.string);
+    try testing.expect((try lib.match(aa, "stm32f1", "ADC3", 0x4001_3c00, 0x400, &amb))[0].args.?.object.get("dma") == null);
+    try testing.expectEqualStrings("adc0", a0[0].args.?.object.get("dma").?.string);
+    const d1 = try lib.match(aa, "stm32f1", "DMA1", 0x4002_0000, 0x400, &amb);
+    try testing.expectEqualStrings("stm32f1.dma", d1[0].model.id);
+    try testing.expectEqual(7, d1[0].irqs.?.array.items.len);
+    try testing.expectEqual(11, d1[0].irqs.?.array.items[0].integer);
+    try testing.expectEqualStrings("gd32f1.dma", (try lib.match(aa, "gd32f1", "DMA0", 0x4002_0000, 0x400, &amb))[0].model.id);
     // bxCAN: the F7's and the L4's CAN1, as the F4's (28 banks) and the
     // F1's (14).
     for ([_][]const u8{ "stm32f1", "stm32f2", "stm32f4", "stm32f7", "stm32l4" }) |f| {

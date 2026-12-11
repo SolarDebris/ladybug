@@ -1868,7 +1868,18 @@ end
 -- to an ADON that is 1 with nothing else in CR2 changed -- and is done at
 -- once: SQ1 alone, or with SCAN the L+1 channels of SQR1-3, DR keeping the
 -- last; EOC and STRT set, EOC cleared by reading DR. With CONT the next is
--- done args.period instructions (default 1000) later, and so on. An
+-- done args.period instructions (default 1000) later, and so on.
+-- The F4's EOCS (CR2 10): EOC after each channel of a scan, not after the
+-- sequence -- the first at once, each next args.period instructions after
+-- the one before -- and overrun detection: a conversion done while EOC is
+-- still set sets OVR (SR 5; OVRIE CR1 26) instead of replacing DR, and the
+-- conversions stop; SWSTART is ignored until OVR is cleared (RM0090
+-- 13.8).
+-- DMA (CR2 8): each conversion raises the request args.dma names, and a
+-- channel DMA wired to it (the F1's DMA1 channel 1) reads DR at once, a
+-- conversion of the scan at a time. On the F4, whose stream DMA has no
+-- request from the ADC here, the second conversion finds the first
+-- unread and sets OVR, as an unserved request does on the part. An
 -- injected conversion (JSWSTART; F1: JEXTTRIG and JEXTSEL 7) fills JDR1..
 -- with the JL+1 last channels of JSQR less their JOFRx, and sets JEOC and
 -- JSTRT (the F1 EOC too: its EOC is for either group).
@@ -1876,8 +1887,13 @@ end
 -- 2048); 16 and 17 (the temperature sensor and VREFINT; the F4's 18,
 -- VBAT) read 0 unless TSVREFE (VBATE) is set, and default to the
 -- datasheets' typical values at 3.3 V. The result is cut to RES bits and
--- left-aligned if ALIGN. The interrupt is EOC and EOCIE, or JEOC and
--- JEOCIE, of any of the page's ADCs.
+-- left-aligned if ALIGN. The interrupt is EOC and EOCIE, JEOC and JEOCIE,
+-- or the F4's OVR and OVRIE, of any of the page's ADCs.
+-- args.source "fuzz": a sample is the next two bytes of the fuzz input
+-- (little-endian, its low twelve bits) instead of args.channels' value --
+-- the default stream, as the usart's rx "fuzz"; the run ends when the
+-- input is used up. The internal channels while disabled still read 0
+-- and take nothing.
 local adc = {}
 local ADC_LAY = {
   f1 = { units = 1, sw = 22, jsw = 21, internal = { [16] = 1775, [17] = 1489 } },
@@ -1887,11 +1903,12 @@ local function adc_irq(self, dev)
   local level = false
   for _, u in ipairs(self.u) do
     local cr1 = u.r[0x04] or 0
-    if (u.sr & 0x2 ~= 0 and cr1 & 0x20 ~= 0) or (u.sr & 0x4 ~= 0 and cr1 & 0x80 ~= 0) then level = true end
+    if (u.sr & 0x2 ~= 0 and cr1 & 0x20 ~= 0) or (u.sr & 0x4 ~= 0 and cr1 & 0x80 ~= 0)
+      or (u.sr & 0x20 ~= 0 and cr1 & 0x4000000 ~= 0) then level = true end
   end
   dev:irq(0, level)
 end
-local function adc_sample(self, u, ch)
+local function adc_sample(self, dev, u, ch)
   local def = self.lay.internal[ch]
   if def then
     local on
@@ -1899,29 +1916,57 @@ local function adc_sample(self, u, ch)
     if on == 0 then return 0 end
   end
   local v = self.values[ch] or def or self.value
+  if self.fuzz then
+    local f = dev:fuzz_input(2)
+    if f then v = f & 0xfff end
+  end
   if self.f4 then v = v >> (2 * (((u.r[0x04] or 0) >> 24) & 3)) end
   return v
 end
-local function adc_regular(self, dev, u)
-  local n = 1
-  if (u.r[0x04] or 0) & 0x100 ~= 0 then n = (((u.r[0x2c] or 0) >> 20) & 0xf) + 1 end
-  local v = 0
-  for i = 1, n do
-    local reg = i <= 6 and 0x34 or (i <= 12 and 0x30 or 0x2c)
-    v = adc_sample(self, u, ((u.r[reg] or 0) >> (5 * ((i - 1) % 6))) & 0x1f)
+-- Conversion i of the regular sequence into DR; false on an overrun.
+local function adc_one(self, dev, u, i, last)
+  local cr1, cr2 = u.r[0x04] or 0, u.r[0x08] or 0
+  if self.f4 and ((cr2 & 0x400 ~= 0 and u.sr & 0x2 ~= 0) or (cr2 & 0x100 ~= 0 and u.full)) then
+    u.sr = u.sr | 0x20
+    u.seq = nil
+    return false
   end
-  if (u.r[0x08] or 0) & 0x800 ~= 0 then
-    local res = self.f4 and (((u.r[0x04] or 0) >> 24) & 3) or 0
+  local reg = i <= 6 and 0x34 or (i <= 12 and 0x30 or 0x2c)
+  local v = adc_sample(self, dev, u, ((u.r[reg] or 0) >> (5 * ((i - 1) % 6))) & 0x1f)
+  if cr2 & 0x800 ~= 0 then
+    local res = self.f4 and ((cr1 >> 24) & 3) or 0
     v = v << (res == 3 and 2 or 4 + 2 * res)
   end
-  u.dr = v & 0xffff
-  u.sr = u.sr | 0x12
+  u.dr, u.full = v & 0xffff, true
+  if last or (self.f4 and cr2 & 0x400 ~= 0) then u.sr = u.sr | 0x2 end
+  if cr2 & 0x100 ~= 0 and self.dma then dma_kick() end
+  return true
+end
+local function adc_regular(self, dev, u, idx)
+  if u.sr & 0x20 ~= 0 then return end
+  local cr2 = u.r[0x08] or 0
+  local n = 1
+  if (u.r[0x04] or 0) & 0x100 ~= 0 then n = (((u.r[0x2c] or 0) >> 20) & 0xf) + 1 end
+  u.sr = u.sr | 0x10
+  u.seq = nil
+  if self.f4 and cr2 & 0x400 ~= 0 and cr2 & 0x100 == 0 and n > 1 then
+    -- EOCS: a channel now, the rest one by one on the timer.
+    if adc_one(self, dev, u, 1, false) then
+      u.seq, u.n = 2, n
+      dev:schedule(idx - 1, dev:icount() + self.period)
+    end
+    return
+  end
+  for i = 1, n do
+    if not adc_one(self, dev, u, i, i == n) then return end
+  end
+  if cr2 & 0x2 ~= 0 then dev:schedule(idx - 1, dev:icount() + self.period) end
 end
 local function adc_injected(self, dev, u)
   local jsqr = u.r[0x38] or 0
   local n = ((jsqr >> 20) & 3) + 1
   for i = 1, n do
-    local v = adc_sample(self, u, (jsqr >> (5 * (4 - n + i - 1))) & 0x1f)
+    local v = adc_sample(self, dev, u, (jsqr >> (5 * (4 - n + i - 1))) & 0x1f)
     u.jdr[i] = (v - ((u.r[0x10 + 4 * i] or 0) & 0xfff)) & 0xffff
   end
   u.sr = u.sr | 0xc | (self.f4 and 0 or 0x2)
@@ -1930,7 +1975,10 @@ function adc.create(dev, args)
   local lay = ADC_LAY[args.layout or "f1"]
   if not lay then dev:log("adc: args.layout must be f1 or f4, not " .. tostring(args.layout)); return nil end
   local self = { lay = lay, f4 = lay.units == 3, values = {}, value = (num(args.value) or 2048) & 0xfff,
-                 period = num(args.period) or 1000 }
+                 period = num(args.period) or 1000, fuzz = args.source == "fuzz", dma = args.dma }
+  if args.source ~= nil and args.source ~= "fuzz" and args.source ~= "args" then
+    dev:log("adc: args.source must be \"args\" or \"fuzz\", not " .. tostring(args.source)); return nil
+  end
   if self.period < 1 then self.period = 1 end
   for k, v in pairs(args.channels or {}) do
     local ch = num(k)
@@ -1938,12 +1986,21 @@ function adc.create(dev, args)
     self.values[ch] = num(v) & 0xfff
   end
   adc.reset(self, dev)
+  if self.dma then
+    -- A DMA peer: the first ADC's request, active while a conversion is
+    -- unread and CR2's DMA is set.
+    bus_add(dev, adc, self)
+    REQ[self.dma] = function()
+      local u = self.u[1]
+      return u.full and (u.r[0x08] or 0) & 0x100 ~= 0
+    end
+  end
   return self
 end
 function adc.reset(self, dev, kind)
   self.u, self.ccr = {}, 0
   for i = 1, self.lay.units do
-    self.u[i] = { r = { [0x24] = 0xfff }, sr = 0, dr = 0, jdr = { 0, 0, 0, 0 } }
+    self.u[i] = { r = { [0x24] = 0xfff }, sr = 0, dr = 0, jdr = { 0, 0, 0, 0 }, full = false }
     dev:cancel(i - 1)
   end
 end
@@ -1961,6 +2018,7 @@ function adc.read(self, dev, offset, size)
   if r == 0x00 then v = u.sr
   elseif r == 0x4c then
     v = u.dr
+    u.full = false
     if u.sr & 0x2 ~= 0 then u.sr = u.sr & ~0x2; adc_irq(self, dev) end
   elseif r >= 0x3c and r <= 0x48 then v = u.jdr[(r - 0x3c) // 4 + 1]
   elseif r <= 0x38 then v = u.r[r] or 0 end
@@ -1969,7 +2027,7 @@ end
 function adc.write(self, dev, offset, size, value)
   local w = offset & ~3
   if self.f4 and w >= 0x300 then
-    if w == 0x304 then self.ccr = merge(self.ccr, offset, size, value) & 0x00c3df1f end
+    if w == 0x304 then self.ccr = merge(self.ccr, offset, size, value) & 0x00c3ef1f end
     return
   end
   local idx = (w >> 8) + 1
@@ -1995,13 +2053,12 @@ function adc.write(self, dev, offset, size, value)
     end
     u.r[0x08] = kept
     if on and kept & 1 ~= 0 then
-      if reg then
-        adc_regular(self, dev, u)
-        if kept & 0x2 ~= 0 then dev:schedule(idx - 1, dev:icount() + self.period) end
-      end
+      if reg then adc_regular(self, dev, u, idx) end
       if inj then adc_injected(self, dev, u) end
     end
-    if kept & 0x3 ~= 0x3 then dev:cancel(idx - 1) end
+    -- ADON off stops everything; CONT off the repeats, not a scan under way.
+    if kept & 0x1 == 0 then u.seq = nil; dev:cancel(idx - 1)
+    elseif kept & 0x2 == 0 and not u.seq then dev:cancel(idx - 1) end
   elseif r >= 0x3c then
     return
   else
@@ -2011,9 +2068,22 @@ function adc.write(self, dev, offset, size, value)
 end
 function adc.tick(self, dev, key, now)
   local u = self.u[key + 1]
-  if not u or (u.r[0x08] or 0) & 0x3 ~= 0x3 then return end
-  adc_regular(self, dev, u)
-  dev:schedule(key, now + self.period)
+  local cr2 = u and u.r[0x08] or 0
+  if cr2 & 0x1 == 0 then return end
+  if u.seq then
+    local i = u.seq
+    if adc_one(self, dev, u, i, i == u.n) then
+      if i < u.n then
+        u.seq = i + 1
+        dev:schedule(key, now + self.period)
+      else
+        u.seq = nil
+        if cr2 & 0x2 ~= 0 then dev:schedule(key, now + self.period) end
+      end
+    end
+  elseif cr2 & 0x2 ~= 0 then
+    adc_regular(self, dev, u, key + 1)
+  end
   adc_irq(self, dev)
 end
 
