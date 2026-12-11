@@ -84,6 +84,7 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `dataflow` | a run (as `run`, with its arguments) tracking taint from `sources` -- `console`, `fuzz`, `devices`, `mmio:ADDR[+LEN]`, `mem:ADDR+LEN[:bytes]` -- and what decides the `branches` | the run's `stop`, `console`, and `dataflow`: `ladybug.dataflow/1` |
 | `solve` | a concolic query from where the machine is: `sources` (`fuzz`, `console`, `mem:ADDR+LEN`; default `fuzz`) symbolic, then `flip` (`"ADDR[#N]"`: the N-th run of that branch the other way) or `reach` (an address: the generational search for an input that gets there); `max_insns` per run, `timeout_ms` per query, `max_queries`, `loop_bound`, `solver` (a command, or `none` for the in-tree enumeration) (PLAN.md M33 FT-13) | the machine's `pc`, `symbol`, `retired`, `sound` (false, with a `warning`, when an answer cannot be trusted), and `solve`: `ladybug.solve/1` |
 | `reverse` | `start` a timeline (`keyframe_every`), then `last_write` (`address`, `size`, `count`, `goto`), `registers` / `memory` `ago` N or `at` N, `last_change` (`register`, `max_back`), `goto`, `status`, `stop` | `ladybug.timeline/1`, `ladybug.last-write/1`, `ladybug.last-change/1` |
+| `link` | linked machines on one clock ([link.md](link.md)), apart from the open machine: `open` (`file`, or `members` and `links`, with `stop`, `quantum`; `set` names it), `run` (`for_ns`, `until_ns`, or to the stop rule; `timeout`), `log` (the ends, or `end` with `from`, `limit`), `snapshot` (`snapshot`: save / restore / list / delete, `name`, `file`), `status`, `list`, `close` -- see below | `ladybug.link-set/1` |
 | `machines` | `list` (each machine, its process and private memory), `select` (`target`), `open` (`name`, `open`'s arguments in `open`), `close` (`target`) | `{current, machines}` |
 | `fork` | copy `target` (default the current machine) from snapshot `from` into `count` forks or one per `candidates` entry (`{name, machine, plugins, hle}`) | `ladybug.fork/1` |
 | `compare` | run every machine in `targets` (default all) with `run`'s arguments to `goal` (`{output}` or `{pc}`), in parallel, and rank them | `ladybug.compare/1` |
@@ -240,6 +241,69 @@ store-logging hook takes the fast memory path away: runs on a timeline
 are slower (GRBL's 6M instructions: 2.7 s against about 1 s). The pc has
 no `last_change` (the state holds it only at block ends): ask
 `last_write` of the stack, or a trace.
+
+### Linked machines: `link`
+
+```
+link {action: "open", members: {a: {machine: "lm3s-link.json", image: "ping.elf", hz: 50000000},
+                                p: {script: "pong.lua", args: {think_ns: 50000}}},
+      links: [{kind: "uart", ends: ["a:uart1", "p:tty"], baud: 115200}], stop: "a"}
+link {action: "run", for_ns: 3000000}        -> time_ns, ended, each member's stop, clock and new console
+link {action: "log", end: "p:tty"}           -> the bytes that reached the peer, each with its clock
+link {action: "snapshot", snapshot: "save", name: "mid"}
+link {action: "run"}                         -> to the stop rule
+link {action: "snapshot", snapshot: "restore", name: "mid"}
+```
+
+A set is the members of a link file -- machines, and scripted peers (a
+Lua script in place of a machine) -- run on one clock in slices no longer
+than the shortest link's latency ([link.md](link.md)). `open` takes a
+link file (`file`) or its parts (`members`, `links`, `stop`, `quantum`:
+relative paths are the server's, and the file is written in the
+session's directory), builds every member at power-on and checks every
+end; what cannot be set up is a tool error saying which member or link.
+Several sets can be open (`set` names one; with one open it is the
+default); none of them is the machine `open` made, and the one-machine
+tools do not see them.
+
+`run` advances set time: `for_ns` more, to `until_ns`, or with neither
+until the link file's stop rule holds (a `timeout` of host seconds,
+default 120, bounds it: a set that never stops leaves the state where it
+was). The result is `ladybug.link-set/1`: `time_ns`, `ended` (`max_time`
+or `stopped`), `exit_code`, each link's counts as `ladybug.link/1` has
+them, and per member `kind` (`machine` or `peer`), `stopped`, its
+`stop`, `clock`, `retired` and `pc` (a peer: `events`, and `error` when
+its script failed), and `console`: what it printed since the last call
+(`console_total` the whole length). A set whose rule has held stays
+stopped; further runs return at once.
+
+Each call is one `ladybug link` process: it restores the set's last
+state (an `LBLINK` snapshot), runs, and saves where it ends. A set
+restored runs on as the set that was saved would have -- the `link-snap`
+gate check holds traces, link logs and pcaps to that -- so the pieces
+are one run, and the same calls give the same bytes every time.
+`snapshot` keeps named copies of that state (`save`, with `file` to
+copy the `LBLINK` out as well -- if that cannot be written nothing is
+saved; `restore`; `list`; `delete`): every member, what the links hold
+in flight, and the link logs and pcaps as they were, so `log` after a
+`restore` is of the restored state. A `run` that fails or is killed at
+its `timeout` leaves the state, the logs and the pcaps as they were. `log` lists the ends with
+the number of arrivals each has had and the links' pcap files; with
+`end` (`"b:uart1"`) it decodes that end's link log, `limit` arrivals
+from index `from`: the receiving member's `clock` at the arrival, `hex`,
+and for a UART `text`. The link logs are whole after every run
+(`set_end` is where the last one ended).
+
+To look inside one member, replay it alone: `ladybug link FILE
+--replay-member b --link-log DIR` (the `file` and the logs' directory
+are in `log`'s result) reaches the state it had in the set, and for a
+member whose only console receiver is its UART end `ladybug emu
+--replay-input DIR/b.uart1.lbinput` runs it under the debugger. Not
+yet: a set's members as `target`s of the one-machine tools (`open` here
+takes no recorded input), and `fork`/`compare` of sets -- both need the
+set behind the C API. A set stopped by a plugin's or a script's error
+cannot be saved, so `run` reports the error and leaves the state before
+it.
 
 ### Several machines and forks
 

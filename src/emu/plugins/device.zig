@@ -118,6 +118,9 @@ pub const Host = struct {
     usb: ?*usbdev.Port = null,
     /// Its CAN port (`"can"`). Owned by the system.
     can: ?*candev.Port = null,
+    /// A timer key the host keeps for itself, which the model may not arm
+    /// (a scripted peer's arrivals come as ticks of key 15: linkpeer.zig).
+    reserved_timer_key: ?u32 = null,
 };
 
 /// A device's pending timer deadlines: the plain one and the keyed ones.

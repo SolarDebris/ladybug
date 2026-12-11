@@ -4,13 +4,15 @@
 joined by links (PLAN.md M33 FT-12; src/core/linkset.zig). Each member is a
 machine file and an image, booted as `ladybug emu` boots them; the machine
 files do not change. There are UART links (stage 1), Ethernet links and
-CAN buses (stage 3); a 2.4 GHz radio, scripted peers and snapshots of a
-set come later (PLAN.md FT-12).
+CAN buses (stage 3), snapshots of a set and members that are Lua scripts
+(stage 2); a 2.4 GHz radio comes later (PLAN.md FT-12).
 
 ```sh
 ladybug link pair.json --max-time 50ms
 ladybug link pair.json --json --trace-dir T --link-log L > run.json
 ladybug link pair.json --replay-member b --link-log L --trace-dir T2
+ladybug link pair.json --max-time 5ms --link-log L --snapshot-out at5.lblink
+ladybug link pair.json --restore at5.lblink --link-log L2
 ```
 
 ## The link file
@@ -49,9 +51,17 @@ which changes nothing but the order of the work.
   link is a bus of two devices with CAN ports or more: `{"kind": "can",
   "ends": ["a:can1", "b:can1"], "bitrate": 500000, "pcap": "bus.pcap"}`
   -- see below.
+- A member with `"script"` in place of a machine is a scripted peer:
+  `{"script": "peer.lua", "model": "peer", "args": {...}}` -- see "A
+  scripted peer" below.
 - `stop`: `any` (default: at the boundary after any member stops), `all`
   (after every member has), or a member's name. `--max-time T` stops at
   set time T (ns, or `us`, `ms`, `s` after the number) whatever the rule.
+  A stop is seen at a boundary on the slice's grid (a multiple of the
+  slice): a `--max-time` that cuts a slice short after a member stopped
+  in it ends the run `max_time`, that member `stopped` with a `stop_ns`
+  still ahead -- the boundary the rule will hold at, which is where the
+  set ends if it is saved there and restored.
 
 ## Time
 
@@ -231,9 +241,153 @@ receiver is also `emu --replay-input`'s: `ladybug emu -M M IMG
 --replay-input D/b.uart1.lbinput --trace` replays it with the debugger,
 reverse execution and `diff` on one side without the other.
 
+## A scripted peer
+
+A member can be a Lua script in place of a machine: the other end of a
+UART, a node on a CAN bus or a host on an Ethernet link, when the real
+other end is not firmware you have (a modem, a sensor, a gateway) or
+not worth booting.
+
+```json
+"members": {
+  "a": {"machine": "lm3s6965evb-link.json", "image": "ping.elf", "hz": 50000000},
+  "p": {"script": "peer_pong.lua", "model": "peer", "args": {"think_ns": 50000}}},
+"links": [{"kind": "uart", "ends": ["a:uart1", "p:tty"], "baud": 115200}],
+"stop": "a"
+```
+
+The script is a plugin as a peripheral model is (docs/plugins.md: the
+same sandbox, the same `return { name = ..., models = { ... } }`); the
+peer is one instance of its model `"model"` (default `"peer"`), created
+with `"args"`. It has no registers (`read` and `write` must exist and
+are never called), no machine, no image and no `hz`. Its `dev` is its
+ends, one of each kind at most -- the device name after `p:` in a link
+is only the end's name in logs:
+
+| | |
+|---|---|
+| a UART link | `dev:console_write(bytes)` sends; `dev:console_read()` is the next byte that has arrived, or nil; `dev:console_pending()` |
+| a CAN link | `dev:can_online(1)` joins the bus (a peer starts off it); `dev:can_send(frame)`, `dev:can_recv()`, `dev:can_pending()`, `dev:can_abort(tag)` -- the 16-byte frames and confirmations of docs/plugins.md |
+| an Ethernet link | `dev:net_send(frame)`, `dev:net_recv()`, `dev:net_pending()` |
+| time | `dev:icount()` is set time in ns; `dev:schedule(key, t)` arms timer `key` (0 to 14; 15 is the link's and an error) for set time `t` |
+| | `dev:log(text)` (and `print`) write the peer's log: its console in the output |
+
+A peer runs no instructions; it handles events. `create(dev, args)` runs
+at set time 0, before anything else (what it sends leaves then). After
+that the set calls `tick(self, dev, key, now)`:
+
+- with the key of a timer that is due, `now` its deadline or later;
+- with key 15 when something has arrived for it -- a UART byte, a frame,
+  a CAN confirmation -- at the time it arrived (`now`). One call for
+  everything that arrived at that ns: read until there is no more.
+
+Events are handled in time order, a timer due at some ns before the
+arrival at that ns. What a peer sends from an event leaves at the
+event's time, so a link's latency holds for a peer as for a machine --
+its answer to a byte cannot arrive before the byte's own arrival plus
+the latency -- and a peer's run does not depend on the slice: the
+`link-peer` gate check runs a UART and a CAN exchange in four slices
+and compares the machine's trace. A timer armed for `now` or earlier
+fires again at once; a script that does it without end is stopped
+(100000 events at one ns).
+
+A peer sees nothing of the host, so that its run is the same every
+time. `tostring`, `print` and `string.format("%s")` give a table, a
+function, a userdata (`dev`) or a thread as its type's name -- `table`,
+not `table: 0x55d0c0a1e2f0` -- or as its own `__tostring` or `__name`;
+`%p` is an error. There is no clock but `dev:icount()`, no `os` or `io`,
+and `math.random` is the instance's own generator, saved with it
+(docs/plugins.md). What is left to the script: do not let the order of
+`pairs` or `next` over a table whose *keys* are tables, functions or
+userdata reach what it sends or logs -- such keys are placed by their
+addresses, which differ from run to run (string, number and boolean
+keys are in the same order every run); do not use `collectgarbage
+("count")` for anything but a log line; and raise errors with strings.
+
+A peer never stops, and has no say in the stop rule (`"stop"` cannot
+name it; `any` and `all` are about the machines; a set of peers alone
+needs `--max-time`). A script error -- in `create`: the set is not set
+up, exit 3; in `tick`: the set stops at that boundary, the member
+`stopped` with the message, exit 3 -- is a plugin's error.
+
+Everything else is a member's: its ends have link logs, written on the
+script's hash (`--replay-member p` runs the peer alone from them and
+reaches the same log and event count; a log recorded under another
+script is refused); a snapshot holds its state -- `self` as a model's
+is saved (its `save`, or a copy: docs/plugins.md), its timers, its time
+and the arrivals it has yet to be told of -- and restores only under
+the same script, `"model"` and `"args"`. On a restore `create` runs first, as it must to make
+the instance, and what it sent or logged is discarded: the saved state
+replaces it. The peer has no trace (`--trace-dir` writes none for it).
+
+tests/firmware/link/peer_pong.lua (a UART line answered from a timer)
+and peer_can_b.lua (a CAN node that plays a whole dialogue with ST's HAL
+on an STM32F407) are the examples the gate runs.
+
+## Snapshots
+
+`--snapshot-out F` saves the whole set where the run ends (its stop
+rule, or `--max-time`); with `--snapshot-at T`, at the first boundary at
+or after set time T, and the run goes on. `--restore F` starts from the
+saved set in place of power-on. A set is saved only at a boundary, where
+every wire is empty: what was sent has been put in at its receiver, for
+its time. A set restored runs on as the set that was saved would have --
+the `link-snap` gate check cuts the UART, two-core, Ethernet and CAN
+pairs with traffic in flight and compares traces, link logs, pcaps,
+consoles and states with the run that was not cut.
+
+The file (`LBLINK`, version 2; src/core/linksnap.zig has the layout)
+ends with a SHA-256 of itself, checked before anything in it is read: a
+file cut short or changed is refused. It holds every
+member's own snapshot whole (docs/snapshot-format.md), what stopped a
+member that has stopped, each console so far, and what the coordinator
+holds that no member does: line-free times and counts, a UART end's
+received bytes and when each arrived, the frames in an Ethernet or CAN
+port's queue, a CAN bus's pending offers and its ends' modes, the
+arrivals not yet written to a link log and the frames not yet in a
+pcap. It also holds each link log and pcap as written so far, so a
+restored run writes them whole: byte for byte the uncut run's, and
+`--replay-member` replays a member from them from power-on.
+
+- **All or nothing.** A restore checks the whole file before it changes
+  anything: its checksum and version; every count against the bytes
+  there are and the set's own sizes, every stop, mode and flag against
+  the values there are (nothing in a file is taken for a pointer); the
+  slice against the links' latencies; that the link file describes the same set (the
+  members, their order and `hz`, each link's kind, ends and speed -- not
+  paths, the stop rule, the slice or a pcap's name, which may differ);
+  every member's snapshot against its machine file, image and plugins,
+  as `emu --restore` checks one. A refusal says which, exits 3 and runs
+  nothing. There is no `--force` for a set.
+- `--max-time` before the snapshot's time is a usage error (exit 2).
+- **The slice.** A restored set runs at the slice it was saved with
+  unless `--quantum` gives another. Boundaries stay on the slice's grid
+  (multiples of it): a set saved at a `--max-time` off the grid has its
+  next boundary at the next multiple, so it ends where the uncut run
+  ends.
+- **Logs and pcaps.** `--link-log` on a restore needs a snapshot saved
+  by a run that wrote link logs (the records before it are in the
+  snapshot), and a link whose file names a `pcap` one saved with that
+  pcap; otherwise the restore is refused.
+- **Traces.** With `--trace-dir`, a restored run's trace is the rest of
+  the run. The line of each core's last instruction before the snapshot
+  is the restored run's first, not the saving run's last: it is not
+  final until the next instruction starts (an interrupt taken first
+  redoes it with the state after its entry, as in QEMU's `-d cpu`). A
+  run that ends by saving leaves those lines out, so its trace followed
+  by the restored run's is the uncut trace.
+- A scripted peer's state is in the file; the script it restores under
+  must be the same, byte for byte.
+- Two snapshots of the same state need not be the same bytes: a Lua
+  model's table is serialised in the order it iterates in, which a
+  restore can change. A set stopped by a plugin error cannot be saved;
+  neither can a member replayed alone (`--replay-member`), which is not
+  the set.
+
 ## Output
 
-Text: each member's console, its stop and clock, the bytes (and for
+Text: each member's console (a scripted peer's log and its count of
+events), its stop and clock, the bytes (and for
 Ethernet and CAN the frames) each link carried, and where the set ended. `--json`: one `ladybug.link/1` object
 (docs/json.md). `--trace-dir D`: each member's trace (emu `--trace`'s
 lines) in `D/<member>.trace` and its log lines in `D/<member>.log`.

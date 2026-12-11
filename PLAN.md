@@ -10059,6 +10059,251 @@ and are kept, so they have gaps.
   hardware could transmit at once on returning to normal mode -- earlier
   would risk sending twice a frame that was on the bus; ALST/TERR on a
   retried attempt (automatic retransmission) remain unmodelled.
+
+  *Design, stage 2 (2026-12-11): `LBLINK`, the Lua peer, MCP.* Settles
+  what the design above leaves open; three steps, each its own commit.
+  **(1) `LBLINK`** (src/core/linksnap.zig beside linkset.zig; the CLI in
+  link_cli.zig). A set is saved only at a boundary, where every wire is
+  empty (each link's `deliver` has run). The file: magic `LBLINK\0\0`, a
+  u16 version (1), then sections `tag[4] u64-length payload` (a reader
+  refuses a tag it does not know: nothing here is optional to a restore).
+  `HEAD`: ladybug's version, a SHA-256 of the set's description (member
+  names in order, each one's `hz` or its script's hash, every link's kind,
+  ends and speed -- not paths, the stop rule or the slice, which a restore
+  may change as `--max-time` may), the set time, the slice, and the
+  layout hash of `Stop`. `MEMB` per member: its stop (if any, `Stop`'s
+  canonical bytes) and the boundary it stopped at, its console so far,
+  and its LBSNAP file whole (`Session.capture`), or for a peer its
+  state. `UART`/`ETH `/`CAN ` per link, in the set's order: what the
+  coordinator holds that no member's snapshot does -- a UART's line-free
+  times and counts, each end's received bytes, read position and
+  timeline (the arrivals not yet seen are in the future of the
+  receiver); an Ethernet end's line-free time and counts, its port's
+  timed queue, the arrivals not yet in its log and the frames not yet in
+  the pcap; a CAN bus's free time, round count and pending offers (with
+  the times they were taken back), each end's mode and counts, its
+  port's queue and mode, the arrivals not yet logged. `LOGS`: with
+  `--link-log`, each end's link log as written so far, and each link's
+  pcap so far -- so a resumed run writes whole logs and pcaps,
+  byte-identical to the uncut run's, and `--replay-member` works on them
+  from power-on. Restore (`ladybug link FILE --restore F`): the members
+  are built and booted as ever, then the file is checked whole before
+  anything is applied -- magic, version, the description hash, `Stop`'s
+  layout, every member's LBSNAP against its session (`checkSnapshot`: the
+  machine file, image, plugins, layouts) -- and refused with one line
+  saying which (exit 3, nothing run); no `--force` for a set. A restored
+  set runs at the snapshot's slice unless `--quantum` says otherwise, and
+  `--link-log` on a snapshot saved without logs is refused (the records
+  before it are not there). `--snapshot-out F` saves the set where the
+  run ends; with `--snapshot-at T`, at the first boundary at or after T,
+  and the run goes on. Boundaries stay on the slice's grid (the next
+  multiple of Q after now, not now + Q), so a set saved at `--max-time
+  T` off the grid and resumed ends on the boundary the uncut run ends
+  on: its `S` records agree. Traces after a restore are the rest of the
+  run (as `emu --restore`'s). **The check** `link-snap`
+  (tests/firmware/link_snap_check.py, gate/io.py): for the UART
+  ping-pong, the two-core pair, the AN385 Ethernet pair and the F407 CAN
+  pair -- the uncut run, the run to T with `--snapshot-out` (T mid-run,
+  with traffic in flight where the pair has any: three T per pair, one
+  off the grid), the run resumed: the saved run's trace followed by the
+  resumed run's is the uncut trace per member; link logs, pcaps,
+  consoles, clocks, state hashes, stop and end as the uncut run's;
+  `--snapshot-at T` and running on changes nothing; a snapshot of a
+  snapshot's resumed run (two cuts) the same; refusals: another link
+  file, a member's image changed, a truncated file, another version,
+  `--link-log` without saved logs. Skips as link-eth and link-can do (a
+  missing image), running the rest. Unit tests: the file round-trips;
+  each link kind's state saved mid-traffic and restored into a fresh set
+  delivers what the uncut set delivers. **The `--force` hint**
+  (PLAN.md's finding under FT-2): `Session.apply` records whether
+  `--force` would have overridden its refusal, and emu's hint is printed
+  only then; a unit test of both refusals.
+  **(2) The Lua peer** (src/core/linkpeer.zig). A member `{"script":
+  "peer.lua", "model": "peer", "args": {...}}` is a Lua model with no
+  machine: the script is a plugin as any (docs/plugins.md's sandbox,
+  `models`), its one instance created with a host the set builds -- the
+  model's `dev` is its ends: `dev:console_write/read/pending` its UART
+  end, `dev:can_*` its CAN end, `dev:net_*` its Ethernet end (one end of
+  each kind at most; the end's device name is a label), `dev:icount()`
+  set time in ns, `dev:schedule` its timers (the design's `at`). It has
+  no instructions: in a slice it handles, in time order, its timers due
+  before the slice's end and its arrivals -- `tick(self, dev, 15)` at
+  the time something arrived for it (key 15, the link's; the design's
+  `on_recv`) -- and what it sends leaves at that time, so the links'
+  latency holds as for a machine and nothing depends on the slice. It
+  never stops on its own (`stop: "all"` counts machines); a script error
+  stops the set (exit 3). Its ends log as a machine's (the log's machine
+  hash the script's), `--replay-member` replays it alone, and `LBLINK`
+  holds its state as a device's (`self` serialised, its timers, its
+  time). Check: `link-peer` (tests/firmware/link_peer_check.py): an
+  LM3S6965EVB's UART ping answered by a peer, an F407's CAN frames
+  answered by a peer; consoles, determinism across runs and slices, each
+  side replayed alone, a snapshot mid-run resumed. docs/link.md.
+  **(3) MCP** (python/ladybug/mcp.py's `link` tool, docs/mcp.md,
+  python/tests/test_mcp.py). The set is `ladybug link`'s process, driven
+  through snapshots -- there is no C API for a set, and a run resumed
+  from `LBLINK` is the uncut run (link-snap): `link` with `action`
+  `open` (a link file's path, or its members and links to write one in
+  the work directory; the members, ends and slice back), `run` (to a set
+  time or for a duration: restore the set's last state, run, save),
+  `log` (an end's link log decoded: arrivals with their clocks; a link's
+  pcap path), `snapshot` (`save`/`restore`/`list` by name), `close`. The
+  one-machine tools are unchanged; a member is inspected alone by
+  `machines open` on its machine and image with `--replay-input` of its
+  UART log (documented). Not in this stage: members as Hub machines
+  inside the set (`target`), `fork` and `compare` of sets -- they need
+  the set behind the C API. **Out of scope:** the radio, ESP, CAN error
+  frames and FD, the fuzz peer, a Python peer, reverse on a set.
+  *Done, stage 2 (1): `LBLINK` (2026-12-11).* src/core/linksnap.zig
+  (`save`, `Image.read`, `restore`), `ladybug link --snapshot-out F`
+  (where the run ends), `--snapshot-at T` (the first boundary at or
+  after T, then on) and `--restore F`; docs/link.md "Snapshots",
+  docs/json.md (`restored_ns`, `snapshot`). The check is `link-snap`
+  (tests/firmware/link_snap_check.py): the UART ping-pong, its two-core
+  pair, the AN385 Ethernet pair and the F407 CAN pair, each cut at three
+  set times with traffic in flight (one off the grid) -- the saved run's
+  trace followed by the restored run's is the uncut trace per member;
+  link logs, pcap, consoles, clocks, state hashes and the end are the
+  uncut run's; `--snapshot-at` moves nothing; two cuts in a row; a member
+  replayed alone from a restored run's logs; refusals. Unit tests: the
+  file's refusals (every truncation), a sleeping set cut mid-sleep, an
+  Ethernet hub with frames queued behind a busy line, a CAN bus with a
+  frame on it and offers taken back. What the design did not foresee:
+  (a) *the held trace line.* A member's last instruction's line is held
+  until the next instruction starts (an interrupt taken first re-renders
+  it); the CAN pair's joined trace differed by that one line. `LBLINK`
+  carries the pc each core holds, the restoring run re-holds it
+  (`Engine.reholdTrace`) and a run that ends by saving drops its held
+  lines, so the two traces concatenate to the uncut one. (b) *the grid.*
+  `Set.run`'s next boundary is now the next multiple of the slice, not
+  now + Q: the same from a boundary on the grid (every run until now),
+  and what makes a set saved at an off-grid `--max-time` end where the
+  uncut run ends. (c) Two snapshots of one state need not be the same
+  bytes after a restore (a Lua model's table is serialised in iteration
+  order, which a restore changes): the check compares runs, not files.
+  (d) The logs and pcaps so far are in the file (a restored run writes
+  them whole, so `--replay-member` works on them); a restore that would
+  write a log the saving run did not is refused. The `--force` finding
+  is fixed apart (`emu_run.forceHint`, `Session.snap_forcible`). No
+  single-machine trace moved (trace, corpus: 127 runs).
+  *Done, stage 2 (2): the Lua peer (2026-12-11).* src/core/linkpeer.zig
+  (`Peer`: the script, one instance of its model on a host the set
+  builds, `runUntil`, `wake`, `save`/`restore`), a link file's member
+  `{"script", "model", "args"}`, `Member.peer` and `Set.startPeers` in
+  linkset.zig, kind 1 members in `LBLINK`, the CLI's output for a peer
+  (its log as console, `events`), docs/link.md "A scripted peer",
+  docs/json.md. As designed: set time in ns as its clock, timers by
+  `dev:schedule`, arrivals as `tick` with key 15 at their ns, a timer
+  before the arrival at its ns, an event at a boundary the next
+  slice's; sends leave at the event's time through the same hooks a
+  machine's do (`Member.sendNs`). A peer never stops (`"stop"` may not
+  name one; peers alone need `--max-time`); its script's error is a
+  `plugin_error` stop that ends the set whatever the rule, exit 3. Its
+  link logs are written on the script's SHA-256 (no image), so
+  `--replay-member` of a peer works and another script is refused. The
+  check is `link-peer` (tests/firmware/link_peer_check.py): link-uart's
+  pinger answered by link/peer_pong.lua (from a timer), link-can's node
+  A -- ST's HAL on the F407, which checks every frame itself -- by
+  link/peer_can_b.lua playing all of node B (arbitration won, pongs,
+  three frames by identifier, an extended and a remote frame); the same
+  twice, in the other order, in four slices (the machine's trace, state
+  and clock, the peer's log and events, the pcap), each member replayed
+  alone, three cuts restored, two peers on an Ethernet link at
+  hand-checked times, refusals, a `tick` that raises. Unit tests: event
+  order across slicings, save/restore, the stuck-timer guard. Not as
+  designed: (a) the `LBLINK` description hash says only that the member
+  is a peer; the script's hash is in the peer's saved state and checked
+  there (same refusal, one place). (b) On a restore `create` must run
+  to make the instance; what it sent or logged is discarded (the CLI
+  clears the peer's log before the saved one goes in). (c) A peer's
+  `dev:log` and `print` are its console in the output, not a
+  `<member>.log` file. Not done: a peer on a machine's timebase other
+  than ns, a peer with two ends of one kind (refused, saying so).
+  *Done, stage 2 (3): MCP (2026-12-11).* The `link` tool
+  (python/ladybug/mcp.py's `LinkSets`; docs/mcp.md "Linked machines",
+  docs/json.md `ladybug.link-set/1`): `open` (a link file, or members
+  and links to write one; the set built at power-on by a run to 0 ns
+  that saves it), `run` (`for_ns`, `until_ns`, or to the stop rule:
+  `ladybug link --restore STATE --snapshot-out STATE'`, each member's
+  stop and the console since the last call), `log` (the ends' link logs
+  decoded, pcap paths), `snapshot` (save, restore, list, delete: named
+  copies of the `LBLINK`), `status`, `list`, `close`; several sets by
+  name, held by the server (the hub's, whichever machine is current).
+  Tests in python/tests/test_mcp.py: two peers over a UART opened from
+  their parts, run in pieces with arrival times checked by hand, the log
+  decoded, a snapshot restored and the run repeated in other pieces to
+  the same link log bytes; the example firmware with a peer through the
+  hub beside an open machine (which does not move), two sets at once,
+  set-up failures as tool errors that leave nothing behind. The
+  one-machine tools are unchanged. Not done, as the design said: members
+  as `target`s, `fork`/`compare` of sets (the set is not behind the C
+  API); and, against the design, no "open a member with its UART log"
+  through MCP -- `open` takes no recorded input; docs/mcp.md gives the
+  `emu --replay-input` and `--replay-member` commands instead. A set a
+  plugin or script error stopped cannot be saved, so `run` returns the
+  error and the state before it.
+  *Proofreading, stage 2 (2026-12-11).* Eleven findings, each with its
+  test. **(1) Bug, fixed:** a set cut by `--max-time` after a member
+  stopped and before the next boundary ended at the cut (the stop was
+  recorded at the slice's end, the cut), so restored it ended early with
+  other link logs. A stop is now seen at the first boundary on the
+  slice's grid (`Member.stop_ns`, `Set.seenStopped`); a run cut short of
+  it ends `max_time` with the member stopped and `stop_ns` ahead.
+  link-snap cuts every pair three more times in its last slice (start +
+  1, middle, end - 1) and twice in a row there; link-peer at end - 1; an
+  MCP test runs the example firmware in off-grid pieces to the one-piece
+  end and log. **(2) Bug, fixed:** a `Stop` was read back by
+  `bytesToValue`: a corrupt tag panicked, and a `plugin_error` would
+  have carried a pointer from the file. It is written and read field by
+  field (`W.value`, `R.value`), every tag and flag checked, a slice
+  never read. **(3) Bug, fixed:** counts of held lines, Ethernet and CAN
+  ends and log lists were u32s allocated for unbounded; every count is
+  now `R.count`, bounded by the bytes left (and by the set's sizes in
+  `check`, held lines against the member's cores). **(4) Gap, fixed:**
+  no integrity check. `LBLINK` version 2 ends with a SHA-256 of the
+  file, checked first (unit test: every truncation and one bit flipped
+  at every byte refused); also the slice against `checkQuantum`, a
+  stop's boundary against set time, CAN modes one of three. *Finding,
+  not fixed:* a plain `LBSNAP` has no checksum and its core and NVIC
+  bytes are believed (`bytesToValue`): a corrupt `Nvic.prigroup` (a u3
+  in a byte) overflows in nvic.zig `groupIn` -- confirmed by reading; my
+  770 byte flips of the example firmware's snapshot gave 227 refusals,
+  539 runs and no panic, the proofreader's was byte 8302 of a pair's
+  `LBLINK`. Validating every frontend's state is its own item (a
+  checksum in `LBSNAP` would be a format version). **(5) Gap, fixed for
+  peers:** a peer's script is loaded by `Script.loadPeer`, where
+  `tostring`, `print` and `string.format` give a table, function,
+  userdata or thread as its type's name and `%p` is an error; docs/link.md
+  says what is left to the script (`pairs` over keys that are tables or
+  functions, `collectgarbage("count")`). link-peer's `blind` case.
+  *Finding:* ordinary Lua models have stock `tostring` and `print`
+  (`luaL_tolstring`), so a model that logs a table logs a host address;
+  it reaches only the log, not the guest, unless the model computes with
+  it. **(6) Gap, fixed:** MCP `snapshot restore` left the later run's
+  logs in place, and a timed-out run its partial ones: logs and pcaps
+  are kept with each snapshot and put back, and a failed run puts back
+  what was there. **(7) Gap, fixed:** `snapshot save` to an unwritable
+  `file` is a tool error and takes no snapshot. **(8) Bug, fixed (cause
+  older):** `Session.apply` told structural refusals by words in the
+  message, which holds the image's path; and a forced restore stopped
+  checking at the first difference, so another machine's snapshot went
+  in unchecked. The mismatch has a kind (`Session.Mismatch`); the test
+  restores an image whose path holds every trigger word. *Finding, not
+  fixed:* the unchecked forced restore is relied on. Making `--force`
+  pass the structural checks behind a content difference failed the
+  `fork` gate check: the MCP server's reload and fork candidates force a
+  state onto another machine file ("the memory map differs (21 regions,
+  the snapshot 6)"). So `emu --restore --force` of an lm3s6965 snapshot
+  onto cortex-m-generic runs, as the proofreader saw, and `apply`'s
+  comment that the map must match even when forced was wrong (corrected
+  to what it does). What a forced restore may carry across machine
+  files needs its own rule -- by region and device name, refused where
+  a name matches and a size does not -- and its own item. **(9) Gap, fixed:** a peer's saved state
+  holds a hash of script, model and args, all checked on restore.
+  **(10) Bug, fixed:** `dev:schedule(15, t)` in a peer is an error
+  (`Host.reserved_timer_key`). **(11) Minor, fixed:** `--restore` with a
+  `--max-time` before the snapshot is exit 2; MCP refuses a negative
+  `for_ns`; forceHint's two-string test gave way to (8)'s.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values

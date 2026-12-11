@@ -40,6 +40,8 @@ pub const session = @import("core/session.zig");
 pub const snaptree = @import("core/snaptree.zig");
 /// A linked set of machines on one clock (PLAN.md M33 FT-12).
 pub const linkset = @import("core/linkset.zig");
+pub const linksnap = @import("core/linksnap.zig");
+pub const linkpeer = @import("core/linkpeer.zig");
 /// `ladybug link` (PLAN.md M33 FT-12).
 pub const link_cli = @import("frontend/link_cli.zig");
 pub const emu_debug = @import("frontend/emu_debug.zig");
@@ -115,6 +117,8 @@ test {
     _ = session;
     _ = snaptree;
     _ = linkset;
+    _ = linksnap;
+    _ = linkpeer;
     _ = link_cli;
     _ = emu_debug;
     _ = gdbstub;

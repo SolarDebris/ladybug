@@ -1259,6 +1259,27 @@ pub fn Engine(comptime Arch: type) type {
             if (self.trace_out) |w| w.flush() catch {};
         }
 
+        /// The pc of the line held back, if one is (a linked set's snapshot
+        /// records it: PLAN.md M33 FT-12, src/core/linksnap.zig).
+        pub fn heldTrace(self: *const Self) ?u64 {
+            return self.trace_held;
+        }
+
+        /// Hold `pc`'s line again, rendered from the state now: a restored
+        /// run's first line is the one the saved run held at the cut, and
+        /// an exception taken before the next instruction still redoes
+        /// it, as in the run that was not cut. Null: hold nothing.
+        pub fn reholdTrace(self: *Self, pc: ?u64) void {
+            self.trace_held = null;
+            if (pc) |p| if (self.tracing()) self.traceHold(p);
+        }
+
+        /// Forget the line held back, unwritten: a run that ends by saving
+        /// itself leaves it to the run that restores it.
+        pub fn dropHeldTrace(self: *Self) void {
+            self.trace_held = null;
+        }
+
         /// Write the held line out.
         fn traceRelease(self: *Self) void {
             if (self.trace_held == null) return;

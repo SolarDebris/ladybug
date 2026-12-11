@@ -314,6 +314,12 @@ pub const Session = struct {
     image_path: []const u8 = "",
     /// Why the last `apply` refused a snapshot.
     snap_diag: Diagnostic = .{},
+    /// The last `apply` refused only what `force` overrides (the machine
+    /// file, the image or a plugin differs): a layout, memory map or
+    /// peripheral mismatch is refused forced or not, and so is a state
+    /// the machine cannot take (PLAN.md M33 FT-2's finding: the CLI's
+    /// "--force to restore anyway" was offered for every refusal).
+    snap_forcible: bool = false,
     /// Block hooks beyond the plugins': instrumentation, coverage, a
     /// profile. Few enough to fan out with no allocation.
     block_hooks: [max_block_hooks]?emu.engine.BlockHook = @splat(null),
@@ -683,6 +689,33 @@ pub const Session = struct {
     pub fn releaseTraces(self: *Session) void {
         for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
             inline else => |*c| c.engine.releaseHeldTrace(),
+        };
+    }
+
+    /// The pc of the trace line each core holds (null: none), core 0
+    /// first; the caller's. A snapshot of a traced run that is to go on
+    /// tracing exactly needs them (`holdTraces`): the line of the last
+    /// instruction before the cut is not final until the next one starts.
+    pub fn heldTraces(self: *Session, gpa: Allocator) Allocator.Error![]?u64 {
+        const out = try gpa.alloc(?u64, self.coreCount());
+        for (out, 0..) |*o, ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| o.* = c.engine.heldTrace(),
+        };
+        return out;
+    }
+
+    /// Hold those lines again (after a restore), each rendered from its
+    /// core's state now. Cores past `pcs` hold nothing.
+    pub fn holdTraces(self: *Session, pcs: []const ?u64) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.reholdTrace(if (ci < pcs.len) pcs[ci] else null),
+        };
+    }
+
+    /// Forget the held lines, unwritten (`Engine.dropHeldTrace`).
+    pub fn dropHeldTraces(self: *Session) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.dropHeldTrace(),
         };
     }
 
@@ -1242,38 +1275,61 @@ pub const Session = struct {
     /// `snap_diag`). Compares the machine file, the image and the plugins
     /// by content, and the CPU layout.
     pub fn checkSnapshot(self: *Session, snap: *const Snapshot) Allocator.Error!?[]const u8 {
+        return if (try self.snapshotMismatch(snap, false)) |_| self.snap_diag.message() else null;
+    }
+
+    /// How a snapshot is not this machine's: by `content` (the machine
+    /// file's, the image's or a plugin's bytes: `--force` restores it all
+    /// the same), or by `structure` (the architecture, the CPU state's
+    /// layout, the memory map, the peripherals: nothing could go back).
+    pub const Mismatch = enum { content, structure };
+
+    /// The first way `snap` is not this machine's (why in `snap_diag`), or
+    /// null. With `structure_only` the content is not compared.
+    fn snapshotMismatch(self: *Session, snap: *const Snapshot, structure_only: bool) Allocator.Error!?Mismatch {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const d = &self.snap_diag;
         if (!std.mem.eql(u8, snap.prov.arch, self.traceArch().arch)) {
             d.set("the snapshot is of an {s} core, this machine is {s}", .{ snap.prov.arch, self.traceArch().arch });
-            return d.message();
+            return .structure;
         }
+        if (!structure_only) if (try self.contentMismatch(snap, arena.allocator())) return .content;
+        return self.structureMismatch(snap);
+    }
+
+    fn contentMismatch(self: *Session, snap: *const Snapshot, arena: Allocator) Allocator.Error!bool {
+        const d = &self.snap_diag;
         if (!std.mem.eql(u8, &snap.prov.machine, &emu.snapfile.sha256(self.text))) {
             d.set("the machine file differs from the one the snapshot was taken on", .{});
-            return d.message();
+            return true;
         }
         if (!std.mem.eql(u8, &snap.prov.image, &self.imageHash())) {
             d.set("the image differs from the one the snapshot was taken on ({s})", .{snap.prov.image_path});
-            return d.message();
+            return true;
         }
-        const mine = self.provenance(arena.allocator()) catch |e| switch (e) {
+        const mine = self.provenance(arena) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 d.set("cannot read this machine's plugins to compare them", .{});
-                return d.message();
+                return true;
             },
         };
         if (mine.plugins.len != snap.prov.plugins.len) {
             d.set("the machine loads {d} plugin(s), the snapshot {d}", .{ mine.plugins.len, snap.prov.plugins.len });
-            return d.message();
+            return true;
         }
         for (mine.plugins, snap.prov.plugins) |m, s| {
             if (!std.mem.eql(u8, &m.hash, &s.hash)) {
                 d.set("plugin {s} differs from the snapshot's {s}", .{ m.name, s.name });
-                return d.message();
+                return true;
             }
         }
+        return false;
+    }
+
+    fn structureMismatch(self: *Session, snap: *const Snapshot) ?Mismatch {
+        const d = &self.snap_diag;
         const schema, const layout = switch (self.core) {
             inline else => |c| comptime .{
                 emu.trace.schemaOf(@TypeOf(c).Frontend.State),
@@ -1286,45 +1342,53 @@ pub const Session = struct {
         };
         if (!same or layout != snap.core_layout) {
             d.set("the CPU state layout differs (a snapshot from another ladybug build: {s})", .{snap.prov.ladybug});
-            return d.message();
+            return .structure;
         }
         const sp = &self.sys.space;
         if (snap.regions.len != sp.regions.items.len) {
             d.set("the memory map differs ({d} regions, the snapshot {d})", .{ sp.regions.items.len, snap.regions.len });
-            return d.message();
+            return .structure;
         }
         for (snap.regions, sp.regions.items) |x, r| {
             if (x.base != r.base or x.size != r.size or !std.mem.eql(u8, x.name, r.name)) {
                 d.set("the memory map differs at region {s}", .{r.name});
-                return d.message();
+                return .structure;
             }
         }
         if (snap.devices.len != self.sys.peripherals.items.len or snap.natives.len != self.sys.natives.items.len) {
             d.set("the peripherals differ from the snapshot's", .{});
-            return d.message();
+            return .structure;
         }
         for (snap.devices, self.sys.peripherals.items) |x, p| {
             if (!std.mem.eql(u8, x.name, p.name)) {
                 d.set("the peripherals differ: {s} where the snapshot has {s}", .{ p.name, x.name });
-                return d.message();
+                return .structure;
             }
         }
         return null;
     }
 
     /// Put the machine in the state `snap` holds. Unless `force`, refuse a
-    /// snapshot of another machine (`checkSnapshot`). The memory map,
-    /// peripherals and CPU layout must match even when forced.
+    /// snapshot of another machine (`checkSnapshot`). Forced, a first
+    /// difference of content (machine file, image, plugins) is passed
+    /// over, and one of structure (architecture, CPU layout, memory map,
+    /// peripherals) with the content the same is still refused.
     pub fn apply(self: *Session, snap: *const Snapshot, force: bool) ApplyError!void {
+        self.snap_forcible = false;
         if (self.threads != null) {
             self.snap_diag.set("restoring a snapshot{s}", .{threads_refused});
             return error.Refused;
         }
-        if (try self.checkSnapshot(snap)) |_| {
-            const d = self.snap_diag.message();
-            const structural = std.mem.indexOf(u8, d, "layout") != null or std.mem.indexOf(u8, d, "memory map") != null or
-                std.mem.indexOf(u8, d, "peripherals") != null or std.mem.indexOf(u8, d, "core,") != null;
-            if (!force or structural) return error.Refused;
+        if (try self.snapshotMismatch(snap, false)) |kind| {
+            if (!force or kind == .structure) {
+                self.snap_forcible = kind == .content;
+                return error.Refused;
+            }
+            // Forced past other content, the structure behind it is not
+            // compared: the MCP server's reload and fork candidates carry
+            // a state onto another machine file this way (the `fork` gate
+            // check: 21 regions onto 6), each region and device taken by
+            // what the loop below finds (PLAN.md M33 FT-12 proofreading, 8).
         }
         const sp = &self.sys.space;
         // Console input under a timeline (a replay, a recording) must be

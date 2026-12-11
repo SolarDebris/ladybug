@@ -72,6 +72,27 @@ M31 ST-6).
                  identical across runs, member order and four slices;
                  each member replayed alone; refusals (no QEMU has a CAN
                  bus on such a board; skipped without the image)
+  link-snap      link_snap_check.py (PLAN.md M33 FT-12 stage 2): a
+                 linked set saved at a boundary (LBLINK) and restored --
+                 the UART ping-pong, its two-core pair, the Ethernet and
+                 the CAN pairs, each cut at three set times with traffic
+                 in flight (one off the slice's grid): the saved run's
+                 trace followed by the restored run's is the uncut trace
+                 per member; link logs, pcap, consoles, clocks, states
+                 and the set's end as the uncut run's; --snapshot-at and
+                 running on moves nothing; two cuts in a row; a member
+                 replayed alone from a restored run's logs; refusals
+                 (without the io images the pairs that need them are
+                 skipped after the rest has run)
+  link-peer      link_peer_check.py (PLAN.md M33 FT-12 stage 2): a
+                 scripted peer -- link-uart's pinger answered by
+                 link/peer_pong.lua, link-can's node A (ST's HAL CAN on
+                 an STM32F407) by link/peer_can_b.lua playing node B:
+                 consoles, the peer's log, the pcap's order; the same
+                 twice, in the other member order and in four slices;
+                 each member replayed alone; the set cut at three times
+                 and restored; refusals and a script's error (the CAN
+                 case skipped without the image, after the rest)
 """
 
 from . import C, HERE
@@ -109,6 +130,12 @@ CHECKS = [
     # against a hand-checked log, deterministic in every order and slice,
     # replayed alone.
     C("link-can", [f"{HERE}/link_can_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=20),
+    # ... stage 2: a set saved at a boundary and restored is the uncut set
+    # (traces, link logs, pcaps, consoles, states), for all four pairs.
+    C("link-snap", [f"{HERE}/link_snap_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=150),
+    # ... and a member that is a Lua script: a UART line and a CAN
+    # dialogue answered by a peer, in every slice, replayed, cut and restored.
+    C("link-peer", [f"{HERE}/link_peer_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=40),
 ]
 
 QUICK_TIER = ()
