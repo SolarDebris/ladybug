@@ -2,6 +2,7 @@ ENTRY(_start)
 SECTIONS {
   . = 0x20000000;
   .text : { KEEP(*(.text.boot)) *(.text*) *(.rodata*) }
+  . = ALIGN(64); _etext = .;   /* an MPU region's granule: text below, data above */
   .data : { *(.data*) }
   .bss : { _sbss = .; *(.bss*) *(COMMON) . = ALIGN(4); _ebss = .; }
   . = ALIGN(8);

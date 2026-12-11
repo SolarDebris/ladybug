@@ -1765,8 +1765,7 @@ pub const Cpu = struct {
     /// (check_wfx_trap): from User mode SCTLR.nTWI/nTWE clear makes it
     /// UNDEFINED at EL1; from EL1 or User mode HCR.TWI/TWE takes it to Hyp
     /// mode (EC 0x01, CV and COND AL, TI for WFE; IL clear for a 16-bit
-    /// Thumb one, which every one ladybug's Thumb lifts is taken to be).
-    /// Null: not trapped.
+    /// Thumb one). Null: not trapped.
     fn wfxTrap(self: *Cpu, at: u32, is_wfe: bool) ?interp.HelperError!u64 {
         if (!self.cfg.model.el2) return null;
         // helper_wfi: an interrupt already there (cpu_has_work) ends it
@@ -1779,13 +1778,21 @@ pub const Cpu = struct {
         }
         if (el < 2 and self.cp15.hyp.hcr & (if (is_wfe) HCR_TWE else HCR_TWI) != 0) {
             self.state.r[15] = at;
-            const il: u32 = if (self.thumb()) 0 else HSR_IL;
+            const il: u32 = if (self.thumb() and !self.thumb32At(at)) 0 else HSR_IL;
             self.takeHyp(.trap, (EC_WFX << 26) | il | (1 << 24) | (0xe << 20) | @intFromBool(is_wfe), at);
             self.redirect = true;
             self.exc_timed = true;
             return interp.HelperError.Stop;
         }
         return null;
+    }
+
+    /// Is the Thumb instruction at `at` a 32-bit one (its first halfword
+    /// 0b11101 and up)? The image is where the MPU says it is.
+    fn thumb32At(self: *Cpu, at: u32) bool {
+        var b: [2]u8 = undefined;
+        self.space.readBytes(at, &b) catch return false;
+        return std.mem.readInt(u16, &b, .little) >> 11 >= 0x1d;
     }
 
     fn hWfi(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {

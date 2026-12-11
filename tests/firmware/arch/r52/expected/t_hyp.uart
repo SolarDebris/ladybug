@@ -1,0 +1,46 @@
+t_hyp: cpsr 000001da
+t_hyp: hsctlr 00000000
+t_hyp: hcr 00000000
+t_hyp: sctlr 30c50838
+t_hyp: vpidr 411fd133
+t_hyp: vmpidr 80000000
+t_hyp: svc@hyp 00000008
+t_hyp: hsr 46000007
+t_hyp: spsr 000001da
+t_hyp: hvc@hyp 00000008
+t_hyp: hsr 4a000abc
+t_hyp: udf@hyp 00000004
+t_hyp: hsr 02000000
+t_hyp: sp_svc 2000ce08
+t_hyp: lr_irq 2000ce08
+t_hyp: spsr_fiq f00000d1
+t_hyp: r8_usr 12345678
+t_hyp: elr_hyp 12345678
+t_hyp: sp_hyp 00000001
+t_hyp: cpsr 000001d3
+t_hyp: hvc@svc 00000014
+t_hyp: hsr 4a001234
+t_hyp: spsr 000001d3
+t_hyp: back 00000013
+t_hyp: svc@svc 00000042
+t_hyp: hyp? 00000000
+t_hyp: wfi 00000014
+t_hyp: hsr 07e00000
+t_hyp: wfe 00000014
+t_hyp: hsr 07e00001
+t_hyp: wfi.w 00000014
+t_hyp: hsr 07e00000
+t_hyp: wfi.n 00000014
+t_hyp: hsr 05e00000
+t_hyp: traps 00000004
+t_hyp: sp_und 20001dc8
+t_hyp: spsr_irq 00000000
+t_hyp: lr_usr 20000d89
+t_hyp: undef 00000005
+t_hyp: eret 400001d3
+t_hyp: user 00000010
+t_hyp: user undef 00000002
+t_hyp: svc 00000013
+t_hyp: hcd undef 00000001
+t_hyp: hcd hyp 00000000
+DONE 1702b8e5

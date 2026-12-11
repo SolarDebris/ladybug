@@ -8770,6 +8770,53 @@ and are kept, so they have gaps.
   HSTR/HCPTR/HCR trap bits beyond the ones named (stored only), the
   virtual GIC interface and HCR's virtual interrupts, the dual timer,
   watchdog, SCC, FPGAIO, the shared UARTs' interrupts.
+
+  *Stages A and B done (2026-12-10).* The cortex-r52 model, Hyp mode and
+  both MPUs as designed above; the board without its GIC (256 MiB of DDR
+  rather than 64). The CP15 table was read off QEMU rather than its
+  source: t_cp15 writes each of the 16384 MRC encodings into RAM and runs
+  it in Hyp and in SVC mode, then writes each readable register back
+  (writable or not), each other CRn 7/8/12 encoding with 0 (the
+  operations), and in Hyp mode all ones and zero into each writable one
+  (the bits kept); its 734 lines are QEMU's. The GIC's registers (CRn 12
+  CRm 8 up, ICC_PMR) and the timer's (CRn 14) are left to stage C's
+  tests. The suite: t_cp15, t_hyp, t_mpu and t_mpu2, the MPU ones also as
+  Thumb (t_mpu_t, t_mpu2_t: a 16-bit load's stage-2 syndrome has IL
+  clear); every one's UART is QEMU's and its trace QEMU's instruction for
+  instruction (`arch-r52`). ATS1C*/ATS12NSO*/ATS1H* fill PAR as
+  do_ats_write does for PMSAv8 (always the long format: the page, NS,
+  MAIR's attribute and SH, or F with the permission status). Findings:
+  (a) QEMU takes a region's SH from PRLAR bits 4:3 (overlapping
+  AttrIndx's top bit), where the architecture has PRBAR[4:3]; ladybug
+  does as QEMU (t_mpu's `par cpr` shows it). (b) PSTATE.IL is not
+  modelled: a refused mode switch into or out of Hyp leaves the mode, as
+  QEMU, but QEMU then takes the next instruction as an Illegal State
+  UNDEF; t_hyp does not exercise it. (c) QEMU's `-cpu max` (v8a32) and
+  A15 accept banked MRS/MSR and ERET (and T32 HVC on max); ladybug lifts
+  them only for a core with `el2` -- elsewhere A32's banked forms lift as
+  the plain MRS/MSR they always did and T32's stay UNDEFINED, so no trace
+  moved. (d) The performance monitors read as zero, writes ignored:
+  QEMU's R52 has no PMU feature (PMCR 0, no event counters), but its
+  cycle counter would count after PMCR.E and PMCNTENSET.C. (e) Trap bits
+  stored only: HSTR, HCPTR, HDCR, and HCR's but VM, FMO, IMO, DC, TWI,
+  TWE, HCD (TGE, TSC, TID*, TVM, TPC, ... are not acted on). (f) A
+  stage-2 abort of LDA/STL and the like carries no AR/ISS (QEMU's
+  ISSIsAcqRel). (g) ATS12NSO* under stage 2 reports stage 1's
+  attributes (QEMU combines both stages').
+  *Left for stage C* (not started; the board has no GIC, so ISR reads 0
+  and CRn 14 reads as the A profile's timer without one, zero): gic.zig's
+  GICv3 with QEMU's 128 interrupts (`N` is 288 today: GICD_TYPER and
+  the SPI registers past 128, RAZ/WI in QEMU, need a per-board count)
+  allowed on the A profile (frontend.zig refuses it); the AArch32 ICC
+  encodings (c12 CRm 8-12, c4 c6 0, MCRR c12 SGIs, ICC_HSRE) onto the
+  `icc*` calls a64/cpu.zig makes, and QEMU's ICH_* registers at Hyp (the
+  virtual interface reads as t_cp15's scan showed: ICH_VTR 0x90b80003,
+  ICH_VMCR 0x004c0008, ICC_HSRE 0xf; read them off QEMU as t_cp15 does);
+  the Hyp timer (CNTHP_TVAL/CTL/CVAL, PPI 26) and CNTHCTL (0xfff kept)
+  and CNTVOFF; CNTFRQ readable at EL1, writable at Hyp only (done in the
+  table); ISR from the GIC's lines; `hypInterrupts` (HCR.IMO/FMO routing,
+  written and unit-free so far) then gets its test; t_gic and t_timer as
+  designed, and t_cp15 drops its CRn 12/14 exclusions.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console

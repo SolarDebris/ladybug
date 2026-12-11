@@ -1,0 +1,74 @@
+t_mpu: mpuir 00001000
+t_mpu: sctlr 30c50839
+t_mpu: nobg rd fad00000
+t_mpu: fsr 0000020c
+t_mpu: far 28000000
+t_mpu: nobg wr fad00000
+t_mpu: fsr 00000a0c
+t_mpu: far 28000000
+t_mpu: nobg ex fae00000
+t_mpu: fsr 0000020c
+t_mpu: far 28002000
+t_mpu: ro rd 11111111
+t_mpu: ro wr fad00000
+t_mpu: fsr 00000a0c
+t_mpu: far 28000000
+t_mpu: ro rdt fad00000
+t_mpu: fsr 0000020c
+t_mpu: far 28000000
+t_mpu: x ex 00000001
+t_mpu: x rdt fad00000
+t_mpu: fsr 0000020c
+t_mpu: far 28002000
+t_mpu: x wrt fad00000
+t_mpu: fsr 00000a0c
+t_mpu: far 28002004
+t_mpu: xn ex fae00000
+t_mpu: fsr 0000020c
+t_mpu: far 28000000
+t_mpu: ap1 rdt 22222222
+t_mpu: ap1 wrt 00000000
+t_mpu: ap3 rdt 33333333
+t_mpu: ap3 wrt fad00000
+t_mpu: fsr 00000a0c
+t_mpu: far 28001000
+t_mpu: ap3 wr fad00000
+t_mpu: fsr 00000a0c
+t_mpu: far 28001000
+t_mpu: ovl rd fad00000
+t_mpu: fsr 0000020c
+t_mpu: far 28001004
+t_mpu: ovl near 00000000
+t_mpu: g in 00000000
+t_mpu: g out fad00000
+t_mpu: fsr 0000020c
+t_mpu: far 28003040
+t_mpu: bg rd 00000000
+t_mpu: bg rdt fad00000
+t_mpu: fsr 0000020c
+t_mpu: far 28008000
+t_mpu: wxn ex fae00000
+t_mpu: fsr 0000020c
+t_mpu: far 28002000
+t_mpu: uwxn ex fae00000
+t_mpu: fsr 0000020c
+t_mpu: far 28002000
+t_mpu: ex 00000001
+t_mpu: align fad00000
+t_mpu: fsr 00000221
+t_mpu: far 28002002
+t_mpu: unal 00000000
+t_mpu: prbar7 28004000
+t_mpu: prlar7 28004fc1
+t_mpu: prlar7n 28004fc1
+t_mpu: r7 rd 00000000
+t_mpu: prselr 00000007
+t_mpu: par cpr 28005a80
+t_mpu: par cpw 00000819
+t_mpu: par cur 00000819
+t_mpu: par 6 28006b00
+t_mpu: par none 00000819
+t_mpu: off rd 00000000
+t_mpu: par off 28009b00
+t_mpu: faults 000c0004
+DONE cf2b29a8

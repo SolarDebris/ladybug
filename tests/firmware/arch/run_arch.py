@@ -424,7 +424,11 @@ def fold_fetch_faults(ref, got):
     was taken). QEMU's oracle writes a line per instruction it executes,
     with the state before the next one -- so the branch's line already
     shows the abort taken, and the fetch has none. Where ladybug has that
-    pair and the oracle the one line, fold the pair into it."""
+    pair and the oracle the one line, fold the pair into it. An abort that
+    changes nothing a line shows (Hyp mode's own on the Cortex-R52: same
+    mode, A/I/F already set, ELR_hyp and HSR not traced) leaves the branch
+    lines equal and ladybug's fault line extra, its state the same as the
+    oracle's next line: drop it."""
     def split(line):
         pc, _, rest = line.partition(" ")
         return pc, rest
@@ -442,6 +446,11 @@ def fold_fetch_faults(ref, got):
             npc, nrest = split(got[j + 1])
             nxt = split(ref[i + 1])[0] if i + 1 < len(ref) else None
             if gpc == wpc and nrest == wrest and npc != nxt:
+                out.append(want)
+                j += 2
+                continue
+            _, grest = split(got[j])
+            if got[j + 1] == want and grest == wrest and gpc != wpc:
                 out.append(want)
                 j += 2
                 continue
