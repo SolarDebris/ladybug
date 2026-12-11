@@ -52,7 +52,8 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  by the enumeration: exit 5), every query counted, none
                  sat+missed or failed, the reaching input alone reaching it;
                  (S4) --sym-mmio on sym_mmio.c's waits and sym_line.c's
-                 line reader (no wait: both its targets reached)
+                 line reader (each branch kept both ways: both its
+                 targets reached)
   sym-z3         sym_check.py --z3: the same with z3 as the solver, all
                  three answered, CRC included, and all three targets
                  reached by the search, z3 answering a run's queries in

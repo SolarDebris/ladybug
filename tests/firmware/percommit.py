@@ -322,7 +322,7 @@ def main(argv=None) -> int:
     avail = mem_available_gb()
     slots = max(1, a.jobs if a.jobs else default_jobs(avail))
     mem = a.mem if a.mem else max(4.0, 0.75 * avail) if avail else 1e9
-    ref = a.ref_ladybug or reference(lb)
+    ref = os.path.abspath(a.ref_ladybug) if a.ref_ladybug else reference(lb)
     print(f"percommit: {lb}" + (f"\n  reference: {ref}" if ref else "\n  reference: none (trace checks skipped)"))
 
     # Report lines in order: a check is one line, a group (arch) one line for

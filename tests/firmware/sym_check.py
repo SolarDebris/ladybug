@@ -474,11 +474,11 @@ def line_image(image):
 def line_cases(lb, tag, machine, image, tmp, z3, solver):
     """FT-13 S4's proofreading (PLAN.md M33): sym_line.c's data register
     is compared with '\\n' by its loop's exit and range-tested for a digit
-    inside the loop. Two branches test each read, so the reads are no
-    wait: --sym-mmio from the zero seed keeps the byte they demand (a
-    bitextract of 8 bits, the '\\n' recognised through the zero-extension
-    as one constant) -- S4 called the range test a wait and modelled DR
-    `set [0x30, 0x0]`, 0x0a gone, win_line out of reach. Both win_line
+    inside the loop, the loop going back through the range test. S4 took
+    that for a wait, solved its exit alone and modelled DR `set [0x30,
+    0x0]`, 0x0a gone, win_line out of reach. --sym-mmio from the zero seed
+    now keeps each branch both ways: '\\n' (recognised through the
+    zero-extension, the one constant), a digit and neither. Both win_line
     and win_digit are --sym-target targets reached with --sym-mmio by a
     solved input, which alone with the models reaches them."""
     sv = solver if z3 else "none"
@@ -499,18 +499,25 @@ def line_cases(lb, tag, machine, image, tmp, z3, solver):
             check(False, f"line {tag} {target}: no report ({p.returncode}) {p.stderr[-300:]}")
             continue
         dr = [m for m in rep["mmio"]["models"] if (m["symbol"] or "").startswith("dr_read+")]
-        k = model_of(dr[0]) if dr else None
-        check(len(dr) == 1 and k == ("bitextract", (8, 0)) and not dr[0]["wait"] and dr[0]["constants"] == 1,
-              f"line {tag} {target}: dr_read's read no wait, its byte fuzzed whole: {k}, wait "
-              f"{dr and dr[0]['wait']}, constants {dr and dr[0]['constants']}")
+        k = model_of(dr[-1]) if dr else None
+        vals = [v & 0xff for v in k[1]] if k and k[0] == "set" else []
+        # Each branch both ways: the line's end, a digit, and neither.
+        check(dr and dr[-1]["constants"] == 1 and 0x0a in vals and any(0x30 <= v <= 0x39 for v in vals)
+              and any(v != 0x0a and not 0x30 <= v <= 0x39 for v in vals),
+              f"line {tag} {target}: dr_read's set keeps '\\n', a digit and neither: {k}, wait "
+              f"{dr and dr[-1]['wait']}, constants {dr and dr[-1]['constants']}")
         s = rep["search"]
         fl = s["flips"]
         summary = (f"{s['stopped']} after {s['runs']} run(s), {len(rep['queries'])} query(ies): "
                    + ", ".join(f"{v} {k}" for k, v in fl.items() if v) + f" (exit {p.returncode})")
-        ok = check(p.returncode == 0 and rep["sound"] and s["reached"] and s["by_query"] is not None
+        # The zero seed picks the set's first value, a digit: win_line is
+        # the search's to reach.
+        ok = check(p.returncode == 0 and rep["sound"] and s["reached"]
+                   and (s["by_query"] is not None or target == "win_digit")
                    and fl["sat_missed"] == 0 and fl["failed"] == 0,
-                   f"line {tag} target {target} with --sym-mmio: reached by a solved input "
-                   f"(generation {s['generation']}): {summary}")
+                   f"line {tag} target {target} with --sym-mmio: reached "
+                   + (f"by a solved input (generation {s['generation']})" if s["by_query"] is not None else "by the seed")
+                   + f": {summary}")
         if ok:
             check(reaches(lb, machine, image, snap, s["input"], target, tmp, ["--mmio-models", models]),
                   f"line {tag} target {target}: the input alone, with the models, reaches it")
