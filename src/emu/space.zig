@@ -195,8 +195,9 @@ pub const InputStream = struct {
         bitextract: struct { bits: u8, shift: u6 },
         /// The low bits scattered onto the mask's set bits (PDEP).
         masked: u64,
-        /// An index into a set of values.
-        set,
+        /// An index into a set of values: the byte modulo their count
+        /// picks one.
+        set: []const u64,
     };
 
     pub const Take = struct { pos: usize, len: u8, by: Consumer, xform: Transform = .none };

@@ -35,7 +35,8 @@ endif
 
 all: $(TARGETS:%=$(OUT)/fz-%.elf) $(OUT)/fz-esp32c3.bin $(OUT)/fz-linux-rv32.cpio \
 	$(OUT)/fz-heap-cm.elf $(OUT)/fz-heap-rv32.elf \
-	$(OUT)/fz-sym-cm.elf $(OUT)/fz-sym-rv32.elf $(OUT)/fz-sym-mips.elf
+	$(OUT)/fz-sym-cm.elf $(OUT)/fz-sym-rv32.elf $(OUT)/fz-sym-mips.elf \
+	$(OUT)/fz-symmmio-cm.elf $(OUT)/fz-symmmio-rv32.elf $(OUT)/fz-symmmio-mips.elf
 
 # AArch64 on virt (machines/virt-a53.json's board): the input at 0x0a000000.
 $(OUT)/a64/%.o: $(T)/arch/a64/src/%.S
@@ -156,6 +157,23 @@ $(OUT)/sym-mips/sym.o: sym.c
 	@mkdir -p $(@D)
 	$(CLANG) $(MIPS_CFLAGS) -DFZ_MMIO=0xb0000000u -c -o $@ $<
 $(OUT)/fz-sym-mips.elf: $(OUT)/mips/start.o $(OUT)/sym-mips/sym.o $(OUT)/mips/common.o
+	$(LLD) -T $(T)/mips/src/link.ld -o $@ $^
+
+# FT-13 S4's MMIO waits (PLAN.md M33): sym_mmio.c on the same boards.
+$(OUT)/symmmio-cm/sym_mmio.o: sym_mmio.c
+	@mkdir -p $(@D)
+	$(CLANG) $(CM_CFLAGS) -O1 -DSYM_CM -c -o $@ $<
+$(OUT)/fz-symmmio-cm.elf: $(OUT)/symmmio-cm/sym_mmio.o
+	$(LLD) -T ../src/link.ld --gc-sections -e Reset_Handler -o $@ $^
+$(OUT)/symmmio-rv32/sym_mmio.o: sym_mmio.c
+	@mkdir -p $(@D)
+	$(CLANG) $(RV_CFLAGS) -DFZ_MMIO=0x10010000u -c -o $@ $<
+$(OUT)/fz-symmmio-rv32.elf: $(OUT)/rv32/start.o $(OUT)/symmmio-rv32/sym_mmio.o $(OUT)/rv32/common.o
+	$(LLD) -T $(T)/riscv/src/link.ld -o $@ $^
+$(OUT)/symmmio-mips/sym_mmio.o: sym_mmio.c
+	@mkdir -p $(@D)
+	$(CLANG) $(MIPS_CFLAGS) -DFZ_MMIO=0xb0000000u -c -o $@ $<
+$(OUT)/fz-symmmio-mips.elf: $(OUT)/mips/start.o $(OUT)/symmmio-mips/sym_mmio.o $(OUT)/mips/common.o
 	$(LLD) -T $(T)/mips/src/link.ld -o $@ $^
 
 clean:

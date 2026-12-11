@@ -25,6 +25,7 @@ const sym = @import("../ir/sym.zig");
 const agent_json = @import("../frontend/agent_json.zig");
 const space_mod = @import("../emu/space.zig");
 const InputStream = space_mod.InputStream;
+const mmio_model = @import("../emu/modelling/mmio_model.zig");
 
 pub const schema = "ladybug.solve/1";
 const Id = sym.Id;
@@ -248,6 +249,13 @@ pub const Concolic = struct {
     /// The variables of each path item's condition, as far as a query of
     /// this run has needed them.
     ivars: std.ArrayList([]u32) = .empty,
+    /// `--sym-mmio` (S4): the run's peripheral reads the fuzz input fed
+    /// whole (an unmapped read, a `fuzz` model), the models made of them,
+    /// and the rounds run.
+    mmio: bool = false,
+    mmio_reads: std.ArrayList(MmioRead) = .empty,
+    mmio_models: std.ArrayList(MmioModel) = .empty,
+    mmio_rounds: u32 = 0,
     arena: std.heap.ArenaAllocator,
 
     pub const Unexplained = struct {
@@ -279,6 +287,8 @@ pub const Concolic = struct {
         self.mem_seed.deinit(self.gpa);
         self.pending.deinit(self.gpa);
         self.takes.deinit(self.gpa);
+        self.mmio_reads.deinit(self.gpa);
+        self.mmio_models.deinit(self.gpa);
         self.queries.deinit(self.gpa);
         self.first_path.deinit(self.gpa);
         if (self.start) |*st| st.deinit();
@@ -295,7 +305,17 @@ pub const Concolic = struct {
     /// and every search would end with nothing to flip.
     pub fn prepare(self: *Concolic) !void {
         if (self.specs.items.len == 0) try self.specs.append(self.gpa, .fuzz);
+        if (self.mmio) {
+            for (self.specs.items) |spec| {
+                if (spec == .fuzz) break;
+            } else try self.specs.append(self.gpa, .fuzz);
+        }
         const sp = &self.s.sys.space;
+        // `--sym-mmio` makes the value models; the registry's in-block
+        // inference keeps its read-modify-writes (`passthrough`).
+        if (self.mmio) if (sp.models) |m| {
+            m.infer_values = false;
+        };
         for (self.specs.items) |spec| switch (spec) {
             .fuzz => {
                 if (sp.policy != .fuzz) return error.FuzzWithoutFuzzPolicy;
@@ -329,6 +349,7 @@ pub const Concolic = struct {
         self.console_seen = sp.console_in.pos;
         self.pending.clearRetainingCapacity();
         self.takes.clearRetainingCapacity();
+        self.mmio_reads.clearRetainingCapacity();
         self.settled = 0;
         self.seen = null;
         self.hit = false;
@@ -353,6 +374,10 @@ pub const Concolic = struct {
                 // between-blocks work at a fresh start, `stop_at` does it.
                 if (self.s.resumesInBlock() and self.s.programCounter() == t) self.s.requestStop();
             }
+        } else {
+            // `--sym-mmio`'s rounds run without the target.
+            self.tk.watch_pc = sym.Tracker.no_watch;
+            self.tk.on_watch = null;
         }
         for (self.specs.items) |spec| switch (spec) {
             .mem => |m| {
@@ -518,7 +543,16 @@ pub const Concolic = struct {
             const own = self.takes.items[self.settled..];
             self.settled = self.takes.items.len;
             if (!self.has_fuzz) return 0;
-            if (credit(x, sp.input.data, own, n, want)) |e| return e;
+            if (credit(x, sp.input.data, own, n, want)) |e| {
+                // A read the input fed whole: `--sym-mmio`'s to model,
+                // by its site as the registry keys it (the physical
+                // address: MIPS's KSEG1 is not where the access landed).
+                if (self.mmio and own.len == 1 and (own[0].by == .access or (own[0].by == .model and own[0].xform == .bytes))) {
+                    const pa = if (sp.identityMapped()) addr else sp.last_phys orelse addr;
+                    self.mmio_reads.append(self.gpa, .{ .pc = self.tk.pc, .addr = pa, .n = n, .e = e, .pos = own[0].pos, .at = self.tk.insns, .path = self.tk.path.items.len }) catch {};
+                }
+                return e;
+            }
             for (own) |t| self.unattributed(t);
             return 0;
         }
@@ -557,7 +591,8 @@ pub const Concolic = struct {
                 .bytes => b,
                 .bitextract => |be| bitextractExpr(x, b, be.bits, be.shift) catch return null,
                 .masked => |m| pdepExpr(x, b, m) catch return null,
-                .set, .none => return null,
+                .set => |vals| setExpr(x, b, vals) catch return null,
+                .none => return null,
             };
         } else many: {
             // A page-crossing access, a byte a part, in order.
@@ -595,6 +630,19 @@ pub const Concolic = struct {
         return e;
     }
 
+    /// `mmio_model`'s `set`: the value `b` modulo their count picks.
+    fn setExpr(x: *sym.Exprs, b: Id, vals: []const u64) !Id {
+        if (vals.len == 0 or vals.len > 255 or x.width(b) != 8) return error.NotExpressible;
+        const idx = try x.bin(.urem, b, try x.konst(8, vals.len));
+        var e = try x.konst(64, vals[vals.len - 1]);
+        var i = vals.len - 1;
+        while (i > 0) {
+            i -= 1;
+            e = try x.ite(try x.cmp(.eq, idx, try x.konst(8, i)), try x.konst(64, vals[i]), e);
+        }
+        return e;
+    }
+
     /// `mmio_model`'s `masked`: `b`'s low bits scattered onto `m`'s set
     /// bits (PDEP).
     fn pdepExpr(x: *sym.Exprs, b: Id, m: u64) sym.Error!Id {
@@ -614,6 +662,319 @@ pub const Concolic = struct {
             e = try x.concat(e, bit[p]);
         }
         return e;
+    }
+
+    // -- --sym-mmio: models of the peripheral reads (S4) ------------------------
+
+    /// A read the fuzz input fed whole: its site, its expression (`n`
+    /// bytes, the input's `pos`..), when (`Tracker.insns`) and where on
+    /// the path (the items before it) it was made.
+    pub const MmioRead = struct { pc: u64, addr: u64, n: u8, e: Id, pos: usize, at: u64, path: usize };
+
+    /// A model `--sym-mmio` gave a site, and why.
+    pub const MmioModel = struct {
+        round: u32,
+        pc: u64,
+        addr: u64,
+        /// The site's reads, and the conditions of their windows that test
+        /// them.
+        reads: u32,
+        conditions: u32,
+        /// The bits of the value the conditions demand.
+        mask: u64,
+        model: mmio_model.Model,
+        /// A wait: a condition the reads repeat with one outcome. `exit`
+        /// is the value that leaves it, `stay` the one the run read.
+        wait: bool = false,
+        exit: ?u64 = null,
+        stay: ?u64 = null,
+    };
+
+    /// A read's window: the instructions after it whose conditions are
+    /// its value's uses, up to the site's next read.
+    pub const mmio_window: u64 = 256;
+    /// The most rounds `--sym-mmio` runs.
+    pub const mmio_max_rounds: u32 = 64;
+
+    /// `--sym-mmio`: the run in the tracker (the first) is analysed; while
+    /// that gives a site a model, the input is run again from the start
+    /// with the models and analysed again. Then the registry's own
+    /// inference stops (the models stay as they are for every run that
+    /// follows, a search's and its replays, and the file) and the input
+    /// is run once more: the run a search or a flip starts from.
+    pub fn mmioRounds(self: *Concolic, budget: ?u64) !void {
+        const reg = self.s.sys.space.models orelse return error.NoModelRegistry;
+        const flip = self.flip;
+        const target = self.target;
+        self.flip = null;
+        self.target = null;
+        const seed: Input = .{ .input = self.input, .console = self.console };
+        while (self.mmio_rounds < mmio_max_rounds) {
+            const n = try self.inferMmio(reg);
+            if (n == 0) break;
+            self.mmio_rounds += 1;
+            try self.runInput(seed, budget);
+        }
+        reg.infer = false;
+        self.flip = flip;
+        self.target = target;
+        try self.runInput(seed, budget);
+        self.first_path.clearRetainingCapacity();
+        try self.ranFirst();
+    }
+
+    /// Give each site whose model is still `fuzz` (none, or the registry's
+    /// default: M24's in-block inference found none) the model its reads'
+    /// windows say: the bits their conditions demand (`bitextract`,
+    /// `masked`), or the constants they are compared with alone (`set`,
+    /// Fuzzware's rule) -- or, a wait, a `set` of the value that leaves it
+    /// first, the constants, and the value that stays last, so a zero
+    /// input byte passes the wait and any other is a choice. The number
+    /// of models set.
+    fn inferMmio(self: *Concolic, reg: *mmio_model.Registry) !usize {
+        var sites: std.AutoArrayHashMapUnmanaged(mmio_model.Key, std.ArrayList(usize)) = .empty;
+        defer {
+            for (sites.values()) |*l| l.deinit(self.gpa);
+            sites.deinit(self.gpa);
+        }
+        for (self.mmio_reads.items, 0..) |r, i| {
+            const g = try sites.getOrPut(self.gpa, .{ .pc = r.pc, .addr = r.addr });
+            if (!g.found_existing) g.value_ptr.* = .empty;
+            try g.value_ptr.append(self.gpa, i);
+        }
+        var set: usize = 0;
+        for (sites.keys(), sites.values()) |key, list| {
+            const m = reg.modelOf(key) orelse continue;
+            if (m != .fuzz) continue;
+            var a = try self.analyseSite(list.items) orelse continue;
+            a.pc = key.pc;
+            a.addr = key.addr;
+            a.round = self.mmio_rounds;
+            try reg.setSym(key, a.model);
+            // The registry's copy of a set's values outlives the run's.
+            a.model = reg.modelOf(key).?;
+            try self.mmio_models.append(self.gpa, a);
+            set += 1;
+        }
+        return set;
+    }
+
+    fn analyseSite(self: *Concolic, reads: []const usize) !?MmioModel {
+        const path = self.tk.path.items;
+        const x = &self.x;
+        const n = self.mmio_reads.items[reads[0]].n;
+        const full: u64 = @truncate(sym.mask(n * 8));
+        var mask: u64 = 0;
+        var consts: std.ArrayList(u64) = .empty;
+        defer consts.deinit(self.gpa);
+        var all_eq = true;
+        var conds: u32 = 0;
+        // A wait: an outcome (pc and direction) one read's window and the
+        // next's both have; its item in the later one.
+        var stay: ?struct { read: usize, item: usize } = null;
+        var prev: std.ArrayList(u64) = .empty;
+        defer prev.deinit(self.gpa);
+        var prev_poll = false;
+        var here: std.ArrayList(struct { key: u64, item: usize }) = .empty;
+        defer here.deinit(self.gpa);
+        for (reads, 0..) |ri, j| {
+            const r = self.mmio_reads.items[ri];
+            const end = @min(r.at + mmio_window, if (j + 1 < reads.len) self.mmio_reads.items[reads[j + 1]].at else std.math.maxInt(u64));
+            const rc = try x.cone(self.gpa, &.{r.e});
+            defer self.gpa.free(rc);
+            const rvars = try x.varsOf(self.gpa, rc);
+            defer self.gpa.free(rvars);
+            here.clearRetainingCapacity();
+            var k = r.path;
+            while (k < path.len and path[k].at < end) : (k += 1) {
+                const it = path[k];
+                if (it.kind != .branch) continue;
+                const c = try x.cone(self.gpa, &.{it.cond});
+                defer self.gpa.free(c);
+                var mine = false;
+                for (rvars) |vi| {
+                    if (std.sort.binarySearch(Id, c, x.vars.items[vi].id, orderId) != null) mine = true;
+                }
+                if (!mine) continue;
+                conds += 1;
+                const dem = try sym.demanded(x, self.gpa, c, &.{it.cond});
+                defer self.gpa.free(dem);
+                for (rvars) |vi| {
+                    const v = x.vars.items[vi];
+                    const at = std.sort.binarySearch(Id, c, v.id, orderId) orelse continue;
+                    const byte = v.offset - r.pos;
+                    if (byte < n) mask |= @as(u64, @truncate(dem[at] & 0xff)) << @intCast(byte * 8);
+                }
+                if (eqConst(x, it.cond, r.e)) |kv| {
+                    for (consts.items) |cv| {
+                        if (cv == kv) break;
+                    } else try consts.append(self.gpa, kv);
+                } else all_eq = false;
+                try here.append(self.gpa, .{ .key = it.pc << 1 | @intFromBool(it.taken), .item = k });
+            }
+            if (prev_poll) for (here.items) |h| if (std.mem.indexOfScalar(u64, prev.items, h.key) != null) {
+                stay = .{ .read = ri, .item = h.item };
+            };
+            // A poll's step: the site read again within the window, and
+            // every symbolic branch between the two this read's (a loop
+            // that only waits on it, its counters concrete). A loop that
+            // does more between its reads (a command's retry) is no wait.
+            prev_poll = false;
+            if (j + 1 < reads.len) {
+                const nx = self.mmio_reads.items[reads[j + 1]];
+                if (nx.at - r.at <= mmio_window) {
+                    var all: usize = 0;
+                    var mine: usize = 0;
+                    for (path[r.path..@min(nx.path, path.len)], r.path..) |it2, kk| if (it2.kind == .branch) {
+                        all += 1;
+                        for (here.items) |h| {
+                            if (h.item == kk) mine += 1;
+                        }
+                    };
+                    prev_poll = all > 0 and all == mine;
+                }
+            }
+            prev.clearRetainingCapacity();
+            for (here.items) |h| try prev.append(self.gpa, h.key);
+        }
+        if (conds == 0) return null;
+        var out: MmioModel = .{ .round = 0, .pc = 0, .addr = 0, .reads = @intCast(reads.len), .conditions = conds, .mask = mask & full, .model = .passthrough };
+        if (stay) |st| if (try self.exitOf(st.read, st.item, consts.items)) |ex| {
+            const sv: u64 = @truncate(x.cur(self.mmio_reads.items[st.read].e) & full);
+            var vals: std.ArrayList(u64) = .empty;
+            try vals.append(self.arena.allocator(), ex);
+            for (consts.items) |cv| if (std.mem.indexOfScalar(u64, vals.items, cv) == null and vals.items.len < 7) try vals.append(self.arena.allocator(), cv);
+            if (std.mem.indexOfScalar(u64, vals.items, sv) == null) try vals.append(self.arena.allocator(), sv);
+            out.model = .{ .set = vals.items };
+            out.wait = true;
+            out.exit = ex;
+            out.stay = sv;
+            return out;
+        };
+        if (all_eq and consts.items.len > 0 and consts.items.len <= 8) {
+            out.model = .{ .set = try self.arena.allocator().dupe(u64, consts.items) };
+            return out;
+        }
+        out.model = maskModel(mask & full) orelse return null;
+        if (mask & full == full) return null;
+        return out;
+    }
+
+    /// The value of read `ri` that takes path item `k` (a wait's branch)
+    /// the other way, the run's other values kept: by the enumeration over
+    /// the bits the branch demands of it, else among the constants it is
+    /// compared with. Null: none found.
+    fn exitOf(self: *Concolic, ri: usize, k: usize, consts: []const u64) !?u64 {
+        const x = &self.x;
+        const r = self.mmio_reads.items[ri];
+        const goal = try x.not1(try self.tk.path.items[k].holds(x));
+        const rc = try x.cone(self.gpa, &.{r.e});
+        defer self.gpa.free(rc);
+        const rvars = try x.varsOf(self.gpa, rc);
+        defer self.gpa.free(rvars);
+        const values = try self.gpa.alloc(u128, x.vars.items.len);
+        defer self.gpa.free(values);
+        const full: u64 = @truncate(sym.mask(r.n * 8));
+        if (try sym.enumerate(x, self.gpa, &.{goal}, rvars, values, enum_bits)) |ok| {
+            if (!ok) return null;
+            var v: u64 = 0;
+            for (rvars) |vi| {
+                const byte = x.vars.items[vi].offset - r.pos;
+                if (byte < r.n) v |= @as(u64, @truncate(values[vi] & 0xff)) << @intCast(byte * 8);
+            }
+            return v & full;
+        }
+        // Too wide to enumerate: a constant it is compared with.
+        for (consts) |cv| {
+            for (x.vars.items, 0..) |vv, i| values[i] = vv.cur;
+            for (rvars) |vi| {
+                const byte = x.vars.items[vi].offset - r.pos;
+                if (byte < r.n) values[vi] = (cv >> @intCast(byte * 8)) & 0xff;
+            }
+            if (self.holdsUnder(&.{goal}, values)) return cv & full;
+        }
+        return null;
+    }
+
+    fn orderId(a: Id, b: Id) std.math.Order {
+        return std.math.order(a, b);
+    }
+
+    /// `cond` is `e == K` or `e != K`: K, at `e`'s width. Through what
+    /// the lifters make of a compare: a flag (`setcond`, a 1-bit value
+    /// widened) tested against zero, `e - K == 0` (Thumb's `cmp`), `e ^ K
+    /// == 0`, and `e` widened.
+    fn eqConst(x: *const sym.Exprs, cond: Id, e: Id) ?u64 {
+        var c = cond;
+        var guard: u8 = 0;
+        while (guard < 16) : (guard += 1) {
+            const nd = x.node(c);
+            switch (nd.kind) {
+                .bnot => {
+                    c = nd.a;
+                    continue;
+                },
+                .eq => {},
+                else => return null,
+            }
+            var other = nd.a;
+            const k = x.konstOf(nd.b) orelse blk: {
+                other = nd.b;
+                break :blk x.konstOf(nd.a) orelse return null;
+            };
+            const on = x.node(other);
+            // A next-pc select (MIPS's, RISC-V's): `ite(c, A, B) == A`.
+            if (on.kind == .ite) if (x.konstOf(on.b)) |ka| if (x.konstOf(on.c)) |kb| if (ka != kb and (k == ka or k == kb)) {
+                c = on.a;
+                continue;
+            };
+            if (k == 0) switch (on.kind) {
+                // A flag: `flag == 0` is the flag's negation.
+                .zext => if (x.width(on.a) == 1) {
+                    c = on.a;
+                    continue;
+                },
+                .sub, .bxor => if (x.konstOf(on.b)) |k2| return valueOf(x, on.a, k2, e),
+                .add => if (x.konstOf(on.b)) |k2| return valueOf(x, on.a, (0 -% k2) & sym.mask(on.w), e),
+                else => {},
+            };
+            return valueOf(x, other, k, e);
+        }
+        return null;
+    }
+
+    /// `other == k` as a value of `e` (`other` is `e`, maybe widened), or
+    /// null.
+    fn valueOf(x: *const sym.Exprs, other_in: Id, k: u128, e: Id) ?u64 {
+        var other = other_in;
+        const wo = x.width(other);
+        const we = x.width(e);
+        var signed = false;
+        while (other != e) {
+            const on = x.node(other);
+            switch (on.kind) {
+                .zext => {},
+                .sext => signed = true,
+                else => return null,
+            }
+            other = on.a;
+        }
+        const v = k & sym.mask(we);
+        // The constant must be one the read's value can equal at the
+        // compare's width.
+        const back: u128 = if (signed and (v >> @intCast(we - 1)) & 1 != 0) v | (~sym.mask(we) & sym.mask(wo)) else v;
+        if (back != k) return null;
+        return @truncate(v);
+    }
+
+    /// The model for fuzzing exactly `m`'s bits: a contiguous run is a
+    /// `bitextract`, scattered bits a `masked`.
+    fn maskModel(m: u64) ?mmio_model.Model {
+        if (m == 0) return null;
+        const shift: u6 = @intCast(@ctz(m));
+        const run = m >> shift;
+        if (run & (run +% 1) == 0) return .{ .bitextract = .{ .bits = @intCast(@popCount(m)), .shift = shift } };
+        return .{ .masked = m };
     }
 
     // -- the query -----------------------------------------------------------
@@ -1370,6 +1731,65 @@ pub const Concolic = struct {
                 try jw.write(@field(t, f.name));
             }
             try jw.endObject();
+            try jw.endObject();
+        } else try jw.write(null);
+
+        // `--sym-mmio`: the models made, each with what it was made of.
+        try jw.objectField("mmio");
+        if (self.mmio) {
+            try jw.beginObject();
+            try jw.objectField("window");
+            try jw.write(mmio_window);
+            try jw.objectField("rounds");
+            try jw.write(self.mmio_rounds);
+            try jw.objectField("models");
+            try jw.beginArray();
+            for (self.mmio_models.items) |m| {
+                try jw.beginObject();
+                try jw.objectField("round");
+                try jw.write(m.round);
+                try jw.objectField("pc");
+                try agent_json.hex(&jw, m.pc);
+                try jw.objectField("symbol");
+                if (syms) |sy| try sy.write(&jw, m.pc) else try jw.write(null);
+                try jw.objectField("addr");
+                try agent_json.hex(&jw, m.addr);
+                try jw.objectField("reads");
+                try jw.write(m.reads);
+                try jw.objectField("conditions");
+                try jw.write(m.conditions);
+                try jw.objectField("mask");
+                try agent_json.hex(&jw, m.mask);
+                try jw.objectField("model");
+                try jw.write(m.model.name());
+                switch (m.model) {
+                    .set => |vals| {
+                        try jw.objectField("values");
+                        try jw.beginArray();
+                        for (vals) |v| try agent_json.hex(&jw, v);
+                        try jw.endArray();
+                    },
+                    .bitextract => |be| {
+                        try jw.objectField("bits");
+                        try jw.write(be.bits);
+                        try jw.objectField("shift");
+                        try jw.write(be.shift);
+                    },
+                    .masked => |mk| {
+                        try jw.objectField("bits_mask");
+                        try agent_json.hex(&jw, mk);
+                    },
+                    else => {},
+                }
+                try jw.objectField("wait");
+                try jw.write(m.wait);
+                try jw.objectField("exit");
+                if (m.exit) |v| try agent_json.hex(&jw, v) else try jw.write(null);
+                try jw.objectField("stay");
+                if (m.stay) |v| try agent_json.hex(&jw, v) else try jw.write(null);
+                try jw.endObject();
+            }
+            try jw.endArray();
             try jw.endObject();
         } else try jw.write(null);
         try jw.endObject();
