@@ -73,6 +73,25 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  firmware/fetch.sh's Fuzzware tree or llvm-nm; ~13 min)
   sym-p2im-z3    the same with z3 answering the queries, 42 recorded
                  (skipped without z3; ~13 min)
+  fuzz-solve     fuzz_solve_check.py: `fuzz --solve-stalled` (PLAN.md M33
+                 FT-13 S5) -- on sym.c's Cortex-M3, RV32 and MIPS images a
+                 campaign of a fixed seed and budget from the zero seed:
+                 with the option (the in-tree enumeration) a queue entry
+                 reaches win_lin and win_rec, each replayed alone, the
+                 CRC's query counted no-solver, no answer sat+missed or
+                 failed, the hand-offs' runs inside the budget; twice the
+                 same result and queue, and the same with no solver on
+                 the PATH; without the option no win_* in the same
+                 budget; a typed input's stream on stm32g474-busfuzz's
+                 sensor task: `emu --sym fuzz:i2c1.sensor` flips a branch
+                 through the FIFO count the device handed over, the answer
+                 the seed's container with that record's byte changed,
+                 and a campaign's hand-offs answer through it; the
+                 option's refusals (skipped without the images: make in
+                 tests/firmware/fuzz/arch, firmware/build_io.sh
+                 g474busfuzz)
+  fuzz-solve-z3  the same with --solver z3: win_crc too, every query
+                 answered, twice the same (skipped without z3)
 """
 
 from . import C, HERE
@@ -88,6 +107,8 @@ CHECKS = [
     # after its proofreading fixes (PLAN.md M33 FT-13).
     C("sym-p2im", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im"], est=770),
     C("sym-p2im-z3", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im", "--z3"], est=745),
+    C("fuzz-solve", [f"{HERE}/fuzz_solve_check.py", "--ladybug", "{lb}"], est=50),
+    C("fuzz-solve-z3", [f"{HERE}/fuzz_solve_check.py", "--ladybug", "{lb}", "--z3"], est=15),
 ]
 
 QUICK_TIER = ()

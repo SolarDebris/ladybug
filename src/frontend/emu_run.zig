@@ -741,7 +741,7 @@ pub const Run = struct {
             self.conc = c;
             for (opts.syms()) |t| {
                 const spec = ladybug.solve.Spec.parse(t) catch {
-                    try err.print("ladybug: --sym {s}: expected fuzz, console or mem:ADDR+LEN\n", .{t});
+                    try err.print("ladybug: --sym {s}: expected fuzz, fuzz:STREAM, console or mem:ADDR+LEN\n", .{t});
                     return 2;
                 };
                 try c.addSource(spec);
@@ -770,8 +770,9 @@ pub const Run = struct {
             if (opts.sym_loop_bound) |k| c.loop_bound = @intCast(k);
             if (opts.sym_max_queries) |n| c.max_queries = @intCast(n);
             for (c.specs.items) |sp| switch (sp) {
-                .fuzz => if (s.sys.space.input.typed.len > 0) {
-                    try err.writeAll("ladybug: --sym fuzz: a typed input's named streams are not symbolic yet (PLAN.md M33 FT-13 S5)\n");
+                .fuzz => {},
+                .stream => |name| if (!std.mem.eql(u8, name, "*") and s.sys.space.input.named(name) == null) {
+                    try err.print("ladybug: --sym fuzz:{s}: the input has no stream of that name (a typed input's record; --input FILE)\n", .{name});
                     return EXIT_SETUP;
                 },
                 .console => if (s.sys.space.console_in.timeline != null or s.sys.space.console_in.live != null) {

@@ -576,6 +576,16 @@ pub const Instance = struct {
         return if (in.named(name)) |r| r.data else &.{};
     }
 
+    /// The device is handing the guest `n` bytes at `offset` of the
+    /// named stream `name` (the next device reads return them): told to
+    /// a concolic run's watcher (PLAN.md M33 FT-13 S5), which makes them
+    /// variables. Nothing on any other run.
+    pub fn fuzzTook(self: *Instance, name: []const u8, offset: u64, n: u8) void {
+        const w = self.host.input.watch orelse return;
+        if (name.len == 0 or n == 0) return;
+        w.took(w.ctx, .{ .pos = std.math.cast(usize, offset) orelse return, .len = n, .by = .device, .stream = name });
+    }
+
     pub fn fuzzInput(self: *Instance, n: u64) ?u64 {
         if (n == 0 or n > 8) return null;
         return self.host.input.take(@intCast(n)) catch null;

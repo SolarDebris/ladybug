@@ -127,6 +127,13 @@ entries past the 256th, a partial entry or header at the end.
 `tests/firmware/fuzz_bus_check.py` (the gate's `fuzz-bus`) finds the planted
 bugs of firmware/io/stm32g474-busfuzz this way.
 
+To the solver (`ladybug fuzz --solve-stalled`, `emu --sym fuzz:STREAM`;
+docs/cli.md) a sensor's reply bytes are variables: the device says which
+byte of its stream each read hands over (`dev:fuzz_took`), and an answer
+rewrites that byte in its record. A storage's patches (an overlay by
+address) and the interrupt gaps (time, not data) stay concrete; the
+default record's bytes are variables as a plain input's are.
+
 ## The packet port
 
 ```json

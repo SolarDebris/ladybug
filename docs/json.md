@@ -401,6 +401,18 @@ Added by PLAN.md M28 (new fields, the same schema version):
 - `cmplog` (with `--cmplog`): `input_to_state_execs`, the execs the
   input-to-state stage ran (colorization, the logged runs, the
   candidates), and `finds`, the candidates that reached new code.
+- `solve` (with `--solve-stalled`, PLAN.md M33 FT-13 S5): `stalled` (the
+  option's N), `solver` (`"enumeration"` or `--solver`'s command),
+  `hand_offs`, `entries_done` (queue entries whose path is all asked
+  about), `execs` (the campaign's execs the hand-offs made: each entry's
+  concolic run and each answer's), `queries` (asked; one asked before,
+  word for word, is not), `flips` (the queries by outcome, as
+  `ladybug.solve/1`'s `search.flips`: `sat_reached`, `sat_missed`,
+  `unsat`, `unknown`, `timeout`, `no_solver`, `failed`) and `finds` (the
+  answers that joined the queue or were saved as crashes). A
+  `sat_missed` or `failed` above 0 is a bug -- the solver's or ladybug's
+  -- as exit 6 is for `emu --sym-target`; a `timeout` above 0 says the
+  campaign depended on the host's speed.
 - `first_crash.sanitizer` (with `--sanitize`, when a sanitizer finding
   ended the exec): the finding, below. The `stop` is then where the run
   stopped for it (`requested`, at the next block boundary); the finding
@@ -867,7 +879,14 @@ below).
 
 - `sources`: `fuzz` (the fuzz input's bytes, `fuzz[i]` by offset),
   `console` (console input bytes, matched to the device read whose value
-  each is), `mem:ADDR+LEN` (memory as the run began, a variable per byte).
+  each is), `mem:ADDR+LEN` (memory as the run began, a variable per byte),
+  `fuzz:STREAM` or `fuzz:*` (a typed input's named stream, PLAN.md M33
+  FT-5: the bytes its device says it hands the guest, `dev:fuzz_took`,
+  each matched to the device read that returns it -- busdev's sensor
+  replies). With a typed input `fuzz[i]` is byte i of the default record
+  and `fuzz:STREAM[i]` byte i of a named one, and an answer's input file
+  is the whole container with those bytes changed in place (no length,
+  no header, no other record).
   The `fuzz` source needs a machine whose unmapped reads take the fuzz
   input (`"unmapped": "fuzz"`): on any other it is refused (exit 2;
   the C API's setup error).

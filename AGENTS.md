@@ -122,8 +122,8 @@ worktree needs, before its first run:
 - `llvm-nm` (LLVM's binutils) on the PATH: several checks read the test
   images' symbols with it (`sym-p2im` skips without it, saying so).
 - z3 (4.13.0 is the reference) on the PATH, or `LADYBUG_SMT` naming an
-  SMT-LIB2 solver, for the `sym-z3` and `sym-p2im-z3` checks (the build
-  never links it).
+  SMT-LIB2 solver, for the `sym-z3`, `sym-p2im-z3` and `fuzz-solve-z3`
+  checks (the build never links it).
 - for the `unpack` check: the reference extractors' venv, `python3 -m
   venv .tmp/unpack-venv && .tmp/unpack-venv/bin/pip install
   --require-hashes -r tests/firmware/unpack/requirements.txt` (or
