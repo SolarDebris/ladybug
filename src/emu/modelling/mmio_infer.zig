@@ -271,6 +271,11 @@ pub fn inferSet(block: *const ir.Block, ld_index: usize, out: *[MAX_SET]u64) ?[]
     var exact = [_]bool{false} ** 512;
     exact[ld.dst.index()] = true;
     const ld_bytes: u32 = ld.mem.size.bytes();
+    // ... and the temps that hold its sign extension from the load's
+    // width (`ldrb; sxtb`): a compare with K says the value is K's low
+    // bytes, when K is such an extension at all.
+    var sexted = [_]bool{false} ** 512;
+    const ld_mask: u64 = if (ld_bytes >= 8) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(ld_bytes * 8)) - 1;
 
     var n: usize = 0;
     var overflow = false;
@@ -283,33 +288,48 @@ pub fn inferSet(block: *const ir.Block, ld_index: usize, out: *[MAX_SET]u64) ?[]
         const shape = ir.op.shapeOf(inst.op);
         var tainted_arg = false;
         var exact_arg = false;
+        var sexted_arg = false;
         var other_const: ?u64 = null;
         for (inst.args[0..shape.args]) |a| {
             if (a.isNone()) continue;
             if (tainted[a.index()]) {
                 tainted_arg = true;
                 if (exact[a.index()]) exact_arg = true;
+                if (sexted[a.index()]) sexted_arg = true;
             } else if (constOf(block, a)) |c| other_const = c;
         }
         if (!tainted_arg) {
             // Overwritten by something else: no longer the value.
-            if (!inst.dst.isNone() and inst.dst.index() < exact.len) exact[inst.dst.index()] = false;
+            if (!inst.dst.isNone() and inst.dst.index() < exact.len) {
+                exact[inst.dst.index()] = false;
+                sexted[inst.dst.index()] = false;
+            }
             continue;
         }
+        // The value a compare with this constant names (null: none).
+        const named: ?u64 = if (other_const) |k| named: {
+            if (exact_arg) break :named k;
+            if (!sexted_arg) break :named null;
+            const low = k & ld_mask;
+            const neg = low >> @intCast(ld_bytes * 8 - 1) != 0;
+            const as32: u64 = if (neg) (low | ~ld_mask) & 0xffff_ffff else low;
+            const as64: u64 = if (neg) low | ~ld_mask else low;
+            break :named if (k == as32 or k == as64) low else null;
+        } else null;
         switch (inst.op) {
             .guest_st => if (!inst.args[1].isNone() and tainted[inst.args[1].index()]) {
                 stored_back = true;
             },
             .bit_and => and_seen = true,
             .setcond, .movcond, .brcond => {
-                if ((inst.cond == .eq or inst.cond == .ne) and other_const != null and exact_arg) {
+                if ((inst.cond == .eq or inst.cond == .ne) and named != null) {
                     var dup = false;
                     for (out[0..n]) |v| {
-                        if (v == other_const.?) dup = true;
+                        if (v == named.?) dup = true;
                     }
                     if (!dup) {
                         if (n < MAX_SET) {
-                            out[n] = other_const.?;
+                            out[n] = named.?;
                             n += 1;
                         } else overflow = true;
                     }
@@ -326,7 +346,16 @@ pub fn inferSet(block: *const ir.Block, ld_index: usize, out: *[MAX_SET]u64) ?[]
                 .ext8u => ld_bytes <= 1,
                 else => false,
             };
-            exact[inst.dst.index()] = keeps and !inst.args[0].isNone() and exact[inst.args[0].index()];
+            const from = if (inst.args[0].isNone()) null else @as(?usize, inst.args[0].index());
+            const was_exact = from != null and exact[from.?];
+            const was_sexted = from != null and sexted[from.?];
+            exact[inst.dst.index()] = keeps and was_exact;
+            sexted[inst.dst.index()] = switch (inst.op) {
+                .ext8s => was_exact and ld_bytes == 1,
+                .ext16s => was_exact and ld_bytes == 2,
+                .mov => was_sexted,
+                else => false,
+            };
         }
     }
 
@@ -778,6 +807,49 @@ test "inferSet: a compare of a shifted value is not a compare of the value (ldrb
         var out: [MAX_SET]u64 = undefined;
         try testing.expect(inferSet(&block, B.ldIndex(&block), &out) == null);
     }
+}
+
+test "inferSet: what still is the value -- a zero extension, a sign extension; a mask is not" {
+    const Case = struct {
+        fn run(comptime op: enum { ext8u, ext8s, ext16s, mask }, size: ir.op.MemOp.Size, k: u64) !?u64 {
+            var block = ir.Block.init(testing.allocator);
+            defer block.deinit();
+            _ = try block.addGlobal("r0", .i32, 0);
+            const addr = try block.newTemp(.i32);
+            const v = try block.newTemp(.i32);
+            try block.movi(.i32, addr, 0x4000_0000);
+            try block.guestLoad(.i32, v, addr, .{ .size = size });
+            const d = try block.newTemp(.i32);
+            const l = try block.newLabel();
+            switch (op) {
+                .ext8u => try block.unop(.ext8u, .i32, d, v),
+                .ext8s => try block.unop(.ext8s, .i32, d, v),
+                .ext16s => try block.unop(.ext16s, .i32, d, v),
+                .mask => try block.binop(.bit_and, .i32, d, v, try block.constant(.i32, 0xf0)),
+            }
+            try block.brcond(.i32, .eq, d, try block.constant(.i32, k), l);
+            try block.setLabel(l);
+            try block.exitTb(0);
+            var out: [MAX_SET]u64 = undefined;
+            const set = inferSet(&block, B.ldIndex(&block), &out) orelse return null;
+            try testing.expectEqual(@as(usize, 1), set.len);
+            return set[0];
+        }
+    };
+    // `ldrb; uxtb; cmp #0x41`: the byte is 0x41.
+    try testing.expectEqual(@as(?u64, 0x41), try Case.run(.ext8u, .b, 0x41));
+    // A word load cut to its low byte is not the word: no set.
+    try testing.expectEqual(@as(?u64, null), try Case.run(.ext8u, .l, 0x41));
+    // `ldrb; sxtb; cmp #-1` (0xffffffff): the byte is 0xff.
+    try testing.expectEqual(@as(?u64, 0xff), try Case.run(.ext8s, .b, 0xffff_ffff));
+    try testing.expectEqual(@as(?u64, 0x7f), try Case.run(.ext8s, .b, 0x7f));
+    try testing.expectEqual(@as(?u64, 0x8000), try Case.run(.ext16s, .w, 0xffff_8000));
+    // A constant no sign-extended byte can be: no value to name.
+    try testing.expectEqual(@as(?u64, null), try Case.run(.ext8s, .b, 0x80));
+    // A sign extension of a wider load's low byte: not the value.
+    try testing.expectEqual(@as(?u64, null), try Case.run(.ext8s, .l, 0x7f));
+    // A masked compare is a bit test (`infer`'s bitextract), never a set.
+    try testing.expectEqual(@as(?u64, null), try Case.run(.mask, .l, 0x10));
 }
 
 test "an ignored value infers nothing (keep fuzzing)" {

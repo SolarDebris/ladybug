@@ -28,7 +28,9 @@ fuzz/build.sh): 10000 execs from fuzz/seeds with the default seed, whose
 stats line and queue are the ones FZ-1's parent commit gives. And two
 Cortex-M campaigns with inferred MMIO models (the P2IM PLC and CNC,
 PLAN.md M27 AG-3): their stats and the models inferred, as recorded
-(CM_MODELS says what M10f's passthrough fix changed in them).
+(CM_MODELS says what M10f's passthrough fix changed in them); and
+Zephyr's CVE-2021-3329 sample for M24's value sets, each set's site and
+values recorded (PLAN.md M33 FT-13).
 
 And CmpLog (PLAN.md M28 FZ-3): each family from an all-zero seed with
 --cmplog, the same budget, twice, the crash exec and input as recorded
@@ -114,6 +116,19 @@ CM_MODELS = {
     "cnc-models": ("p2im-cnc.json", "fuzzware/02-comparison-with-state-of-the-art/P2IM/CNC/CNC.elf",
                    "done: 10000 execs, 426 edges, 108 queue finds, 0 crash input(s) saved from 0 crashing exec(s)",
                    {"bitextract": 20, "fuzz": 8, "passthrough": 196}),
+    # M24's value sets (`inferSet`), which neither P2IM unit infers: Zephyr's
+    # CVE-2021-3329 sample on its M10f machine, 1500 execs. Every set here
+    # is a compare of the loaded value itself with 0 (M33 FT-13's fix left
+    # them; the `set [0x0]` it removed were flag tests of a shifted value,
+    # on other samples). Recorded: the sites' pcs and values.
+    "zephyr-3329-models": ("m10f-cve-2021-3329.json",
+                           "fuzzware/03-fuzzing-new-targets/zephyr-os/prebuilt_samples/CVE-2021-3329/"
+                           "zephyr-CVE-2021-3329.elf",
+                           "done: 1500 execs, 531 edges, 10 queue finds, 0 crash input(s) saved from 0 crashing exec(s)",
+                           {"bitextract": 4, "fuzz": 5, "passthrough": 59, "set": 13},
+                           {"iters": "1500", "max_insns": "200000",
+                            "sets": [("0x5d24", ["0x0"])] + [("0x5d5e", ["0x0"])] * 8
+                            + [("0x5dd6", ["0x0"]), ("0x607a", ["0x0"]), ("0xd00", ["0x0"]), ("0xd28", ["0x0"])]}),
 }
 
 # (first-crash exec, crash input's SHA-1 prefix), as recorded.
@@ -393,7 +408,8 @@ def heap_family(lb, name, tmp):
 def cm_models(lb, name, tmp):
     """A Cortex-M campaign with inferred models: its stats line and the
     count of each model kind, as recorded."""
-    mach, img, want_done, want_kinds = CM_MODELS[name]
+    mach, img, want_done, want_kinds, *more = CM_MODELS[name]
+    opt = more[0] if more else {}
     image = os.path.join(ROOT, "firmware", "images", img)
     if not os.path.exists(image):
         return [(None, f"{name}: skipped (no {os.path.relpath(image, ROOT)}: firmware/fetch.sh)")]
@@ -403,17 +419,24 @@ def cm_models(lb, name, tmp):
     open(os.path.join(seeds, "z"), "wb").write(bytes(64))
     models = out + ".models.json"
     r = sh([lb, "fuzz", "--machine", os.path.join(FZ, "machines", mach),
-            "--corpus", seeds, "--out", out, "--iters", "10000", "--max-insns", "20000",
+            "--corpus", seeds, "--out", out, "--iters", opt.get("iters", "10000"),
+            "--max-insns", opt.get("max_insns", "20000"),
             "--mmio-models-out", models, image], 900)
     done = next((l for l in (r.stdout + r.stderr).splitlines() if l.startswith("done:")), "(no done line)")
     kinds = {}
+    sets = []
     if os.path.exists(models):
         for s in json.load(open(models)).get("sites", []):
             kinds[s.get("model")] = kinds.get(s.get("model"), 0) + 1
-    ok = done == want_done and kinds == want_kinds
+            if s.get("model") == "set":
+                sets.append((s["pc"], s["values"]))
+    sets.sort()
+    ok = done == want_done and kinds == want_kinds and ("sets" not in opt or sets == opt["sets"])
     line = f"{name}: {done[6:]}; models {dict(sorted(kinds.items()))}"
+    if "sets" in opt:
+        line += f"; the {len(sets)} sets' sites and values as recorded" if sets == opt["sets"] else f"; sets {sets}"
     if not ok:
-        line += f" [want: {want_done[6:]}; {want_kinds}]"
+        line += f" [want: {want_done[6:]}; {want_kinds}{'; sets ' + str(opt['sets']) if 'sets' in opt else ''}]"
     return [(ok, line)]
 
 
