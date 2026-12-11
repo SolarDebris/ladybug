@@ -70,9 +70,9 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  must be; every query's outcome counted, a sat answer that
                  misses or a failed query a failure; K64F-RIOT-GPIO_INT's
                  bit-band input attributed (skipped without
-                 firmware/fetch.sh's Fuzzware tree or llvm-nm; ~20 min)
+                 firmware/fetch.sh's Fuzzware tree or llvm-nm; ~13 min)
   sym-p2im-z3    the same with z3 answering the queries, 42 recorded
-                 (skipped without z3; ~20 min)
+                 (skipped without z3; ~13 min)
 """
 
 from . import C, HERE
@@ -84,9 +84,10 @@ CHECKS = [
     C("fuzz-bus", [f"{HERE}/fuzz_bus_check.py", "--ladybug", "{lb}"], est=30),
     C("sym", [f"{HERE}/sym_check.py", "--ladybug", "{lb}"], est=20),
     C("sym-z3", [f"{HERE}/sym_check.py", "--ladybug", "{lb}", "--z3"], est=20),
-    # Measured on ReleaseFast (S4): ~1180 s and ~1153 s.
-    C("sym-p2im", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im"], est=1180),
-    C("sym-p2im-z3", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im", "--z3"], est=1155),
+    # Measured on ReleaseFast: ~1180 s and ~1153 s at S4, ~770 s and ~745 s
+    # after its proofreading fixes (PLAN.md M33 FT-13).
+    C("sym-p2im", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im"], est=770),
+    C("sym-p2im-z3", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im", "--z3"], est=745),
 ]
 
 QUICK_TIER = ()
