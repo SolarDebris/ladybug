@@ -760,6 +760,16 @@ def test_link_open_run_log_snapshot(server, lb, tmp_path):
 
     back = ok(server, "link", action="snapshot", snapshot="restore", name="two")
     assert back["restored"] == "two" and back["time_ns"] == 2_700_000
+    # The log is the restored state's, not the later run's.
+    lg = ok(server, "link", action="log", end="q:tty")
+    assert lg["total"] == 14 and lg["set_end"] == {"time_ns": 2_700_000, "why": "max_time"}
+    assert ok(server, "link", action="log")["ends"][1]["arrivals"] == 14
+    # A snapshot that cannot be written where asked is an error, and not taken.
+    _, err = call(server, "link", action="snapshot", snapshot="save", name="lost", file=str(tmp_path / "no" / "dir" / "x.lblink"))
+    assert "cannot write the snapshot to" in err and "no snapshot was saved" in err and "Errno" not in err
+    assert [x["name"] for x in ok(server, "link", action="status")["snapshots"]] == ["two"]
+    _, err = call(server, "link", action="run", for_ns=-5)
+    assert "for_ns is negative" in err
     # In other pieces: the same run.
     ok(server, "link", action="run", for_ns=1_000_000)
     again = ok(server, "link", action="run", until_ns=5_200_000)
@@ -827,3 +837,68 @@ def test_link_a_machine_and_a_peer_and_refusals(hub, lb, tmp_path):
     assert [s["set"] for s in ok(hub, "link", action="list")["sets"]] == ["pair", "solo"]
     # The open machine is where it was.
     assert ok(hub, "status")["retired"] == before
+
+
+SPINNER = """
+local peer = {}
+function peer.create(dev, args) dev:schedule(0, 1000) return { n = 0 } end
+function peer.tick(self, dev, key, now)
+  if key == 0 then
+    dev:console_write("x")
+    dev:schedule(0, now + 100000)
+  else
+    while dev:console_read() do self.n = self.n + 1 end
+  end
+end
+function peer.read() return 0 end
+function peer.write() end
+return { name = "spinner", models = { peer = peer } }
+"""
+
+
+def test_link_pieces_are_one_run_and_a_failed_run_changes_nothing(server, lb, tmp_path):
+    """The example firmware and a peer: run in pieces that end off the
+    slice's grid -- one of them after the firmware has halted and before
+    the boundary the set sees it at -- the set ends where the run in one
+    piece ends, with the same link log (PLAN.md M33 FT-12 proofreading, 1).
+    A run killed at its timeout leaves state, logs and pcap as before."""
+    script = link_env(lb, tmp_path)
+    members = {"a": {"machine": MACHINE, "image": IMAGE, "hz": 1_000_000}, "p": {"script": script}}
+    links = [{"kind": "uart", "ends": ["a:uart0", "p:tty"], "baud": 115200}]
+    whole = ok(server, "link", action="open", set="whole", members=members, links=links, stop="a")
+    one = ok(server, "link", action="run", set="whole")
+    assert one["ended"] == "stopped" and one["time_ns"] % one["quantum_ns"] == 0
+    end, q = one["time_ns"], one["quantum_ns"]
+    log_one = open(ok(server, "link", action="log", set="whole", end="p:tty")["file"], "rb").read()
+
+    ok(server, "link", action="open", set="pieces", members=members, links=links, stop="a")
+    # Into the last slice (the firmware halts in it), then 1 ns short of
+    # the end, then on: stopped only at the boundary.
+    r = ok(server, "link", action="run", set="pieces", until_ns=end - q + 1)
+    assert r["ended"] == "max_time" and r["time_ns"] == end - q + 1
+    r = ok(server, "link", action="run", set="pieces", until_ns=end - 1)
+    a = r["members"][0]
+    assert r["ended"] == "max_time" and r["time_ns"] == end - 1 and a["stopped"] and a["stop_ns"] == end
+    r = ok(server, "link", action="run", set="pieces", for_ns=5 * q)
+    assert r["ended"] == "stopped" and r["time_ns"] == end
+    a1, a2 = one["members"][0], r["members"][0]
+    assert {k: a1[k] for k in ("stop", "stop_ns", "clock", "retired", "console_total")} == \
+        {k: a2[k] for k in ("stop", "stop_ns", "clock", "retired", "console_total")}
+    assert r["links"] == one["links"]
+    assert open(ok(server, "link", action="log", set="pieces", end="p:tty")["file"], "rb").read() == log_one
+
+    # Two peers that never stop: a run to a time it cannot reach
+    # is killed at its timeout, and nothing has moved.
+    spin = tmp_path / "spin.lua"
+    spin.write_text(SPINNER)
+    ok(server, "link", action="open", set="spin", members={"p": {"script": str(spin)}, "q": {"script": str(spin)}},
+       links=[{"kind": "uart", "ends": ["p:tty", "q:tty"], "baud": 115200}])
+    ok(server, "link", action="run", set="spin", for_ns=1_000_000)
+    before = ok(server, "link", action="log", set="spin", end="q:tty")
+    raw = open(before["file"], "rb").read()
+    _, err = call(server, "link", action="run", set="spin", until_ns=10**15, timeout=0.5)
+    assert "more than 0.5 s" in err and "as before the call" in err
+    after = ok(server, "link", action="log", set="spin", end="q:tty")
+    assert after == before and open(after["file"], "rb").read() == raw
+    assert ok(server, "link", action="status", set="spin")["time_ns"] == 1_000_000
+    assert ok(server, "link", action="run", set="spin", for_ns=1_000_000)["time_ns"] == 2_000_000

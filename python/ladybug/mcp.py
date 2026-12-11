@@ -1713,6 +1713,38 @@ class LinkSets:
 
     # -- the process --
 
+    @staticmethod
+    def pcaps(s: dict) -> list:
+        """The pcap files the set's link file names."""
+        try:
+            with open(s["file"]) as f:
+                base = os.path.dirname(s["file"])
+                return [os.path.join(base, l["pcap"]) for l in json.load(f).get("links", []) if l.get("pcap")]
+        except (OSError, ValueError, AttributeError, TypeError):
+            return []
+
+    def keep_files(self, s: dict, to: str):
+        """The set's link logs and pcaps as they are now, copied under `to`."""
+        shutil.rmtree(to, ignore_errors=True)
+        os.makedirs(to)
+        if os.path.isdir(s["logs"]):
+            shutil.copytree(s["logs"], os.path.join(to, "logs"))
+        for i, pc in enumerate(self.pcaps(s)):
+            if os.path.exists(pc):
+                shutil.copyfile(pc, os.path.join(to, f"pcap{i}"))
+
+    def put_files(self, s: dict, frm: str):
+        """... and put back: what `log` reads is the set's state's."""
+        shutil.rmtree(s["logs"], ignore_errors=True)
+        if os.path.isdir(os.path.join(frm, "logs")):
+            shutil.copytree(os.path.join(frm, "logs"), s["logs"])
+        for i, pc in enumerate(self.pcaps(s)):
+            kept = os.path.join(frm, f"pcap{i}")
+            if os.path.exists(kept):
+                shutil.copyfile(kept, pc)
+            elif os.path.exists(pc):
+                os.unlink(pc)
+
     def link(self, s: dict, extra: list, timeout: float) -> dict:
         """`ladybug link FILE --json EXTRA`: its object. A member's stop
         is the process's exit status, so only a run with no object failed."""
@@ -1834,6 +1866,8 @@ class LinkSets:
         extra = ["--restore", s["state"], "--snapshot-out", s["state"] + ".new"]
         until = None
         if a.get("for_ns") is not None:
+            if parse_int(a["for_ns"], "for_ns") < 0:
+                raise ToolError("for_ns is negative: a set does not run backwards (restore a snapshot to go back)")
             until = s["time_ns"] + parse_int(a["for_ns"], "for_ns")
         elif a.get("until_ns") is not None:
             until = parse_int(a["until_ns"], "until_ns")
@@ -1841,14 +1875,21 @@ class LinkSets:
                 raise ToolError(f"the set is at {s['time_ns']} ns, past until_ns {until}: restore a snapshot to go back")
         if until is not None:
             extra += ["--max-time", str(until)]
+        # A run that fails or is killed has written part of its logs and
+        # pcaps: they go back to what they were, with the state.
+        before = os.path.join(s["dir"], "before")
+        self.keep_files(s, before)
         try:
             obj = self.link(s, extra, float(a.get("timeout", 120)))
             if not os.path.exists(s["state"] + ".new"):
                 raise ToolError("the run did not save the set")
-        except ToolError:
+        except BaseException:
             if os.path.exists(s["state"] + ".new"):
                 os.unlink(s["state"] + ".new")
+            self.put_files(s, before)
+            shutil.rmtree(before, ignore_errors=True)
             raise
+        shutil.rmtree(before, ignore_errors=True)
         os.replace(s["state"] + ".new", s["state"])
         return self.took(s, obj)
 
@@ -1863,22 +1904,32 @@ class LinkSets:
             if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
                 raise ToolError("a snapshot's `name` is letters, digits, '_', '.' and '-'")
             path = os.path.join(s["dir"], "snaps", name + ".lblink")
+            # The copy asked for first: a snapshot that could not be
+            # written where it was wanted is not taken.
+            if a.get("file"):
+                try:
+                    shutil.copyfile(s["state"], os.path.abspath(a["file"]))
+                except OSError as e:
+                    raise ToolError(f"cannot write the snapshot to {os.path.abspath(a['file'])}: {e.strerror or e}; "
+                                    "no snapshot was saved") from None
             shutil.copyfile(s["state"], path)
+            self.keep_files(s, path + ".files")
             s["snaps"][name] = {"path": path, "time_ns": s["time_ns"], "ended": s["ended"], "console": dict(s["console"]),
                                 "members": list(s["members"]), "links": list(s["links"])}
-            if a.get("file"):
-                shutil.copyfile(s["state"], os.path.abspath(a["file"]))
             return {"saved": name, "snapshot_file": os.path.abspath(a["file"]) if a.get("file") else path, **self.info(s)}
         snap = s["snaps"].get(name)
         if snap is None:
             raise ToolError(f"no snapshot {name!r} of this set; have: {', '.join(s['snaps']) or 'none'}")
         if op == "delete":
             os.unlink(snap["path"])
+            shutil.rmtree(snap["path"] + ".files", ignore_errors=True)
             del s["snaps"][name]
             return self.info(s)
         if op != "restore":
             raise ToolError("`snapshot` is save, restore, list or delete")
         shutil.copyfile(snap["path"], s["state"])
+        # The link logs and pcaps as they were then: `log` is of this state.
+        self.put_files(s, snap["path"] + ".files")
         s.update(time_ns=snap["time_ns"], ended=snap["ended"], console=dict(snap["console"]),
                  members=list(snap["members"]), links=list(snap["links"]))
         return {"restored": name, **self.info(s)}
@@ -1896,14 +1947,7 @@ class LinkSets:
                 p = os.path.join(s["logs"], e.replace(":", ".", 1) + ".lbinput")
                 rows.append({"end": e, "kind": kind, "file": p if os.path.exists(p) else None,
                              "arrivals": len(self.records(p)[0]) if os.path.exists(p) else 0})
-            pcaps = []
-            try:
-                with open(s["file"]) as f:
-                    base = os.path.dirname(s["file"])
-                    pcaps = [os.path.join(base, l["pcap"]) for l in json.load(f).get("links", []) if l.get("pcap")]
-            except (OSError, ValueError):
-                pass
-            return {"set": s["name"], "time_ns": s["time_ns"], "ends": rows, "pcaps": pcaps}
+            return {"set": s["name"], "time_ns": s["time_ns"], "ends": rows, "pcaps": self.pcaps(s)}
         kind = dict(ends).get(a["end"])
         if kind is None:
             raise ToolError(f"no end {a['end']!r}; the set's ends: {', '.join(e for e, _ in ends) or 'none'}")
