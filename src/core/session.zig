@@ -692,6 +692,33 @@ pub const Session = struct {
         };
     }
 
+    /// The pc of the trace line each core holds (null: none), core 0
+    /// first; the caller's. A snapshot of a traced run that is to go on
+    /// tracing exactly needs them (`holdTraces`): the line of the last
+    /// instruction before the cut is not final until the next one starts.
+    pub fn heldTraces(self: *Session, gpa: Allocator) Allocator.Error![]?u64 {
+        const out = try gpa.alloc(?u64, self.coreCount());
+        for (out, 0..) |*o, ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| o.* = c.engine.heldTrace(),
+        };
+        return out;
+    }
+
+    /// Hold those lines again (after a restore), each rendered from its
+    /// core's state now. Cores past `pcs` hold nothing.
+    pub fn holdTraces(self: *Session, pcs: []const ?u64) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.reholdTrace(if (ci < pcs.len) pcs[ci] else null),
+        };
+    }
+
+    /// Forget the held lines, unwritten (`Engine.dropHeldTrace`).
+    pub fn dropHeldTraces(self: *Session) void {
+        for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {
+            inline else => |*c| c.engine.dropHeldTrace(),
+        };
+    }
+
     /// Trace every retired instruction to `w` (null: off).
     pub fn setTrace(self: *Session, w: ?*Io.Writer) void {
         for (0..self.coreCount()) |ci| switch (self.coreAt(ci).*) {

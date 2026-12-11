@@ -426,7 +426,7 @@ pub const Member = struct {
 };
 
 /// A byte on the wire: when it arrives, in set time.
-const InFlight = struct { at: u64, byte: u8 };
+pub const InFlight = struct { at: u64, byte: u8 };
 
 /// One end of a UART link: the device's console output goes to the wire,
 /// its console input comes from it. On the heap: the device holds pointers
@@ -531,7 +531,7 @@ pub const UartLink = struct {
 
 /// A frame on an Ethernet link: when it left and arrives (set time), the
 /// end that sent it and its place among that end's frames.
-const EthFrame = struct {
+pub const EthFrame = struct {
     leave: u64,
     at: u64,
     from: u32,
@@ -552,7 +552,7 @@ const EthFrame = struct {
 };
 
 /// A frame that arrived at an end and is not yet in its link log.
-const Unlogged = struct { t: netdev.Timed, data: []u8 };
+pub const Unlogged = struct { t: netdev.Timed, data: []u8 };
 
 /// One end of an Ethernet link: the device's packet port (netdev.zig),
 /// joined to the link (`Port.linkTo`). On the heap: the port holds it.
@@ -590,7 +590,7 @@ pub const EthEnd = struct {
     /// Write the arrivals no later boundary can put a frame before: those
     /// whose tick is before the first tick at or after `final_ns` (all
     /// with null).
-    fn flushLog(self: *EthEnd, final_ns: ?u64) void {
+    pub fn flushLog(self: *EthEnd, final_ns: ?u64) void {
         const w = self.log orelse return;
         const lim: ?u64 = if (final_ns) |f| self.member.clock.ticksFor(f) else null;
         var n: usize = 0;
@@ -631,7 +631,7 @@ pub const EthLink = struct {
     /// Out of memory while a frame was sent: the run cannot be trusted.
     failed: bool = false,
 
-    fn depart(self: *EthLink, from: *EthEnd, t: u64, frame: []const u8) Allocator.Error!void {
+    pub fn depart(self: *EthLink, from: *EthEnd, t: u64, frame: []const u8) Allocator.Error!void {
         const leave = @max(t, from.free_at);
         const wire = self.spec.wireNs(frame.len);
         from.free_at = leave + wire;
@@ -645,7 +645,7 @@ pub const EthLink = struct {
     /// At the boundary `now`: what is on the wire goes into the other ends'
     /// timed queues at each receiver's first tick at or after its arrival
     /// (and to their logs and the pcap once nothing can come before it).
-    fn deliver(self: *EthLink, now: u64) Allocator.Error!void {
+    pub fn deliver(self: *EthLink, now: u64) Allocator.Error!void {
         defer self.wire.clearRetainingCapacity();
         for (self.wire.items, 0..) |f, i| {
             errdefer for (self.wire.items[i..]) |g| self.gpa.free(g.data);
@@ -673,7 +673,7 @@ pub const EthLink = struct {
     }
 
     /// Write the pcap's frames that left before `final_ns` (all with null).
-    fn flush(self: *EthLink, final_ns: ?u64) void {
+    pub fn flush(self: *EthLink, final_ns: ?u64) void {
         const w = self.pcap orelse return;
         std.mem.sort(EthFrame, self.unwritten.items, {}, EthFrame.leftBefore);
         var n: usize = 0;
@@ -719,7 +719,7 @@ pub const EthLink = struct {
 /// Arrivals at an end not yet in its link log, written once no later
 /// boundary can put one before them (a CAN end's; the Ethernet end keeps
 /// its own, the same).
-const FrameLog = struct {
+pub const FrameLog = struct {
     log: ?*Io.Writer = null,
     failed: bool = false,
     unlogged: std.ArrayList(Unlogged) = .empty,
@@ -736,7 +736,7 @@ const FrameLog = struct {
     }
 
     /// Write those whose tick is before `lim` (all with null).
-    fn flush(self: *FrameLog, gpa: Allocator, lim: ?u64) void {
+    pub fn flush(self: *FrameLog, gpa: Allocator, lim: ?u64) void {
         const w = self.log orelse return;
         var n: usize = 0;
         for (self.unlogged.items) |u| {
@@ -766,7 +766,7 @@ const FrameLog = struct {
 /// offers, and its arbitration field (`candev.arbitrationKey`). `gone`: when
 /// it was taken back (an abort, or its end leaving the bus): it contends
 /// in no round beginning then or later.
-const CanOffer = struct {
+pub const CanOffer = struct {
     ready: u64,
     from: u32,
     seq: u64,
@@ -850,7 +850,7 @@ pub const CanEnd = struct {
     /// listening only) takes back every frame it offered -- one already
     /// on the bus at `t` is sent all the same (a round beginning before
     /// `t` still has it).
-    fn setMode(self: *CanEnd, t: u64, mode: candev.Mode) Allocator.Error!void {
+    pub fn setMode(self: *CanEnd, t: u64, mode: candev.Mode) Allocator.Error!void {
         try self.changes.append(self.link.gpa, .{ .t = t, .mode = mode });
         if (mode != .on) self.link.withdraw(self, t, null);
     }
@@ -886,7 +886,7 @@ pub const CanLink = struct {
     pcap_failed: bool = false,
     failed: bool = false,
 
-    fn offer(self: *CanLink, from: *CanEnd, t: u64, frame: *const candev.Frame) Allocator.Error!void {
+    pub fn offer(self: *CanLink, from: *CanEnd, t: u64, frame: *const candev.Frame) Allocator.Error!void {
         const bit = self.spec.bitNs();
         const ready = (std.math.divCeil(u64, t, bit) catch unreachable) * bit;
         // Only an end on the bus may offer (a listening one cannot start a
@@ -917,7 +917,7 @@ pub const CanLink = struct {
     /// round beginning before it has all its contenders; it ends at least
     /// the shortest frame later, at or after `now` when the slice is no
     /// longer than the link's latency (docs/link.md's invariant).
-    fn deliver(self: *CanLink, now: u64) Allocator.Error!void {
+    pub fn deliver(self: *CanLink, now: u64) Allocator.Error!void {
         const bit = self.spec.bitNs();
         while (self.pending.items.len > 0) {
             // The next round: the first bit the bus is idle at with an offer
@@ -1541,7 +1541,11 @@ pub const Set = struct {
             if (self.stopRuleMet()) return .stopped;
             if (self.replay_end) |e| if (self.now_ns >= e.ns) return if (e.why == @intFromEnum(Ended.max_time)) .max_time else .stopped;
             if (max_time) |mt| if (self.now_ns >= mt) return .max_time;
-            var until = self.now_ns +| self.quantum_ns;
+            // The next boundary on the slice's grid: now + Q from a boundary
+            // on it; sooner from one off it (a set stopped at --max-time
+            // and saved there, then restored: its later boundaries, and so
+            // where it ends, are the uncut run's).
+            var until = (self.now_ns / self.quantum_ns +| 1) *| self.quantum_ns;
             if (max_time) |mt| until = @min(until, mt);
             if (self.replay_end) |e| until = @min(until, e.ns);
             try self.step(until);
@@ -1747,7 +1751,7 @@ test "an Ethernet link file: a hub's ends, the rate, the latency of the shortest
 
 /// A three-end hub with no sessions (the members' clocks only): its ends'
 /// ports, and b's link log written to `log`.
-const TestHub = struct {
+pub const TestHub = struct {
     members: [3]Member,
     ends: [3]EthEnd,
     end_ptrs: [3]*EthEnd,
@@ -1755,7 +1759,7 @@ const TestHub = struct {
     link: EthLink,
     log: Io.Writer.Allocating,
 
-    fn init(self: *TestHub, gpa: Allocator) !void {
+    pub fn init(self: *TestHub, gpa: Allocator) !void {
         self.link = .{ .spec = .{ .kind = .ethernet, .ends = &.{} }, .gpa = gpa };
         self.log = .init(gpa);
         for (0..3) |i| {
@@ -1769,7 +1773,7 @@ const TestHub = struct {
         self.ends[1].log = &self.log.writer;
     }
 
-    fn deinit(self: *TestHub, gpa: Allocator) void {
+    pub fn deinit(self: *TestHub, gpa: Allocator) void {
         self.link.deinit();
         for (&self.ends) |*e| e.deinit(gpa);
         for (self.ports) |p| p.destroy();
@@ -1893,7 +1897,7 @@ test "a CAN link file: ends on a bus, the bit rate, the latency of the shortest 
 
 /// A CAN bus of three ends with no sessions (the members' clocks only, 25
 /// MHz: 40 ns a tick), 500 kb/s; every end's link log and the pcap written.
-const TestBus = struct {
+pub const TestBus = struct {
     members: [3]Member,
     ends: [3]CanEnd,
     end_ptrs: [3]*CanEnd,
@@ -1902,7 +1906,7 @@ const TestBus = struct {
     logs: [3]Io.Writer.Allocating,
     pcap: Io.Writer.Allocating,
 
-    fn init(self: *TestBus, gpa: Allocator) !void {
+    pub fn init(self: *TestBus, gpa: Allocator) !void {
         self.link = .{ .spec = .{ .kind = .can, .ends = &.{} }, .gpa = gpa };
         self.pcap = .init(gpa);
         try self.link.pcapTo(&self.pcap.writer);
@@ -1917,7 +1921,7 @@ const TestBus = struct {
         self.link.ends = &self.end_ptrs;
     }
 
-    fn deinit(self: *TestBus, gpa: Allocator) void {
+    pub fn deinit(self: *TestBus, gpa: Allocator) void {
         self.link.deinit();
         for (&self.ends) |*e| e.deinit(gpa);
         for (self.ports) |p| p.destroy();
@@ -1925,12 +1929,12 @@ const TestBus = struct {
         self.pcap.deinit();
     }
 
-    fn frame(id: u32, data: []const u8) candev.Frame {
+    pub fn frame(id: u32, data: []const u8) candev.Frame {
         return candev.make(id, id > 0x7ff, false, data, @intCast(data.len), 0, 0);
     }
 
     /// The (ns, id, flags) of what `e` was given, in order.
-    fn got(self: *TestBus, e: usize, out: [][3]u64) usize {
+    pub fn got(self: *TestBus, e: usize, out: [][3]u64) usize {
         for (self.ports[e].timed.items, 0..) |t, i| {
             const f = candev.Fields.of(t.data[0..16]);
             out[i] = .{ t.ns, f.id, f.flags };

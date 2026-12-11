@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const linkset = @import("../core/linkset.zig");
+const linksnap = @import("../core/linksnap.zig");
 const session_mod = @import("../core/session.zig");
 const Session = session_mod.Session;
 const Stop = session_mod.Stop;
@@ -30,6 +31,10 @@ pub const usage =
     \\  --replay-member M    run member M alone, its arrivals from the link
     \\                       logs in --link-log D
     \\  --state-hash         each member's state hash at the end
+    \\  --snapshot-out F     save the set (LBLINK) where the run ends
+    \\  --snapshot-at T      with --snapshot-out: save it at the first
+    \\                       boundary at or after set time T, and run on
+    \\  --restore F          start from a saved set, not from power-on
     \\
     \\Exit status: the first stopped member's, as emu's (0 at --max-time);
     \\2 usage, 3 setup.
@@ -48,6 +53,9 @@ const Opts = struct {
     link_log: []const u8 = "",
     replay_member: []const u8 = "",
     state_hash: bool = false,
+    snapshot_out: []const u8 = "",
+    snapshot_at: ?u64 = null,
+    restore: []const u8 = "",
 };
 
 /// A time: ns, or a number with ns, us, ms or s after it.
@@ -100,6 +108,16 @@ fn parse(args: []const []const u8, err: *Io.Writer) !?Opts {
             o.link_log = (try val(args, &i, err, a)) orelse return null;
         } else if (std.mem.eql(u8, a, "--replay-member")) {
             o.replay_member = (try val(args, &i, err, a)) orelse return null;
+        } else if (std.mem.eql(u8, a, "--snapshot-out")) {
+            o.snapshot_out = (try val(args, &i, err, a)) orelse return null;
+        } else if (std.mem.eql(u8, a, "--restore")) {
+            o.restore = (try val(args, &i, err, a)) orelse return null;
+        } else if (std.mem.eql(u8, a, "--snapshot-at")) {
+            const v = (try val(args, &i, err, a)) orelse return null;
+            o.snapshot_at = parseTime(v) orelse {
+                try err.print("ladybug link: --snapshot-at {s}: not a time\n", .{v});
+                return null;
+            };
         } else if (a.len > 0 and a[0] == '-') {
             try err.print("ladybug link: unknown option '{s}'\n\n{s}", .{ a, usage });
             return null;
@@ -116,6 +134,14 @@ fn parse(args: []const []const u8, err: *Io.Writer) !?Opts {
     }
     if (o.replay_member.len > 0 and o.link_log.len == 0) {
         try err.writeAll("ladybug link: --replay-member replays from --link-log DIR\n");
+        return null;
+    }
+    if (o.replay_member.len > 0 and (o.snapshot_out.len > 0 or o.restore.len > 0)) {
+        try err.writeAll("ladybug link: --replay-member runs one member from its link logs, from power-on: a snapshot is the whole set's (--snapshot-out, --restore)\n");
+        return null;
+    }
+    if (o.snapshot_at != null and o.snapshot_out.len == 0) {
+        try err.writeAll("ladybug link: --snapshot-at says when; --snapshot-out FILE where to\n");
         return null;
     }
     return o;
@@ -138,11 +164,13 @@ const Part = struct {
     boot_stop: ?Stop = null,
 };
 
-/// An end's link log being written.
+/// An end's link log, or a link's pcap, being written: to the file, and
+/// kept (a snapshot holds what was written so far).
 const LogOut = struct {
     file: Io.File,
     buf: [4096]u8 = undefined,
     fw: Io.File.Writer = undefined,
+    tee: linksnap.Tee = undefined,
 };
 
 pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
@@ -255,6 +283,46 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         m.stop = b;
     };
 
+    // From a saved set: every member's state and the coordinator's, or
+    // nothing (linksnap.zig checks the whole file first).
+    var image: ?linksnap.Image = null;
+    defer if (image) |*x| x.deinit();
+    if (o.restore.len > 0) {
+        const bytes = Io.Dir.cwd().readFileAlloc(io, o.restore, gpa, .unlimited) catch |e| {
+            try err.print("ladybug link: cannot read snapshot '{s}': {t}\n", .{ o.restore, e });
+            return EXIT_SETUP;
+        };
+        defer gpa.free(bytes);
+        image = linksnap.Image.read(gpa, bytes, &diag) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.Refused => {
+                try err.print("ladybug link: cannot restore '{s}': {s}\n", .{ o.restore, diag.message() });
+                return EXIT_SETUP;
+            },
+        };
+        const img = &image.?;
+        // The logs and pcaps this run writes must go on from the saved
+        // run's: checked before anything is restored.
+        if (missingLog(set, img, o.link_log.len > 0)) |what| {
+            try err.print("ladybug link: cannot restore '{s}': the run that saved it did not write {s}, so what came before the snapshot is not there to go on from\n", .{ o.restore, what });
+            return EXIT_SETUP;
+        }
+        linksnap.restore(gpa, set, img, &diag) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.Refused => {
+                try err.print("ladybug link: cannot restore '{s}': {s}\n", .{ o.restore, diag.message() });
+                return EXIT_SETUP;
+            },
+        };
+        // It goes on at the slice it ran at, unless told another.
+        if (o.quantum == null) set.quantum_ns = img.quantum_ns;
+        for (parts, img.members) |*p, mi| {
+            if (!p.console_on) continue;
+            try p.console.kept.appendSlice(gpa, mi.console);
+            p.console.dropped = mi.console_dropped;
+        }
+    }
+
     // A member replayed alone gets its arrivals, and where the set ended,
     // from its ends' link logs: one with no end has none.
     if (only) |k| {
@@ -277,12 +345,19 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         for (logs.items) |l| {
             l.fw.interface.flush() catch {};
             l.file.close(io);
+            l.tee.deinit();
             gpa.destroy(l);
         }
         logs.deinit(gpa);
     }
+    // Each end's and each link's, in the order a snapshot has them: UART
+    // ends, Ethernet ends, CAN ends, Ethernet links, CAN links.
+    const n_ends = set.ends.len + set.eth_ends.len + set.can_ends.len;
+    const sinks = try gpa.alloc(?*LogOut, n_ends + set.eth_links.len + set.can_links.len);
+    defer gpa.free(sinks);
+    @memset(sinks, null);
     // UART ends, then Ethernet ends, then CAN ends.
-    if (o.link_log.len > 0) for (0..set.ends.len + set.eth_ends.len + set.can_ends.len) |ei| {
+    if (o.link_log.len > 0) for (0..n_ends) |ei| {
         const n_ue = set.ends.len + set.eth_ends.len;
         const uart: ?*linkset.End = if (ei < set.ends.len) set.ends[ei] else null;
         const eth: ?*linkset.EthEnd = if (uart == null and ei < n_ue) set.eth_ends[ei - set.ends.len] else null;
@@ -321,16 +396,29 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             };
             l.* = .{ .file = f };
             l.fw = .init(f, io, &l.buf);
+            l.tee = .init(gpa, &l.fw.interface);
             logs.append(gpa, l) catch |x| {
                 f.close(io);
                 gpa.destroy(l);
                 return x;
             };
-            if (uart) |e| {
-                set.logTo(e, &l.fw.interface) catch {};
+            sinks[ei] = l;
+            const w = &l.tee.interface;
+            if (image) |*img| {
+                // The saved run's log so far, then this run's records.
+                const lg = img.logs.?;
+                const had = (if (uart != null) lg.uart[ei] else if (eth != null) lg.eth[ei - set.ends.len] else lg.can[ei - n_ue]).?;
+                w.writeAll(had) catch {};
+                if (uart) |e| {
+                    e.log = w;
+                } else if (eth) |e| {
+                    e.log = w;
+                } else can.?.flog.log = w;
+            } else if (uart) |e| {
+                set.logTo(e, w) catch {};
             } else if (eth) |e| {
-                set.logEthTo(e, &l.fw.interface) catch {};
-            } else set.logCanTo(can.?, &l.fw.interface) catch {};
+                set.logEthTo(e, w) catch {};
+            } else set.logCanTo(can.?, w) catch {};
         }
     };
 
@@ -350,22 +438,54 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         };
         p.* = .{ .file = f };
         p.fw = .init(f, io, &p.buf);
+        p.tee = .init(gpa, &p.fw.interface);
         logs.append(gpa, p) catch |x| {
             f.close(io);
             gpa.destroy(p);
             return x;
         };
-        if (eth) |l| l.pcapTo(&p.fw.interface) catch {
+        sinks[n_ends + li] = p;
+        const w = &p.tee.interface;
+        if (image) |*img| {
+            const lg = img.logs.?;
+            w.writeAll((if (eth != null) lg.eth_pcap[li] else lg.can_pcap[li - set.eth_links.len]).?) catch {};
+            if (eth) |l| l.pcap = w else can.?.pcap = w;
+        } else if (eth) |l| l.pcapTo(w) catch {
             l.pcap_failed = true;
-        } else can.?.pcapTo(&p.fw.interface) catch {
+        } else can.?.pcapTo(w) catch {
             can.?.pcap_failed = true;
         };
     };
 
-    const ended = set.run(o.max_time) catch |e| {
+    const restored_ns: ?u64 = if (image != null) set.now_ns else null;
+    var saved_ns: ?u64 = null;
+    var ended: linkset.Set.Ended = undefined;
+    if (o.snapshot_at) |t| {
+        // To the first boundary at or after T -- one the run has anyway,
+        // so taking the snapshot moves nothing -- then on.
+        const q = set.quantum_ns;
+        var target = if (t <= set.now_ns) set.now_ns else (std.math.divCeil(u64, t, q) catch unreachable) *| q;
+        if (o.max_time) |mt| target = @min(target, mt);
+        ended = set.run(target) catch |e| {
+            try err.print("ladybug link: internal error while running: {t}\n", .{e});
+            return EXIT_SETUP;
+        };
+        if (!try saveSet(gpa, io, set, parts, sinks, o.snapshot_out, err)) return EXIT_SETUP;
+        saved_ns = set.now_ns;
+    }
+    ended = set.run(o.max_time) catch |e| {
         try err.print("ladybug link: internal error while running: {t}\n", .{e});
         return EXIT_SETUP;
     };
+    // Where the run ends, before its logs get their last records. The
+    // trace lines its members hold -- each one's last instruction, not
+    // final until its next starts -- are the snapshot's, for the run that
+    // restores it to write: not this one.
+    if (o.snapshot_out.len > 0 and saved_ns == null) {
+        if (!try saveSet(gpa, io, set, parts, sinks, o.snapshot_out, err)) return EXIT_SETUP;
+        saved_ns = set.now_ns;
+        for (set.members) |m| if (m.s) |s| s.dropHeldTraces();
+    }
     set.releaseTraces();
     set.endLogs(ended);
     for (parts) |*p| {
@@ -381,7 +501,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
     };
 
     if (o.json) {
-        try writeJson(out, set, &lf, parts, ended, code, o.state_hash);
+        try writeJson(out, set, &lf, parts, ended, code, o.state_hash, restored_ns, if (saved_ns) |t| .{ .path = o.snapshot_out, .time_ns = t } else null);
     } else {
         for (set.members, parts) |m, *p| {
             const s = m.s orelse continue;
@@ -411,6 +531,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             try out.writeAll(" sent\n");
         }
         try out.print("link: {s} at {d} ns (quantum {d} ns)\n", .{ @tagName(ended), set.now_ns, set.quantum_ns });
+        if (restored_ns) |t| try out.print("link: restored from {s} at {d} ns\n", .{ o.restore, t });
     }
     for (set.ends) |e| if (e.log_failed) try err.print("ladybug link: could not write all of {s}:{s}'s link log\n", .{ e.member.name, e.device });
     for (set.eth_ends) |e| if (e.log_failed) try err.print("ladybug link: could not write all of {s}:{s}'s link log\n", .{ e.member.name, e.device });
@@ -418,6 +539,67 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
     for (set.can_ends) |e| if (e.flog.failed) try err.print("ladybug link: could not write all of {s}:{s}'s link log\n", .{ e.member.name, e.device });
     for (set.can_links) |l| if (l.pcap_failed) try err.print("ladybug link: could not write all of the pcap '{s}'\n", .{l.spec.pcap orelse ""});
     return code;
+}
+
+/// What a run restored from `img` would write and the saved run did not:
+/// null when every link log (`want_logs`) and pcap it writes has its
+/// beginning in the snapshot.
+fn missingLog(set: *linkset.Set, img: *const linksnap.Image, want_logs: bool) ?[]const u8 {
+    const lg = img.logs orelse {
+        if (want_logs) return "link logs (--link-log)";
+        for (set.eth_links) |l| if (l.spec.pcap != null) return "the links' pcaps";
+        for (set.can_links) |l| if (l.spec.pcap != null) return "the links' pcaps";
+        return null;
+    };
+    if (want_logs) {
+        if (lg.uart.len != set.ends.len or lg.eth.len != set.eth_ends.len or lg.can.len != set.can_ends.len) return "these ends' link logs";
+        for ([_][]const ?[]const u8{ lg.uart, lg.eth, lg.can }) |list| for (list) |x| if (x == null) return "link logs (--link-log)";
+    }
+    if (lg.eth_pcap.len != set.eth_links.len or lg.can_pcap.len != set.can_links.len) return "these links' pcaps";
+    for (set.eth_links, lg.eth_pcap) |l, x| if (l.spec.pcap != null and x == null) return "an Ethernet link's pcap (the link file's \"pcap\")";
+    for (set.can_links, lg.can_pcap) |l, x| if (l.spec.pcap != null and x == null) return "a CAN link's pcap (the link file's \"pcap\")";
+    return null;
+}
+
+/// `--snapshot-out`: the set now (a boundary) to `path`. False when it
+/// cannot be (said on `err`).
+fn saveSet(gpa: Allocator, io: Io, set: *linkset.Set, parts: []Part, sinks: []const ?*LogOut, path: []const u8, err: *Io.Writer) !bool {
+    const consoles = try gpa.alloc(linksnap.Extra.Console, parts.len);
+    defer gpa.free(consoles);
+    for (parts, consoles) |*p, *c| {
+        c.* = .{};
+        if (!p.console_on) continue;
+        p.console.interface.flush() catch {};
+        c.* = .{ .bytes = p.console.bytes(), .dropped = p.console.dropped };
+    }
+    const kept = try gpa.alloc(?[]const u8, sinks.len);
+    defer gpa.free(kept);
+    for (sinks, kept) |sk, *k| k.* = if (sk) |l| l.tee.kept.items else null;
+    const a = set.ends.len;
+    const b = a + set.eth_ends.len;
+    const c = b + set.can_ends.len;
+    const d = c + set.eth_links.len;
+    var diag: linksnap.Diagnostic = .{};
+    const bytes = linksnap.save(gpa, set, .{ .consoles = consoles, .logs = .{
+        .uart = kept[0..a],
+        .eth = kept[a..b],
+        .can = kept[b..c],
+        .eth_pcap = kept[c..d],
+        .can_pcap = kept[d..],
+    } }, &diag) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.Refused => {
+            try err.print("ladybug link: cannot snapshot: {s}\n", .{diag.message()});
+            return false;
+        },
+    };
+    defer gpa.free(bytes);
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |e| {
+        try err.print("ladybug link: cannot write '{s}': {t}\n", .{ path, e });
+        return false;
+    };
+    try err.print("snapshot: {s} at {d} ns ({d} bytes)\n", .{ path, set.now_ns, bytes.len });
+    return true;
 }
 
 fn createIn(io: Io, dir: []const u8, name: []const u8, ext: []const u8, err: *Io.Writer) !?Io.File {
@@ -433,7 +615,7 @@ fn createIn(io: Io, dir: []const u8, name: []const u8, ext: []const u8, err: *Io
 }
 
 /// The `ladybug.link/1` object (docs/json.md).
-fn writeJson(out: *Io.Writer, set: *linkset.Set, lf: *const linkset.LinkFile, parts: []Part, ended: linkset.Set.Ended, code: u8, state_hash: bool) !void {
+fn writeJson(out: *Io.Writer, set: *linkset.Set, lf: *const linkset.LinkFile, parts: []Part, ended: linkset.Set.Ended, code: u8, state_hash: bool, restored_ns: ?u64, saved: ?struct { path: []const u8, time_ns: u64 }) !void {
     var jw: std.json.Stringify = .{ .writer = out };
     try jw.beginObject();
     try jw.objectField("schema");
@@ -446,6 +628,19 @@ fn writeJson(out: *Io.Writer, set: *linkset.Set, lf: *const linkset.LinkFile, pa
     try jw.write(set.now_ns);
     try jw.objectField("quantum_ns");
     try jw.write(set.quantum_ns);
+    if (restored_ns) |t| {
+        try jw.objectField("restored_ns");
+        try jw.write(t);
+    }
+    if (saved) |sv| {
+        try jw.objectField("snapshot");
+        try jw.beginObject();
+        try jw.objectField("path");
+        try jw.write(sv.path);
+        try jw.objectField("time_ns");
+        try jw.write(sv.time_ns);
+        try jw.endObject();
+    }
     try jw.objectField("members");
     try jw.beginArray();
     for (set.members, parts, lf.members) |m, *p, spec| {

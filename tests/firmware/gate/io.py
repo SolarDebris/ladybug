@@ -72,6 +72,18 @@ M31 ST-6).
                  identical across runs, member order and four slices;
                  each member replayed alone; refusals (no QEMU has a CAN
                  bus on such a board; skipped without the image)
+  link-snap      link_snap_check.py (PLAN.md M33 FT-12 stage 2): a
+                 linked set saved at a boundary (LBLINK) and restored --
+                 the UART ping-pong, its two-core pair, the Ethernet and
+                 the CAN pairs, each cut at three set times with traffic
+                 in flight (one off the slice's grid): the saved run's
+                 trace followed by the restored run's is the uncut trace
+                 per member; link logs, pcap, consoles, clocks, states
+                 and the set's end as the uncut run's; --snapshot-at and
+                 running on moves nothing; two cuts in a row; a member
+                 replayed alone from a restored run's logs; refusals
+                 (without the io images the pairs that need them are
+                 skipped after the rest has run)
 """
 
 from . import C, HERE
@@ -109,6 +121,9 @@ CHECKS = [
     # against a hand-checked log, deterministic in every order and slice,
     # replayed alone.
     C("link-can", [f"{HERE}/link_can_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=20),
+    # ... stage 2: a set saved at a boundary and restored is the uncut set
+    # (traces, link logs, pcaps, consoles, states), for all four pairs.
+    C("link-snap", [f"{HERE}/link_snap_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=150),
 ]
 
 QUICK_TIER = ()

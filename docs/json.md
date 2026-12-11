@@ -337,6 +337,10 @@ when the set stops.
  "links":[{"kind":"uart","ends":["a:uart1","b:uart1"],"baud":115200,"latency_ns":86805,"bytes":[28,28]}]}
 ```
 
+A run restored from a saved set (`--restore`) has `restored_ns`, the set
+time it started from; its consoles, counts and logs are the whole run's.
+One that saved the set has `snapshot`: `{"path": F, "time_ns": T}`.
+
 `ended` is `stopped` (the file's `"stop"` rule held at a boundary) or
 `max_time` (`--max-time`) -- with `--replay-member`, the set's own
 reason when the replay reaches where its link log says the set ended;

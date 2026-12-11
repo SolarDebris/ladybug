@@ -4,13 +4,15 @@
 joined by links (PLAN.md M33 FT-12; src/core/linkset.zig). Each member is a
 machine file and an image, booted as `ladybug emu` boots them; the machine
 files do not change. There are UART links (stage 1), Ethernet links and
-CAN buses (stage 3); a 2.4 GHz radio, scripted peers and snapshots of a
-set come later (PLAN.md FT-12).
+CAN buses (stage 3), and snapshots of a set (stage 2); a 2.4 GHz radio
+comes later (PLAN.md FT-12).
 
 ```sh
 ladybug link pair.json --max-time 50ms
 ladybug link pair.json --json --trace-dir T --link-log L > run.json
 ladybug link pair.json --replay-member b --link-log L --trace-dir T2
+ladybug link pair.json --max-time 5ms --link-log L --snapshot-out at5.lblink
+ladybug link pair.json --restore at5.lblink --link-log L2
 ```
 
 ## The link file
@@ -230,6 +232,58 @@ The log of a member's only console
 receiver is also `emu --replay-input`'s: `ladybug emu -M M IMG
 --replay-input D/b.uart1.lbinput --trace` replays it with the debugger,
 reverse execution and `diff` on one side without the other.
+
+## Snapshots
+
+`--snapshot-out F` saves the whole set where the run ends (its stop
+rule, or `--max-time`); with `--snapshot-at T`, at the first boundary at
+or after set time T, and the run goes on. `--restore F` starts from the
+saved set in place of power-on. A set is saved only at a boundary, where
+every wire is empty: what was sent has been put in at its receiver, for
+its time. A set restored runs on as the set that was saved would have --
+the `link-snap` gate check cuts the UART, two-core, Ethernet and CAN
+pairs with traffic in flight and compares traces, link logs, pcaps,
+consoles and states with the run that was not cut.
+
+The file (`LBLINK`, src/core/linksnap.zig has the layout) holds every
+member's own snapshot whole (docs/snapshot-format.md), what stopped a
+member that has stopped, each console so far, and what the coordinator
+holds that no member does: line-free times and counts, a UART end's
+received bytes and when each arrived, the frames in an Ethernet or CAN
+port's queue, a CAN bus's pending offers and its ends' modes, the
+arrivals not yet written to a link log and the frames not yet in a
+pcap. It also holds each link log and pcap as written so far, so a
+restored run writes them whole: byte for byte the uncut run's, and
+`--replay-member` replays a member from them from power-on.
+
+- **All or nothing.** A restore checks the whole file before it changes
+  anything: its version; that the link file describes the same set (the
+  members, their order and `hz`, each link's kind, ends and speed -- not
+  paths, the stop rule, the slice or a pcap's name, which may differ);
+  every member's snapshot against its machine file, image and plugins,
+  as `emu --restore` checks one. A refusal says which, exits 3 and runs
+  nothing. There is no `--force` for a set.
+- **The slice.** A restored set runs at the slice it was saved with
+  unless `--quantum` gives another. Boundaries stay on the slice's grid
+  (multiples of it): a set saved at a `--max-time` off the grid has its
+  next boundary at the next multiple, so it ends where the uncut run
+  ends.
+- **Logs and pcaps.** `--link-log` on a restore needs a snapshot saved
+  by a run that wrote link logs (the records before it are in the
+  snapshot), and a link whose file names a `pcap` one saved with that
+  pcap; otherwise the restore is refused.
+- **Traces.** With `--trace-dir`, a restored run's trace is the rest of
+  the run. The line of each core's last instruction before the snapshot
+  is the restored run's first, not the saving run's last: it is not
+  final until the next instruction starts (an interrupt taken first
+  redoes it with the state after its entry, as in QEMU's `-d cpu`). A
+  run that ends by saving leaves those lines out, so its trace followed
+  by the restored run's is the uncut trace.
+- Two snapshots of the same state need not be the same bytes: a Lua
+  model's table is serialised in the order it iterates in, which a
+  restore can change. A set stopped by a plugin error cannot be saved;
+  neither can a member replayed alone (`--replay-member`), which is not
+  the set.
 
 ## Output
 

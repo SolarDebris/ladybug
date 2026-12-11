@@ -10154,6 +10154,38 @@ and are kept, so they have gaps.
   inside the set (`target`), `fork` and `compare` of sets -- they need
   the set behind the C API. **Out of scope:** the radio, ESP, CAN error
   frames and FD, the fuzz peer, a Python peer, reverse on a set.
+  *Done, stage 2 (1): `LBLINK` (2026-12-11).* src/core/linksnap.zig
+  (`save`, `Image.read`, `restore`), `ladybug link --snapshot-out F`
+  (where the run ends), `--snapshot-at T` (the first boundary at or
+  after T, then on) and `--restore F`; docs/link.md "Snapshots",
+  docs/json.md (`restored_ns`, `snapshot`). The check is `link-snap`
+  (tests/firmware/link_snap_check.py): the UART ping-pong, its two-core
+  pair, the AN385 Ethernet pair and the F407 CAN pair, each cut at three
+  set times with traffic in flight (one off the grid) -- the saved run's
+  trace followed by the restored run's is the uncut trace per member;
+  link logs, pcap, consoles, clocks, state hashes and the end are the
+  uncut run's; `--snapshot-at` moves nothing; two cuts in a row; a member
+  replayed alone from a restored run's logs; refusals. Unit tests: the
+  file's refusals (every truncation), a sleeping set cut mid-sleep, an
+  Ethernet hub with frames queued behind a busy line, a CAN bus with a
+  frame on it and offers taken back. What the design did not foresee:
+  (a) *the held trace line.* A member's last instruction's line is held
+  until the next instruction starts (an interrupt taken first re-renders
+  it); the CAN pair's joined trace differed by that one line. `LBLINK`
+  carries the pc each core holds, the restoring run re-holds it
+  (`Engine.reholdTrace`) and a run that ends by saving drops its held
+  lines, so the two traces concatenate to the uncut one. (b) *the grid.*
+  `Set.run`'s next boundary is now the next multiple of the slice, not
+  now + Q: the same from a boundary on the grid (every run until now),
+  and what makes a set saved at an off-grid `--max-time` end where the
+  uncut run ends. (c) Two snapshots of one state need not be the same
+  bytes after a restore (a Lua model's table is serialised in iteration
+  order, which a restore changes): the check compares runs, not files.
+  (d) The logs and pcaps so far are in the file (a restored run writes
+  them whole, so `--replay-member` works on them); a restore that would
+  write a log the saving run did not is refused. The `--force` finding
+  is fixed apart (`emu_run.forceHint`, `Session.snap_forcible`). No
+  single-machine trace moved (trace, corpus: 127 runs).
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
