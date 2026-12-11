@@ -2217,7 +2217,8 @@ pub const Cpu = struct {
                 3 => if (op2 == 0) c.mair0 else c.mair1, // AMAIR
                 else => 0,
             },
-            12 => if (crm == 0 and op2 == 0) c.vbar else 0,
+            // VBAR; ISR, the GIC's two lines (QEMU's isr_read).
+            12 => if (crm == 0 and op2 == 0) c.vbar else if (crm == 1 and op2 == 0 and op1 == 0 and self.cfg.model.arch.atLeast(.v7a)) self.r52Isr() else 0,
             14 => self.timerRead(op1, crm, op2),
             13 => switch (op2) {
                 0 => 0, // FCSEIDR: not implemented (reads as zero)
@@ -3077,15 +3078,14 @@ pub const Cpu = struct {
             const v: u64 = w;
             switch (k) {
                 0x0460 => if (both) g.icvSetPmr(v) else g.iccSetPmr(v),
-                0x0c81 => if (v0) g.icvEoi(false, v) else g.iccEoi(v),
-                0x0cc1 => if (v1) g.icvEoi(true, v) else g.iccEoi(v),
+                0x0c81 => if (v0) g.icvEoi(false, v) else g.iccEoi(false, v),
+                0x0cc1 => if (v1) g.icvEoi(true, v) else g.iccEoi(true, v),
                 0x0c83 => if (v0) g.icvSetBpr(false, v) else g.iccSetBpr(false, v),
                 0x0cc3 => if (v1) g.icvSetBpr(true, v) else g.iccSetBpr(true, v),
-                // The physical active priorities follow the acknowledged
-                // interrupts (gic.zig); a write is not kept (PLAN.md M33
-                // FT-2's notes). The virtual ones are ICH_AP0R0/AP1R0.
-                0x0c84 => if (v0) g.ichSetApr(false, v),
-                0x0c90 => if (v1) g.ichSetApr(true, v),
+                // The active priorities are the guest's to write; the
+                // virtual ones are ICH_AP0R0/AP1R0.
+                0x0c84 => if (v0) g.ichSetApr(false, v) else g.iccSetApr(false, v),
+                0x0c90 => if (v1) g.ichSetApr(true, v) else g.iccSetApr(true, v),
                 0x0cb1 => if (both) g.icvDir(v) else g.iccDir(v),
                 0x0cc4 => if (both) g.icvSetCtlr(v) else g.iccSetCtlr(v),
                 0x0cc5 => {}, // SRE: RAO/WI

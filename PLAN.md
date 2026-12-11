@@ -9171,6 +9171,41 @@ and are kept, so they have gaps.
   (a line's state after is the next line's, which at a turn's end is the
   other core's). An oracle that splits by `Trace N:` and tolerates the
   first turn would make the trace comparable: not done.
+  *Done (2026-12-11), (3)+(4) the active priorities and the GICv2's
+  choice.* gic.zig: the list of acknowledged interrupts is gone; `apr`
+  (two groups, four words: a GICv2's 128 group priorities, a GICv3's 32)
+  is the state, `running` its lowest bit, `activate`/`dropPrio`/
+  `preempts` QEMU's three functions. The tests were written first and
+  differed in every case the design names. What changed for a guest, all
+  of it towards QEMU: an EOI drops the lowest active priority of its
+  group whatever INTID it names (a GICv3: only if ICC_EOIRn is the
+  register of the highest active group, else it is ignored; either:
+  ignored with nothing active, the interrupt then staying active); a
+  priority or binary point rewritten while active leaves the running
+  priority; ICC_AP0R0/AP1R0 and GICC_APR0-3/NSAPR0-3 (new: only APR0
+  read, as zero past 32 priorities) are written and are the running
+  priority; ICC_DIR and GICC_DIR do nothing without EOImode. The GICv2
+  chooses as gic_update: the best pending by priority whatever its group
+  and that group's enables (`bestV2`), nothing while the distributor or
+  the CPU interface enables neither group; HPPIR and IAR name it under
+  PMR -- 1022 for a group 1 interrupt without AckCtl *with or without*
+  the Security Extensions (gic_has_groups) -- and the line needs its
+  group's two enables; group 1's binary point is ABPR without the
+  Security Extensions too; GICC_CTLR keeps 0x21f (was 0x3ff). Found by
+  t_gic2b and fixed with it, since its ISR lines needed it: ISR read as
+  zero on every A-profile core but the R52 (cp15Read now has QEMU's
+  isr_read for ARMv7-A on). Nothing a LIFO acknowledge/EOI at unchanged
+  priorities with group 0 (a GICv2 Linux) or group 1 (a GICv3 Linux)
+  sees: the kernel fingerprints did not move (the gate's kernel checks,
+  below). Covered by r52 t_apr (355 lines: polled in Hyp mode, then in an
+  IRQ handler, the FIQ preempting it and a third acknowledge inside
+  that), a64 t_gicv3c (t_apr's polled part through the AArch64
+  registers), v7a t_gic2b (490 lines on virt's GICv2), each UART and
+  trace equal to QEMU's, and two unit tests in gic.zig. The GIC's bytes
+  in a snapshot changed (docs/snapshot-format.md). Not done, a finding:
+  AArch64's ICC_AP0R1-3/AP1R1-3_EL1 read zero and ignore writes where
+  QEMU, with five priority bits, has no such registers (UNDEFINED); the
+  a64 suite has no test that takes that exception at EL1 by name yet.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console

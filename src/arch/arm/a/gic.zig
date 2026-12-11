@@ -105,11 +105,13 @@ pub const Gic = struct {
     pmr: u32 = 0,
     bpr: u32 = 0,
     abpr: u32 = 1,
-    /// The interrupts acknowledged and not yet priority-dropped, oldest
-    /// first; each preempted the one before it, so the last is the
-    /// running priority. Bounded by the number of group priorities.
-    stack: [128]u16 = @splat(0),
-    depth: u8 = 0,
+    /// The active priorities, QEMU's (GICC_APRn and GICC_NSAPRn; a
+    /// GICv3's ICC_AP0R0 and ICC_AP1R0): `apr[group]`, a bit per group
+    /// priority (a GICv2's 128 of them over four words, a GICv3's 32 in
+    /// the first), set at the acknowledge, the group's lowest cleared at
+    /// the EOI whatever interrupt it names, and the guest's to write. The
+    /// running priority is the lowest bit set (PLAN.md M33 FT-2).
+    apr: [2][4]u32 = @splat(@splat(0)),
     /// GICv3: GICR_WAKER (ProcessorSleep and ChildrenAsleep, set at
     /// reset), ICC_CTLR_EL1's writable CBPR and EOImode, and GICD_IROUTER
     /// per SPI (kept, never acted on: one core).
@@ -137,11 +139,9 @@ pub const Gic = struct {
     /// A GICv3's virtual CPU interface, this CPU's (PLAN.md M29 CV-1).
     vcpu3: Vcpu3 = .{},
     /// A GICv3 with an ITS (`addIts`): LPIs, this redistributor's; the
-    /// priority each acknowledged LPI ran at (by `stack` slot); the ITS
-    /// itself (CPU 0's GIC's).
+    /// ITS itself (CPU 0's GIC's).
     lpis: bool = false,
     lpi: Lpi = .{},
-    stack_prio: [128]u8 = @splat(0),
     its: Its = .{},
 
     pub const Peers = struct {
@@ -416,36 +416,64 @@ pub const Gic = struct {
         return d and c;
     }
 
-    /// The group priority of `p`: the bits above the binary point. A GICv3
-    /// takes group 1's from ICC_BPR1_EL1 (the GICv2 ABPR's convention),
-    /// unless CBPR shares BPR0's.
+    /// The group priority of `p`: the bits above the binary point. Group
+    /// 1's is ICC_BPR1_EL1's or GICC_ABPR's (one more than BPR0's
+    /// convention) unless CBPR shares group 0's -- on a GICv2 with or
+    /// without the Security Extensions (QEMU's gic_get_group_priority).
     fn groupPrio(self: *const Gic, p: u32, g1: bool) u32 {
-        const shift: u5 = if (self.version == .v3 and g1 and self.icc_ctlr & 1 == 0)
-            @intCast(@min(self.abpr, 7))
-        else if (self.hasSecurity() and g1 and self.cpu_ctlr & (1 << 4) == 0)
+        const cbpr = if (self.version == .v3) self.icc_ctlr & 1 != 0 else self.cpu_ctlr & (1 << 4) != 0;
+        const shift: u5 = if (g1 and !cbpr)
             @intCast(@min(self.abpr, 7))
         else
             @intCast(@min(self.bpr, 7) + 1);
         return p & (@as(u32, 0xff) << shift) & 0xff;
     }
 
-    /// The running priority: the priority of the last interrupt
-    /// acknowledged and not yet dropped, or 0x100 when idle.
+    /// The running priority, from the active priorities' lowest bit
+    /// (QEMU's gic_get_prio_from_apr_bits, icc_highest_active_prio), or
+    /// 0x100 when idle.
     pub fn running(self: *const Gic) u32 {
-        if (self.depth == 0) return 0x100;
-        return self.stackPrio(self.depth - 1);
+        const shift: u5 = if (self.version == .v3) V3_MIN_BPR0 + 1 else 1;
+        for (0..4) |i| {
+            const a = self.apr[0][i] | self.apr[1][i];
+            if (a != 0) return (@as(u32, @intCast(i)) * 32 + @ctz(a)) << shift;
+        }
+        return 0x100;
+    }
+
+    /// The acknowledge's part: the bit of `p`'s group priority.
+    fn activate(self: *Gic, p: u32, g1: bool) void {
+        const shift: u5 = if (self.version == .v3) 8 - V3_PRIBITS else 1;
+        const level = self.groupPrio(p, g1) >> shift;
+        self.apr[@intFromBool(g1)][level / 32] |= @as(u32, 1) << @intCast(level % 32);
+    }
+
+    /// The EOI's part: the group's lowest bit goes (gic_drop_prio,
+    /// icc_drop_prio).
+    fn dropPrio(self: *Gic, g1: bool) void {
+        for (&self.apr[@intFromBool(g1)]) |*a| {
+            if (a.* == 0) continue;
+            a.* &= a.* - 1;
+            return;
+        }
+    }
+
+    /// `id`, pending, may preempt what runs: a GICv2 compares its
+    /// priority with the running one (gic_update, gic_acknowledge_irq), a
+    /// GICv3 the two group priorities by `id`'s group's binary point
+    /// (icc_hppi_can_preempt).
+    fn preempts(self: *const Gic, id: u32) bool {
+        const run = self.running();
+        if (self.version == .v2) return self.prio[id] < run;
+        if (run == 0x100) return true;
+        const g1 = self.isG1(id);
+        return self.groupPrio(self.prioOf(id), g1) < self.groupPrio(run, g1);
     }
 
     /// An interrupt's priority: an LPI's from its configuration (the one
     /// `best` can name is the cached highest).
     fn prioOf(self: *const Gic, id: u32) u32 {
         return if (id >= LPI_START) self.lpi.hpp_prio else self.prio[id];
-    }
-
-    /// The priority of the interrupt in acknowledged slot `i`.
-    fn stackPrio(self: *const Gic, i: usize) u32 {
-        const id = self.stack[i];
-        return if (id >= LPI_START) self.stack_prio[i] else self.prio[id];
     }
 
     /// Group 1? LPIs always are.
@@ -465,9 +493,15 @@ pub const Gic = struct {
         return self.bestV2();
     }
 
-    /// A GICv2's: the highest-priority pending interrupt, under PMR, of a
-    /// group both the distributor and the CPU interface enable.
+    /// A GICv2's, QEMU's current_pending (gic_update, gic_get_best_irq):
+    /// the highest-priority pending interrupt by priority alone -- ties
+    /// to the lower INTID, whatever its group and that group's enables --
+    /// if PMR lets it through; none while the distributor enables neither
+    /// group or the CPU interface enables neither. It is HPPIR's and
+    /// IAR's; the IRQ or FIQ line also needs its own group's two enables
+    /// (`signalled`).
     fn bestV2(self: *const Gic) u32 {
+        if (self.dist_ctlr & 3 == 0 or self.cpu_ctlr & 3 == 0) return SPURIOUS;
         var id_best: u32 = SPURIOUS;
         var p_best: u32 = 0x100;
         for (0..W) |w| {
@@ -478,15 +512,14 @@ pub const Gic = struct {
                 const bitn: u5 = @intCast(@ctz(cand));
                 cand &= cand - 1;
                 const id: u32 = @as(u32, @intCast(w)) * 32 + bitn;
-                if (!self.groupEnabled(id)) continue;
                 const p = self.prio[id];
-                if (p >= self.pmr) continue;
                 if (p < p_best) {
                     p_best = p;
                     id_best = id;
                 }
             }
         }
+        if (p_best >= self.pmr) return SPURIOUS;
         return id_best;
     }
 
@@ -530,25 +563,25 @@ pub const Gic = struct {
         return id_best;
     }
 
-    /// GICC_HPPIR: the highest pending interrupt -- with the Security
-    /// Extensions, for a Non-secure read 1023 if it is group 0, for a Secure
-    /// one 1022 if it is group 1 and AckCtl is clear.
+    /// GICC_HPPIR: the highest pending interrupt -- for a Non-secure read
+    /// 1023 if it is group 0, for a Secure one (any, without the Security
+    /// Extensions) 1022 if it is group 1 and AckCtl is clear (QEMU's
+    /// gic_get_current_pending_irq).
     fn hppir(self: *const Gic, ns: bool) u32 {
         const id = self.best();
-        if (id == SPURIOUS or !self.hasSecurity()) return id;
+        if (id == SPURIOUS) return id;
         const g1 = get(&self.group, id);
         if (ns and !g1) return SPURIOUS;
         if (!ns and g1 and self.cpu_ctlr & (1 << 2) == 0) return 1022;
         return id;
     }
 
-    /// The interrupt GICC_IAR would return now, or SPURIOUS.
+    /// The interrupt that asserts IRQ or FIQ now, or SPURIOUS.
     fn signalled(self: *const Gic) u32 {
         const id = self.best();
         if (id == SPURIOUS) return id;
-        const run = self.running();
-        const g1 = self.isG1(id);
-        if (run != 0x100 and self.groupPrio(self.prioOf(id), g1) >= self.groupPrio(run, g1)) return SPURIOUS;
+        if (!self.preempts(id)) return SPURIOUS;
+        if (self.version == .v2 and !self.groupEnabled(id)) return SPURIOUS;
         return id;
     }
 
@@ -618,20 +651,17 @@ pub const Gic = struct {
     }
 
     fn acknowledgeAs(self: *Gic, ns: bool) u32 {
-        const id = self.signalled();
+        const id = self.best();
         if (id == SPURIOUS) return id;
-        if (self.hasSecurity()) {
+        if (self.version == .v2) {
             const g1 = get(&self.group, id);
             if (ns and !g1) return SPURIOUS;
             if (!ns and g1 and self.cpu_ctlr & (1 << 2) == 0) return 1022;
         }
+        if (!self.preempts(id)) return SPURIOUS;
+        self.activate(self.prioOf(id), self.isG1(id));
         if (id >= LPI_START) {
-            // An LPI: no active state; its priority kept for the drop.
-            if (self.depth < self.stack.len) {
-                self.stack[self.depth] = @intCast(id);
-                self.stack_prio[self.depth] = @intCast(self.lpi.hpp_prio);
-                self.depth += 1;
-            }
+            // An LPI: no active state.
             self.lpiPending(id, false);
             return id;
         }
@@ -644,30 +674,35 @@ pub const Gic = struct {
             self.sgi_src[id] &= ~(@as(u8, 1) << @intCast(src));
             if (self.sgi_src[id] == 0) put(&self.latch, id, false);
         } else put(&self.latch, id, false);
-        if (self.depth < self.stack.len) {
-            self.stack[self.depth] = @intCast(id);
-            self.depth += 1;
-        }
         // An SGI's IAR carries the requesting CPU.
         self.share();
         return id | src << 10;
     }
 
-    /// GICC_EOIR: drop the running priority of `id`, and deactivate it
-    /// unless EOImode splits that off to GICC_DIR.
+    /// GICC_EOIR (QEMU's gic_complete_irq): nothing while no priority is
+    /// active; else the lowest active priority of `id`'s group goes --
+    /// the architecture says the EOI names the running interrupt, QEMU
+    /// does not look -- and `id` is deactivated unless EOImode splits
+    /// that off to GICC_DIR.
     fn endOfInterrupt(self: *Gic, id: u32) void {
+        if (id >= self.nirq) return;
+        if (self.running() == 0x100) return;
+        self.dropPrio(get(&self.group, id));
+        if (!self.eoiMode()) put(&self.active, id, false);
+        self.share();
+    }
+
+    /// ICC_EOIR0/1_EL1 (QEMU's icc_eoir_write): ignored unless the group
+    /// of the highest active priority is the register's; then that
+    /// group's lowest active priority goes and `id` is deactivated,
+    /// unless EOImode splits that off to ICC_DIR_EL1.
+    fn endOfInterruptV3(self: *Gic, id: u32, g1: bool) void {
         if (id >= self.nirq and !(self.lpis and id >= LPI_START)) return;
-        // The architecture says the EOI should name the running interrupt;
-        // QEMU drops the named one wherever it is, and so do we.
-        var i: usize = self.depth;
-        while (i > 0) {
-            i -= 1;
-            if (self.stack[i] == id) {
-                std.mem.copyForwards(u16, self.stack[i .. self.depth - 1], self.stack[i + 1 .. self.depth]);
-                self.depth -= 1;
-                break;
-            }
-        }
+        const c0: u32 = @ctz(self.apr[0][0]);
+        const c1: u32 = @ctz(self.apr[1][0]);
+        if (c0 == 32 and c1 == 32) return;
+        if ((c1 < c0) != g1) return;
+        self.dropPrio(g1);
         if (!self.eoiMode() and id < self.nirq) put(&self.active, id, false);
         self.share();
     }
@@ -1106,23 +1141,23 @@ pub const Gic = struct {
     }
 
     /// ICC_EOIR0/1_EL1.
-    pub fn iccEoi(self: *Gic, v: u64) void {
-        self.endOfInterrupt(@truncate(v & 0xffffff));
+    pub fn iccEoi(self: *Gic, g1: bool, v: u64) void {
+        self.endOfInterruptV3(@truncate(v & 0xffffff), g1);
         self.notify.func(self.notify.ctx);
     }
 
-    /// ICC_DIR_EL1.
+    /// ICC_DIR_EL1: ignored without EOImode (QEMU's icc_dir_write).
     pub fn iccDir(self: *Gic, v: u64) void {
         const id: u32 = @truncate(v & 0xffffff);
-        if (id < self.nirq) put(&self.active, id, false);
+        if (id >= self.nirq or !self.eoiMode()) return;
+        put(&self.active, id, false);
         self.notify.func(self.notify.ctx);
         if (id >= 32) self.share();
     }
 
     /// ICC_RPR_EL1: the running priority, 0xff when idle.
     pub fn iccRpr(self: *const Gic) u64 {
-        if (self.depth == 0) return 0xff;
-        return self.running() & V3_PRIO_MASK;
+        return @min(self.running(), 0xff);
     }
 
     pub fn iccBpr(self: *const Gic, g1: bool) u64 {
@@ -1158,14 +1193,15 @@ pub const Gic = struct {
     }
 
     /// ICC_AP0R0/AP1R0_EL1: one bit per active group priority of that
-    /// group (32 of them with five priority bits).
+    /// group (32 of them with five priority bits), the guest's to write
+    /// (QEMU's icc_ap_read, icc_ap_write).
     pub fn iccApr(self: *const Gic, g1: bool) u64 {
-        var v: u32 = 0;
-        for (self.stack[0..self.depth], 0..) |id, i| {
-            if (self.isG1(id) != g1) continue;
-            v |= @as(u32, 1) << @intCast(self.groupPrio(self.stackPrio(i), g1) >> (8 - V3_PRIBITS));
-        }
-        return v;
+        return self.apr[@intFromBool(g1)][0];
+    }
+
+    pub fn iccSetApr(self: *Gic, g1: bool, v: u64) void {
+        self.apr[@intFromBool(g1)][0] = @truncate(v);
+        self.notify.func(self.notify.ctx);
     }
 
     /// ICC_SGI0R/SGI1R/ASGI1R_EL1, from this GIC's core: an SGI to the
@@ -1210,16 +1246,16 @@ pub const Gic = struct {
             },
             0x18, 0x28 => self.hppir(ns or (a == 0x28 and self.hasSecurity())),
             0x1c => if (ns) 0 else self.abpr,
-            // GICC_APR0: one bit per active group priority (with eight
-            // priority bits and BPR 0, 128 of them; APR0 holds the first 32).
-            0xd0 => blk: {
-                var v: u32 = 0;
-                for (self.stack[0..self.depth]) |id| {
-                    const g = self.groupPrio(self.prio[id], get(&self.group, id)) >> 1;
-                    if (g < 32) v |= @as(u32, 1) << @intCast(g);
-                }
-                break :blk v;
+            // GICC_APR0-3: group 0's active priorities, a bit per group
+            // priority (128 of them); a Non-secure read's are the upper
+            // half of group 1's (QEMU's gic_apr_ns_view). GICC_NSAPR0-3:
+            // group 1's, RAZ/WI to a Non-secure access.
+            0xd0, 0xd4, 0xd8, 0xdc => blk: {
+                const n = (a - 0xd0) / 4;
+                if (!ns) break :blk self.apr[0][n];
+                break :blk if (n < 2) self.apr[1][n + 2] else 0;
             },
+            0xe0, 0xe4, 0xe8, 0xec => if (ns) 0 else self.apr[1][(a - 0xe0) / 4],
             0xfc => 0x0002_043b, // GICC_IIDR: GICv2, as QEMU 11.1.1 reads it
             else => 0,
         };
@@ -1241,7 +1277,7 @@ pub const Gic = struct {
                 if (ns) {
                     const m: u32 = (1 << 1) | (1 << 10);
                     self.cpu_ctlr = (self.cpu_ctlr & ~m) | ((v << 1) & m);
-                } else self.cpu_ctlr = v & (if (sec) @as(u32, 0x61f) else 0x3ff);
+                } else self.cpu_ctlr = v & (if (sec) @as(u32, 0x61f) else 0x21f);
             },
             0x04 => {
                 if (!ns) {
@@ -1262,8 +1298,18 @@ pub const Gic = struct {
             0x1c => if (!ns) {
                 self.abpr = @max(v & 7, 1);
             },
-            0x1000 => if (v & 0x3ff < N and !(ns and !get(&self.group, v & 0x3ff))) {
-                put(&self.active, v & 0x3ff, false); // GICC_DIR
+            0xd0, 0xd4, 0xd8, 0xdc => {
+                const n = (a - 0xd0) / 4;
+                if (!ns) {
+                    self.apr[0][n] = v;
+                } else if (n < 2) self.apr[1][n + 2] = v;
+            },
+            0xe0, 0xe4, 0xe8, 0xec => if (!ns) {
+                self.apr[1][(a - 0xe0) / 4] = v;
+            },
+            // GICC_DIR: ignored without EOImode (QEMU's gic_deactivate_irq).
+            0x1000 => if (v & 0x3ff < self.nirq and self.eoiMode() and !(ns and !get(&self.group, v & 0x3ff))) {
+                put(&self.active, v & 0x3ff, false);
                 self.share();
             },
             else => {},
@@ -2737,7 +2783,7 @@ test "GICv3: a PPI through the redistributor and the ICC interface, group by gro
     try testing.expectEqual(0x80, g.iccRpr());
     try testing.expect(g.iccApr(true) != 0);
     g.setInput(30, false);
-    g.iccEoi(30);
+    g.iccEoi(true, 30);
     try testing.expectEqual(0xff, g.iccRpr());
     try testing.expect(!g.irqOut());
     // The distributor holds no private interrupts: its first words are RAZ/WI.
@@ -2762,7 +2808,7 @@ test "GICv3: SGIs through ICC_SGI1R_EL1, IROUTER, and the ID registers" {
     Gic.redistWrite(&g, 0x10100, 4, 1 << 3); // SGIs are enabled by hand on a GICv3
     g.iccSgi((3 << 24) | 1, true); // INTID 3, target list {0}
     try testing.expectEqual(3, g.iccAck(true));
-    g.iccEoi(3);
+    g.iccEoi(true, 3);
     // Another core's affinity, or "everyone else": nobody here.
     g.iccSgi((3 << 24) | (1 << 16) | 1, true);
     g.iccSgi((3 << 24) | (1 << 40), true);
@@ -2878,10 +2924,10 @@ test "GICv3: the highest pending is chosen by the distributor's group enables; i
     try testing.expectEqual(9, g.iccAck(false));
     try testing.expectEqual(41, g.iccHppir(true));
     try testing.expect(!g.irqOut());
-    g.iccEoi(9);
+    g.iccEoi(false, 9);
     try testing.expect(g.irqOut());
     try testing.expectEqual(41, g.iccAck(true));
-    g.iccEoi(41);
+    g.iccEoi(true, 41);
     // Group 0 disabled at the distributor: SGI 9 is passed over.
     dw(&g, 0x000, 2);
     Gic.redistWrite(&g, 0x10200, 4, 1 << 9);
@@ -3007,10 +3053,10 @@ test "GICv3, two CPUs: a redistributor per core, SGI1R by target list and IRM, S
     g0.iccSgi((5 << 24) | 2, true);
     try testing.expect(g1.irqOut() and !g0.irqOut());
     try testing.expectEqual(@as(u64, 5), g1.iccAck(true)); // no source on a GICv3
-    g1.iccEoi(5);
+    g1.iccEoi(true, 5);
     g1.iccSgi((6 << 24) | (1 << 40), true);
     try testing.expectEqual(@as(u64, 6), g0.iccAck(true));
-    g0.iccEoi(6);
+    g0.iccEoi(true, 6);
     try testing.expect(!g1.irqOut());
     // SGI0R makes group 0, which these SGIs are not: nothing.
     g0.iccSgi((7 << 24) | 2, false);
@@ -3177,7 +3223,117 @@ test "ITS: MAPC, MAPD, MAPTI and INT make an LPI pending in the redistributor's 
     try testing.expectEqual(@as(u64, 0x80), g.iccRpr());
     try space.readBytes(pend + 8193 / 8, &b);
     try testing.expectEqual(@as(u8, 0), b[0]);
-    g.iccEoi(8193);
+    g.iccEoi(true, 8193);
     try testing.expectEqual(@as(u64, 0xff), g.iccRpr());
     try testing.expect(!g.irqOut());
+}
+
+test "a GICv3's active priorities are QEMU's: a bit at the acknowledge, the register's group's lowest gone at the EOI whatever it names, written by the guest (PLAN.md M33 FT-2)" {
+    var gv = testGicV3();
+    const g = &gv;
+    g.dist_ctlr = 3;
+    g.iccSetPmr(0xff);
+    g.iccSetIgrpen(false, 1);
+    g.iccSetIgrpen(true, 1);
+    for ([_]u32{ 40, 41, 42 }) |id| Gic.put(&g.enabled, id, true);
+    Gic.put(&g.group, 40, true);
+    Gic.put(&g.group, 41, true);
+    g.prio[40] = 0x80;
+    g.prio[41] = 0x40;
+    g.prio[42] = 0x20; // group 0
+    Gic.put(&g.latch, 40, true);
+    try testing.expectEqual(@as(u64, 40), g.iccAck(true));
+    try testing.expectEqual(@as(u64, 1 << 16), g.iccApr(true));
+    Gic.put(&g.latch, 41, true);
+    try testing.expectEqual(@as(u64, 41), g.iccAck(true));
+    try testing.expectEqual(@as(u64, (1 << 16) | (1 << 8)), g.iccApr(true));
+    try testing.expectEqual(@as(u64, 0x40), g.iccRpr());
+    // The EOI of 40, out of order: 41's bit goes, 40 is deactivated.
+    g.iccEoi(true, 40);
+    try testing.expectEqual(@as(u64, 1 << 16), g.iccApr(true));
+    try testing.expectEqual(@as(u64, 0x80), g.iccRpr());
+    try testing.expect(!Gic.get(&g.active, 40) and Gic.get(&g.active, 41));
+    // The other group's register: ignored.
+    g.iccEoi(false, 41);
+    try testing.expectEqual(@as(u64, 1 << 16), g.iccApr(true));
+    try testing.expect(Gic.get(&g.active, 41));
+    // A priority rewritten while active changes nothing that runs.
+    g.prio[41] = 0;
+    try testing.expectEqual(@as(u64, 0x80), g.iccRpr());
+    g.iccEoi(true, 41);
+    try testing.expectEqual(@as(u64, 0xff), g.iccRpr());
+    // Nothing active: the EOI is ignored, the interrupt stays active.
+    Gic.put(&g.active, 42, true);
+    g.iccEoi(false, 42);
+    try testing.expect(Gic.get(&g.active, 42));
+    // ICC_DIR without EOImode is ignored.
+    g.iccDir(42);
+    try testing.expect(Gic.get(&g.active, 42));
+    g.iccSetCtlr(2);
+    g.iccDir(42);
+    try testing.expect(!Gic.get(&g.active, 42));
+    g.iccSetCtlr(0);
+    // A written register is the running priority: 0x20 masks 42 (0x20).
+    g.iccSetApr(false, 1 << 4);
+    try testing.expectEqual(@as(u64, 0x20), g.iccRpr());
+    Gic.put(&g.latch, 42, true);
+    try testing.expect(!g.fiqOut());
+    try testing.expectEqual(@as(u64, SPURIOUS), g.iccAck(false));
+    g.iccEoi(false, 41);
+    try testing.expectEqual(@as(u64, 0), g.iccApr(false));
+    try testing.expect(g.fiqOut());
+}
+
+test "a GICv2 chooses as QEMU's gic_update: the best by priority whatever its group, HPPIR's and IAR's with its group disabled, the line only with the group's two enables; the running priority is the active priority registers' (PLAN.md M33 FT-2)" {
+    var gv = testGic();
+    const g = &gv;
+    g.dist_ctlr = 3;
+    cw(g, 0x00, 0x3ff);
+    try testing.expectEqual(@as(u32, 0x21f), cr(g, 0x00));
+    cw(g, 0x00, 1); // group 0 only
+    cw(g, 0x04, 0xff);
+    for ([_]u32{ 40, 41, 42 }) |id| Gic.put(&g.enabled, id, true);
+    Gic.put(&g.group, 42, true);
+    g.prio[40] = 0x80;
+    g.prio[41] = 0x80;
+    g.prio[42] = 0x40;
+    // Group 1's 42 is the best though its group is disabled: no line,
+    // 1022 without AckCtl -- and group 0's 40 waits behind it.
+    Gic.put(&g.latch, 40, true);
+    Gic.put(&g.latch, 42, true);
+    try testing.expect(!g.irqOut() and !g.fiqOut());
+    try testing.expectEqual(@as(u32, 1022), cr(g, 0x18));
+    try testing.expectEqual(@as(u32, 1022), cr(g, 0x0c));
+    cw(g, 0x00, 1 | 4);
+    try testing.expectEqual(@as(u32, 42), cr(g, 0x0c));
+    try testing.expectEqual(@as(u32, 1), cr(g, 0xe4)); // NSAPR1 bit 0: 0x40
+    try testing.expectEqual(@as(u32, 0), cr(g, 0xd4));
+    try testing.expectEqual(@as(u32, 0x40), cr(g, 0x14));
+    cw(g, 0x10, 42);
+    try testing.expectEqual(@as(u32, 0xff), cr(g, 0x14));
+    // Equal priorities: the lower INTID.
+    Gic.put(&g.latch, 41, true);
+    try testing.expect(g.irqOut());
+    try testing.expectEqual(@as(u32, 40), cr(g, 0x0c));
+    try testing.expectEqual(@as(u32, 1), cr(g, 0xd8)); // APR2 bit 0: 0x80
+    try testing.expect(!g.irqOut());
+    // The EOI of an interrupt of the other group leaves group 0's bit.
+    cw(g, 0x10, 42);
+    try testing.expectEqual(@as(u32, 0x80), cr(g, 0x14));
+    cw(g, 0x10, 41);
+    try testing.expectEqual(@as(u32, 0xff), cr(g, 0x14));
+    try testing.expect(Gic.get(&g.active, 40));
+    // DIR without EOImode: ignored.
+    cw(g, 0x1000, 40);
+    try testing.expect(Gic.get(&g.active, 40));
+    Gic.put(&g.active, 40, false);
+    // A written APR is the running priority.
+    cw(g, 0xd0, 1 << 8);
+    try testing.expectEqual(@as(u32, 0x10), cr(g, 0x14));
+    try testing.expect(!g.irqOut());
+    try testing.expectEqual(@as(u32, SPURIOUS), cr(g, 0x0c));
+    cw(g, 0xd0, 0);
+    // Neither group at the CPU interface: nothing.
+    cw(g, 0x00, 0);
+    try testing.expectEqual(@as(u32, SPURIOUS), cr(g, 0x18));
 }

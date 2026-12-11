@@ -1,0 +1,355 @@
+t_apr: bpr0 00000002
+t_apr: bpr1 00000003
+t_apr: -- idle
+t_apr: ap0r 00000000
+t_apr: ap1r 00000000
+t_apr: rpr 000000ff
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: iar1 40 00000028
+t_apr: -- 40 active
+t_apr: ap0r 00000000
+t_apr: ap1r 00010000
+t_apr: rpr 00000080
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000100
+t_apr: isactiver0 00000000
+t_apr: iar1 41 00000029
+t_apr: -- 40, 41 active
+t_apr: ap0r 00000000
+t_apr: ap1r 00010100
+t_apr: rpr 00000040
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000300
+t_apr: isactiver0 00000000
+t_apr: -- eoi 40
+t_apr: ap0r 00000000
+t_apr: ap1r 00010000
+t_apr: rpr 00000080
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000200
+t_apr: isactiver0 00000000
+t_apr: -- 42 pending
+t_apr: ap0r 00000000
+t_apr: ap1r 00010000
+t_apr: rpr 00000080
+t_apr: isr 00000080
+t_apr: hppir1 0000002a
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000200
+t_apr: isactiver0 00000000
+t_apr: iar1 42 0000002a
+t_apr: -- eoi 41
+t_apr: ap0r 00000000
+t_apr: ap1r 00010000
+t_apr: rpr 00000080
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000400
+t_apr: isactiver0 00000000
+t_apr: -- eoi 42
+t_apr: ap0r 00000000
+t_apr: ap1r 00000000
+t_apr: rpr 000000ff
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: iar1 40 00000028
+t_apr: -- eoir0 of g1
+t_apr: ap0r 00000000
+t_apr: ap1r 00010000
+t_apr: rpr 00000080
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000100
+t_apr: isactiver0 00000000
+t_apr: iar0 44 0000002c
+t_apr: -- 40, 44 active
+t_apr: ap0r 00000010
+t_apr: ap1r 00010000
+t_apr: rpr 00000020
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00001100
+t_apr: isactiver0 00000000
+t_apr: -- eoir1 under g0
+t_apr: ap0r 00000010
+t_apr: ap1r 00010000
+t_apr: rpr 00000020
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00001100
+t_apr: isactiver0 00000000
+t_apr: -- eoir0 40
+t_apr: ap0r 00000000
+t_apr: ap1r 00010000
+t_apr: rpr 00000080
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00001000
+t_apr: isactiver0 00000000
+t_apr: -- eoir1 44
+t_apr: ap0r 00000000
+t_apr: ap1r 00000000
+t_apr: rpr 000000ff
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: iar1 40 00000028
+t_apr: -- 40 now 0x20
+t_apr: ap0r 00000000
+t_apr: ap1r 00010000
+t_apr: rpr 00000080
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000100
+t_apr: isactiver0 00000000
+t_apr: iar1 42 0000002a
+t_apr: -- 42 too
+t_apr: ap0r 00000000
+t_apr: ap1r 00011000
+t_apr: rpr 00000060
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000500
+t_apr: isactiver0 00000000
+t_apr: -- done
+t_apr: ap0r 00000000
+t_apr: ap1r 00000000
+t_apr: rpr 000000ff
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: iar1 43 0000002b
+t_apr: -- 43 active
+t_apr: ap0r 00000000
+t_apr: ap1r 00000200
+t_apr: rpr 00000048
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000800
+t_apr: isactiver0 00000000
+t_apr: bpr1 5 00000005
+t_apr: -- 42 at 0x44, bpr1 5
+t_apr: ap0r 00000000
+t_apr: ap1r 00000200
+t_apr: rpr 00000048
+t_apr: isr 00000000
+t_apr: hppir1 0000002a
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000800
+t_apr: isactiver0 00000000
+t_apr: iar1 000003ff
+t_apr: bpr1 min 00000003
+t_apr: -- bpr1 min
+t_apr: ap0r 00000000
+t_apr: ap1r 00000200
+t_apr: rpr 00000048
+t_apr: isr 00000080
+t_apr: hppir1 0000002a
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000800
+t_apr: isactiver0 00000000
+t_apr: iar1 0000002a
+t_apr: -- 42 active
+t_apr: ap0r 00000000
+t_apr: ap1r 00000300
+t_apr: rpr 00000040
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000c00
+t_apr: isactiver0 00000000
+t_apr: iar0 45 0000002d
+t_apr: bpr0 4 00000004
+t_apr: -- 46 at 0x40, bpr0 4
+t_apr: ap0r 00000100
+t_apr: ap1r 00000000
+t_apr: rpr 00000040
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 0000002e
+t_apr: isactiver1 00002000
+t_apr: isactiver0 00000000
+t_apr: bpr0 min 00000002
+t_apr: -- bpr0 min
+t_apr: ap0r 00000100
+t_apr: ap1r 00000000
+t_apr: rpr 00000040
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 0000002e
+t_apr: isactiver1 00002000
+t_apr: isactiver0 00000000
+t_apr: iar0 000003ff
+t_apr: -- done
+t_apr: ap0r 00000000
+t_apr: ap1r 00000000
+t_apr: rpr 000000ff
+t_apr: isr 00000040
+t_apr: hppir1 000003ff
+t_apr: hppir0 0000002e
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: ap1r ones ffffffff
+t_apr: ap0r ones ffffffff
+t_apr: rpr ones 00000000
+t_apr: -- ap1r bit 4, 40 at 0x40
+t_apr: ap0r 00000000
+t_apr: ap1r 00000010
+t_apr: rpr 00000020
+t_apr: isr 00000000
+t_apr: hppir1 00000028
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: iar1 000003ff
+t_apr: -- 41 at 0x10
+t_apr: ap0r 00000000
+t_apr: ap1r 00000010
+t_apr: rpr 00000020
+t_apr: isr 00000080
+t_apr: hppir1 00000029
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: iar1 00000029
+t_apr: -- 41 active
+t_apr: ap0r 00000000
+t_apr: ap1r 00000014
+t_apr: rpr 00000010
+t_apr: isr 00000000
+t_apr: hppir1 00000028
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000200
+t_apr: isactiver0 00000000
+t_apr: -- eoi 41
+t_apr: ap0r 00000000
+t_apr: ap1r 00000010
+t_apr: rpr 00000020
+t_apr: isr 00000000
+t_apr: hppir1 00000028
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: -- eoi 50
+t_apr: ap0r 00000000
+t_apr: ap1r 00000000
+t_apr: rpr 000000ff
+t_apr: isr 00000080
+t_apr: hppir1 00000028
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: iar1 00000028
+t_apr: -- ap0r bit 12
+t_apr: ap0r 00001000
+t_apr: ap1r 00000000
+t_apr: rpr 00000060
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: -- eoir1
+t_apr: ap0r 00001000
+t_apr: ap1r 00000000
+t_apr: rpr 00000060
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: -- eoir0
+t_apr: ap0r 00000000
+t_apr: ap1r 00000000
+t_apr: rpr 000000ff
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: -- eoi, idle
+t_apr: ap0r 00000000
+t_apr: ap1r 00000000
+t_apr: rpr 000000ff
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00080000
+t_apr: isactiver0 00000000
+t_apr: isactiver1 dir 00080000
+t_apr: isactiver1 dir, eoimode 00000000
+t_apr: iar1 40 00000028
+t_apr: -- eoimode, eoi 40
+t_apr: ap0r 00000000
+t_apr: ap1r 00000000
+t_apr: rpr 000000ff
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000100
+t_apr: isactiver0 00000000
+t_apr: -- dir 40
+t_apr: ap0r 00000000
+t_apr: ap1r 00000000
+t_apr: rpr 000000ff
+t_apr: isr 00000000
+t_apr: hppir1 000003ff
+t_apr: hppir0 000003ff
+t_apr: isactiver1 00000000
+t_apr: isactiver0 00000000
+t_apr: n_irq 00000001
+t_apr: n_fiq 00000001
+t_apr: note 10000028
+t_apr: note 11100000
+t_apr: note 12000000
+t_apr: note 130000a0
+t_apr: note 20000009
+t_apr: note 21100000
+t_apr: note 22000100
+t_apr: note 23000040
+t_apr: note 3000002c
+t_apr: note 31100000
+t_apr: note 32000110
+t_apr: note 33000020
+t_apr: note 34100000
+t_apr: note 35000100
+t_apr: note 36000040
+t_apr: note 37100000
+t_apr: note 38000000
+t_apr: note 390000a0
+t_apr: note 14100000
+t_apr: note 15000000
+t_apr: note 160000a0
+t_apr: note 17000000
+t_apr: note 18000000
+t_apr: note 190000ff
+t_apr: ap1r el1 00000000
+t_apr: ap0r el1 00000000
+t_apr: rpr el1 000000ff
+t_apr: isactiver1 el1 00000000
+DONE c9425c8a

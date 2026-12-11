@@ -116,6 +116,7 @@ ARCHES = {
                    "t_gicv3": "../../../machines/virt-a53-gicv3.json",
                    "t_its": "../../../machines/virt-a53-gicv3.json",
                    "t_gicv3b": "../../../machines/virt-a53-gicv3.json",
+                   "t_gicv3c": "../../../machines/virt-a53-gicv3.json",
                    "t_el3": "../../../machines/virt-a53-secure.json",
                    "t_el2": "../../../machines/virt-a53-el2.json",
                    "t_el3b": "../../../machines/virt-a53-secure.json",
@@ -135,6 +136,7 @@ ARCHES = {
                      "t_vgic3": ["--board", "virt,gic-version=3,virtualization=on"],
                      "t_its": ["--board", "virt,gic-version=3"],
                      "t_gicv3b": ["--board", "virt,gic-version=3"],
+                     "t_gicv3c": ["--board", "virt,gic-version=3"],
                      "t_cnthctl": ["--board", "virt,virtualization=on"],
                      "t_aa32v82": ["--cpu", "max"]}),
     # MIPS32r2 on QEMU's Malta, big- and little-endian (PLAN.md M13).

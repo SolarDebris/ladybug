@@ -2419,15 +2419,15 @@ pub const Cpu = struct {
         const v1 = self.icvRoute(HCR.IMO);
         switch (enc) {
             sysreg(3, 0, 4, 6, 0) => if (both) g.icvSetPmr(v) else g.iccSetPmr(v),
-            sysreg(3, 0, 12, 8, 1) => if (v0) g.icvEoi(false, v) else g.iccEoi(v),
-            sysreg(3, 0, 12, 12, 1) => if (v1) g.icvEoi(true, v) else g.iccEoi(v),
+            sysreg(3, 0, 12, 8, 1) => if (v0) g.icvEoi(false, v) else g.iccEoi(false, v),
+            sysreg(3, 0, 12, 12, 1) => if (v1) g.icvEoi(true, v) else g.iccEoi(true, v),
             sysreg(3, 0, 12, 8, 3) => if (v0) g.icvSetBpr(false, v) else g.iccSetBpr(false, v),
             sysreg(3, 0, 12, 12, 3) => if (v1) g.icvSetBpr(true, v) else g.iccSetBpr(true, v),
             // The active priorities: Linux clears them at start; there is
             // nothing to clear that an EOI would not. The virtual ones are
             // ICH_AP0R0/AP1R0.
-            sysreg(3, 0, 12, 8, 4) => if (v0) g.ichSetApr(false, v),
-            sysreg(3, 0, 12, 9, 0) => if (v1) g.ichSetApr(true, v),
+            sysreg(3, 0, 12, 8, 4) => if (v0) g.ichSetApr(false, v) else g.iccSetApr(false, v),
+            sysreg(3, 0, 12, 9, 0) => if (v1) g.ichSetApr(true, v) else g.iccSetApr(true, v),
             sysreg(3, 0, 12, 8, 5), sysreg(3, 0, 12, 8, 6), sysreg(3, 0, 12, 8, 7) => {},
             sysreg(3, 0, 12, 9, 1), sysreg(3, 0, 12, 9, 2), sysreg(3, 0, 12, 9, 3) => {},
             sysreg(3, 0, 12, 11, 1) => if (both) g.icvDir(v) else g.iccDir(v),
