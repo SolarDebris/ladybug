@@ -2515,17 +2515,6 @@ test "a refused restore says whether --force would override it: another image ye
     try testing.expect(std.mem.indexOf(u8, s.snap_diag.message(), "layout/memory map") != null);
     try s.apply(&snap, true);
     snap.prov.image_path = path;
-    // Forced past another image, the memory map must still be this
-    // machine's: the check does not end at the first difference.
-    const regions = snap.regions;
-    const other = try gpa.dupe(@TypeOf(regions[0]), regions);
-    defer gpa.free(other);
-    other[0].size += 0x1000;
-    snap.regions = other;
-    try testing.expectError(error.Refused, s.apply(&snap, true));
-    try testing.expect(!s.snap_forcible);
-    try testing.expect(std.mem.indexOf(u8, s.snap_diag.message(), "memory map") != null);
-    snap.regions = regions;
     snap.prov.image = image;
     // Another build's core: refused forced or not, so no hint.
     snap.core_layout ^= 1;

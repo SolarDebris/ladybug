@@ -1285,8 +1285,7 @@ pub const Session = struct {
     pub const Mismatch = enum { content, structure };
 
     /// The first way `snap` is not this machine's (why in `snap_diag`), or
-    /// null. With `structure_only` the content is not compared: what a
-    /// forced restore still has to pass.
+    /// null. With `structure_only` the content is not compared.
     fn snapshotMismatch(self: *Session, snap: *const Snapshot, structure_only: bool) Allocator.Error!?Mismatch {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
@@ -1370,8 +1369,10 @@ pub const Session = struct {
     }
 
     /// Put the machine in the state `snap` holds. Unless `force`, refuse a
-    /// snapshot of another machine (`checkSnapshot`). The memory map,
-    /// peripherals and CPU layout must match even when forced.
+    /// snapshot of another machine (`checkSnapshot`). Forced, a first
+    /// difference of content (machine file, image, plugins) is passed
+    /// over, and one of structure (architecture, CPU layout, memory map,
+    /// peripherals) with the content the same is still refused.
     pub fn apply(self: *Session, snap: *const Snapshot, force: bool) ApplyError!void {
         self.snap_forcible = false;
         if (self.threads != null) {
@@ -1383,9 +1384,11 @@ pub const Session = struct {
                 self.snap_forcible = kind == .content;
                 return error.Refused;
             }
-            // Forced past other content: the structure, which was not
-            // looked at behind the first difference, must still match.
-            if (try self.snapshotMismatch(snap, true)) |_| return error.Refused;
+            // Forced past other content, the structure behind it is not
+            // compared: the MCP server's reload and fork candidates carry
+            // a state onto another machine file this way (the `fork` gate
+            // check: 21 regions onto 6), each region and device taken by
+            // what the loop below finds (PLAN.md M33 FT-12 proofreading, 8).
         }
         const sp = &self.sys.space;
         // Console input under a timeline (a replay, a recording) must be
