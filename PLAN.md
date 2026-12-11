@@ -9004,6 +9004,21 @@ and are kept, so they have gaps.
   trace-defer, 254 in jit, 127 restored exactly; arch every set, a64
   29/29, v7a 22/22, r5 10/10, r52 11/11 (the IIDR and HPPIR fixes moved
   no a64 trace).
+  *Stage C's merge gate and proofreading (2026-12-10, Debug of 343305f
+  against 371dd90's ReleaseFast):* r52 11/11 and every other check but
+  two passed. a64-smp-gicv3-kernel FAILED (chunk 11 differs from QEMU;
+  passed on 926b61c): stage C's changes to every GICv3 moved a Linux
+  boot -- the GIC fix coder has it. v7a t_smp failed on QEMU's side (its
+  UART hash under load; t_smp is timer-driven and QEMU counts real time)
+  and passed 3 of 3 reruns: a known limit, recorded. Proofreading
+  confirmed, a fix in hand: HPPIR names a pending priority-0xff interrupt
+  (QEMU: none, 1023) -- a regression from this merge on every GICv3; the
+  best pending skips interrupts whose group is disabled at the CPU
+  interface where QEMU picks by the distributor's enables and signals
+  nothing (older, every GICv3: ladybug delivers an IRQ QEMU does not).
+  Held: IIDR 0x43b, nirq and RAZ/WI past it, the icount timebase (one
+  tick per instruction, values as QEMU's own), Hyp routing, traps and
+  syndromes.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
