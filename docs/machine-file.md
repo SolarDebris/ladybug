@@ -524,12 +524,16 @@ against constants). The model kinds are:
 - `constant` — always returns `value`; consumes nothing.
 - `passthrough` — returns the last value written to that address; consumes
   nothing.
-- `set` — one input byte picks from `values`.
+- `set` — one input byte picks from `values` (the byte modulo their count).
 - `bitextract` — `bits` contiguous bits at `shift` are fuzzed (ceil(bits/8)
   input bytes).
 - `masked` — the bits set in `mask` (possibly non-contiguous, e.g. `TXE|RXNE`)
   are fuzzed; ceil(popcount/8) input bytes are scattered onto them.
 - `fuzz` — full-width: `width` input bytes.
+
+A site's `"by": "sym"` says `emu --sym-mmio` made its model from what the
+code after its reads tests (docs/json.md's `ladybug.solve/1`, `mmio`); a
+file read back keeps it.
 
 See the Fuzzing section of the README.
 

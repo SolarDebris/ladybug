@@ -1122,6 +1122,13 @@ pub const Run = struct {
             }
             try err.writeByte('\n');
         };
+        // The models again: a search's runs met sites the rounds did not
+        // (each kept as it was first met, `fuzz`), and an input's replay
+        // alone needs every one.
+        if (c.mmio and opts.mmio_models_out.len > 0) self.sess().saveModels(io) catch |e| {
+            try err.print("ladybug: cannot write '{s}': {t}\n", .{ opts.mmio_models_out, e });
+            return EXIT_SETUP;
+        };
         var bytes: Io.Writer.Allocating = .init(self.gpa);
         defer bytes.deinit();
         var syms = try AgentJson.Symbols.init(self.gpa, &self.sess().image, std.mem.eql(u8, self.sess().traceArch().arch, "arm-m"));

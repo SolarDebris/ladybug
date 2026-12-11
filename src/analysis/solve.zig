@@ -775,6 +775,7 @@ pub const Concolic = struct {
         var prev: std.ArrayList(u64) = .empty;
         defer prev.deinit(self.gpa);
         var prev_poll = false;
+        var streak_key: ?u64 = null;
         var here: std.ArrayList(struct { key: u64, item: usize }) = .empty;
         defer here.deinit(self.gpa);
         for (reads, 0..) |ri, j| {
@@ -812,9 +813,16 @@ pub const Concolic = struct {
                 } else all_eq = false;
                 try here.append(self.gpa, .{ .key = it.pc << 1 | @intFromBool(it.taken), .item = k });
             }
+            // Two poll steps in a row with one outcome (three reads): a
+            // wait, that outcome its staying. One step is not enough: two
+            // loops' reads of one site can follow each other with nothing
+            // between (main's wait, then a handshake's).
+            var step_key: ?u64 = null;
             if (prev_poll) for (here.items) |h| if (std.mem.indexOfScalar(u64, prev.items, h.key) != null) {
-                stay = .{ .read = ri, .item = h.item };
+                step_key = h.key;
+                if (streak_key == h.key) stay = .{ .read = ri, .item = h.item };
             };
+            streak_key = step_key;
             // A poll's step: the site read again within the window, and
             // every symbolic branch between the two this read's (a loop
             // that only waits on it, its counters concrete). A loop that
@@ -923,6 +931,13 @@ pub const Concolic = struct {
                 break :blk x.konstOf(nd.a) orelse return null;
             };
             const on = x.node(other);
+            // A flag kept in a byte of the state (Thumb's Z), maybe
+            // inverted (`bne`): `flag == 0` and `flag == 1` test the
+            // compare it was set from.
+            if (k <= 1) if (boolOf(x, other)) |b| {
+                c = b;
+                continue;
+            };
             // A next-pc select (MIPS's, RISC-V's): `ite(c, A, B) == A`.
             if (on.kind == .ite) if (x.konstOf(on.b)) |ka| if (x.konstOf(on.c)) |kb| if (ka != kb and (k == ka or k == kb)) {
                 c = on.a;
@@ -939,6 +954,34 @@ pub const Concolic = struct {
                 else => {},
             };
             return valueOf(x, other, k, e);
+        }
+        return null;
+    }
+
+    /// The 1-bit compare a 0-or-1 value is (widened, a byte of it, `^ 1`,
+    /// `ite(c, 1, 0)`), either polarity, or null.
+    fn boolOf(x: *const sym.Exprs, id: Id) ?Id {
+        var c = id;
+        var guard: u8 = 0;
+        while (guard < 16) : (guard += 1) {
+            const n = x.node(c);
+            if (n.w == 1) return c;
+            switch (n.kind) {
+                .zext => c = n.a,
+                .extract => if (n.lo == 0) {
+                    c = n.a;
+                } else return null,
+                .bxor => {
+                    if (x.konstOf(n.b) == 1) c = n.a else if (x.konstOf(n.a) == 1) c = n.b else return null;
+                },
+                .ite => {
+                    const kb = x.konstOf(n.b) orelse return null;
+                    const kc = x.konstOf(n.c) orelse return null;
+                    if (kb + kc != 1 or kb * kc != 0) return null;
+                    c = n.a;
+                },
+                else => return null,
+            }
         }
         return null;
     }
@@ -2215,8 +2258,25 @@ test "a load is credited with its own takes only, through a model's transform" {
         }
     }.f);
     try testing.expectEqual(@as(u128, 0x100), vals[sym.Exprs.indexIn(ids, e4)]);
-    // A set model's index: concrete.
-    try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .set }}, 4, 7) == null);
+    // A set model's index (S4): the byte modulo the count picks the
+    // value -- 0xa5 % 3 = 0, 0x10 -- and under another input another.
+    const vs3 = [_]u64{ 0x10, 7, 0x30 };
+    const e5 = Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .set = &vs3 } }}, 4, 0x10).?;
+    try testing.expectEqual(@as(u128, 0x10), x.cur(e5));
+    const ids5 = try x.cone(testing.allocator, &.{e5});
+    defer testing.allocator.free(ids5);
+    const vals5 = try testing.allocator.alloc(u128, ids5.len);
+    defer testing.allocator.free(vals5);
+    for (x.vars.items, 0..) |v, i| assign[i] = if (v.offset == 4) 0x04 else v.cur;
+    x.evalCone(ids5, vals5, &assign, struct {
+        fn f(a: *[16]u128, i: u32) u128 {
+            return a[i];
+        }
+    }.f);
+    try testing.expectEqual(@as(u128, 7), vals5[sym.Exprs.indexIn(ids5, e5)]);
+    // Not its value, or no values: refused.
+    try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .set = &vs3 } }}, 4, 7) == null);
+    try testing.expect(Concolic.credit(&x, &data, &.{T{ .pos = 4, .len = 1, .by = .model, .xform = .{ .set = &.{} } }}, 4, 0) == null);
 }
 
 /// A process's state letter from `/proc/PID/stat` (`R`, `S`, `Z`, ...), or
@@ -2340,6 +2400,11 @@ test "the solver's timeout is range-checked, and a timed-out wrapper's children 
 /// A Cortex-M3 session over `code` at 0x100 (Thumb; reset there, the
 /// stack in RAM at 0x20000000), "unmapped": "fuzz", the fuzz input `input`.
 fn testSession(tmp: *std.testing.TmpDir, code: []const u8, input: []const u8) !*Session {
+    return testSessionWith(tmp, code, input, false);
+}
+
+/// `mmio_registry`: the MMIO model registry, as --sym-mmio's run has.
+fn testSessionWith(tmp: *std.testing.TmpDir, code: []const u8, input: []const u8, mmio_registry: bool) !*Session {
     const gpa = testing.allocator;
     var flash: [0x200]u8 = @splat(0);
     @memcpy(flash[0x100..][0..code.len], code);
@@ -2353,6 +2418,7 @@ fn testSession(tmp: *std.testing.TmpDir, code: []const u8, input: []const u8) !*
         .machine_path = "solve.json",
         .machine_text = "{\"name\": \"t\", \"arch\": \"armv7m\", \"cpu\": \"cortex-m3\", \"memory\": [{\"name\": \"flash\", \"kind\": \"rom\", \"base\": \"0x0\", \"size\": \"0x10000\"}, {\"name\": \"ram\", \"kind\": \"ram\", \"base\": \"0x20000000\", \"size\": \"0x10000\"}], \"flash\": \"flash\", \"vector_table\": \"0x0\", \"unmapped\": \"fuzz\"}",
         .image_path = img_path,
+        .mmio_registry = mmio_registry,
     }, &d) catch |e| {
         std.debug.print("session: {s}\n", .{d.message()});
         return e;
@@ -2366,6 +2432,53 @@ fn thumb(comptime hw: []const u16) [hw.len * 2]u8 {
     var out: [hw.len * 2]u8 = undefined;
     for (hw, 0..) |h, i| std.mem.writeInt(u16, out[2 * i ..][0..2], h, .little);
     return out;
+}
+
+test "--sym-mmio: a status-bit wait is solved to its exit, the data register to the constant it is compared with" {
+    // 0x100 ldr r3, =0x40000000
+    // 0x102 ldr r0, [r3]          ; SR: wait for bit 5
+    // 0x104 lsls r1, r0, #26
+    // 0x106 bpl 0x102
+    // 0x108 ldr r0, [r3, #4]      ; DR
+    // 0x10a cmp r0, #0x41
+    // 0x10c beq 0x112
+    // 0x10e b .
+    // 0x110 nop
+    // 0x112 b .                   ; past both
+    // 0x114 .word 0x40000000
+    const code = thumb(&.{ 0x4B04, 0x6818, 0x0681, 0xD5FC, 0x6858, 0x2841, 0xD001, 0xE7FE, 0xBF00, 0xE7FE, 0x0000, 0x4000 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = [_]u8{0} ** 64;
+    const s = try testSessionWith(&tmp, &code, &input, true);
+    defer s.destroy();
+    var c = try Concolic.init(testing.allocator, s);
+    defer c.deinit();
+    c.mmio = true;
+    c.input = &input;
+    try c.prepare();
+    try c.attach();
+    // The all-zero seed spins in the wait until the input runs out.
+    _ = try s.run(200);
+    try c.ranFirst();
+    try testing.expect(s.programCounter() != 0x112);
+    try c.mmioRounds(200);
+    try testing.expectEqual(@as(usize, 2), c.mmio_models.items.len);
+    const sr = c.mmio_models.items[0];
+    try testing.expectEqual(@as(u64, 0x102), sr.pc);
+    try testing.expect(sr.wait);
+    try testing.expectEqual(@as(u64, 0x20), sr.mask);
+    // The value that leaves the wait first (a zero byte picks it), then
+    // the one that stays.
+    try testing.expectEqualSlices(u64, &.{ 0x20, 0 }, sr.model.set);
+    const dr = c.mmio_models.items[1];
+    try testing.expectEqual(@as(u64, 0x108), dr.pc);
+    try testing.expect(!dr.wait);
+    try testing.expectEqualSlices(u64, &.{0x41}, dr.model.set);
+    const reg = s.sys.space.models.?;
+    try testing.expect(reg.bySym(.{ .pc = 0x102, .addr = 0x4000_0000 }) and reg.bySym(.{ .pc = 0x108, .addr = 0x4000_0004 }));
+    // The last run, the models frozen, is the zero seed's: past both.
+    try testing.expectEqual(@as(u64, 0x112), s.programCounter());
 }
 
 test "a bit-band store's read of its unmapped target is not the next load's input" {
