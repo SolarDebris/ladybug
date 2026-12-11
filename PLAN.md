@@ -9789,6 +9789,36 @@ and are kept, so they have gaps.
   rests on the unit tests and the hand-checked log. **Staging.** (1) the
   fixes; (2) the port and the link with their unit tests; (3) the bxCAN
   model; (4) the firmware; (5) `link-can`.
+
+  *Done, Ethernet's three minor fixes (2026-12-10).* A set's end flushes
+  an Ethernet link's pcap at the set's time, so a frame still on the wire
+  is left out (a unit test, failing before: 24 + 16 + 1514 bytes, the
+  later frame not written). `link-eth` skips at once only without the
+  AN385 images; without QEMU or the F407 image it runs the rest, then
+  exits 77 naming what was missing (1 if anything failed). The F407
+  replay now compares console, stopped and ended beside trace, state and
+  clock.
+
+  *Done, stage 3's CAN (2026-12-10).* As designed: src/emu/io/candev.zig
+  (frames, stuffed lengths, the port), the link in linkset.zig (rounds at
+  boundaries, arbitration, ACK, retry, one-shot, confirmations, logs of
+  kind "can", the pcap), `dev:can_*` in Lua, the machine file's `"can":
+  {}`, stm32.lua's `can` (bxCAN; in the manifest for F1/F2/F4 as
+  `stm32.bxcan`), firmware/io/can on ST's HAL (`build_io.sh f407can`,
+  pinned: the same bytes from another directory) and `link-can`. The
+  bus as worked by hand: 16 frames from 5.012 ms to 7.884 ms; 0x0F0 wins
+  over 0x123 and 0x123 follows it 81 bits later; B's three mailboxes
+  back to back by identifier (1 2 0 done). Findings: HAL_CAN_Init asks
+  for initialisation from sleep (SLEEP and INRQ both set) and waits for
+  INAK with SLAK still set -- the model's MSR follows the two bits
+  separately. A 16-bit list filter's identifiers are FR1's halves then
+  FR2's, so HAL's IdLow/MaskIdLow are filters 0 and 1. A mutation that
+  resolves a round at a boundary up to 50 us before the round begins
+  (before every offer that could join it is in) passes `link-can` -- the
+  pair never offers a frame inside that window -- and is caught only by
+  linkset.zig's unit tests. Not done: error
+  frames and counters, bus-off, CAN FD, CAN2, TXFP, aborting a frame
+  already offered, a scripted CAN peer (FT-12's later stage).
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values

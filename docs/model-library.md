@@ -54,6 +54,7 @@ says).
 | nRF52 and ESP32-C3/S3 buses (M29 CV-2) | the nRF52's TWIM and SPIM (`nrf.lua`'s `twim`, `spim`, and `gpio` for a SPIM chip select), the C3's and S3's I2C master and GP-SPI2 (`esp_bus.lua`): masters with `plugins/lib/busdev.lua`'s devices in `args.devices` (docs/devices.md). Scaffold wires the controller with no devices: add them |
 | STM32 buses (M28 IO-2) | I2C v1 (F1/F2/F4) and v2 (F7/L4/G4), SPI v1 and v2: masters with `plugins/lib/busdev.lua`'s devices in `args.devices` -- 24Cxx EEPROM, SPI NOR flash, a scriptable sensor, an SSD1306 (docs/devices.md). Scaffold wires the controller with no devices: add them |
 | Ethernet (M28 IO-1) | the STM32F2/F4/F7 MAC and DMA (`stm32_eth.lua`), the ESP32's EMAC (`esp32_emac.lua`, family `esp32`, `--family` only; M29 CV-2), the MPS2 boards' LAN9118 (`lan9118.lua`, family `mps2`, `--family` only): frames through the machine file's `"net"` (docs/devices.md) |
+| CAN (M33 FT-12) | the STM32F1/F2/F4 bxCAN's CAN1 (`stm32.lua`'s `can`): frames through the machine file's `"can": {}` on a linked set's CAN link (docs/link.md); scaffold wires it with no port -- alone on its bus |
 | USB (M28 IO-3) | the STM32F2/F4/F7/L4 OTG_FS (`stm32_otg.lua`: the DWC2 core in device mode) and the nRF52840/52833/52820 USBD (`nrf_usbd.lua`): URBs through the machine file's `"usb"` -- a USB/IP server or the fuzz input (docs/devices.md) |
 | Any (M28 IO-4) | `replay.lua`: a device answered from a hardware recording (docs/hw-trace.md); not matched by scaffold |
 

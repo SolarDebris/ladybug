@@ -3,9 +3,9 @@
 `ladybug link FILE` runs several machines in one process on one clock,
 joined by links (PLAN.md M33 FT-12; src/core/linkset.zig). Each member is a
 machine file and an image, booted as `ladybug emu` boots them; the machine
-files do not change. There are UART links (stage 1) and Ethernet links
-(stage 3); CAN, a 2.4 GHz radio, scripted peers and snapshots of a set
-come later (PLAN.md FT-12).
+files do not change. There are UART links (stage 1), Ethernet links and
+CAN buses (stage 3); a 2.4 GHz radio, scripted peers and snapshots of a
+set come later (PLAN.md FT-12).
 
 ```sh
 ladybug link pair.json --max-time 50ms
@@ -45,7 +45,10 @@ which changes nothing but the order of the work.
   adds to it. The latency is the two.
   An `ethernet` link joins two devices with packet ports, or more (a
   hub): `{"kind": "ethernet", "ends": ["a:eth", "b:eth"], "rate":
-  100000000, "delay_ns": 0, "pcap": "wire.pcap"}` -- see below.
+  100000000, "delay_ns": 0, "pcap": "wire.pcap"}` -- see below. A `can`
+  link is a bus of two devices with CAN ports or more: `{"kind": "can",
+  "ends": ["a:can1", "b:can1"], "bitrate": 500000, "pcap": "bus.pcap"}`
+  -- see below.
 - `stop`: `any` (default: at the boundary after any member stops), `all`
   (after every member has), or a member's name. `--max-time T` stops at
   set time T (ns, or `us`, `ms`, `s` after the number) whatever the rule.
@@ -148,6 +151,51 @@ register read, on its own poll), as from a socket.
 `"pcap"` (relative to the link file) writes every frame as it left, its
 departure in set time as a nanosecond pcap, in departure order.
 
+## A CAN link
+
+An end is a peripheral whose machine file gives it a CAN port (`"can":
+{}`, src/emu/io/candev.zig): the model library's bxCAN (stm32.lua's
+`can`, the F1/F2/F4's CAN1) has one, and tests/firmware/link/f407-can-a.json
+and -b.json are two STM32F407s so. The model offers a frame
+(`dev:can_send`), says where its controller is (`dev:can_online`: off the
+bus in initialisation or sleep, on it, or listening only) and takes what
+arrives (`dev:can_recv`): other nodes' frames and its own frames'
+confirmations, a 16-byte SocketCAN frame each.
+
+All ends share one bus at `bitrate` (default 500 kb/s, at most 1 Mb/s;
+a bit's time floored to the ns). A frame offered at the sender's time --
+the instruction whose write offered it -- is ready from the next bit
+boundary. When the bus is idle at a bit boundary S, the frames ready by
+S arbitrate: the least arbitration field wins (the base identifier, then
+RTR or SRR, IDE, the extension and RTR: a standard frame beats an
+extended one of the same base, a data frame its remote frame; equal
+fields from two ends, a bus error on hardware, go by the ends' order).
+The winner holds the bus for its bits -- SOF to EOF, stuff bits counted
+exactly (the CRC-15 computed, a stuff bit after five equal bits up to the
+CRC's end) -- then 3 bits of intermission; the rest wait for the next
+idle bit. It is acknowledged if another end is on the bus at S; then it
+arrives, at its EOF, at every other end on the bus or listening, and its
+sender gets its confirmation at that time. Unacknowledged, it reaches
+nobody and is tried again at the next idle bit -- unless it is one-shot
+(bxCAN's NART), which is confirmed "not acknowledged", as a one-shot
+frame that loses arbitration is "arbitration lost". Error frames, error
+counters and bus-off are not modelled; neither is `delay_ns` (a bus's
+propagation is inside its bit time).
+
+The latency is the shortest frame's 44 bits (88 us at 500 kb/s): a
+round that begins in a slice ends at or after its boundary. The link
+resolves a round at the first boundary after it begins, when every frame
+offered and every mode change before it is in, so a frame or
+confirmation is put in at or after the boundary it arrives in -- the
+invariant above -- and the bus's order does not depend on the slice.
+Arrivals arm no deadline: bxCAN finds them on its poll (every
+`args.poll` instructions, 1000 by default) and when a status register is
+read.
+
+`"pcap"` writes every acknowledged frame as it went on the bus (its start
+S) in a nanosecond pcap of SocketCAN frames (link type 227), in bus
+order.
+
 ## Logs and replay
 
 `--link-log D` writes each end's arrivals to `D/<member>.<device>.lbinput`,
@@ -166,6 +214,9 @@ receiver's tick of arrival and its place among the frames at that tick,
 each written once no later boundary can put a frame before it, and only
 the frames that arrived by the set's end. `--replay-member` puts them in
 the port's queue at their ticks; `emu --replay-input` refuses such a log.
+A CAN end's log is the same, of kind "can": its records the frames it
+received and its own frames' confirmations; replayed alone, what the
+member offers goes nowhere and its confirmations come from the log.
 The log of a member's only console
 receiver is also `emu --replay-input`'s: `ladybug emu -M M IMG
 --replay-input D/b.uart1.lbinput --trace` replays it with the debugger,
@@ -174,7 +225,7 @@ reverse execution and `diff` on one side without the other.
 ## Output
 
 Text: each member's console, its stop and clock, the bytes (and for
-Ethernet the frames) each link carried, and where the set ended. `--json`: one `ladybug.link/1` object
+Ethernet and CAN the frames) each link carried, and where the set ended. `--json`: one `ladybug.link/1` object
 (docs/json.md). `--trace-dir D`: each member's trace (emu `--trace`'s
 lines) in `D/<member>.trace` and its log lines in `D/<member>.log`.
 `--state-hash`: emu's state hash per member. The exit status is the first

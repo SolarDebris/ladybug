@@ -346,15 +346,23 @@ reason when the replay reaches where its link log says the set ended;
 at (`stop_ns`), its machine clock (`clock`, ticks) and that as set time
 (`member_time_ns`), `state_hash` with `--state-hash` (emu's), and `emu`,
 its `ladybug.emu/1` object (a member still running has the stop
-`max-insns`, exit code 0). Each link (UART links first, then Ethernet
-links, each in the file's order): `kind`, its `ends` (`member:device`),
-`latency_ns` (the character time, or the shortest frame's wire time,
-plus the delay) and `bytes`, the bytes sent from each end; a `uart`
-link's `baud`; an `ethernet` link's `rate` (bits a second) and `frames`,
-the frames sent from each end:
+`max-insns`, exit code 0). Each link (UART links first, then Ethernet,
+then CAN links, each in the file's order): `kind`, its `ends`
+(`member:device`), `latency_ns` (the character time, or the shortest
+frame's wire time, plus the delay) and `bytes`, the bytes sent from each
+end; a `uart` link's `baud`; an `ethernet` link's `rate` (bits a second)
+and `frames`, the frames sent from each end:
 
 ```json
 {"kind":"ethernet","ends":["a:eth","b:eth"],"rate":100000000,"latency_ns":6720,"frames":[9,10],"bytes":[518,572]}
+```
+
+A `can` link's `bitrate` (bits a second), `latency_ns` the shortest
+frame's 44 bits, and per end the `frames` it sent that were acknowledged
+and their data `bytes`:
+
+```json
+{"kind":"can","ends":["a:can1","b:can1"],"bitrate":500000,"latency_ns":88000,"frames":[6,10],"bytes":[20,35]}
 ```
 
 `exit_code` is the first stopped member's, as emu's, or 0.

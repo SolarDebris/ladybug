@@ -145,6 +145,10 @@ received frames come from -- at most one of:
 | `"tap": IFNAME` | a Linux TAP interface. Needs CAP_NET_ADMIN, or a persistent tap you own (`ip tuntap add NAME mode tap user $USER`, once, as root); ladybug never changes the host's network configuration and says so when it cannot open one |
 | `"fuzz": true` | the fuzz input: a 2-byte little-endian length, then that many bytes, per frame, once the run has an input; running out ends the run as for any input |
 
+A CAN controller's model gets a CAN port with `"can": {}` (no keys): its
+frames come only from a linked set's CAN link (docs/link.md); unlinked,
+what it sends goes nowhere and is never acknowledged.
+
 `"@NAME"` for the socket is Linux's abstract namespace (no file; QEMU's
 `addr.abstract=on`), which avoids the 108-byte limit on a socket's path.
 
