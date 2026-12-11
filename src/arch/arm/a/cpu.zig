@@ -381,6 +381,8 @@ pub const HCR_VM: u32 = 1 << 0;
 pub const HCR_FMO: u32 = 1 << 3;
 pub const HCR_IMO: u32 = 1 << 4;
 pub const HCR_AMO: u32 = 1 << 5;
+pub const HCR_VF: u32 = 1 << 6;
+pub const HCR_VI: u32 = 1 << 7;
 pub const HCR_DC: u32 = 1 << 12;
 pub const HCR_TGE: u32 = 1 << 27;
 pub const HCR_TWI: u32 = 1 << 13;
@@ -826,7 +828,7 @@ pub const Cpu = struct {
                 if (self.sleeping == .wfe and self.event_reg) return true;
                 self.updateTimer(now);
                 const g = self.gic orelse return false;
-                return g.irqOut() or g.fiqOut();
+                return g.irqOut() or g.fiqOut() or self.virqLine() or self.vfiqLine();
             },
         }
     }
@@ -1511,9 +1513,42 @@ pub const Cpu = struct {
             if (target == 2) self.takeHyp(l.hyp, 0, s.r[15]) else self.takeException(l.el1, s.r[15] +% 4);
             return;
         }
-        if ((self.sleeping == .wfi or self.sleeping == .idle or self.sleeping == .wfe) and (irq or fiq)) {
+        // The virtual interrupts, after the physical ones (QEMU's
+        // arm_cpu_exec_interrupt: FIQ, IRQ, VIRQ, VFIQ): EL1's and EL0's
+        // alone, under HCR.IMO/FMO and not TGE, masked by CPSR, taken as
+        // an IRQ or FIQ at EL1 (PLAN.md M33 FT-2, virtual interrupts).
+        const virq = self.virqLine();
+        const vfiq = self.vfiqLine();
+        if (el < 2 and self.cp15.hyp.hcr & HCR_TGE == 0) {
+            if (virq and hcr & HCR_IMO != 0 and s.ctl & CTL_I == 0) {
+                settle.run();
+                return self.takeException(.irq, s.r[15] +% 4);
+            }
+            if (vfiq and hcr & HCR_FMO != 0 and s.ctl & CTL_F == 0) {
+                settle.run();
+                return self.takeException(.fiq, s.r[15] +% 4);
+            }
+        }
+        // arm_cpu_has_work: any of the four lines wakes WFI, in any mode.
+        if ((self.sleeping == .wfi or self.sleeping == .idle or self.sleeping == .wfe) and (irq or fiq or virq or vfiq)) {
             self.sleeping = .awake;
         }
+    }
+
+    /// The core's virtual IRQ and FIQ inputs (QEMU's arm_cpu_update_virq
+    /// and _vfiq): the GIC's virtual CPU interface's output, or HCR.VI /
+    /// HCR.VF -- which TGE takes away (arm_hcr_el2_eff).
+    fn virqLine(self: *const Cpu) bool {
+        if (!self.cfg.model.el2) return false;
+        const h = self.cp15.hyp.hcr;
+        if (h & HCR_VI != 0 and h & HCR_TGE == 0) return true;
+        return if (self.gic) |g| g.virqOut() else false;
+    }
+    fn vfiqLine(self: *const Cpu) bool {
+        if (!self.cfg.model.el2) return false;
+        const h = self.cp15.hyp.hcr;
+        if (h & HCR_VF != 0 and h & HCR_TGE == 0) return true;
+        return if (self.gic) |g| g.vfiqOut() else false;
     }
 
     /// Would `beforeBlock` at `now` do anything but note the time? Not if
@@ -1845,7 +1880,7 @@ pub const Cpu = struct {
         if (!self.cfg.model.el2) return null;
         // helper_wfi: an interrupt already there (cpu_has_work) ends it
         // before any trap.
-        if (!is_wfe) if (self.gic) |g| if (g.irqOut() or g.fiqOut()) return null;
+        if (!is_wfe) if (self.gic) |g| if (g.irqOut() or g.fiqOut() or self.virqLine() or self.vfiqLine()) return null;
         const el = self.curEl();
         if (el == 0 and self.sctlr & (@as(u32, 1) << if (is_wfe) 18 else 16) == 0) {
             self.state.r[15] = at;
@@ -3359,8 +3394,8 @@ pub const Cpu = struct {
         const g = self.gic orelse return 0;
         const hcr = if (self.curEl() == 1) self.hcrEff() else 0;
         var v: u32 = 0;
-        if (if (hcr & HCR_IMO != 0) g.virqOut() else g.irqOut()) v |= CTL_I;
-        if (if (hcr & HCR_FMO != 0) g.vfiqOut() else g.fiqOut()) v |= CTL_F;
+        if (if (hcr & HCR_IMO != 0) self.virqLine() else g.irqOut()) v |= CTL_I;
+        if (if (hcr & HCR_FMO != 0) self.vfiqLine() else g.fiqOut()) v |= CTL_F;
         return v;
     }
 
@@ -3466,6 +3501,8 @@ pub const Cpu = struct {
             0x4110 => {
                 if ((h.hcr ^ v) & (HCR_VM | HCR_DC) != 0) self.pmsaChanged();
                 h.hcr = v & 0xfff7_ffff;
+                // VI and VF are interrupt lines; IMO, FMO and TGE route.
+                self.exit_request = true;
             },
             0x4111 => h.hdcr = v,
             0x4112 => h.hcptr = v,
@@ -4126,6 +4163,63 @@ test "the Cortex-R52's HCR.TGE routes IRQ and FIQ as IMO and FMO do (QEMU's arm_
     c.hypInterrupts(false, true, settle);
     try std.testing.expectEqual(MODE_HYP, c.curMode());
     try std.testing.expectEqual(@as(u32, 0x2000_101c), c.state.r[15]);
+}
+
+test "the Cortex-R52's virtual interrupts (QEMU's arm_cpu_exec_interrupt): HCR.VI under IMO is EL1's IRQ, masked by CPSR.I, never Hyp mode's, gone under TGE; ISR and WFI see it (PLAN.md M33 FT-2, virtual interrupts)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 } });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    const Nop = struct {
+        fn f(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const settle: emu.engine.Settle = .{ .ctx = &dummy, .func = Nop.f };
+    c.cp15.hyp.hvbar = 0x2000_1000;
+    c.cp15.vbar = 0x2000_2000;
+    c.cp15.hyp.hcr = HCR_IMO | HCR_FMO | HCR_VI;
+    // Hyp mode, unmasked: a virtual interrupt is not Hyp mode's.
+    c.state.ctl &= ~(CTL_I | CTL_F);
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_0000), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0), c.r52Isr());
+    // SVC mode: masked by CPSR.I (ISR shows it), then EL1's IRQ vector.
+    c.setMode(MODE_SVC);
+    c.state.ctl |= CTL_I;
+    c.state.r[15] = 0x2000_0100;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    try std.testing.expectEqual(CTL_I, c.r52Isr());
+    c.sleeping = .wfi;
+    try std.testing.expect(c.hasWork(0));
+    c.sleeping = .awake;
+    c.state.ctl &= ~CTL_I;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_IRQ, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_2018), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x2000_0104), c.state.r[14]);
+    // HCR.VF, the FIQ; without FMO it is not taken.
+    c.setMode(MODE_SVC);
+    c.state.ctl &= ~(CTL_I | CTL_F);
+    c.state.r[15] = 0x2000_0100;
+    c.cp15.hyp.hcr = HCR_IMO | HCR_VF;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    c.cp15.hyp.hcr = HCR_FMO | HCR_VF;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_FIQ, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_201c), c.state.r[15]);
+    // TGE takes VI and VF away.
+    c.setMode(MODE_USR);
+    c.state.ctl &= ~(CTL_I | CTL_F);
+    c.state.r[15] = 0x2000_0100;
+    c.cp15.hyp.hcr = HCR_TGE | HCR_VI | HCR_VF;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_USR, c.curMode());
+    try std.testing.expect(!c.virqLine() and !c.vfiqLine());
 }
 
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {

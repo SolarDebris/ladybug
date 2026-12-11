@@ -5,7 +5,7 @@ CC := clang
 CFLAGS := --target=armv8r-none-eabi -mcpu=cortex-r52 -marm -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -Wall -Wextra -Wno-unused-parameter -Wno-inline-asm \
           -mfloat-abi=soft -Isrc
-TESTS := t_cp15 t_hyp t_mpu t_mpu_t t_mpu2 t_mpu2_t t_s2fault t_gic t_gic_t t_timer t_timer_t t_gic2 t_htimer
+TESTS := t_cp15 t_hyp t_mpu t_mpu_t t_mpu2 t_mpu2_t t_s2fault t_gic t_gic_t t_timer t_timer_t t_gic2 t_htimer t_vgic t_vgic_t
 all: $(TESTS:%=build/%.elf)
 build/start.o: src/start.S
 	@mkdir -p build
@@ -21,6 +21,10 @@ build/t_gic_t.o: src/t_gic.c src/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -mthumb -c -o $@ $<
 build/t_timer_t.o: src/t_timer.c src/rt.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -mthumb -c -o $@ $<
+# t_vgic as Thumb: virtual interrupts' return addresses, the traps' IL.
+build/t_vgic_t.o: src/t_vgic.c src/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -mthumb -c -o $@ $<
 build/t_mpu_t.o: src/t_mpu.c src/rt.h

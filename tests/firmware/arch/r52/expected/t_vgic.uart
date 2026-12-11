@@ -1,0 +1,265 @@
+t_vgic: vtr 90b80003
+t_vgic: vmcr0 004c0008
+t_vgic: elrsr0 0000000f
+t_vgic: hcr0 00000000
+t_vgic: misr0 00000000
+t_vgic: eisr0 00000000
+t_vgic: lr3 0000001b
+t_vgic: lrc3 7058001b
+t_vgic: elrsr 00000000
+t_vgic: vmcr f84c000b
+t_vgic: misr 00000000
+t_vgic: isr_hyp 00000000
+t_vgic: isr_hyp_imo 00000000
+guest: hppir1 00000029
+guest: hppir0 000003ff
+guest: ctlr 00008c00
+guest: pmr 000000f8
+guest: bpr0 00000002
+guest: bpr1 00000003
+guest: igrpen 00000003
+guest: rpr 000000ff
+guest: isr 00000080
+guest: bpr1 min 00000003
+guest: bpr1 cbpr 008c0103
+p1: virqs 00000005
+p1: iar 00010029
+p1: rpr 00000028
+p1: ap0r 00000000
+p1: ap1r 00000020
+p1: isr 00000000
+p1: iar 0002003c
+p1: rpr 00000030
+p1: ap0r 00000040
+p1: ap1r 00000000
+p1: isr 00000000
+p1: iar 00038029
+p1: rpr 000000ff
+p1: ap0r 00000000
+p1: ap1r 00000000
+p1: isr 00000080
+p1: iar 00010028
+p1: rpr 00000050
+p1: ap0r 00000000
+p1: ap1r 00000400
+p1: isr 00000000
+p1: iar 0001001b
+p1: rpr 00000058
+p1: ap0r 00000000
+p1: ap1r 00000800
+p1: isr 00000000
+p1: maint 00000003
+p1: m_iar 01180019
+p1: misr 00000001
+p1: eisr 00000001
+p1: elrsr 00000002
+p1: lrc0 10500200
+p1: ich_hcr 0000000f
+p1: m_iar 01180019
+p1: misr 00000008
+p1: eisr 00000000
+p1: elrsr 00000003
+p1: lrc0 00000000
+p1: ich_hcr 0000000f
+p1: m_iar 01180019
+p1: misr 00000002
+p1: eisr 00000000
+p1: elrsr 0000000b
+p1: lrc0 00000000
+p1: ich_hcr 00000007
+guest: ap1r after eoi 00000000
+p1b: virqs 00000005
+p1b: maint 00000004
+p1b: m_iar 01180019
+p1b: misr 00000004
+p1b: eisr 00000000
+p1b: elrsr 0000000b
+p1b: lrc0 00000000
+p1b: ich_hcr 08000005
+guest: traps 00000001
+guest: trap hsr 13e00038
+h1: lr 00000000
+h1: lrc 00000000
+h1: lr 00000029
+h1: lrc 10280000
+h1: lr 0000003c
+h1: lrc 80300000
+h1: lr 0000001b
+h1: lrc 3058001b
+h1: ich_hcr 08000001
+h1: misr 00000000
+h1: eisr 00000000
+h1: elrsr 0000000b
+h1: vmcr f84c000b
+h1: ich_ap0r 00000000
+h1: ich_ap1r 00000000
+h1: hcr 00000018
+h1: isr 00000000
+h1: hppir1 000003ff
+h1: ppi_active 00000000
+h1: ppi_pending 00000000
+p2: bpr1 00000004
+p2: virqs 0000000b
+p2: iar 00010032
+p2: rpr 00000080
+p2: ap0r 00000000
+p2: ap1r 00010000
+p2: isr 00000000
+p2: iar 00040033
+p2: rpr 00000080
+p2: ap0r 00000000
+p2: ap1r 00010000
+p2: isr 00000080
+p2: iar 00010033
+p2: rpr 00000040
+p2: ap0r 00000000
+p2: ap1r 00010100
+p2: isr 00000000
+p2: iar 00010035
+p2: rpr 00000040
+p2: ap0r 00000000
+p2: ap1r 00010100
+p2: isr 00000000
+p2: iar 00050034
+p2: rpr 00000080
+p2: ap0r 00000000
+p2: ap1r 00000000
+p2: isr 00000000
+p2: iar 00010034
+p2: rpr 00000080
+p2: ap0r 00000000
+p2: ap1r 00010000
+p2: isr 00000000
+p2: maint 00000004
+h2: lr 00000032
+h2: lrc 10800000
+h2: lr 00000033
+h2: lrc 10400000
+h2: lr 00000034
+h2: lrc 10800000
+h2: lr 00000035
+h2: lrc 10480000
+h2: ich_hcr 00000001
+h2: misr 00000000
+h2: eisr 00000000
+h2: elrsr 0000000f
+h2: vmcr f850000b
+h2: ich_ap0r 00000000
+h2: ich_ap1r 00000000
+h2: hcr 00000018
+h2: isr 00000000
+h2: hppir1 000003ff
+h2: ppi_active 00000000
+h2: ppi_pending 00000000
+p3: isr vi 00000080
+p3: hppir1 000003ff
+p3: isr vf 00000040
+p3: virqs 0000000d
+p3: iar 000103ff
+p3: rpr 000000ff
+p3: ap0r 00000000
+p3: ap1r 00000000
+p3: isr 00000080
+p3: iar 000203ff
+p3: rpr 000000ff
+p3: ap0r 00000000
+p3: ap1r 00000000
+p3: isr 00000040
+p3: maint 00000004
+p4: isr 00000000
+p4: hppir1 000003ff
+p4: virqs 0000000d
+p4: maint 00000004
+hyp: isr 00000000
+hyp: iar1 000003ff
+hyp: lrc0 50600000
+p4: hyp_taken 00000000
+p4: isr imo 00000080
+p4: isr grp off 00000000
+p4: hppir1 grp off 000003ff
+p4b: virqs 0000000d
+p4b: maint 00000004
+p4c: virqs 0000000e
+p4c: iar 00010046
+p4c: rpr 00000060
+p4c: ap0r 00000000
+p4c: ap1r 00001000
+p4c: isr 00000000
+p4c: maint 00000004
+p5: hppir0 00000051
+p5: hppir1 000003ff
+p5 grp0 off: virqs 0000000e
+p5 grp0 off: maint 00000004
+p5 grp1 off: virqs 0000000e
+p5 grp1 off: maint 00000005
+p5 grp1 off: m_iar 05180019
+p5 grp1 off: misr 000000a0
+p5 grp1 off: eisr 00000000
+p5 grp1 off: elrsr 0000000c
+p5 grp1 off: lrc0 d0600200
+p5 grp1 off: ich_hcr 000000a1
+p5 grp on: virqs 0000000e
+p5 grp on: maint 00000006
+p5 grp on: m_iar 05180019
+p5 grp on: misr 00000050
+p5 grp on: eisr 00000000
+p5 grp on: elrsr 0000000c
+p5 grp on: lrc0 d0600200
+p5 grp on: ich_hcr 00000051
+p5: virqs 0000000f
+p5: iar 00020051
+p5: rpr 00000070
+p5: ap0r 00004000
+p5: ap1r 00000000
+p5: isr 00000000
+p5: maint 00000006
+h5: lr 00000050
+h5: lrc d0600200
+h5: lr 00000051
+h5: lrc 00700000
+h5: lr 00000000
+h5: lrc 00000000
+h5: lr 00000000
+h5: lrc 00000000
+h5: ich_hcr 00000001
+h5: misr 00000000
+h5: eisr 00000000
+h5: elrsr 0000000e
+h5: vmcr f84c000b
+h5: ich_ap0r 00000000
+h5: ich_ap1r 00000000
+h5: hcr 00000018
+h5: isr 00000000
+h5: hppir1 000003ff
+h5: ppi_active 00000000
+h5: ppi_pending 00000000
+p5: isr before wfi 00000080
+p5: isr after wfi 00000080
+p5 wfi: virqs 00000010
+p5 wfi: iar 0001005a
+p5 wfi: rpr 00000020
+p5 wfi: ap0r 00000000
+p5 wfi: ap1r 00000010
+p5 wfi: isr 00000000
+p5 wfi: maint 00000006
+h5b: lr 00000000
+h5b: lrc 00000000
+h5b: lr 00000000
+h5b: lrc 00000000
+h5b: lr 0000005a
+h5b: lrc 10200000
+h5b: lr 00000000
+h5b: lrc 00000000
+h5b: ich_hcr 00000001
+h5b: misr 00000000
+h5b: eisr 00000000
+h5b: elrsr 0000000f
+h5b: vmcr f84c000b
+h5b: ich_ap0r 00000000
+h5b: ich_ap1r 00000000
+h5b: hcr 00000018
+h5b: isr 00000000
+h5b: hppir1 000003ff
+h5b: ppi_active 00000000
+h5b: ppi_pending 00000000
+DONE aaa7bf4d
