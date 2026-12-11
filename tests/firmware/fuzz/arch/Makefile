@@ -37,7 +37,8 @@ all: $(TARGETS:%=$(OUT)/fz-%.elf) $(OUT)/fz-esp32c3.bin $(OUT)/fz-linux-rv32.cpi
 	$(OUT)/fz-heap-cm.elf $(OUT)/fz-heap-rv32.elf \
 	$(OUT)/fz-sym-cm.elf $(OUT)/fz-sym-rv32.elf $(OUT)/fz-sym-mips.elf \
 	$(OUT)/fz-symmmio-cm.elf $(OUT)/fz-symmmio-rv32.elf $(OUT)/fz-symmmio-mips.elf \
-	$(OUT)/fz-symline-cm.elf $(OUT)/fz-symline-rv32.elf $(OUT)/fz-symline-mips.elf
+	$(OUT)/fz-symline-cm.elf $(OUT)/fz-symline-rv32.elf $(OUT)/fz-symline-mips.elf \
+	$(OUT)/fz-busint-nrf.elf $(OUT)/fz-busint-esp32c3.elf $(OUT)/fz-busint-esp32c3.bin
 
 # AArch64 on virt (machines/virt-a53.json's board): the input at 0x0a000000.
 $(OUT)/a64/%.o: $(T)/arch/a64/src/%.S
@@ -193,6 +194,23 @@ $(OUT)/symline-mips/sym_line.o: sym_line.c
 	$(CLANG) $(MIPS_CFLAGS) -DFZ_MMIO=0xb0000000u -c -o $@ $<
 $(OUT)/fz-symline-mips.elf: $(OUT)/mips/start.o $(OUT)/symline-mips/sym_line.o $(OUT)/mips/common.o
 	$(LLD) -T $(T)/mips/src/link.ld -o $@ $^
+
+# FT-5's interrupt pins on the nRF and ESP bus controllers (PLAN.md M33):
+# busint.c on a Cortex-M4 with nrf.lua's uart and twim, and as an ESP
+# image on the ESP32-C3 (tests/firmware/fuzz_bus_check.py).
+$(OUT)/busint-nrf/busint.o: busint.c
+	@mkdir -p $(@D)
+	$(CLANG) --target=thumbv7em-none-eabi -mcpu=cortex-m4 -O1 -g -ffreestanding -fno-builtin \
+		-nostdlib -Wall -Wextra -DBUSINT_NRF -c -o $@ $<
+$(OUT)/fz-busint-nrf.elf: $(OUT)/busint-nrf/busint.o
+	$(LLD) -T ../src/link.ld --gc-sections -e Reset_Handler -o $@ $^
+$(OUT)/busint-esp32c3/busint.o: busint.c
+	@mkdir -p $(@D)
+	$(CLANG) $(C3_CFLAGS) -DBUSINT_ESP32C3 -c -o $@ $<
+$(OUT)/fz-busint-esp32c3.elf: $(OUT)/esp32c3/start.o $(OUT)/busint-esp32c3/busint.o esp32c3.ld
+	$(LLD) -T esp32c3.ld -o $@ $(OUT)/esp32c3/start.o $(OUT)/busint-esp32c3/busint.o
+$(OUT)/fz-busint-esp32c3.bin: $(OUT)/fz-busint-esp32c3.elf esp_image.py
+	python3 esp_image.py $< $@
 
 clean:
 	rm -rf $(OUT)

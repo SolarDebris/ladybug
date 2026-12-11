@@ -3145,6 +3145,7 @@ M.spi2 = {
   reset = function(self, dev, kind) return bus_spi().reset(self, dev, kind) end,
   read = function(self, dev, offset, size) return bus_spi().read(self, dev, offset, size) end,
   write = function(self, dev, offset, size, value) return bus_spi().write(self, dev, offset, size, value) end,
+  tick = function(self, dev, key, now) return bus_spi().tick(self, dev, key, now) end,
 }
 
 return { name = "esp32c3", models = M, m25p80 = M25P80, hooks = HOOKS }

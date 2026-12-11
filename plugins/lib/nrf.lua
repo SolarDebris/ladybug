@@ -454,7 +454,7 @@ end
 local function bus_new(dev, args, kind)
   local s = { kind = kind, regs = {}, inten = 0, devices = {}, log = args.log and true or false,
               transactions = 0, nacks = 0 }
-  s.devices = busdev.devices(args.devices, dev)
+  s.devices = busdev.devices(args.devices, dev, { ticks = true })
   for i = 0, NREGS - 1 do s.regs[i] = 0 end
   return s
 end
@@ -667,9 +667,14 @@ local function bus_model(kind)
         table.insert(HW_CS, { s = s })
       end
     end
+    busdev.start(s.devices, dev)
     return s
   end
+  -- A device's interrupt pin (busdev's "int", PLAN.md M33 FT-5): the
+  -- controller has no timers of its own, so every tick is a device's.
+  function t.tick(self, dev, key, now) busdev.tick(self.devices, dev, key, now) end
   function t.reset(self, dev, k)
+    if k then busdev.start(self.devices, dev) end -- a machine reset cleared the timers
     for i = 0, NREGS - 1 do self.regs[i] = 0 end
     if self.spim3 then spim3_reset(self) end
     self.inten = 0

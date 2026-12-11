@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Fuzzing through the bus devices, typed (PLAN.md M33 FT-5).
 
-  fuzz_bus_check.py --ladybug L [--only config,sample,sensor] [--keep DIR]
-                    [--record]
+  fuzz_bus_check.py --ladybug L [--only config,sample,sensor,int-nrf,int-esp32c3]
+                    [--keep DIR] [--record]
 
 firmware/io/stm32g474-busfuzz has three bugs planted where a bus device's
 reply reaches the code, a task each (firmware/build_io.sh g474busfuzz):
@@ -38,7 +38,19 @@ before -- from the default seed (one zero byte). Its first crash, if any,
 and where it stops. --record prints both tables' values in place of the
 recorded ones.
 
-Exit 0 all passed, 1 a check failed, 77 skipped (the image is missing).
+The pin on the other families' controllers (`int-nrf`, `int-esp32c3`):
+tests/firmware/fuzz/arch/busint.c, the sample task alone, on a Cortex-M4
+with nrf.lua's TWIM (tests/firmware/io/nrf52-busint.json: a pulse into the
+NVIC) and on machines/esp32c3.json with esp_bus.lua's I2C0 added (a level
+held 40 instructions on interrupt-matrix source 16, which latches no
+edge). Each from a typed seed of the pin's gaps at the model's rate: the
+planted bug at the recorded exec (INT), twice the same, its stream holding
+nine gaps shorter than the loop's re-arm, replaying alone; and with the
+sensor's "fuzz" taken out of the machine -- the pin at the model's rate
+whatever the input -- no crash in the budget.
+
+Exit 0 all passed, 1 a check failed, 77 skipped (an image, or the
+ESP32-C3's ROM, is missing).
 """
 from __future__ import annotations
 
@@ -122,6 +134,14 @@ PLAIN = {
 # A console-input campaign of this task: (first-crash exec, SHA-1 prefix).
 CONSOLE_TASK = "sample"
 CONSOLE = (5, "167db926eb23")
+
+# The pin on the nRF TWIM and the ESP I2C: (first-crash exec, SHA-1 prefix).
+INT_BUDGET = 1500
+INT = {
+    "int-nrf": (5, "e4d34256d18f"),
+    "int-esp32c3": (5, "3458b2fa80f2"),
+}
+BUSINT = os.path.join(HERE, "fuzz", "arch", "build")
 
 results: list[tuple[bool, str]] = []
 
@@ -277,6 +297,111 @@ def console_check(lb, tmp, record_mode, rec):
           f"the fuzzer's {s}, {i})")
 
 
+def int_machine(family: str, d: str, fuzzed: bool) -> tuple[str | None, str, str, str]:
+    """The family's machine in `d` (None without the ESP32-C3's ROM), the
+    image, sample_task's address and the pin's stream."""
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "machine.json")
+    if family == "int-nrf":
+        src = os.path.join(HERE, "io", "nrf52-busint.json")
+        m = json.load(open(src))
+        for p in m["peripherals"]:
+            p["plugin"] = os.path.normpath(os.path.join(os.path.dirname(src), p["plugin"]))
+        ctl, image, elf = "twim0", os.path.join(BUSINT, "fz-busint-nrf.elf"), os.path.join(BUSINT, "fz-busint-nrf.elf")
+    else:
+        import bus_check
+        src = os.path.join(ROOT, "machines", "esp32c3.json")
+        m = json.load(open(src))
+        m["bios"] = os.path.normpath(os.path.join(ROOT, "machines", m["bios"]))
+        if not os.path.exists(m["bios"]):
+            return None, "", "", ""
+        for p in m["peripherals"]:
+            if p.get("plugin", "").startswith("../"):
+                p["plugin"] = os.path.normpath(os.path.join(ROOT, "machines", p["plugin"]))
+        m["peripherals"] = bus_check.split_io(m["peripherals"], 0x60013000, 0x1000)
+        # I2C0 (source 29) with the sensor's pin on the GPIO's source, 16.
+        m["peripherals"].append({
+            "name": "i2c0", "plugin": os.path.join(ROOT, "plugins", "lib", "esp_bus.lua"), "model": "i2c",
+            "base": "0x60013000", "size": "0x1000", "irqs": [29, 16],
+            "args": {"devices": [{"type": "sensor", "addr": "0x48", "fuzz": True,
+                                  "int": {"line": 1, "every": 6000, "hold": 40}}]}})
+        m["name"] = "esp32c3-busint"
+        ctl, image, elf = "i2c0", os.path.join(BUSINT, "fz-busint-esp32c3.bin"), os.path.join(BUSINT, "fz-busint-esp32c3.elf")
+    if not fuzzed:
+        for p in m["peripherals"]:
+            if p["name"] == ctl:
+                del p["args"]["devices"][0]["fuzz"]
+    json.dump(m, open(path, "w"), indent=1)
+    nm = proc.run(["llvm-nm", elf], 60, text=True).stdout
+    addr = next(ln.split()[0] for ln in nm.splitlines() if ln.split()[-1:] == ["sample_task"])
+    return path, image, "0x" + addr, f"{ctl}.sensor.int"
+
+
+def int_campaign(lb, d, family, fuzzed=True, budget=INT_BUDGET):
+    m, image, task, stream = int_machine(family, d, fuzzed)
+    seeds = os.path.join(d, "seeds")
+    os.makedirs(seeds, exist_ok=True)
+    open(os.path.join(seeds, "seed"), "wb").write(b"LBS1" + record(stream, 2, struct.pack("<8I", *[6000] * 8)))
+    out = os.path.join(d, "out")
+    r = proc.run([lb, "fuzz", "--machine", m, "--corpus", seeds, "--out", out, "--start", f"pc={task}",
+                  "--end-output", "sample done", "--iters", str(budget), "--max-insns", str(MAX_INSNS),
+                  "--seed", str(SEED), "--stop-on-crash", image], 900, text=True, errors="replace")
+    text = r.stdout + r.stderr
+    mm = re.search(r"first crash: exec (\d+), (\d+) instructions, stop: (.*)", text)
+    crash = os.path.join(out, "crashes", "id-000001")
+    data = open(crash, "rb").read() if os.path.exists(crash) else None
+    tail = " | ".join(text.strip().splitlines()[-2:])
+    if not mm:
+        return None, None, None, data, tail
+    return int(mm.group(1)), int(mm.group(2)), mm.group(3).strip(), data, tail
+
+
+def int_check(lb, tmp, family, record_mode, rec):
+    """busdev's "int" on the nRF TWIM or the ESP I2C: see the docstring."""
+    m, image, task, stream = int_machine(family, os.path.join(tmp, f"{family}-probe"), True)
+    if m is None:
+        check(False, f"{family}: firmware/images/esp32c3/esp32c3-rom.bin missing (firmware/build_esp32c3.sh)")
+        return
+    (n1, i1, s1, c1, t1), (n2, i2, s2, c2, _) = [int_campaign(lb, os.path.join(tmp, f"{family}-{i}"), family) for i in (1, 2)]
+    if n1 is None or c1 is None:
+        rec["int"][family] = None
+        check(False, f"{family}: no crash in {INT_BUDGET} execs (seed {SEED}): {t1}")
+        return
+    sha = hashlib.sha1(c1).hexdigest()[:12]
+    rec["int"][family] = (n1, sha)
+    want = INT[family]
+    same = n1 == n2 and c1 == c2 and i1 == i2 and s1 == s2
+    check(same and (record_mode or want == (n1, sha)),
+          f"{family}: the pin's typed gaps find the planted bug at exec {n1} ({sha}), twice "
+          f"{'the same' if same else f'-- the second at {n2}'}"
+          + ("" if record_mode or want == (n1, sha) else f"; recorded {want}"))
+    kind, body = records(c1).get(stream, (None, b""))
+    gaps = [struct.unpack("<I", body[i:i + 4])[0] for i in range(0, len(body) - 3, 4)]
+    small = sum(1 for x in gaps if x < 1000)
+    check(kind == 2 and small >= 8, f"{family}: the crash input's {stream} holds the trigger: {len(gaps)} gaps, "
+          f"{small} under 1000 instructions")
+    # Alone: a fresh directory with the machine and the crash.
+    d = os.path.join(tmp, f"{family}-replay")
+    m, image, task, _ = int_machine(family, d, True)
+    open(os.path.join(d, "crash"), "wb").write(c1)
+    r = proc.run([lb, "emu", "--machine", m, "--input", os.path.join(d, "crash"), "--start", f"pc={task}",
+                  "--stop-on-fault", "--max-insns", "20000000", "--json", image], 300, text=True, errors="replace")
+    b = proc.run([lb, "emu", "--machine", m, "--snapshot-at", f"pc={task}", "--snapshot-out",
+                  os.path.join(d, "start.snap"), "--max-insns", "20000000", image], 300, text=True, errors="replace")
+    boot = re.search(r"^snapshot: .* at (\d+) instructions", b.stderr, re.M)
+    try:
+        j = json.loads(r.stdout)
+        stop, insns = (j.get("stop") or {}).get("text", "?"), j["retired"] - int(boot.group(1))
+    except (ValueError, KeyError, AttributeError, TypeError):
+        stop, insns = f"(no JSON: {r.stderr.strip()[-200:]})", None
+    check(stop == s1 and insns == i1,
+          f"{family}: the crash replays alone: {stop} ({insns} instructions; the fuzzer's {s1}, {i1})")
+    # Without "fuzz" the pin keeps the model's rate: nothing to find.
+    n, _, s, _, t = int_campaign(lb, os.path.join(tmp, f"{family}-model"), family, fuzzed=False, budget=300)
+    check(n is None, f"{family}: with the sensor's \"fuzz\" taken out, 300 execs: "
+          + (f"a crash at exec {n}, {s}" if n is not None else f"no crash ({t})"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ladybug", required=True)
@@ -292,15 +417,24 @@ def main() -> int:
     have = hashlib.sha256(open(APP, "rb").read()).hexdigest()
     if not check(pin and pin.group(1) == have, f"{os.path.relpath(APP, ROOT)} is the pinned build ({have[:12]})"):
         return 1
-    tasks =[t for t in TASKS if not a.only or t in a.only.split(",")]
+    tasks = [t for t in TASKS if not a.only or t in a.only.split(",")]
+    ints = [f for f in INT if not a.only or f in a.only.split(",")]
+    for f in ints:
+        img = os.path.join(BUSINT, "fz-busint-nrf.elf" if f == "int-nrf" else "fz-busint-esp32c3.bin")
+        if not os.path.exists(img):
+            return proc.skip(f"{os.path.relpath(img, ROOT)} missing (make in tests/firmware/fuzz/arch)")
+    if "int-esp32c3" in ints and not os.path.exists(os.path.join(ROOT, "firmware", "images", "esp32c3", "esp32c3-rom.bin")):
+        return proc.skip("firmware/images/esp32c3/esp32c3-rom.bin missing (firmware/build_esp32c3.sh)")
     tmp = a.keep or tempfile.mkdtemp(prefix="lb-fuzzbus-")
     os.makedirs(tmp, exist_ok=True)
-    rec = {"typed": {}, "plain": {}}
+    rec = {"typed": {}, "plain": {}, "int": {}}
     try:
         for t in tasks:
             task_check(lb, tmp, t, a.record, rec)
         if CONSOLE_TASK in tasks:
             console_check(lb, tmp, a.record, rec)
+        for f in ints:
+            int_check(lb, tmp, f, a.record, rec)
     finally:
         if not a.keep:
             shutil.rmtree(tmp, ignore_errors=True)

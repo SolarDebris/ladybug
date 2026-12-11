@@ -34,7 +34,9 @@
 -- records). A sensor reads register-addressed replies from it, an at24c or
 -- spinor patches over its contents; a sensor's "int": {"line": L, "every":
 -- N} pulses the controller's irq line L every N instructions, the gaps
--- from the stream <name>.int while it lasts. With no such record, or once
+-- from the stream <name>.int while it lasts ("hold": H keeps the line high
+-- for H instructions: a level, for an interrupt controller that latches no
+-- edge -- the ESP32-C3's matrix). With no such record, or once
 -- it is used up, the device answers as its model does. The controller calls
 -- busdev.start(devices, dev) from its create and reset, and forwards its
 -- timer ticks (keys 8 to 15) to busdev.tick(devices, dev, key, now).
@@ -260,10 +262,13 @@ function M.new(spec, dev, opts)
     if d.type ~= "sensor" then error("busdev: \"int\" is a sensor's (its data-ready pin)") end
     if not (opts and opts.ticks) then
       error("busdev: " .. dev.name .. ": a sensor's \"int\" needs a controller that forwards its timer "
-        .. "ticks to busdev.tick (the STM32 I2C); this one would never pulse it")
+        .. "ticks to busdev.tick (the STM32 I2C, the nRF TWIM and SPIM, the ESP I2C and SPI); this one "
+        .. "would never pulse it")
     end
-    d.int = { line = num(spec.int.line) or 0, every = num(spec.int.every) or 100000 }
+    d.int = { line = num(spec.int.line) or 0, every = num(spec.int.every) or 100000,
+              hold = num(spec.int.hold) or 0 }
     if d.int.every < 1 then error("busdev: a sensor's int.every must be at least 1") end
+    if d.int.hold < 0 then error("busdev: a sensor's int.hold must not be negative") end
   end
   return d
 end
@@ -293,6 +298,7 @@ function M.start(devices, dev)
   for i, d in ipairs(devices) do
     if d.int then
       if i > 8 then error("busdev: a device with \"int\" must be among a controller's first 8") end
+      if d.int.high then dev:irq(d.int.line, false); d.int.high = nil end
       dev:schedule(7 + i, dev:icount() + d.int.every)
     end
   end
@@ -301,9 +307,16 @@ end
 function M.tick(devices, dev, key, now)
   local d = devices[key - 7]
   if not (d and d.int) then return end
-  -- A pulse: the NVIC latches the edge as pending.
+  if d.int.high then
+    -- The end of a held level; the next rise is where its gap put it.
+    dev:irq(d.int.line, false)
+    d.int.high = nil
+    dev:schedule(key, math.max(d.int.next, now + 1))
+    return
+  end
   dev:irq(d.int.line, true)
-  dev:irq(d.int.line, false)
+  -- With no "hold" a pulse: the NVIC latches the edge as pending.
+  if d.int.hold == 0 then dev:irq(d.int.line, false) end
   d.int.count = (d.int.count or 0) + 1
   local gap = d.int.every
   if d.fz then
@@ -313,6 +326,11 @@ function M.tick(devices, dev, key, now)
       gap = math.max(u32le(s, p), 1)
       d.fzip = p + 4
     end
+  end
+  if d.int.hold > 0 then
+    d.int.high, d.int.next = true, now + gap
+    dev:schedule(key, now + d.int.hold)
+    return
   end
   dev:schedule(key, now + gap)
 end

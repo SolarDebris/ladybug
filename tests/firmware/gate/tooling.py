@@ -125,10 +125,12 @@ M31 ST-6).
                  image-info and gen_esp32part.py on the ESP32-C3 flash
                  images, uf2conv.py on MicroPython's Pico UF2, binwalk on
                  TRX/TP-Link/SEAMA, Python's gzip/lzma, ESP-IDF's otatool
-                 for the OTA slot; hostile archives write nothing outside
+                 for the OTA slot, unsquashfs, 7-Zip on SquashFS 3.x,
+                 jefferson, ubireader on UBI and UBIFS, xz -t on streams
+                 with a flipped byte; hostile archives write nothing outside
                  DIR; a 4 MiB adversarial blob per format within a time
                  and memory bound (skipped without the images, the tools
-                 or .tmp/unpack-venv; ~45 s)
+                 or .tmp/unpack-venv; ~60 s)
 """
 
 from . import C, HERE, TOOLS

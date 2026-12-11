@@ -386,8 +386,16 @@ pub const Instance = struct {
         try out.appendSlice(gpa, &hdr);
         if (own) |o| try out.appendSlice(gpa, o);
         if (self.host.files) |f| try f.saveInto(gpa, &out);
-        if (self.host.net) |n| try n.saveInto(gpa, &out);
-        if (self.host.usb) |u| try u.saveInto(gpa, &out);
+        // A port on a named fuzz stream saves its place in the input the
+        // machine has now.
+        if (self.host.net) |n| {
+            n.settle(self.host.input);
+            try n.saveInto(gpa, &out);
+        }
+        if (self.host.usb) |u| {
+            u.settle(self.host.input);
+            try u.saveInto(gpa, &out);
+        }
         return try out.toOwnedSlice(gpa);
     }
 
@@ -414,8 +422,14 @@ pub const Instance = struct {
             at += @intCast(own_len);
         }
         if (self.host.files) |f| at += f.restoreFrom(b[at..]) orelse return RestoreError.RestoreRefused;
-        if (self.host.net) |n| at += n.restoreFrom(b[at..]) orelse return RestoreError.RestoreRefused;
-        if (self.host.usb) |u| at += u.restoreFrom(b[at..]) orelse return RestoreError.RestoreRefused;
+        if (self.host.net) |n| {
+            at += n.restoreFrom(b[at..]) orelse return RestoreError.RestoreRefused;
+            n.resumeFuzz(self.host.input);
+        }
+        if (self.host.usb) |u| {
+            at += u.restoreFrom(b[at..]) orelse return RestoreError.RestoreRefused;
+            u.resumeFuzz(self.host.input);
+        }
     }
 
     // -- accesses -------------------------------------------------------------

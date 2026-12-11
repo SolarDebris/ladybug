@@ -8335,6 +8335,255 @@ and are kept, so they have gaps.
   formats (123 ELFs), agent, python (161), unpack (230): 0 failed, 0
   skipped. Open: Zig 0.16's std xz does not verify block checks (a
   corrupted xz stream is accepted); MCUboot and TRX have no extent.
+  *Design, the leftovers (2026-12-11): big-endian SquashFS, the xz
+  check, UBIFS.* Three stages, each committed with its test.
+  (1) *SquashFS 3.x, both endians; 4.0 big-endian.* "Big-endian
+  squashfs" in the field is the 3.x format (2006-2009: `sqsh` on
+  big-endian MIPS and PowerPC routers, `hsqs` on little-endian ones),
+  whose byte order is the target's and whose headers are packed C
+  bitfields; 4.0 fixed the order to little-endian. In scope: 3.0 and
+  3.1 in both byte orders (the superblock at its packed offsets, the
+  12-byte inode header with type:4/mode:12, directory inodes with
+  size:19/offset:13 and the long form's size:27/offset:13, the 9-byte
+  directory header and 5-byte entries with offset:13/type:3, files with
+  a 64-bit start and 32-bit block words, 16-bit device numbers, the
+  check byte after a metadata header when the image's flags ask for
+  it), with zlib and with OpenWrt's LZMA (squashfs-lzma of Kamikaze:
+  each block a raw LZMA1 stream, lc=3 lp=0 pb=2, no header, an end
+  marker), told apart per block by zlib's two header bytes as 7-Zip
+  does. Also 4.0 with the `sqsh` magic read as 4.0 with every integer
+  big-endian: squashfs.zig's reader takes the byte order as a
+  parameter, so this costs nothing, but no tool here writes or reads
+  such an image (mksquashfs cannot, unsquashfs and 7-Zip refuse it), so
+  it is tested on a crafted image only and said so. Out of scope:
+  1.x and 2.x (other inode layouts, 2.x's 32-bit tables), the other
+  vendors' LZMA framings (DD-WRT's properties byte, Broadcom's and
+  Ralink's variants that sasquatch brute-forces), 3.x's uid/gid tables
+  (owners are not reported for any format). Where: squashfs.zig (the
+  3.x superblock, inodes and directories beside the 4.0 ones, the
+  metadata, fragment and data readers shared), decomp.zig `lzmaRaw`.
+  Reference: 7-Zip (7z on the PATH; 26.03 here), which reads 3.x in both
+  orders -- `7z x` for every regular file's bytes, `7z l -slt` for the
+  links' targets -- on (a) OpenWrt Kamikaze 8.09's ar71xx root.squashfs
+  (3.0, big-endian, LZMA; fetch.sh --unpack, pinned by sha256) and (b)
+  images of the check's source tree from a small 3.x writer in
+  unpack/images.py, both byte orders, zlib, with and without fragments
+  (mksquashfs 4.x cannot write 3.x, and no 3.x mksquashfs is here).
+  Unit tests: committed fixtures of both orders from the writer, the
+  mutation test and the declared-number sweep on them.
+  (2) *The xz check.* std's xz decoder reads each block's check and
+  drops it. decomp.zig verifies after decoding, from the stream's own
+  index: the footer (its CRC32, flags equal to the header's) gives the
+  index, whose records give each block's unpadded and uncompressed
+  size; the blocks must add up to the stream and the output exactly,
+  and each block's CRC32, CRC64 or SHA-256 (ids 1, 4, 10; id 0 has
+  none; the reserved ids are sizes only, as xz skips them) is computed
+  over its slice of the output and compared. A mismatch is
+  `error.Corrupt`, charged as any failed stream. Tests: a unit test per
+  check type on committed streams with one byte flipped in the block's
+  data, in its check and in the index; the gate's `streams` case flips
+  bytes in an xz made by `xz --check=crc32/crc64/sha256` and asks
+  `xz -t` the same question (refused by both, or accepted by both).
+  (3) *UBIFS* (the kernel's ubifs-media.h), in unpack/ubifs.zig: a
+  volume is LEBs of `leb_size` (the superblock's) at lnum x leb_size --
+  ubi.zig already lays a volume out so, an unmapped LEB erased; a bare
+  mkfs.ubifs image is the same. The superblock node (LEB 0: sizes, the
+  key format and hash, the format version, the default compressor), the
+  newest valid master node of LEBs 1 and 2 (the root index node's
+  lnum:offs:len), then the index walked from the root: index nodes'
+  branches down to level 0, whose branches name the leaves by key --
+  inode nodes (mode, size, a symlink's target or a device's number in
+  the inode's data), directory entries (parent, name, inode, type) and
+  data nodes (inode, block; none, LZO, zlib's raw deflate, zstd). Every
+  node read is checked: magic, CRC32, its type against its key, its
+  length against its LEB. The tree is then named from inode 1: a
+  directory's entries by parent, a file's blocks of 4096 placed by
+  block number (a hole is zeros, the size is the inode's). Bounds, as
+  the other filesystems': each index node visited once (a set of
+  lnum:offs; a second visit or a level that does not fall is Corrupt),
+  the entry limit, a file's size and every node list charged to
+  --max-bytes, a directory entered once (a loop is Corrupt), depth and
+  path length as squashfs's. Not read: the journal (an image whose log
+  holds uncommitted nodes is read as of its last commit, said in a fact
+  when the log is not empty), xattrs, encrypted or authenticated
+  volumes (Unsupported), the orphan and LPT areas. Reference:
+  ubireader_extract_files (already pinned) on (a) a real mkfs.ubifs
+  image, OpenWrt 23.05.5's at91 sam9263ek ubifs-root.ubi (fetch.sh
+  --unpack, pinned), which also tests ubi.zig on a ubinize-made image,
+  and (b) images of the check's source tree from a UBIFS writer in
+  unpack/images.py for each compressor and a multi-level index, alone
+  and inside a UBI. Unit tests: a committed fixture from the writer,
+  the mutation test, the sweep with node CRCs made good, and crafted
+  loops (an index node naming itself, a directory holding its parent).
+  *Done, stage 1 (2026-12-11): SquashFS 3.x and big-endian.* As
+  designed: squashfs.zig reads 3.0 and 3.1 in both byte orders (`sqsh`
+  is a second strong magic in the walk) and a `sqsh` 4.0 big-endian;
+  `decomp.lzmaRaw` is OpenWrt's bare LZMA block. Facts: `version`,
+  `big_endian`, and for 3.x the `compression` its blocks turned out to
+  be. Tests: four committed 3.x fixtures (both orders; zlib, LZMA with
+  the check byte, stored without fragments; the long inodes) read to
+  the same tree and the 4.0 fixture's bytes, mutated (1600 rounds), and
+  swept -- the stored one at every byte, word and long of its
+  superblock and tables; the 4.0 crafted image built big-endian reads
+  as the little-endian one. Gate `unpack` (275 cases): `squashfs3`,
+  eight images from images.py's `Squashfs3` writer and Kamikaze 8.09's
+  ar71xx root.squashfs (416 files, 178 links, 689 names) against 7-Zip
+  26.03 -- `7z x -so` for every file's bytes and every link's target,
+  the listing for the kinds (extracted to a directory 7-Zip rewrites
+  absolute link targets and drops climbing ones, so its stdout is
+  compared instead). Not compared: device numbers (7-Zip does not list
+  them; the fixtures' are checked in the unit test). Not done: 1.x/2.x,
+  the other vendors' LZMA framings. **Found by the fuzzing, fixed:**
+  std's LZMA1 dictionary (`lzma.Decode.CircularBuffer.set`) appends
+  where it should overwrite once it has wrapped, so *any* `.lzma` or
+  SquashFS-LZMA stream longer than its dictionary ran into an assertion
+  (Debug) or memory it did not own (ReleaseFast): `xz --format=lzma
+  --lzma1=dict=4096` of 20 kB dumped core on the base's build, a valid
+  file, no mutation needed. decomp.zig now drives std's `Decode.process`
+  over its own flat output (`LzmaOut`: bounded by the caller's maximum,
+  a distance checked against the output and the dictionary size); test
+  "an .lzma stream longer than its dictionary" on a committed stream.
+  (That driver kept std's end test for a stream of unknown size, which
+  was wrong: see the proofreading below. "Long streams decode" was true
+  of that 20 kB one only.)
+  Fuzzing through the command (Debug build, byte flips and cuts,
+  `--max-bytes` 64 MiB): 1200 runs over the Kamikaze image, the four
+  fixtures and the small-dictionary stream, every exit 0 or 1, the
+  slowest 0.8 s -- after the fix; before it, 1 panic in 750.
+  *Done, stage 2 (2026-12-11): the xz check.* `decomp.xzVerify`, run on
+  every xz stream std has decoded (the `xz` format and SquashFS's xz
+  blocks): the footer's flags against the header's, the index's records
+  walked from byte 12 -- each block's padded size and what it
+  decompressed to must add up to the index's offset and to the output
+  exactly, which std does not check either -- and each block's CRC32,
+  CRC64 or SHA-256 compared with the bytes it made (the check sits
+  after the block's padding: the index's unpadded size leaves the
+  padding out). A mismatch is Corrupt; the stream is not unpacked.
+  Tests, failing before (verification switched off: 9 of 620 flips
+  accepted with other bytes, the lying index accepted): "xz: a block's
+  check is verified" -- committed streams of each check and one of four
+  blocks, a byte flipped every seventh offset and at every offset of
+  the check and the stream's end: refused, or (at most 4 times a
+  stream) the same bytes -- and "an index that does not add up". Gate
+  `unpack` (282 cases): `xz-check`, 113 one-byte flips over `xz
+  --check=crc32/crc64/sha256` streams, each refused by `xz -t` and by
+  unpack (on the base's build 40 of them -- every flip inside a CRC64 or
+  SHA-256 check -- were unpacked). Fuzzing through the command: 1000
+  runs over the five xz fixtures, 999 refused, none wrong, no crash.
+  **Finding, not fixed (std's, harmless to the bytes):** std's LZMA2
+  decoder does not require a chunk's range coder to end at zero, so a
+  flip in a chunk's last byte can decode to the same bytes, which then
+  pass their check; `xz -t` refuses such a stream, unpack accepts it
+  with the right contents. The unit test and the gate case allow for
+  exactly that (same bytes, a bounded count) and nothing else.
+  *Done, stage 3 (2026-12-11): UBIFS.* unpack/ubifs.zig as designed,
+  format `ubifs` (a strong magic: every node starts with it, only a
+  4096-byte superblock node starts a volume): found at a UBI volume's
+  start (ubi.zig's layout is the LEB mapping: lnum x leb_size, an
+  unmapped LEB erased) or as a bare mkfs.ubifs image. Facts: `leb_size`,
+  `leb_cnt`, `fmt_version`, the default `compression`, the `commit`
+  number, `uncommitted_buds` when the log holds reference nodes. The
+  master is the newest valid node of LEBs 1 and 2, as the kernel takes
+  it. Hardening: every node read is bounds-checked against its LEB and
+  the volume, CRC-checked, its type and key compared with the index's,
+  and its length charged to --max-bytes (an index of n/20 branches all
+  naming one 4 KiB node would otherwise be 200 x the image in CRC
+  work); an index node is visited once and its level must fall by one;
+  a directory is entered once; a file's size is charged before its
+  buffer is made (an inode of 2^40 bytes is TooLarge, not an
+  allocation); names go through the writer's path check like every
+  format's. A data node that fails is its file's `bad`, the rest read.
+  Tests (ubifs.zig): four committed fixtures from images.py's `Ubifs`
+  writer (LZO, deflate, zstd, stored; a two-level index, holes, a hard
+  link, both device encodings' 4-byte form, a fifo) read to the same
+  tree and the SquashFS fixture's bytes; the mutation test (1200
+  rounds); a sweep of every byte, word and long of every node's first
+  64 bytes and every index branch with all CRCs made good again (about
+  30 000 images); an index node naming itself, a branch repeated, a
+  level that lies; a directory holding its parent or the root; an entry
+  without an inode; a failed data node; three master nodes a LEB with
+  the older ones naming an older root; the 2^40 inode; an encrypted
+  volume Unsupported. Gate `unpack` (330 cases): `ubifs` -- the writer's
+  volumes of the check's tree with each compressor, a fanout-3 index in
+  15 KiB LEBs, and one inside a UBI, and OpenWrt 23.05.5's at91
+  ubifs-root.ubi (mkfs.ubifs' zlib volume in ubinize's image: 888
+  files, 197 links, 1192 names; the first kernel-tool-made UBI and
+  UBIFS in the check) -- every file's sha256 and link's target against
+  ubireader_extract_files; `hostile` gains a UBIFS volume with `../`
+  and absolute names, a name twice, a name through a link and a device
+  (nothing outside DIR, three refusals); `adversarial` gains the
+  one-node index with a 2^40 inode (0.25 s, 37 MiB under --max-bytes
+  16 MiB). Fuzzing through the command: 1320 runs over the five
+  fixtures, a volume in a UBI and the OpenWrt image, every exit 0 or 1,
+  the slowest 1.0 s. **Not done / differences.** The journal is not
+  replayed (a dump of a mounted device is read as of its last commit;
+  no such image was tested). Device numbers are not compared with
+  ubireader (it needs root to make a node, and wants the 8-byte
+  encoding); it extracts a fifo as a directory, so the gate's images
+  have none (the fixtures do). ubireader reads the *first* master node
+  of a LEB where the kernel and unpack take the newest: the
+  three-master fixture is unit-tested only. The writer's volumes are for
+  readers, not for mounting: their LEB properties tree and orphan area
+  are erased.
+
+  *Proofreading (2026-12-11).* Five findings on the leftovers, each
+  with a test that failed first.
+  (1) **A UBIFS data node shorter than its header panicked** (index out
+  of bounds, exit 134): leaf() read the size at 40..44 before asking
+  whether the node had 48 bytes. Fixed (the size and compressor are
+  read only from a node long enough; a short one is its file's `bad`).
+  The audit: the inode (160), entry (58) and index (28) reads were
+  already behind their minimum, the superblock and master are read at
+  their fixed lengths. The sweep had missed it because it changed a
+  node's length but not its branch's, so the two disagreed: a new test
+  shortens every leaf of the stored fixture to 25 lengths together
+  with its branch, both CRCs made good (it panicked before).
+  (2) **A valid `.lzma` of unknown size was cut short and reported
+  good.** lzmaParams ended the loop, as std does, when the range
+  coder's code was 0 between two symbols; that is true at the end
+  marker but can be true anywhere (the proofread's 24 MB stream: 1.4 MB
+  written, exit 0). A stream of unknown size now ends at its end
+  marker only; without one the input runs out and the stream is
+  refused, which is what `xz -t` does ("Unexpected end of input").
+  lzmaRaw (SquashFS 3.x blocks) is the same function. The xz path
+  (std's lzma2) has no such test: each chunk is decoded to its declared
+  size. Fixtures: images.py's `lzma_literals`, an encoder of literals
+  only -- a run of zero bytes is a run of zero bits, the coder's `low`
+  stands still and the code is 0 from the fifth byte on --
+  run-literals.lzma (210 bytes for 6009; the old decoder returned 4)
+  and run-nomarker.lzma, both checked against xz. Gate `unpack`, case
+  `lzma`: four generated 3 MiB streams (seeded; dict 4096 / lc0 lp2
+  pb0 / lc1 lp3 pb1 / lc4 pb4) byte for byte with `xz -dc`, and the two
+  fixtures. (No seed of forty 2 MB streams hit a zero code with xz's
+  own encoder: the generated streams guard the settings, the fixture
+  the bug.)
+  (3) **UBIFS work was quadratic in names.** A file was built again,
+  and its size charged again, for every entry naming its inode. A file
+  is now built once (`files`, by inode); every index branch is charged;
+  and the index must be in key order with no inode or data key twice
+  (UBIFS keys are unique; an entry's key may repeat, as colliding names
+  do), so 20 000 branches to one data node are Corrupt. Tests: the
+  fixture fs-names.ubifs (300 entries to one inode: 300 names, one
+  buffer, inside 400 KiB of budget), a repeated and a misordered key;
+  gate `adversarial` ubifs-names and ubifs-dup (2 MiB, 20 000
+  branches: 0.55 s and 0.08 s under the default budget; 40 s before).
+  (4) **SquashFS charged nothing for what a data block decompresses
+  to**, and decompressed a block again for every entry naming its
+  inode (3.x and 4.0 alike: 76 s for a 4 KiB image). data() now charges
+  the bytes made, TooLarge passes through, and a regular file is read
+  once per inode (`files`). Metadata and fragment blocks were charged
+  and cached already. Test: fs3-names.sqfs (50 entries to one inode of
+  size 1 over a megabyte of zeros: TooLarge under 512 KiB, one megabyte
+  charged under 3 MiB); gate `adversarial` squashfs3-names (4000
+  entries, LZMA: 0.18 s).
+  (5) **The gate did not compare modes.** It now does, for files and
+  directories: SquashFS 4.0 against `unsquashfs -lls`, 3.x against
+  7-Zip's listing, UBIFS against `ubireader_list_files` (a run a
+  directory, so every directory of one writer image and five of the
+  OpenWrt image's). Owners are not compared: unpack records none.
+  *Checked, no change:* UBIFS inside UBI makes no assumption about
+  ubi.zig's output -- the volume ubi.zig assembles is walked as any
+  blob is, every offset checked against its length.
 - **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
   No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
   region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's
@@ -9229,6 +9478,190 @@ and are kept, so they have gaps.
   controller on the same stream (two unnamed sensors), asking for a
   `"name"`. lua_plugin.zig test; docs/devices.md says both, and the
   console replay and what the mutator keeps.
+
+  *Done, the leftovers (2026-12-11): `"int"` on the nRF and ESP
+  controllers.* nrf.lua's `twim` and `spim` and esp_bus.lua's `i2c` and
+  `spi` (and esp32c3.lua's `spi2`, its wrapper) now make their devices
+  with `{ticks = true}`, call `busdev.start` from create and from a
+  machine reset, and forward their timer ticks: the nRF bus models had
+  no tick of their own (common.tick is the other models'), the ESP SPI
+  none either, and the ESP I2C keeps key 0 for its peer and hands 8 up
+  to busdev. Still refused: the STM32 SPI. **A level, for the ESP.** The
+  ESP32-C3's interrupt matrix (as the fork's) latches no edge, so the
+  pulse the NVIC takes would never reach the hart: `"int"` gains
+  `"hold": H`, the line high for H instructions, the next rise where its
+  gap put it and no sooner than the instruction after the fall; a reset
+  lowers a held line. Tests: lua_plugin.zig -- each of the five models
+  pulses at `every`, takes the stream's gaps, and starts again after a
+  warm reset (before: "int" refused, the test fails at setup); `hold`'s
+  rises and falls to the instruction. Gate `fuzz-bus` (9 more cases):
+  tests/firmware/fuzz/arch/busint.c (the STM32 sample task: a handler
+  appending to an 8-entry array with no bound, masked by the handler
+  and re-armed 16 times a round) as fz-busint-nrf.elf on
+  tests/firmware/io/nrf52-busint.json (the TWIM's second irq line,
+  interrupt 6) and as fz-busint-esp32c3.bin on machines/esp32c3.json
+  with esp_bus.lua's I2C0 added (the pin on matrix source 16, held 40
+  instructions, routed by the image to CPU line 5 under its own trap
+  vector): from a seed of eight gaps at the model's rate the fuzzer
+  finds the bug at exec 5 on both (22 gaps, 14 under 1000
+  instructions), twice the same input, which replays alone to the same
+  stop and count (17149 and 15025 instructions); with the sensor's
+  `"fuzz"` taken out, 300 execs find nothing. *Not done:* the pin
+  through a modelled GPIO (GPIOTE's events, the ESP GPIO's latched
+  status: esp32c3.lua's gpio is the strap register only) -- the line
+  is the controller's, as on the STM32; `"int"` on the STM32 SPI.
+
+  *Design, typed streams for `"net"` and `"usb"` (2026-12-11).* Today
+  `"fuzz": true` on either reads the default stream, in the format each
+  always had, so a typed input cannot hold frames beside a sensor's
+  replies and havoc cuts across frame and transfer boundaries. **The
+  name.** `"fuzz": "NAME"` (a string where `true` was) makes the port
+  read the typed input's record NAME instead; `true` stays the default
+  stream, byte for byte what it was. **What a record is.** The data of
+  a record is the port's existing format, so a plain seed's bytes are a
+  typed seed's record data unchanged (and `netframes.seed()`, a recorded
+  USB session, wrap as they are):
+  - kind 4, *frames* (network): entries `u16le length, the frame`
+    (destination MAC first, no FCS), delivered in order as the model
+    asks for them;
+  - kind 5, *transfers* (USB): entries of one header byte -- bit 6 a
+    bus reset (nothing follows); else the low nibble the endpoint and
+    bit 7 IN -- then for endpoint 0 the 8-byte SETUP and, host to
+    device, wLength bytes of data stage; for any other endpoint `u16le
+    length` and, for OUT, that many bytes.
+  **How the port reads it.** The port keeps its own cursor over the
+  record's data. `InputStream` counts its inputs (an epoch that
+  `setFuzz` and `reset` advance); a port whose cursor is of an older
+  epoch looks its record up again and starts at 0 -- no snapshot format
+  changes, since the fuzzer and `--input` set the input after any
+  restore. With no input yet (the boot to a start point) or no such
+  record the port is silent and ends nothing; when its record is used
+  up the run ends as it does for the default stream (the port is what
+  drives the firmware; usb after its grace). Not attributed to a
+  concolic run (`--sym` refuses typed inputs already). **Mutation**
+  (streams.zig's `Mutator`, one record picked a mutation as now, havoc
+  on its raw data one time in three): *frames* -- one frame picked:
+  havoc inside it alone (the others and every length intact); a
+  big-endian 16-bit window in it set to a boundary value (network
+  lengths are big-endian: 0, 1, the frame's length and its neighbours,
+  0x5dc, 0xffff); the frame cut short or padded; duplicated; dropped;
+  swapped with its neighbour; a byte set to a boundary value.
+  *transfers* -- one entry picked: a SETUP's wValue, wIndex or wLength
+  set to a boundary value (the data stage resized to wLength when host
+  to device, so the entries after it still parse), its bRequest or
+  bmRequestType changed (direction kept); an OUT's data havocked alone,
+  or its length changed with it; the entry duplicated, dropped, or a
+  bus reset put before it. An entry that does not parse to the end
+  (a cut tail) is kept as it is, as the other kinds do. **Determinism.**
+  The mutator draws only from the campaign's generator, the port reads
+  only its record, in order, when the model asks: a campaign is its
+  seed's, and a crash input replays alone with `emu --input`. Tests:
+  streams.zig (each kind's entries parse after 20 000 mutations, every
+  other record byte for byte); netdev.zig and usbdev.zig (a named port
+  reads its record and not the default stream, starts again on a new
+  input, is silent without a record); gate `io-net` and `io-usb`, a
+  case each: the planted overflow found from the same seed wrapped as
+  a typed record, twice at the same exec, the crash typed and replaying
+  alone.
+
+  *Done (2026-12-11): typed streams for `"net"` and `"usb"`.* As
+  designed. streams.zig: kinds `frames` (4) and `transfers` (5) with
+  their mutators; space.zig: `InputStream.epoch`; netdev.zig and
+  usbdev.zig: `"fuzz": "NAME"` (at most 64 bytes), the port's own
+  cursor over its record (`src`, `sync`), nothing else of either port
+  changed and no snapshot format. Tests: streams.zig -- 20 000 chained
+  mutations of a frames record never leave a cut frame, of a transfers
+  record never a byte outside a whole entry (a host-to-device data
+  stage always wLength long), with every kind of change seen, and
+  through `mutate` one record changes at a time; netdev.zig and
+  usbdev.zig -- a named port reads its record and leaves the default
+  stream alone, starts at 0 on the next input, ends the run when used
+  up (usb after its grace), is silent without a record or on a plain
+  input, and the machine file's spelling parses. Gate, as measured:
+  `io-net` -- the AN385 lwIP image's planted overflow from
+  `netframes.seed()` as the record `eth0`: exec 2997, twice the same
+  input, every frame of the crash whole, replayed alone to the
+  fuzzer's stop (the plain seed: exec 1223 -- typed is slower on this
+  one, as expected: see the proofreading below); `io-usb` -- the F407 CDC image's overflow in
+  run_command from the recorded session as the record `usb0`: exec 154
+  on both runs (the plain seed: 501), the crash a transfers record,
+  replayed alone into run_command. *Not done:* a named port's place in
+  its record is not in a snapshot (wrong as it stood -- "the fuzzer and
+  `--input` always give one" does not cover `emu --restore --input`,
+  where the input is given *before* the snapshot is applied, nor the
+  library's goto or a timeline's seek, which give none: fixed in the
+  proofreading below); `--taint`/`--sym` sources for the two kinds; a
+  link's fuzz peer (`link.<end>`, FT-12's) is still kind 0.
+
+  *Proofreading (2026-12-11).* Seven findings on the typed net and usb
+  streams.
+  (5) **A named port's place in its record was lost at a restore**: the
+  crash of `io-net`'s typed case stopped at another instruction from a
+  snapshot than whole, in `emu --restore`, the library's goto and a
+  timeline seek alike. The place is now the port's snapshot state,
+  without a format change: both ports already save 16 bytes each
+  (device.zig's host state); the net port's first 8 are its one
+  cursor -- the pcap's, or now the named record's, a port having one
+  source -- and usb's two bytes that were always 0 hold it (a record
+  is at most 65 535 bytes), so an old snapshot loads and means "at the
+  start". The device layer calls `settle` before a save and
+  `resumeFuzz` after a restore, when the input the snapshot was taken
+  with is back in place (the order the default stream's position
+  relies on). The port also starts again when the input's slices were
+  swapped without `setFuzz` (the library's goto). Tests: netdev.zig
+  and usbdev.zig "a named stream's place is in the port's snapshot
+  state"; gate `io-net` and `io-usb`, `restored_alike`: the typed
+  crash whole, then `emu --restore --input` from snapshots at three
+  places, and in the library a goto from four places and a timeline
+  seek to the same four, all stopping at the whole run's instruction
+  and text.
+  (6) **The record's kind was not looked at.** A named port's record
+  is one of its name *and* its kind (frames for net, transfers for
+  usb); any other is as no record: silent, nothing ended. busdev.lua
+  goes by the name alone and reads whatever bytes are there; a port
+  that drives the firmware with them is better silent, and the fuzzer
+  says so (7). Tests: the same two unit tests.
+  (7) **A seed without the record gave a campaign of hangs and no
+  hint.** A bus device without its record answers as its model does,
+  so the run goes on; a port cannot. `ladybug fuzz` now ends at once,
+  exit 3, saying which port reads which record of which kind and how
+  to wrap a plain seed, when no seed holds it. (Not synthesised from a
+  plain seed: with two named ports the fuzzer could not say whose the
+  bytes are.) Gate: `stream_refusals`, a plain seed and the name as a
+  replies record, for both ports.
+  (8) **Two ports on one name were not refused.** They are, at machine
+  build, net and usb together (system.zig `streamTaken`), as busdev.lua
+  refuses two devices on one. Tests: lua_plugin.zig "two ports on one
+  named fuzz stream are refused"; gate `io-net`.
+  (9) **io_check asserted less than it printed.** usb: the two
+  campaigns' crash inputs are now compared. net: "every frame whole"
+  could not be asserted and was never an invariant -- the design has
+  havoc on the raw record one mutation in three, which may cut the
+  last frame, and with (10) such a frame stays; the crash at exec 844
+  has one. Asserted: the frame that overflows is whole; the line still
+  prints the other.
+  (10) **frames() against its design.** A cut last frame that was not
+  the one picked was written back with its length made good; it is
+  kept byte for byte now. A doubled or padded frame near the 64 KiB a
+  record holds left a cut frame at the cap: the result is now whole
+  frames as far as they fit, and a transfers mutation that would not
+  fit is not made. Test: "a frames record at the 64 KiB cap stays
+  whole frames; an unpicked cut frame is kept as it is" (43 frames of
+  1500 bytes; a transfers record of 63 entries of 1 KiB).
+  (11) **Why typed is slower on io-net**, from the proofread's eight
+  seeds (first crash at exec): plain 27, 37, 84, 113, 180, 581, 1223,
+  1303; typed 12, 613, 761, 782, 1048, 1584, 2371, 2997 (after (10):
+  12, 613, 761, 782, 844, 1048, 1494, 1584). The seed is one 60-byte
+  frame, so duplicating, dropping and swapping change nothing the
+  parser sees and havoc reaches the frame in about 43 % of the execs,
+  where a plain seed has it in all. Tried: for a record of one frame,
+  only the four mutations that change bytes (havoc, the 16-bit
+  window, cut or pad, a byte): 275, 316, 412, 479, 577, 1086, 1668,
+  1681 -- a better median, the same worst, inside what eight seeds can
+  tell, and it takes away the only way one frame becomes two. Not
+  kept (so `io-usb`, whose mutator it would not have touched, was not
+  measured again). Typed streams are for inputs with several sources
+  or several entries; a one-frame seed for one port is better plain.
 - **FT-7. The model library wider** (M a family). 69 models over
   STM32F1/F2/F4/F7/L4/G4, nRF51/52, the RP2040, ESP32-C3/S3 and the
   FE310. Next by what devices in the field carry: STM32H7 (the I2C and

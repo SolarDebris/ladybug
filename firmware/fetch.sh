@@ -182,6 +182,16 @@ if [[ $WANT_UNPACK == 1 ]]; then
     fetch "https://raw.githubusercontent.com/microsoft/uf2/$UF2_COMMIT/utils/uf2families.json" \
           fde2af2deed903f67efedd06c7658cf3af1b2feb3a39ad20b4dbd9efaec52903 \
           "$UP/uf2families.json"
+    # OpenWrt Kamikaze 8.09's ar71xx root filesystem (GPL-2.0): SquashFS
+    # 3.0, big-endian, LZMA -- what 2009's MIPS routers carry.
+    fetch https://archive.openwrt.org/kamikaze/8.09/ar71xx/openwrt-ar71xx-root.squashfs \
+          ac202e0676872deddaafc2ed5f26349ab51f3f34c12500cf896f615ad8ee00ca \
+          "$UP/openwrt-kamikaze-8.09-ar71xx-root.squashfs"
+    # OpenWrt 23.05.5's at91 sam9263ek root as UBIFS in a UBI image
+    # (GPL-2.0): what mkfs.ubifs and ubinize write.
+    fetch https://archive.openwrt.org/releases/23.05.5/targets/at91/sam9x/openwrt-23.05.5-at91-sam9x-atmel_at91sam9263ek-ubifs-root.ubi \
+          13b32783e5867a0dedfc188ea2d8709139bc900127afcbaee8aa727a4f954b94 \
+          "$UP/openwrt-23.05.5-at91-sam9x-atmel_at91sam9263ek-ubifs-root.ubi"
 fi
 
 say "done: $(find "$IMG" -maxdepth 2 -type f \( -name '*.elf' -o -name '*.bin' -o -name '*.hex' \) | wc -l) image files under $IMG"

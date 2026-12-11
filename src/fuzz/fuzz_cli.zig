@@ -563,6 +563,23 @@ fn runStandalone(gpa: Allocator, io: Io, opts: cli.FuzzOptions, out: *Io.Writer,
         try queue.append(gpa, try gpa.dupe(u8, &.{0}));
     }
     try err.print("ladybug fuzz: {d} seed input(s), start {s}\n", .{ queue.items.len, @tagName(opts.start) });
+    // A port on a named stream reads only its record, and no mutation
+    // makes a record: with none in any seed it is silent in every exec.
+    const streams = ladybug.emu.streams;
+    var unfed = false;
+    for (session.sys.net_ports.items) |q| {
+        if (!seedsHold(queue.items, q.port.streamName(), .frames)) {
+            try noRecord(err, "net", q.name, q.port.streamName(), "frames", 4);
+            unfed = true;
+        }
+    }
+    for (session.sys.usb_ports.items) |q| {
+        if (!seedsHold(queue.items, q.port.streamName(), streams.Kind.transfers)) {
+            try noRecord(err, "usb", q.name, q.port.streamName(), "transfers", 5);
+            unfed = true;
+        }
+    }
+    if (unfed) return 3;
 
     // --solve-stalled: the tracker over the session, its runs the
     // fuzzer's own.
@@ -772,6 +789,26 @@ fn report(err: *Io.Writer, execs: u64, fz: *fuzz.Fuzzer, ns: u64) !void {
 
 /// The seeds, in name order: a directory's own order is the filesystem's,
 /// and the queue's order is part of what a seed reproduces.
+/// Does some seed hold the record `name` of `kind`? (True for the
+/// default stream, "".)
+fn seedsHold(seeds: []const []u8, name: []const u8, kind: ladybug.emu.streams.Kind) bool {
+    if (name.len == 0) return true;
+    for (seeds) |seed| {
+        if (ladybug.emu.streams.find(seed, name)) |r| if (r.kind == kind) return true;
+    }
+    return false;
+}
+
+fn noRecord(err: *Io.Writer, what: []const u8, port: []const u8, name: []const u8, kind: []const u8, id: u8) !void {
+    try err.print(
+        \\ladybug fuzz: no seed holds a {s} record "{s}" (a typed input's, kind {d}), which the {s} port '{s}'
+        \\  reads ("fuzz": "{s}"): the port would be silent in every exec. Wrap the seed's bytes as that
+        \\  record ("LBS1", then the name's length, the name, the kind, a u16le length, the bytes:
+        \\  docs/devices.md), or give the port "fuzz": true to read a plain seed.
+        \\
+    , .{ kind, name, id, what, port, name });
+}
+
 fn loadCorpus(gpa: Allocator, io: Io, path: []const u8, queue: *std.ArrayList([]u8)) !void {
     var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return;
     defer dir.close(io);
