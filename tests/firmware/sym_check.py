@@ -474,10 +474,12 @@ P2IM_QUERIES = 80
 P2IM_QUERIES_FF = 5
 # `flip`: S2's coverage-guided flip loop in this script instead (to compare).
 P2IM_MODE = os.environ.get("SYM_P2IM_MODE", "target")
-# S4: each search with --sym-mmio on the machine as Fuzzware runs it
-# (4 KiB pages, its interrupt trigger); SYM_P2IM_MMIO=0 is S3's run, to
-# compare.
+# S4: each search with --sym-mmio on the machine as Fuzzware maps it (4
+# KiB pages); SYM_P2IM_MMIO=0 is S3's run, to compare. SYM_P2IM_IRQ=1 adds
+# its interrupt trigger (round-robin every every_nth_tick): measured, not
+# the default -- its answers do not all replay (PLAN.md M33 FT-13 S4).
 P2IM_MMIO = os.environ.get("SYM_P2IM_MMIO", "1") != "0" and P2IM_MODE == "target"
+P2IM_IRQ = os.environ.get("SYM_P2IM_IRQ", "0") == "1"
 mmio_note: list[str] = []
 P2IM_SEED = 2048
 P2IM_INSNS = "3000000"
@@ -598,7 +600,7 @@ def p2im_machine(cfg_path, out, fuzzware=False):
          "flash": flash["name"], "vector_table": flash["base"], "peripherals": [],
          "nvic_irqs": 64, "unmapped": "fuzz"}
     every = irq_every(cfg_path)
-    if fuzzware and every:
+    if fuzzware and every and P2IM_IRQ:
         m["interrupts"] = {"mode": "round-robin", "every": every}
     json.dump(m, open(out, "w"), indent=1)
 

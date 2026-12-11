@@ -547,9 +547,12 @@ pub const Concolic = struct {
                 // A read the input fed whole: `--sym-mmio`'s to model,
                 // by its site as the registry keys it (the physical
                 // address: MIPS's KSEG1 is not where the access landed).
-                if (self.mmio and own.len == 1 and (own[0].by == .access or (own[0].by == .model and own[0].xform == .bytes))) {
+                // A `set` model's read too (`set`): whether a wait on it
+                // can still be left.
+                const is_set = own.len == 1 and own[0].by == .model and own[0].xform == .set;
+                if (self.mmio and own.len == 1 and (own[0].by == .access or (own[0].by == .model and own[0].xform == .bytes) or is_set)) {
                     const pa = if (sp.identityMapped()) addr else sp.last_phys orelse addr;
-                    self.mmio_reads.append(self.gpa, .{ .pc = self.tk.pc, .addr = pa, .n = n, .e = e, .pos = own[0].pos, .at = self.tk.insns, .path = self.tk.path.items.len }) catch {};
+                    self.mmio_reads.append(self.gpa, .{ .pc = self.tk.pc, .addr = pa, .n = n, .e = e, .pos = own[0].pos, .at = self.tk.insns, .path = self.tk.path.items.len, .set = is_set }) catch {};
                 }
                 return e;
             }
@@ -669,7 +672,7 @@ pub const Concolic = struct {
     /// A read the fuzz input fed whole: its site, its expression (`n`
     /// bytes, the input's `pos`..), when (`Tracker.insns`) and where on
     /// the path (the items before it) it was made.
-    pub const MmioRead = struct { pc: u64, addr: u64, n: u8, e: Id, pos: usize, at: u64, path: usize };
+    pub const MmioRead = struct { pc: u64, addr: u64, n: u8, e: Id, pos: usize, at: u64, path: usize, set: bool = false };
 
     /// A model `--sym-mmio` gave a site, and why.
     pub const MmioModel = struct {
@@ -688,6 +691,11 @@ pub const Concolic = struct {
         wait: bool = false,
         exit: ?u64 = null,
         stay: ?u64 = null,
+        /// A wait's read and branch item (in the analysed run).
+        poll: ?[2]usize = null,
+        /// A `set` the site had, widened: a wait its values could not
+        /// leave (`exit` the value added).
+        widened: bool = false,
     };
 
     /// A read's window: the instructions after it whose conditions are
@@ -745,7 +753,35 @@ pub const Concolic = struct {
         var set: usize = 0;
         for (sites.keys(), sites.values()) |key, list| {
             const m = reg.modelOf(key) orelse continue;
+            if (m == .set and reg.bySym(key) and self.mmio_reads.items[list.items[0]].set) {
+                // A site a helper reads for more than one wait (NuttX's
+                // getreg32: SPI's TXE, then RXNE): a wait none of the
+                // set's values leaves adds the value that does -- first
+                // joined with the set's first (a zero byte passes each
+                // wait when each waits for its bits set), then alone.
+                if (m.set.len >= 6) continue;
+                const ex = try self.stuckExit(list.items) orelse continue;
+                const al = self.arena.allocator();
+                var vals: std.ArrayList(u64) = .empty;
+                for ([_]u64{ m.set[0] | ex.value, m.set[0], ex.value }) |v| if (std.mem.indexOfScalar(u64, vals.items, v) == null) try vals.append(al, v);
+                for (m.set) |v| if (std.mem.indexOfScalar(u64, vals.items, v) == null) try vals.append(al, v);
+                var a = ex.model;
+                a.pc = key.pc;
+                a.addr = key.addr;
+                a.round = self.mmio_rounds;
+                a.model = .{ .set = vals.items };
+                a.wait = true;
+                a.exit = ex.value;
+                a.stay = null;
+                a.widened = true;
+                try reg.setSym(key, a.model);
+                a.model = reg.modelOf(key).?;
+                try self.mmio_models.append(self.gpa, a);
+                set += 1;
+                continue;
+            }
             if (m != .fuzz) continue;
+            if (self.mmio_reads.items[list.items[0]].set) continue;
             var a = try self.analyseSite(list.items) orelse continue;
             a.pc = key.pc;
             a.addr = key.addr;
@@ -757,6 +793,85 @@ pub const Concolic = struct {
             set += 1;
         }
         return set;
+    }
+
+    /// A `set` site's reads hold a wait (two poll steps in a row, one
+    /// outcome) that no value of the set leaves: the value that does,
+    /// found over the bits the wait's branch demands of the read's value
+    /// (at most 16), the run's other values kept. Null: no such wait, or
+    /// none found.
+    fn stuckExit(self: *Concolic, reads: []const usize) !?struct { value: u64, model: MmioModel } {
+        const a = try self.analyseSite(reads) orelse return null;
+        const poll = a.poll orelse return null;
+        const x = &self.x;
+        const r = self.mmio_reads.items[poll[0]];
+        const goal = try x.not1(try self.tk.path.items[poll[1]].holds(x));
+        const c = try x.cone(self.gpa, &.{goal});
+        defer self.gpa.free(c);
+        const vals = try self.gpa.alloc(u128, c.len);
+        defer self.gpa.free(vals);
+        // The value's root: a load narrower than the set's values is a
+        // slice of them, and a slice of it may be all the branch sees (a
+        // halfword stored, its bytes loaded again).
+        var root = r.e;
+        while (x.node(root).kind == .extract and x.node(root).lo == 0) root = x.node(root).a;
+        const ei = std.sort.binarySearch(Id, c, root, orderId) orelse return null;
+        // Some value of the set leaves it: not stuck.
+        const rc = try x.cone(self.gpa, &.{r.e});
+        defer self.gpa.free(rc);
+        const rvars = try x.varsOf(self.gpa, rc);
+        defer self.gpa.free(rvars);
+        const assign = try self.gpa.alloc(u128, x.vars.items.len);
+        defer self.gpa.free(assign);
+        if (try sym.enumerate(x, self.gpa, &.{goal}, rvars, assign, enum_bits)) |ok| {
+            if (ok) return null;
+        } else return null;
+        const dem = try sym.demanded(x, self.gpa, c, &.{goal});
+        defer self.gpa.free(dem);
+        const full: u64 = @truncate(sym.mask(@as(u8, r.n) * 8));
+        const dm: u64 = @as(u64, @truncate(dem[ei])) & full;
+        if (dm == 0 or @popCount(dm) > enum_bits) return null;
+        const count: u64 = @as(u64, 1) << @intCast(@popCount(dm));
+        var i: u64 = 1;
+        while (i < count) : (i += 1) {
+            const v = pdep(i, dm);
+            evalOverride(x, c, vals, root, v);
+            if (vals[sym.Exprs.indexIn(c, goal)] & 1 != 0) return .{ .value = v, .model = a };
+        }
+        return null;
+    }
+
+    /// `i`'s low bits onto `m`'s set bits.
+    fn pdep(i: u64, m: u64) u64 {
+        var out: u64 = 0;
+        var k: u6 = 0;
+        var mm = m;
+        while (mm != 0) {
+            const low = mm & (~mm +% 1);
+            if ((i >> k) & 1 != 0) out |= low;
+            mm &= mm - 1;
+            k += 1;
+        }
+        return out;
+    }
+
+    /// `ids` (a cone) evaluated under the run's values, but `e` taken to
+    /// be `v`.
+    fn evalOverride(x: *const sym.Exprs, ids: []const Id, vals: []u128, e: Id, v: u64) void {
+        for (ids, 0..) |id, i| {
+            const n = x.node(id);
+            vals[i] = if (id == e) v & sym.mask(n.w) else switch (n.kind) {
+                .konst => n.val,
+                .variable => x.vars.items[@intCast(n.val)].cur & sym.mask(n.w),
+                else => blk: {
+                    const ar = n.kind.arity();
+                    const va = vals[sym.Exprs.indexIn(ids, n.a)];
+                    const vb = if (ar >= 2) vals[sym.Exprs.indexIn(ids, n.b)] else 0;
+                    const vc = if (ar >= 3) vals[sym.Exprs.indexIn(ids, n.c)] else 0;
+                    break :blk sym.evalOp(n, x.width(n.a), if (ar >= 2) x.width(n.b) else 0, va, vb, vc);
+                },
+            };
+        }
     }
 
     fn analyseSite(self: *Concolic, reads: []const usize) !?MmioModel {
@@ -847,6 +962,9 @@ pub const Concolic = struct {
         }
         if (conds == 0) return null;
         var out: MmioModel = .{ .round = 0, .pc = 0, .addr = 0, .reads = @intCast(reads.len), .conditions = conds, .mask = mask & full, .model = .passthrough };
+        if (stay) |st| out.poll = .{ st.read, st.item };
+        // A set's reads: their index is no value to model.
+        if (self.mmio_reads.items[reads[0]].set) return out;
         if (stay) |st| if (try self.exitOf(st.read, st.item, consts.items)) |ex| {
             const sv: u64 = @truncate(x.cur(self.mmio_reads.items[st.read].e) & full);
             var vals: std.ArrayList(u64) = .empty;
@@ -1830,6 +1948,8 @@ pub const Concolic = struct {
                 if (m.exit) |v| try agent_json.hex(&jw, v) else try jw.write(null);
                 try jw.objectField("stay");
                 if (m.stay) |v| try agent_json.hex(&jw, v) else try jw.write(null);
+                try jw.objectField("widened");
+                try jw.write(m.widened);
                 try jw.endObject();
             }
             try jw.endArray();
@@ -2479,6 +2599,47 @@ test "--sym-mmio: a status-bit wait is solved to its exit, the data register to 
     try testing.expect(reg.bySym(.{ .pc = 0x102, .addr = 0x4000_0000 }) and reg.bySym(.{ .pc = 0x108, .addr = 0x4000_0004 }));
     // The last run, the models frozen, is the zero seed's: past both.
     try testing.expectEqual(@as(u64, 0x112), s.programCounter());
+}
+
+test "--sym-mmio: a helper's read that two waits share gets each wait's exit" {
+    // 0x100 ldr r3, =0x40000000
+    // 0x102 ldr r4, =0x121        ; the helper
+    // 0x104 blx r4                ; wait for bit 1
+    // 0x106 lsls r1, r0, #30
+    // 0x108 bpl 0x104
+    // 0x10a blx r4                ; then for bit 0
+    // 0x10c lsls r1, r0, #31
+    // 0x10e bpl 0x10a
+    // 0x110 b .                   ; past both
+    // 0x112 nop
+    // 0x114 .word 0x40000000, 0x121
+    // 0x11c nop; nop
+    // 0x120 ldr r0, [r3]          ; the one read site
+    // 0x122 bx lr
+    const code = thumb(&.{ 0x4B04, 0x4C05, 0x47A0, 0x0781, 0xD5FC, 0x47A0, 0x07C1, 0xD5FC, 0xE7FE, 0xBF00, 0x0000, 0x4000, 0x0121, 0x0000, 0xBF00, 0xBF00, 0x6818, 0x4770 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = [_]u8{0} ** 64;
+    const s = try testSessionWith(&tmp, &code, &input, true);
+    defer s.destroy();
+    var c = try Concolic.init(testing.allocator, s);
+    defer c.deinit();
+    c.mmio = true;
+    c.input = &input;
+    try c.prepare();
+    try c.attach();
+    _ = try s.run(400);
+    try c.ranFirst();
+    try c.mmioRounds(400);
+    // The first wait's set, {2, 0}, cannot leave the second: widened by
+    // its exit, 1, and the two together first.
+    try testing.expectEqual(@as(usize, 2), c.mmio_models.items.len);
+    try testing.expectEqualSlices(u64, &.{ 0x2, 0 }, c.mmio_models.items[0].model.set);
+    const w = c.mmio_models.items[1];
+    try testing.expect(w.widened and w.wait);
+    try testing.expectEqual(@as(?u64, 1), w.exit);
+    try testing.expectEqualSlices(u64, &.{ 0x3, 0x2, 0x1, 0 }, w.model.set);
+    try testing.expectEqual(@as(u64, 0x110), s.programCounter());
 }
 
 test "a bit-band store's read of its unmapped target is not the next load's input" {

@@ -69,7 +69,7 @@ pub const Kind = enum(u8) {
     ule,
     sle,
 
-    fn arity(k: Kind) u8 {
+    pub fn arity(k: Kind) u8 {
         return switch (k) {
             .konst, .variable => 0,
             .bnot, .neg, .extract, .zext, .sext => 1,
