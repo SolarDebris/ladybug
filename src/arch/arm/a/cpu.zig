@@ -1260,6 +1260,7 @@ pub const Cpu = struct {
     const EC_SVC: u32 = 0x11;
     const EC_HVC: u32 = 0x12;
     const EC_IABORT: u32 = 0x20;
+    const EC_PC_ALIGNMENT: u32 = 0x22;
     const EC_DABORT: u32 = 0x24;
     const HSR_IL: u32 = 1 << 25;
 
@@ -1506,6 +1507,9 @@ pub const Cpu = struct {
             self.sleeping = .awake; // masked, but WFI still wakes
         }
         if (self.sleeping == .wfe and self.event_reg) self.sleeping = .awake;
+        // After the interrupts, as QEMU's (they are taken between blocks,
+        // the fault by the block itself).
+        if (s.r[15] & 3 != 0 and s.ctl & CTL_T == 0 and self.sleeping == .awake) return self.pcAlignment();
         return null;
     }
 
@@ -1692,15 +1696,35 @@ pub const Cpu = struct {
 
     // -- helpers -------------------------------------------------------------
 
-    /// BXWritePC: bit 0 picks the instruction set.
+    /// BXWritePC: bit 0 picks the instruction set and is all that is
+    /// cleared (QEMU's gen_bx): bit 1 set in ARM state is a PC alignment
+    /// fault where the next instruction would be (`pcAlignment`).
     fn bxWritePc(self: *Cpu, target: u32) void {
+        self.state.r[15] = target & ~@as(u32, 1);
         if (target & 1 != 0) {
             self.state.ctl |= CTL_T;
-            self.state.r[15] = target & ~@as(u32, 1);
         } else {
             self.state.ctl &= ~CTL_T;
-            self.state.r[15] = target & ~@as(u32, 3);
+            if (target & 2 != 0) self.exit_request = true;
         }
+    }
+
+    /// The instruction about to run is at a PC that is not a multiple of
+    /// four, in ARM state (QEMU's arm_tr_translate_insn and
+    /// helper_exception_pc_alignment, on every core): a prefetch abort
+    /// before any fetch -- at EL1 with IFSR an alignment fault and IFAR
+    /// the PC; in Hyp mode, or below it under HCR.TGE, Hyp mode's with
+    /// EC 0x22 and HIFAR the PC.
+    fn pcAlignment(self: *Cpu) ?Stop {
+        const at = self.state.r[15];
+        if (self.cfg.stop_on_fault) return .{ .unmapped_fetch = at };
+        if (self.atHyp() or self.tge()) {
+            self.logFault(.pabt, at);
+            self.cp15.hyp.hifar = at;
+            self.takeHyp(.pabt, (EC_PC_ALIGNMENT << 26) | HSR_IL, at);
+            return null;
+        }
+        return self.onMemFault(.{ .kind = .fetch, .va = at, .pa = null, .pc = at, .err = error.Unaligned });
     }
 
     fn hBxWritePc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -4336,6 +4360,54 @@ test "the Cortex-R52's virtual abort (QEMU's EXCP_VSERR): HCR.VA under AMO is EL
     c.hypInterrupts(false, false, settle);
     try std.testing.expectEqual(MODE_SVC, c.curMode());
     try std.testing.expectEqual(@as(u32, 0), c.r52Isr());
+}
+
+test "a PC that is not a multiple of four in ARM state is a PC alignment fault (QEMU's arm_tr_translate_insn): EL1's prefetch abort with IFSR alignment, Hyp mode's with EC 0x22 (PLAN.md M33 FT-2's proofreading)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 } });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    const Nop = struct {
+        fn f(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const settle: emu.engine.Settle = .{ .ctx = &dummy, .func = Nop.f };
+    c.cp15.hyp.hvbar = 0x2000_1000;
+    c.cp15.vbar = 0x2000_2000;
+    // BX keeps bit 1 and asks for the boundary; bit 0 is Thumb, no fault.
+    c.exit_request = false;
+    c.bxWritePc(0x2800_0002);
+    try std.testing.expectEqual(@as(u32, 0x2800_0002), c.state.r[15]);
+    try std.testing.expect(c.exit_request);
+    // Hyp mode: HVBAR + 0x0c, HSR EC 0x22 with IL, HIFAR and ELR the PC.
+    try std.testing.expect(c.beforeBlock(&space, 0, settle) == null);
+    try std.testing.expectEqual(@as(u32, 0x2000_100c), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x8a00_0000), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u32, 0x2800_0002), c.cp15.hyp.hifar);
+    try std.testing.expectEqual(@as(u32, 0x2800_0002), c.cp15.hyp.elr);
+    // SVC mode: EL1's prefetch abort, IFSR the long format's alignment
+    // fault, IFAR the PC, LR the PC + 4.
+    c.setMode(MODE_SVC);
+    c.bxWritePc(0x2800_0006);
+    try std.testing.expect(c.beforeBlock(&space, 0, settle) == null);
+    try std.testing.expectEqual(MODE_ABT, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_200c), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x221), c.cp15.ifsr);
+    try std.testing.expectEqual(@as(u32, 0x2800_0006), c.cp15.ifar);
+    try std.testing.expectEqual(@as(u32, 0x2800_000a), c.state.r[14]);
+    // Under HCR.TGE: Hyp mode's trap vector.
+    c.setMode(MODE_SVC);
+    c.cp15.hyp.hcr = HCR_TGE;
+    c.bxWritePc(0x2800_0002);
+    try std.testing.expect(c.beforeBlock(&space, 0, settle) == null);
+    try std.testing.expectEqual(@as(u32, 0x2000_1014), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x8a00_0000), c.cp15.hyp.hsr);
+    // Thumb: bit 1 is an address.
+    c.bxWritePc(0x2800_0003);
+    try std.testing.expectEqual(@as(u32, 0x2800_0002), c.state.r[15]);
+    try std.testing.expect(c.state.ctl & CTL_T != 0);
 }
 
 test "the Cortex-R52's HCR.TGE (QEMU's raise_exception): what EL1 would take -- SVC, UNDEFINED, an abort -- goes to Hyp mode's trap vector with its syndrome, from SVC mode and from User mode (PLAN.md M33 FT-2)" {

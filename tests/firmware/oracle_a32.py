@@ -62,6 +62,13 @@ def fmt(pc, vals):
 def parse_states(text):
     def state(m):
         g = [int(x, 16) & 0xFFFFFFFF for x in m.groups()]
+        # A TB at a PC that is not a multiple of four in ARM state holds no
+        # instruction: arm_tr_translate_insn makes it raise the PC
+        # alignment fault and nothing else. Not a line; the branch before
+        # it gets the state after the abort is taken, as a fetch that
+        # faults gives it (PLAN.md M33 FT-2's proofreading).
+        if g[15] & 3 and not g[16] & 0x20:
+            return None
         return (g[15], g[0:13] + [g[13], g[14], g[16]])   # pc; r0..r12, sp, lr, cpsr
     return Q.states_of(text, STATE_RE, state, mask=0xFFFFFFFF)
 

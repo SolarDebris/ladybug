@@ -5,7 +5,7 @@ CC := clang
 CFLAGS := --target=armv8r-none-eabi -mcpu=cortex-r52 -marm -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -Wall -Wextra -Wno-unused-parameter -Wno-inline-asm \
           -mfloat-abi=soft -Isrc
-TESTS := t_cp15 t_hyp t_mpu t_mpu_t t_mpu2 t_mpu2_t t_s2fault t_gic t_gic_t t_timer t_timer_t t_gic2 t_htimer t_vgic t_vgic_t t_smp t_apr t_tge t_vabt t_bpr
+TESTS := t_cp15 t_hyp t_mpu t_mpu_t t_mpu2 t_mpu2_t t_s2fault t_gic t_gic_t t_timer t_timer_t t_gic2 t_htimer t_vgic t_vgic_t t_smp t_apr t_tge t_vabt t_bpr t_pcalign
 all: $(TESTS:%=build/%.elf)
 build/start.o: src/start.S
 	@mkdir -p build
