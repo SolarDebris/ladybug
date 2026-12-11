@@ -5,7 +5,7 @@ CC := clang
 CFLAGS := --target=armv8r-none-eabi -mcpu=cortex-r52 -marm -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -Wall -Wextra -Wno-unused-parameter -Wno-inline-asm \
           -mfloat-abi=soft -Isrc
-TESTS := t_cp15 t_hyp t_mpu t_mpu_t t_mpu2 t_mpu2_t t_s2fault
+TESTS := t_cp15 t_hyp t_mpu t_mpu_t t_mpu2 t_mpu2_t t_s2fault t_gic t_gic_t t_timer t_timer_t
 all: $(TESTS:%=build/%.elf)
 build/start.o: src/start.S
 	@mkdir -p build
@@ -13,6 +13,14 @@ build/start.o: src/start.S
 # t_mpu and t_mpu2 again as Thumb: the faults' return addresses, the T32
 # encodings, a 16-bit load's syndrome.
 build/t_mpu2_t.o: src/t_mpu2.c src/rt.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -mthumb -c -o $@ $<
+# t_gic and t_timer as Thumb: the T32 encodings of MRC/MCR/MRRC/MCRR p15 and their
+# traps' syndromes (IL), interrupts' return addresses.
+build/t_gic_t.o: src/t_gic.c src/rt.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -mthumb -c -o $@ $<
+build/t_timer_t.o: src/t_timer.c src/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -mthumb -c -o $@ $<
 build/t_mpu_t.o: src/t_mpu.c src/rt.h

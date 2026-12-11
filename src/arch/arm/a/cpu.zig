@@ -1489,7 +1489,10 @@ pub const Cpu = struct {
         };
         for (lines) |l| {
             if (!l.pending) continue;
-            const target: u2 = if (hcr & l.route != 0) 2 else 1;
+            // QEMU's target_el_table (32-bit, no EL3, Non-secure): from
+            // Hyp mode an interrupt is Hyp mode's whatever HCR says, masked
+            // by CPSR; from below, HCR.IMO/FMO route it there unmasked.
+            const target: u2 = if (hcr & l.route != 0 or el == 2) 2 else 1;
             if (target < el) continue;
             if (target == el or target == 1) {
                 if (s.ctl & l.mask != 0) continue;
@@ -4056,6 +4059,39 @@ test "the Cortex-R52's GICv3 and timers: CNTHCTL, the Hyp timer on PPI 26, ISR, 
     try space.store(0xf011_0100, 4, .little, 1 << 1);
     try std.testing.expectEqual(@as(u64, 0), try c.r52Cp64Gt(0x2000_0080, 0x000f_000c, (1 << 24) | 1));
     try std.testing.expectEqual(@as(u64, 1), g.iccHppir(true));
+}
+
+test "the Cortex-R52's interrupts as QEMU's target_el_table: Hyp mode takes one whatever HCR.IMO, masked by CPSR.I; from SVC mode IMO routes it to Hyp mode past CPSR.I (PLAN.md M33 FT-2 stage 3)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").? });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    const Nop = struct {
+        fn f(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const settle: emu.engine.Settle = .{ .ctx = &dummy, .func = Nop.f };
+    c.cp15.hyp.hvbar = 0x2000_1000;
+    c.cp15.vbar = 0x2000_2000;
+    // Hyp mode, IMO clear: masked by I, then taken at HVBAR + 0x18.
+    c.state.ctl |= CTL_I;
+    c.hypInterrupts(true, false, settle);
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_0000), c.state.r[15]);
+    c.state.ctl &= ~CTL_I;
+    c.hypInterrupts(true, false, settle);
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_1018), c.state.r[15]);
+    // SVC mode, I set, IMO set: Hyp mode's.
+    c.setMode(MODE_SVC);
+    c.state.ctl |= CTL_I;
+    c.cp15.hyp.hcr = HCR_IMO;
+    c.state.r[15] = 0x2000_0100;
+    c.hypInterrupts(true, false, settle);
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_1018), c.state.r[15]);
 }
 
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {

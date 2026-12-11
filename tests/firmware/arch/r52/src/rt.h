@@ -34,11 +34,12 @@ void svc_c(u32 *f);
 void pabt_c(u32 *f);
 void dabt_c(u32 *f);
 void irq_c(u32 *f);
+void fiq_c(u32 *f);
 /* Hyp mode's: `off` is the vector's offset; the default notes HSR and the
  * fault registers, steps over a trapped or aborted instruction and
  * resumes a prefetch abort at pabt_resume. */
 void hyp_hook(u32 *h, u32 off, u32 hsr);
-extern volatile u32 n_undef, n_pabt, n_dabt, n_irq, n_hyp;
+extern volatile u32 n_undef, n_pabt, n_dabt, n_irq, n_fiq, n_hyp;
 extern volatile u32 last_fsr, last_far, last_hsr, last_hoff, last_hfar, last_hpfar;
 extern volatile u32 pabt_resume;
 

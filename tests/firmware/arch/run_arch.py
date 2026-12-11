@@ -294,6 +294,7 @@ ARCHES = {
         # -icount: one instruction a tick of the 62.5 MHz counter, as the
         # machine file's timebase (stage C's timer and GIC tests).
         qemu_extra=["-icount", "shift=4,sleep=off"],
+        exact_time=True,
         elfs="build/*.elf",
         trace="pc r0-r12 sp lr cpsr  (as A32)",
         oracle="oracle_a32.py", omachine="mps3-an536", unicorn=False,

@@ -1,0 +1,103 @@
+t_gic: waker 00000000
+t_gic: typer 03780003
+t_gic: iidr 0000043b
+t_gic: gicr_typer 01000010
+t_gic: gicr_typer_hi 00000000
+t_gic: gicd_ctlr 00000053
+t_gic: igroupr0 ffff00ff
+t_gic: igroupr1 ffffefff
+t_gic: ipriority 3 00000058
+t_gic: ipriority 40 00000080
+t_gic: ipriority 127 000000a0
+t_gic: ipriority 128 00000000
+t_gic: isenabler0 0000ffff
+t_gic: isenabler3 ffffffff
+t_gic: isenabler4 00000000
+t_gic: pmr 000000f8
+t_gic: ctlr 00008c00
+t_gic: sre 00000007
+t_gic: bpr0 00000002
+t_gic: bpr1 00000003
+t_gic: hyp imo0 00000001
+t_gic: hyp isr 00000000
+t_gic: hyp imo1 00000001
+t_gic: hyp last 00000002
+t_gic: hyp masked 00000000
+t_gic: hyp fiq 00000001
+t_gic: hyp last f 0000000b
+t_gic: ich_vtr 90b80003
+t_gic: ich_vmcr 004c0008
+t_gic: icc_hsre 0000000f
+t_gic: ispendr0 00000008
+t_gic: ispendr1 00000100
+t_gic: isr 00000080
+t_gic: hppir1 00000003
+t_gic: hppir0 000003ff
+t_gic: iar0 g1 000003ff
+t_gic: iar1 a 00000003
+t_gic: rpr a 00000058
+t_gic: ap1r0 a 00000800
+t_gic: isactiver0 00000008
+t_gic: iar1 4 000003ff
+t_gic: hppir1 1 00000001
+t_gic: iar1 b 00000001
+t_gic: rpr b 00000048
+t_gic: ap1r0 b 00000a00
+t_gic: isr g0 00000040
+t_gic: iar0 c 0000000a
+t_gic: rpr c 00000028
+t_gic: ap0r0 c 00000020
+t_gic: rpr ab 00000058
+t_gic: rpr idle 000000ff
+t_gic: iar1 rest 00000004
+t_gic: iar1 rest 00000028
+t_gic: iar1 rest 000003ff
+t_gic: hppir1 pmr 00000029
+t_gic: iar1 pmr 000003ff
+t_gic: isr pmr 00000000
+t_gic: iar1 41 00000029
+t_gic: bpr1 4 00000004
+t_gic: iar1 bpr 00000001
+t_gic: iar1 bpr6 000003ff
+t_gic: bpr1 0 00000003
+t_gic: bpr0 0 00000002
+t_gic: ctlr eoimode 00008c02
+t_gic: iar1 d 00000028
+t_gic: rpr d 000000ff
+t_gic: isactiver1 d 00000100
+t_gic: hppir1 d 000003ff
+t_gic: iar1 d2 000003ff
+t_gic: isactiver1 dir 00000000
+t_gic: iar1 e 00000028
+t_gic: iar1 127 0000007f
+t_gic: ispendr1 cleared 00000000
+t_gic: iar1 none 000003ff
+t_gic: n_irq 00000001
+t_gic: n_fiq 00000001
+t_gic: order 00000128
+t_gic: order 00000209
+t_gic: order 00000418
+t_gic: order 00000300
+t_gic: isr wfi 00000040
+t_gic: n_fiq 44 00000002
+t_gic: order 44 0000022c
+t_gic: order 44 00000430
+t_gic: routed irq 00000001
+t_gic: routed last 00000029
+t_gic: routed fiq 00000001
+t_gic: routed last f 0000002c
+t_gic: icv pmr 00000000
+t_gic: icv iar1 000003ff
+t_gic: icv isr 00000000
+t_gic: sgi trap 00000001
+t_gic: sgi hsr 13e01418
+t_gic: sgi pending 00000000
+t_gic: tall1 trap 00000001
+t_gic: tall1 hsr 0fe03019
+t_gic: tall1 hppir0 000003ff
+t_gic: tall1 traps 00000001
+t_gic: tc hsr 0fe0104c
+t_gic: tc traps 00000002
+t_gic: pmr after 000000f8
+t_gic: iar1 after 000003ff
+DONE de4ef838

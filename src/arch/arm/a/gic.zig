@@ -456,6 +456,14 @@ pub const Gic = struct {
     /// The highest-priority interrupt that could be signalled, before the
     /// running-priority test (what GICC_HPPIR names), or SPURIOUS.
     fn best(self: *const Gic) u32 {
+        return self.bestUnder(self.pmr);
+    }
+
+    /// The highest-priority pending interrupt with a priority below `mask`.
+    /// ICC_HPPIRn reads it unmasked (0x100): QEMU's hppi ignores PMR, which
+    /// only gates the acknowledge and the IRQ/FIQ lines
+    /// (icc_hppi_can_preempt).
+    fn bestUnder(self: *const Gic, mask: u32) u32 {
         var id_best: u32 = SPURIOUS;
         var p_best: u32 = 0x100;
         for (0..W) |w| {
@@ -468,7 +476,7 @@ pub const Gic = struct {
                 const id: u32 = @as(u32, @intCast(w)) * 32 + bitn;
                 if (!self.groupEnabled(id)) continue;
                 const p = self.prio[id];
-                if (p >= self.pmr) continue;
+                if (p >= mask) continue;
                 if (p < p_best) {
                     p_best = p;
                     id_best = id;
@@ -479,7 +487,7 @@ pub const Gic = struct {
         // equal priority goes to the lower INTID.
         if (self.lpiCandidate()) |id| {
             const p = self.lpi.hpp_prio;
-            if (self.cpu_ctlr & 2 != 0 and p < self.pmr and p < p_best) id_best = id;
+            if (self.cpu_ctlr & 2 != 0 and p < mask and p < p_best) id_best = id;
         }
         return id_best;
     }
@@ -958,7 +966,7 @@ pub const Gic = struct {
             // ITLinesNumber; IDbits 16; A3V and No1N; no LPIs, no Security
             // Extensions.
             0x004 => (@as(u32, self.nirq) / 32 - 1) | (0xf << 19) | (1 << 24) | (1 << 25) | (@as(u32, @intFromBool(self.lpis)) << 17),
-            0x008 => 0x0300_043b,
+            0x008 => 0x0000_043b, // QEMU's gicv3_iidr
             else => return self.v3Read(off, size, false),
         };
         return (word >> @intCast(8 * (off & 3))) & sizeMask(size);
@@ -1016,7 +1024,7 @@ pub const Gic = struct {
         if (self.redistLpiRead(off, size)) |v| return v;
         const typer = self.redistTyper();
         return switch (off) {
-            0x0004 => 0x0300_043b,
+            0x0004 => 0x0000_043b,
             0x0008 => typer & sizeMask64(size),
             0x000c => typer >> 32,
             0x0014 => self.waker,
@@ -1054,7 +1062,7 @@ pub const Gic = struct {
 
     /// ICC_HPPIR0/1_EL1.
     pub fn iccHppir(self: *const Gic, g1: bool) u64 {
-        const id = self.best();
+        const id = self.bestUnder(0x100);
         if (id == SPURIOUS or self.isG1(id) != g1) return SPURIOUS;
         return id;
     }
@@ -2769,6 +2777,23 @@ test "GICv3 with 128 interrupts (mps3-an536): ITLinesNumber 3, the SPIs past 127
     // The default is QEMU's virt's 288.
     var v = testGicV3();
     try testing.expectEqual(8, Gic.distRead(&v, 0x004, 4) & 0x1f);
+}
+
+test "GICv3: GICD_IIDR is QEMU's gicv3_iidr, ICC_HPPIR1 names a pending interrupt PMR masks, IAR1 does not take it (PLAN.md M33 FT-2 stage 3)" {
+    var g = testGicV3();
+    try testing.expectEqual(0x43b, Gic.distRead(&g, 0x008, 4));
+    dw(&g, 0x000, 2);
+    g.iccSetIgrpen(true, 1);
+    dw(&g, 0x080 + 4, 0xffff_ffff);
+    dw(&g, 0x100 + 4, 1 << 9);
+    Gic.distWrite(&g, 0x400 + 41, 1, 0x60);
+    g.iccSetPmr(0x60);
+    dw(&g, 0x200 + 4, 1 << 9);
+    try testing.expectEqual(41, g.iccHppir(true));
+    try testing.expect(!g.irqOut());
+    try testing.expectEqual(SPURIOUS, g.iccAck(true));
+    g.iccSetPmr(0xf8);
+    try testing.expectEqual(41, g.iccAck(true));
 }
 
 test "two CPUs: an SGI from CPU 0 to CPU 1 carries its source, SPIs go where ITARGETSR says" {
