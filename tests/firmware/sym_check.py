@@ -259,18 +259,22 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 P2IM = os.path.join(ROOT, "firmware", "images", "fuzzware", "01-access-modeling-for-fuzzing", "p2im-unittests")
 P2IM_SUMS = os.path.join(HERE, "sym_p2im.sha256")
 P2IM_RUNS = 150
-P2IM_QUERIES = int(os.environ.get("SYM_P2IM_QUERIES", "80"))
-# The 0xff seed is tried for what it reaches itself and a few flips from it.
+# The target search's queries from the all-0x00 seed; the 0xff seed is
+# tried for what it reaches itself and a few flips from it.
+P2IM_QUERIES = 80
 P2IM_QUERIES_FF = 5
+# `flip`: S2's coverage-guided flip loop in this script instead (to compare).
 P2IM_MODE = os.environ.get("SYM_P2IM_MODE", "target")
 P2IM_SEED = 2048
 P2IM_INSNS = "3000000"
 LOOP_BOUND = 8
-# The cases reached, as measured (PLAN.md M33 FT-13 S2): image, testcase.
-# 32 of the 66, 17 of them by a solved input; the same with z3, whose
-# answers these polls do not need (their queries demand a few bits). Not
-# reached: the 13 interrupt cases (these machines raise none), the K64F
-# images, and reads behind a receive interrupt (PLAN.md).
+# The cases reached, as measured (PLAN.md M33 FT-13 S2, S3): image,
+# testcase. S2's flip loop: 32 of the 66, 17 of them by a solved input;
+# S3's target search: those and ARDUINO-SAM3-I2C's Read, 22 by a solved
+# input; the same with z3, whose answers these polls do not need (their
+# queries demand a few bits). Not reached: the 13 interrupt cases (these
+# machines raise none), the K64F images, and reads behind a receive
+# interrupt (PLAN.md; S4).
 P2IM_REACHED = {
     ("ARDUINO-F103-GPIO", "Read"),
     ("ARDUINO-F103-GPIO", "Set/Clear"),
@@ -280,6 +284,7 @@ P2IM_REACHED = {
     ("ARDUINO-SAM3-ADC", "Read"),
     ("ARDUINO-SAM3-DAC", "Write"),
     ("ARDUINO-SAM3-GPIO", "Read"),
+    ("ARDUINO-SAM3-I2C", "Read"),
     ("ARDUINO-SAM3-I2C", "Write"),
     ("ARDUINO-SAM3-PWM", "Write"),
     ("ARDUINO-SAM3-SPI", "Read"),
@@ -306,6 +311,8 @@ P2IM_REACHED = {
     ("SAM3-RIOT-USART", "Write"),
 }
 P2IM_EXPECT = {"none": P2IM_REACHED, "z3": P2IM_REACHED}
+if P2IM_MODE != "target":
+    P2IM_EXPECT = {k: v - {("ARDUINO-SAM3-I2C", "Read")} for k, v in P2IM_EXPECT.items()}
 
 
 def sums_bad():
@@ -599,7 +606,7 @@ def run_p2im(lb, tmp, z3, solver):
                 got.append(tc if "-seed" not in os.path.basename(inp) else f"{tc} (seed)")
                 if "-seed" not in os.path.basename(inp):
                     solved.add((tag, tc))
-        print(f"  {tag}: {runs} runs, {inputs} inputs, reached {got or '-'} of {[tc for tc, _ in cases]}", flush=True)
+        print(f"  {tag}: {runs} runs, {inputs} {'searches' if P2IM_MODE == 'target' else 'inputs'}, reached {got or '-'} of {[tc for tc, _ in cases]}", flush=True)
     want = P2IM_EXPECT[which]
     total = sum(len(c) for c in by.values())
     check(want <= reached, f"p2im ({which}): the {len(want)} recorded case(s) reached; "

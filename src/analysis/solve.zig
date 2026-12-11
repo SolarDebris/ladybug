@@ -915,15 +915,19 @@ pub const Concolic = struct {
                     n.* = g.value_ptr.n;
                 }
             }
-            // A branch side is asked once per expansion: its first run past
-            // the bound.
-            var here: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            // A branch side is asked at most twice per expansion: its first
+            // run past the bound that is a loop visit's first iteration,
+            // and its first that is a later one (`A -> B` through a loop
+            // needs a visit's second iteration flipped after the first went
+            // one way; every iteration of every poll loop asked spent the
+            // budget on polls -- measured on P2IM).
+            var here: std.AutoHashMapUnmanaged(u128, void) = .empty;
             defer here.deinit(self.gpa);
             var k = e.bound;
             while (k < n_path) : (k += 1) {
                 const it = self.tk.path.items[k];
                 if (it.kind != .branch or iters[k] > self.loop_bound) continue;
-                const key = it.pc << 1 | @intFromBool(!it.taken);
+                const key = @as(u128, @min(iters[k], 2)) << 64 | (it.pc << 1 | @intFromBool(!it.taken));
                 if ((try here.getOrPut(self.gpa, key)).found_existing) continue;
                 if (self.queries.items.len >= self.max_queries) {
                     res.stopped = .max_queries;
