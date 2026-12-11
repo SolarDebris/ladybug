@@ -263,6 +263,14 @@ pub fn inferSet(block: *const ir.Block, ld_index: usize, out: *[MAX_SET]u64) ?[]
     var tainted = [_]bool{false} ** 512;
     if (block.temps.items.len > tainted.len) return null;
     tainted[ld.dst.index()] = true;
+    // The temps that hold the loaded value itself (a copy, a zero
+    // extension no narrower than the load), not something made from it:
+    // only a compare of one of these with a constant says what the value
+    // is compared with. `lsls r3, r3, #27; bpl` computes Z from the
+    // shifted value -- a compare of that with 0, and no `value == 0`.
+    var exact = [_]bool{false} ** 512;
+    exact[ld.dst.index()] = true;
+    const ld_bytes: u32 = ld.mem.size.bytes();
 
     var n: usize = 0;
     var overflow = false;
@@ -274,19 +282,27 @@ pub fn inferSet(block: *const ir.Block, ld_index: usize, out: *[MAX_SET]u64) ?[]
         const inst = insts[i];
         const shape = ir.op.shapeOf(inst.op);
         var tainted_arg = false;
+        var exact_arg = false;
         var other_const: ?u64 = null;
         for (inst.args[0..shape.args]) |a| {
             if (a.isNone()) continue;
-            if (tainted[a.index()]) tainted_arg = true else if (constOf(block, a)) |c| other_const = c;
+            if (tainted[a.index()]) {
+                tainted_arg = true;
+                if (exact[a.index()]) exact_arg = true;
+            } else if (constOf(block, a)) |c| other_const = c;
         }
-        if (!tainted_arg) continue;
+        if (!tainted_arg) {
+            // Overwritten by something else: no longer the value.
+            if (!inst.dst.isNone() and inst.dst.index() < exact.len) exact[inst.dst.index()] = false;
+            continue;
+        }
         switch (inst.op) {
             .guest_st => if (!inst.args[1].isNone() and tainted[inst.args[1].index()]) {
                 stored_back = true;
             },
             .bit_and => and_seen = true,
             .setcond, .movcond, .brcond => {
-                if ((inst.cond == .eq or inst.cond == .ne) and other_const != null) {
+                if ((inst.cond == .eq or inst.cond == .ne) and other_const != null and exact_arg) {
                     var dup = false;
                     for (out[0..n]) |v| {
                         if (v == other_const.?) dup = true;
@@ -301,7 +317,17 @@ pub fn inferSet(block: *const ir.Block, ld_index: usize, out: *[MAX_SET]u64) ?[]
             },
             else => {},
         }
-        if (!inst.dst.isNone() and taintsForward(inst.op)) tainted[inst.dst.index()] = true;
+        if (!inst.dst.isNone()) {
+            if (taintsForward(inst.op)) tainted[inst.dst.index()] = true;
+            const keeps = switch (inst.op) {
+                .mov => true,
+                .ext32u, .extu_i32_i64, .extrl_i64_i32 => ld_bytes <= 4,
+                .ext16u => ld_bytes <= 2,
+                .ext8u => ld_bytes <= 1,
+                else => false,
+            };
+            exact[inst.dst.index()] = keeps and !inst.args[0].isNone() and exact[inst.args[0].index()];
+        }
     }
 
     // A set model only when the value is compared to constants and not masked
@@ -696,6 +722,62 @@ test "equality compares infer a value set" {
     try testing.expectEqual(0xaa, set[1]);
     // infer() defers the set to inferSet, so it returns null here.
     try testing.expect(infer(&block, B.ldIndex(&block)) == null);
+}
+
+test "inferSet: a compare of a shifted value is not a compare of the value (ldrb; lsls #27; bpl)" {
+    // The M24 bug M33 FT-13 S4 found: Thumb's `ldrb r3, [r2]; lsls r3,
+    // r3, #27; bpl` tests bit 4, and the shift's Z flag -- a setcond of
+    // the shifted value with 0 -- was taken for `value == 0`: `set [0x0]`,
+    // which pins the read to 0 and the bit is never set.
+    {
+        var block = ir.Block.init(testing.allocator);
+        defer block.deinit();
+        const v = try B.read(&block);
+        const res = try block.newTemp(.i32);
+        const nf = try block.newTemp(.i32);
+        const zf = try block.newTemp(.i32);
+        const pl = try block.newTemp(.i32);
+        const zero = try block.constant(.i32, 0);
+        const l = try block.newLabel();
+        try block.binop(.shl, .i32, res, v, try block.constant(.i32, 27));
+        try block.binop(.shr, .i32, nf, res, try block.constant(.i32, 31));
+        try block.setcond(.i32, .eq, zf, res, zero);
+        try block.binop(.bit_xor, .i32, pl, nf, try block.constant(.i32, 1));
+        try block.brcond(.i32, .ne, pl, zero, l);
+        try block.setLabel(l);
+        try block.exitTb(0);
+        var out: [MAX_SET]u64 = undefined;
+        try testing.expect(inferSet(&block, B.ldIndex(&block), &out) == null);
+    }
+    // A copy of the value is still the value.
+    {
+        var block = ir.Block.init(testing.allocator);
+        defer block.deinit();
+        const v = try B.read(&block);
+        const c = try block.newTemp(.i32);
+        const l = try block.newLabel();
+        try block.mov(.i32, c, v);
+        try block.brcond(.i32, .eq, c, try block.constant(.i32, 0x55), l);
+        try block.setLabel(l);
+        try block.exitTb(0);
+        var out: [MAX_SET]u64 = undefined;
+        const set = inferSet(&block, B.ldIndex(&block), &out).?;
+        try testing.expectEqualSlices(u64, &.{0x55}, set);
+    }
+    // Arithmetic on it, then a compare: not the value's either.
+    {
+        var block = ir.Block.init(testing.allocator);
+        defer block.deinit();
+        const v = try B.read(&block);
+        const d = try block.newTemp(.i32);
+        const l = try block.newLabel();
+        try block.binop(.add, .i32, d, v, try block.constant(.i32, 3));
+        try block.brcond(.i32, .eq, d, try block.constant(.i32, 0), l);
+        try block.setLabel(l);
+        try block.exitTb(0);
+        var out: [MAX_SET]u64 = undefined;
+        try testing.expect(inferSet(&block, B.ldIndex(&block), &out) == null);
+    }
 }
 
 test "an ignored value infers nothing (keep fuzzing)" {
