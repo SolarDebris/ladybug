@@ -1,0 +1,58 @@
+t_timer: cntfrq 03b9aca0
+t_timer: cnthctl 00000003
+t_timer: cntkctl 00000000
+t_timer: cntvoff 00000000
+t_timer: cntvoff 00000000
+t_timer: cntvoff w 00000001
+t_timer: cntvoff w 000003e8
+t_timer: cnthp_ctl 00000001
+t_timer: isr before 00000000
+t_timer: spins 0000004a
+t_timer: cnthp_ctl fired 00000005
+t_timer: cnthp_tval fffffd5e
+t_timer: isr fired 00000080
+t_timer: ispendr0 04000000
+t_timer: isr imask 00000000
+t_timer: ispendr0 imask 00000000
+t_timer: iar1 0000001a
+t_timer: cnthp_cval 00000000
+t_timer: cnthp_cval 00000190
+t_timer: hyp_irqs 00000001
+t_timer: seen 0000021a
+t_timer: seen 00000605
+t_timer: late 000003a8
+t_timer: cntp_ctl 00000000
+t_timer: n_irq 00000001
+t_timer: woke 000002cd
+t_timer: seen 0000011e
+t_timer: seen 00000505
+t_timer: cntp_ctl past 00000007
+t_timer: cntp_tval past ffffe94a
+t_timer: isr past 00000000
+t_timer: pct-vct 00000000
+t_timer: pct-vct 000003e7
+t_timer: cntv_cval 00000000
+t_timer: cntv_cval 000007d0
+t_timer: cntv_tval 000007c5
+t_timer: late v 0000081b
+t_timer: seen v 0000011b
+t_timer: seen v 00000505
+t_timer: pct trap 00000001
+t_timer: pct hsr 13e0041d
+t_timer: ptimer trap 00000002
+t_timer: ptimer hsr 0fe23805
+t_timer: pcval trap 00000003
+t_timer: pcval hsr 13e218dc
+t_timer: virt traps 00000003
+t_timer: pl1pcten traps 00000004
+t_timer: pl1pcten hsr 0fe03824
+t_timer: cntfrq svc 03b9aca0
+t_timer: undefs 00000001
+t_timer: cntv_ctl r 00000000
+t_timer: ispendr0 r 00000000
+t_timer: hppir1 r 000003ff
+t_timer: routed 00000001
+t_timer: late r 000003a3
+t_timer: seen r 0000021b
+t_timer: seen r 00000505
+DONE 0cd235a5

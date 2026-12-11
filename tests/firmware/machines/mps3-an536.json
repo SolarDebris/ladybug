@@ -1,8 +1,9 @@
 {
   "name": "mps3-an536",
-  "description": "ARM MPS3 with the AN536 FPGA image: a Cortex-R52 (ARMv8-R AArch32: Hyp mode, the PMSAv8-32 MPUs of EL1 and EL2, 16 regions each), as qemu-system-arm -M mps3-an536 boots an ELF on its first core: at the entry in Hyp mode, every MPU off (the second core stays powered off and is not modelled). The ATCM (32 KiB) at 0, the QSPI flash (8 MiB, as RAM) at 0x08000000, BRAM (512 KiB) at 0x10000000, the first 256 MiB of DDR at 0x20000000 (QEMU's loader_start), the core's TCMs at 0xee000000, 0xee100000 and 0xee200000, its private 4 KiB of RAM at 0xe7c01000. UART0, the core's own CMSDK APB UART, at 0xe7c00000, polled. No GICv3 or generic timer yet (PLAN.md M33 FT-2 stage 3); the rest reads as zero and is logged. For tests/firmware/arch/r52.",
+  "description": "ARM MPS3 with the AN536 FPGA image: a Cortex-R52 (ARMv8-R AArch32: Hyp mode, the PMSAv8-32 MPUs of EL1 and EL2, 16 regions each), as qemu-system-arm -M mps3-an536 boots an ELF on its first core: at the entry in Hyp mode, every MPU off (the second core stays powered off and is not modelled). The ATCM (32 KiB) at 0, the QSPI flash (8 MiB, as RAM) at 0x08000000, BRAM (512 KiB) at 0x10000000, the first 256 MiB of DDR at 0x20000000 (QEMU's loader_start), the core's TCMs at 0xee000000, 0xee100000 and 0xee200000, its private 4 KiB of RAM at 0xe7c01000. UART0, the core's own CMSDK APB UART, at 0xe7c00000, polled. The GICv3 with QEMU's 128 interrupts (NUM_SPIS 96 and the 32 private ones): the distributor at 0xf0000000, the core's redistributor at 0xf0100000; the generic timer at QEMU's 62.5 MHz on PPIs 30 (physical), 27 (virtual) and 26 (Hyp). Time is QEMU's under -icount shift=4: 16 ns an instruction, one tick of the counter. The rest reads as zero and is logged. For tests/firmware/arch/r52 (PLAN.md M33 FT-2 stage 3).",
   "arch": "armv7a",
   "cpu": "cortex-r52",
+  "timebase": { "tick_ns": 16, "count_hz": 62500000 },
   "memory": [
     { "name": "atcm", "kind": "ram", "base": "0x00000000", "size": "32K" },
     { "name": "qspi", "kind": "ram", "base": "0x08000000", "size": "8M" },
@@ -14,6 +15,7 @@
     { "name": "ctcm0", "kind": "ram", "base": "0xee200000", "size": "32K" }
   ],
   "flash": "ddr",
+  "interrupt_controller": { "kind": "gicv3", "base": "0xf0000000", "redist_base": "0xf0100000", "irqs": 128 },
   "peripherals": [
     { "name": "uart0", "plugin": "../../../plugins/cmsdk_uart.lua", "model": "cmsdk-uart", "base": "0xe7c00000", "size": "0x1000" }
   ],

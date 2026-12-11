@@ -176,7 +176,7 @@ pub const Config = struct {
     /// The GIC: a GICv2's distributor and CPU interface, or with `v3` a
     /// GICv3's distributor and this core's redistributor (`cpu`), whose
     /// CPU interface is the ICC_* system registers.
-    gic: ?struct { v3: bool = false, dist: u32, cpu: u32 } = null,
+    gic: ?struct { v3: bool = false, dist: u32, cpu: u32, irqs: u16 = gic_mod.N } = null,
     /// Text traces carry the SIMD&FP registers, FPCR and FPSR too (the
     /// machine file names an "fpu").
     trace_fp: bool = false,
@@ -595,7 +595,7 @@ pub const Cpu = struct {
             // QEMU's virt,secure=on: it asks whether an access is Secure.
             const n: gic_mod.Notify = .{ .ctx = self, .func = gicNotify, .secure = if (cfg.el_max == 3 and !g.v3) gicSecure else null };
             self.gic = if (g.v3)
-                try gic_mod.Gic.createV3(gpa, space, g.dist, g.cpu, n, cfg.cpus)
+                try gic_mod.Gic.createV3Irqs(gpa, space, g.dist, g.cpu, n, cfg.cpus, g.irqs)
             else
                 try gic_mod.Gic.createFor(gpa, space, g.dist, g.cpu, n, cfg.cpus);
         }

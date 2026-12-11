@@ -258,7 +258,9 @@ pub const Machine = struct {
     /// and GICV (QEMU's virt,virtualization=on: 0x08030000, 0x08040000; the
     /// maintenance interrupt PPI 25; PLAN.md M25 EL-1); a GICv3 may have
     /// `"its_base"`, an ITS there and LPIs in every redistributor (QEMU's
-    /// virt,gic-version=3: 0x08080000; PLAN.md M29 CV-1); RISC-V: `{ "kind": "clint", "base": <ACLINT> }`, or `{
+    /// virt,gic-version=3: 0x08080000; PLAN.md M29 CV-1); a GICv3 may
+    /// have `"irqs"`, its interrupt count (QEMU's num-irq; 288 without,
+    /// mps3-an536's 128: PLAN.md M33 FT-2 stage 3); RISC-V: `{ "kind": "clint", "base": <ACLINT> }`, or `{
     /// "kind": "plic", "base": <PLIC>, "clint_base": <ACLINT> }` -- with a
     /// PLIC a peripheral's `"irq": n` is its source n), the boot convention ("bare"
     /// or "linux"), and whether the vectors start high (SCTLR.V at reset).
@@ -323,7 +325,7 @@ pub const Machine = struct {
 
     pub const Timebase = struct { tick_ns: u32, count_hz: u64, boot_ticks: u32 = 0 };
 
-    pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null, redist_base: ?u64 = null, clint_base: ?u64 = null, msi_base: ?u64 = null, hyp_base: ?u64 = null, vcpu_base: ?u64 = null, its_base: ?u64 = null };
+    pub const InterruptController = struct { kind: IcKind, base: u64, cpu_base: ?u64 = null, redist_base: ?u64 = null, clint_base: ?u64 = null, msi_base: ?u64 = null, hyp_base: ?u64 = null, vcpu_base: ?u64 = null, its_base: ?u64 = null, irqs: ?u32 = null };
     /// `microvm`: x86, QEMU's microvm board's interrupt controllers in
     /// the core -- the i8259 pair, the IOAPIC (0xfec00000) and the local
     /// APIC at `base` (0xfee00000) -- with a peripheral's `"irq": n` its
@@ -668,6 +670,15 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             .vcpu_base = try optNumber(o, "vcpu_base", diag),
             .its_base = try optNumber(o, "its_base", diag),
         };
+        // A GICv3's interrupts, SGIs and PPIs included (QEMU's `num-irq`): a
+        // multiple of 32, 64 to 288; 288 (QEMU's virt board's) without.
+        if (try optNumber(o, "irqs", diag)) |n| {
+            if (n < 64 or n > 288 or n % 32 != 0 or m.interrupt_controller.?.kind != .gicv3) {
+                diag.set("interrupt_controller.irqs (a GICv3's: a multiple of 32, 64 to 288)", .{});
+                return Error.BadValue;
+            }
+            m.interrupt_controller.?.irqs = @intCast(n);
+        }
     }
     if (try optString(obj, "boot", diag)) |v| m.boot = std.meta.stringToEnum(Machine.Boot, v) orelse {
         diag.set("boot", .{});
@@ -1555,6 +1566,28 @@ test "cpu_index is the AArch32 A and R profiles'; any other architecture refuses
     }) |src| {
         try testing.expectError(Error.BadValue, parse(testing.allocator, src, &diag));
         try testing.expectEqualStrings("cpu_index (the AArch32 A and R profiles' alone: armv4t, armv5te, armv7a)", diag.fieldName());
+    }
+}
+
+test "a GICv3's interrupt count: a multiple of 32, 64 to 288, a GICv3's alone (PLAN.md M33 FT-2 stage 3)" {
+    var diag = Diagnostic{};
+    var a = try parse(testing.allocator,
+        \\{ "arch": "armv7a", "cpu": "cortex-r52", "memory": [],
+        \\  "interrupt_controller": { "kind": "gicv3", "base": "0xf0000000", "redist_base": "0xf0100000", "irqs": 128 } }
+    , &diag);
+    try testing.expectEqual(@as(?u32, 128), a.interrupt_controller.?.irqs);
+    a.deinit();
+    for ([_][]const u8{
+        \\{ "arch": "armv7a", "memory": [], "interrupt_controller": { "kind": "gicv3", "base": 0, "irqs": 100 } }
+        ,
+        \\{ "arch": "armv7a", "memory": [], "interrupt_controller": { "kind": "gicv3", "base": 0, "irqs": 320 } }
+        ,
+        \\{ "arch": "armv7a", "memory": [], "interrupt_controller": { "kind": "gicv3", "base": 0, "irqs": 32 } }
+        ,
+        \\{ "arch": "armv7a", "memory": [], "interrupt_controller": { "kind": "gicv2", "base": 0, "irqs": 128 } }
+    }) |src| {
+        try testing.expectError(Error.BadValue, parse(testing.allocator, src, &diag));
+        try testing.expectEqualStrings("interrupt_controller.irqs (a GICv3's: a multiple of 32, 64 to 288)", diag.fieldName());
     }
 }
 

@@ -113,7 +113,7 @@ _vectors:
     b dabt_v
     b .
     b irq_v
-    b .          @ fiq
+    b fiq_v
 undef_v:
     sub sp, sp, #68
     stmia sp, {r0-r12}
@@ -141,6 +141,12 @@ irq_v:
     sub sp, sp, #68
     stmia sp, {r0-r12}
     mov r1, #5
+    b exc_common
+fiq_v:
+    sub lr, lr, #4
+    sub sp, sp, #68
+    stmia sp, {r0-r12}
+    mov r1, #6
 exc_common:
     add r0, sp, #52
     stmia r0, {sp, lr}^

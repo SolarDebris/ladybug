@@ -1,6 +1,6 @@
 #include "rt.h"
 u32 g_sum = 0x1badb002u;
-volatile u32 n_undef, n_pabt, n_dabt, n_irq, n_hyp;
+volatile u32 n_undef, n_pabt, n_dabt, n_irq, n_fiq, n_hyp;
 volatile u32 last_fsr, last_far, last_hsr, last_hoff, last_hfar, last_hpfar;
 volatile u32 pabt_resume;
 static void mix(u32 v) { g_sum = ((g_sum << 5) | (g_sum >> 27)) ^ v; g_sum += 0x9e3779b9u; }
@@ -28,6 +28,7 @@ void __attribute__((weak)) undef_c(u32 *f) {
 }
 void __attribute__((weak)) svc_c(u32 *f) { (void)f; }
 void __attribute__((weak)) irq_c(u32 *f) { (void)f; n_irq++; }
+void __attribute__((weak)) fiq_c(u32 *f) { (void)f; n_fiq++; }
 void __attribute__((weak)) pabt_c(u32 *f) {
     last_fsr = MRC(0, 5, 0, 1);
     last_far = MRC(0, 6, 0, 2);
@@ -47,7 +48,8 @@ void exc_c(u32 *f, u32 n) {
     case 2: svc_c(f); break;
     case 3: pabt_c(f); break;
     case 4: dabt_c(f); break;
-    default: irq_c(f); break;
+    case 5: irq_c(f); break;
+    default: fiq_c(f); break;
     }
 }
 

@@ -131,7 +131,19 @@ command queue and device, collection and translation tables, as QEMU's
 does. On a core with EL2 the GICv3 has its virtual CPU interface (the
 ICH_*_EL2 registers, ICV_* for EL1 under HCR_EL2.IMO/FMO, the maintenance
 interrupt on PPI 25) -- `machines/virt-a57-gicv3-el2-linux.json` runs KVM
-on it.
+on it. A GICv3's `"irqs"` is its interrupt count, SGIs and PPIs included
+(QEMU's `num-irq`: a multiple of 32, 64 to 288; 288 without): the
+distributor's ITLinesNumber, and its registers past the count RAZ/WI.
+
+`cortex-r52` (`"arch": "armv7a"`) is ARMv8-R AArch32 as QEMU has it:
+reset in Hyp mode, PMSAv8-32 MPUs at EL1 and EL2 (EL2's the second stage
+under HCR.VM), and with a `"gicv3"` (the one A-profile core that takes
+one) the AArch32 ICC registers in CP15 (the ICH ones in Hyp mode, ICV for
+EL1 under HCR.IMO/FMO), IRQ and FIQ routed to Hyp mode by HCR.IMO/FMO,
+and the generic timer with Hyp mode's timer (PPI 26), CNTHCTL and
+CNTVOFF. `tests/firmware/machines/mps3-an536.json` is QEMU's mps3-an536
+on its first core (the GICv3 with 128 interrupts, a `timebase` for
+`-icount shift=4`).
 
 An `"armv8a"` or `"armv7a"` machine with `"boot": "linux"`, one core and
 no `bios` starts from reset as QEMU's `-kernel` does: QEMU's boot stub at

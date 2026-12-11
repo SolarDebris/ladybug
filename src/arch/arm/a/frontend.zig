@@ -62,17 +62,29 @@ pub fn create(b: *Setup) session.Error!*Cpu {
     // -icount turn list has core 0's first turn start at the stub and run
     // through it (PLAN.md M30 EX-4).
     const stub = desc.boot == .linux and (desc.cpus == 1 or desc.timebase != null);
-    if (desc.interrupt_controller) |ic| if (ic.kind == .gicv3) {
-        return b.fail("{s}: a GICv3 needs an AArch64 core", .{opts.machine_path});
+    // A GICv3 on the A profile: the Cortex-R52's (Hyp mode and the AArch32
+    // ICC registers; PLAN.md M33 FT-2 stage 3) alone.
+    if (desc.interrupt_controller) |ic| if (ic.kind == .gicv3 and !model.el2) {
+        return b.fail("{s}: a GICv3 needs an AArch64 core or the Cortex-R52", .{opts.machine_path});
     };
     const cpu = Cpu.create(b.gpa, &b.s.sys.space, emu.cpumixin.timed(cpu_mod.Config, desc.timebase, .{
         .model = model,
         .high_vectors = desc.high_vectors,
         .vic_base = if (desc.interrupt_controller) |ic| (if (ic.kind == .pl190) @as(u32, @truncate(ic.base)) else null) else null,
-        .gic = if (desc.interrupt_controller) |ic| (if (ic.kind == .gicv2) .{
-            .dist = @truncate(ic.base),
-            .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000),
-        } else null) else null,
+        .gic = if (desc.interrupt_controller) |ic| switch (ic.kind) {
+            .gicv2 => .{
+                .dist = @truncate(ic.base),
+                .cpu = @truncate(ic.cpu_base orelse ic.base + 0x10000),
+            },
+            // mps3-an536's layout: the redistributor 1 MiB above.
+            .gicv3 => .{
+                .v3 = true,
+                .dist = @truncate(ic.base),
+                .cpu = @truncate(ic.redist_base orelse ic.base + 0x100000),
+                .irqs = @intCast(ic.irqs orelse 288),
+            },
+            else => null,
+        } else null,
         .fault_log = opts.fault_log,
         .stop_on_fault = opts.stop_on_fault,
         .console = opts.console,
