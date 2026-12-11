@@ -9609,6 +9609,18 @@ and are kept, so they have gaps.
   -- a rebuild of an385-net in another checkout gives 4da3a85d..., not
   the pinned 58641593..., from the same sources. client.c's build maps
   both; the others' pins would move if mapped the same.
+  *Ethernet's proofreading and gate (2026-12-10):* slice independence
+  holds (a frame leaves at its sending store's accessClock, both MACs
+  read the frame at the doorbell; six quanta down to 41 ns with RX
+  polled every 7 instructions identical), replay complete, the unlinked
+  port unchanged, the client's pin reproducible from another directory.
+  Minor, open: endLogs flushes frames still on a busy line into the pcap
+  stamped after the set's end; link-eth skips whole when only the F407
+  image is missing (the AN385 parts could run); the F407 replay compares
+  no console or stop. The full gate on 9ffb434 (against 4f3254e's
+  ReleaseFast): every check passed but unit's solver-timeout test again
+  (passes alone, under CPU load and in the gate's unit check alone; its
+  steps now fail with named errors to find which).
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
