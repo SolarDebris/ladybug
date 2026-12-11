@@ -55,7 +55,7 @@
 extern "C" {
 #endif
 
-#define LB_API_VERSION 3u
+#define LB_API_VERSION 4u
 
 /* The version of the library actually linked. */
 uint32_t lb_api_version(void);
@@ -439,6 +439,23 @@ lb_status lb_reg_last_change_json(lb_machine *m, const char *name, uint64_t max_
 lb_status lb_dataflow_begin(lb_machine *m, const char *spec_json);
 lb_status lb_dataflow_json(lb_machine *m, const char **json);
 lb_status lb_dataflow_end(lb_machine *m);
+
+/* -- concolic queries (API version 4) ----------------------------------------
+ *
+ * Which input takes a branch the other way, or reaches an address
+ * (docs/json.md, `ladybug.solve/1`; PLAN.md M33 FT-13): from where the
+ * machine is, a run with the sources symbolic, then the query (`flip`) or
+ * the generational search (`target`), every answer replayed. `spec_json`:
+ *   {"dir": "/tmp/q", "sources": ["fuzz"], "flip": "0x800#2",
+ *    "max_insns": 1000000, "timeout_ms": 10000, "solver": "none"}
+ *   {"dir": "/tmp/q", "target": "0x900", "max_queries": 1000, "loop_bound": 8}
+ * `dir` (required) gets the queries, the answers and solve.json; `solver`
+ * a command (z3 answers in one process) or "none" (the in-tree
+ * enumeration), by default $LADYBUG_SMT, else z3, bitwuzla or cvc5 on the
+ * PATH. The runs are quiet. The machine is left where the last run
+ * stopped -- at the target, if reached, with the reaching input as its
+ * fuzz input. Refused while a data-flow query or a timeline is on. */
+lb_status lb_solve(lb_machine *m, const char *spec_json, const char **json);
 
 #ifdef __cplusplus
 }

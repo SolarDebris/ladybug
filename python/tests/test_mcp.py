@@ -363,6 +363,47 @@ def test_dataflow_where_the_string_goes(hub):
     assert "source" in err
 
 
+SYM_IMAGE = os.path.join(REPO, "tests", "firmware", "fuzz", "arch", "build", "fz-sym-cm.elf")
+SYM_MACHINE = os.path.join(REPO, "tests", "firmware", "fuzz", "machines", "fz-heap-cm.json")
+
+
+def test_solve_flip_and_target(hub, lb):
+    """M33 FT-13 S3: `solve` on sym.c's checks (a*3+b == 0x1fe cmplog
+    cannot pass) from an all-zero input: the target search reaches
+    win_lin by the in-tree enumeration and leaves the machine there; a
+    flip of check_lin's branch is answered and replayed."""
+    if lb.api_version() < 4:
+        pytest.skip("the library is older than C API version 4")
+    if not os.path.exists(SYM_IMAGE):
+        pytest.skip("no fz-sym-cm.elf: make in tests/firmware/fuzz/arch")
+    ok(hub, "open", machine=SYM_MACHINE, image=SYM_IMAGE, input_hex="00" * 16, report=False)
+    assert ok(hub, "run", until_pc="main")["stop"]["symbol"] == "main"
+    ok(hub, "snapshot", action="save", name="main")
+    r = ok(hub, "solve", reach="win_lin", solver="none", max_insns=200000)
+    s = r["solve"]
+    assert s["schema"] == "ladybug.solve/1"
+    se = s["search"]
+    assert se["reached"] and se["symbol"] == "win_lin" and se["by_query"] is not None, se
+    assert se["flips"]["sat_missed"] == 0 and se["flips"]["failed"] == 0 and se["flips"]["sat_reached"] >= 1
+    assert os.path.exists(se["input"])
+    # The machine is at the target, the answer its input.
+    assert r["symbol"] == "win_lin" and ok(hub, "status")["pc"] == r["pc"]
+    win = s["queries"][se["by_query"]]
+    assert win["replay"]["verdict"] == "reached" and win["changed"]
+    # From the same start: check_lin's branch flipped.
+    ok(hub, "snapshot", action="restore", name="main")
+    lin = [x for x in s["path"]["listed"] if x["kind"] == "branch" and (x["symbol"] or "").startswith("check_lin+")]
+    assert lin, s["path"]
+    f = ok(hub, "solve", flip=f"{lin[-1]['pc']}#{lin[-1]['occurrence']}", solver="none", max_insns=200000)["solve"]
+    q = f["queries"][0]
+    assert q["result"] == "sat" and q["replay"]["verdict"] == "reached" and f["search"] is None, q
+    # Asked wrongly: said so.
+    _, err = call(hub, "solve", flip="check_lin", reach="win_lin")
+    assert "one of flip" in err
+    _, err = call(hub, "solve", reach="win_lin", sources=["disk"])
+    assert "source" in err
+
+
 def test_fork_compare_keep(hub):
     if not hasattr(os, "fork"):
         pytest.skip("no os.fork")

@@ -12,7 +12,11 @@ branch (the last on the path in check_lin, check_crc, check_rec) is
 flipped with `--sym-flip`, and every answer is replayed: in the run
 (`replay: reached`, the branch the other way) and again by a plain `emu
 --restore SNAP --input ANSWER` that must reach the check's win_* function
-(`--snapshot-at pc=`), which the seed does not.
+(`--snapshot-at pc=`), which the seed does not. Then (S3) each win_* as
+`--sym-target` from the all-zero seed: the generational search alone
+finds the input, every query counted (none sat+missed or failed), and
+the reaching input, run alone, reaches the function -- with the
+enumeration check_crc's is not found (its query no-solver, exit 5).
 
   (default)  the in-tree enumeration (`--solver none`), from an all-zero
              seed: check_lin's two bytes and check_rec's checksum byte
@@ -161,6 +165,44 @@ def run_arch(lb, tag, machine, image, tmp, z3, solver):
             continue
         check(reaches(lb, machine, image, snap, q["input"], win, tmp),
               f"{tag} {name}: the answer, run alone from the snapshot, reaches {win}")
+    for name, fn, win in CHECKS:
+        target_case(lb, tag, machine, image, snap, tmp, z3, solver, name, win)
+
+
+def target_case(lb, tag, machine, image, snap, tmp, z3, solver, name, win):
+    """`--sym-target win_*` from the all-zero seed: the search alone finds
+    the input (S3). Every query counted, none sat+missed or failed; the
+    reaching input, run alone, reaches the function. The enumeration
+    cannot answer the CRC (32 bits): the search ends with nothing left
+    to flip, exit 5, its no-solver queries kept."""
+    seed = os.path.join(tmp, f"{tag}-zero.bin")
+    with open(seed, "wb") as f:
+        f.write(ZERO)
+    d = os.path.join(tmp, f"{tag}-target-{name}")
+    p = emu(lb, machine, image, ["--restore", snap, "--input", seed, "--max-insns", "200000", "--sym", "fuzz",
+                                 "--sym-target", win, "--solve", d, "--solver", solver if z3 else "none"])
+    try:
+        rep = json.load(open(os.path.join(d, "solve.json")))
+        s = rep["search"]
+    except (OSError, ValueError, KeyError):
+        check(False, f"{tag} target {win}: no report ({p.returncode}) {p.stderr[-300:]}")
+        return
+    fl = s["flips"]
+    want = z3 or name != "crc"
+    summary = (f"{s['stopped']} after {s['runs']} run(s), {len(rep['queries'])} query(ies): "
+               + ", ".join(f"{v} {k}" for k, v in fl.items() if v) + f" (exit {p.returncode})")
+    check(fl["sat_missed"] == 0 and fl["failed"] == 0 and fl["sat_reached"] > 0,
+          f"{tag} target {win}: every answer replays, none failed: {summary}")
+    if not want:
+        check(p.returncode == 5 and not s["reached"] and s["stopped"] == "exhausted" and fl["no_solver"] > 0,
+              f"{tag} target {win} by the enumeration: not reached, the CRC's query no-solver: {summary}")
+        return
+    ok = check(p.returncode == 0 and s["reached"] and s["by_query"] is not None and s["input"],
+               f"{tag} target {win} from the zero seed: reached by a solved input "
+               f"(generation {s['generation']}): {summary}")
+    if ok:
+        check(reaches(lb, machine, image, snap, s["input"], win, tmp),
+              f"{tag} target {win}: the search's input, run alone from the snapshot, reaches it")
 
 
 # An MMIO model on the packet's data register: what a load reads is the
@@ -217,14 +259,22 @@ ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 P2IM = os.path.join(ROOT, "firmware", "images", "fuzzware", "01-access-modeling-for-fuzzing", "p2im-unittests")
 P2IM_SUMS = os.path.join(HERE, "sym_p2im.sha256")
 P2IM_RUNS = 150
+# The target search's queries from the all-0x00 seed; the 0xff seed is
+# tried for what it reaches itself and a few flips from it.
+P2IM_QUERIES = 80
+P2IM_QUERIES_FF = 5
+# `flip`: S2's coverage-guided flip loop in this script instead (to compare).
+P2IM_MODE = os.environ.get("SYM_P2IM_MODE", "target")
 P2IM_SEED = 2048
 P2IM_INSNS = "3000000"
 LOOP_BOUND = 8
-# The cases reached, as measured (PLAN.md M33 FT-13 S2): image, testcase.
-# 32 of the 66, 17 of them by a solved input; the same with z3, whose
-# answers these polls do not need (their queries demand a few bits). Not
-# reached: the 13 interrupt cases (these machines raise none), the K64F
-# images, and reads behind a receive interrupt (PLAN.md).
+# The cases reached, as measured (PLAN.md M33 FT-13 S2, S3): image,
+# testcase. S2's flip loop: 32 of the 66, 17 of them by a solved input;
+# S3's target search: those and ARDUINO-SAM3-I2C's Read, 22 by a solved
+# input; with z3 also ARDUINO-F103-ADC's Read (34, 23 solved; S2's z3
+# reached S2's 32, its answers not needed by these polls). Not reached:
+# the 13 interrupt cases (these machines raise none), the K64F images,
+# and reads behind a receive interrupt (PLAN.md; S4).
 P2IM_REACHED = {
     ("ARDUINO-F103-GPIO", "Read"),
     ("ARDUINO-F103-GPIO", "Set/Clear"),
@@ -234,6 +284,7 @@ P2IM_REACHED = {
     ("ARDUINO-SAM3-ADC", "Read"),
     ("ARDUINO-SAM3-DAC", "Write"),
     ("ARDUINO-SAM3-GPIO", "Read"),
+    ("ARDUINO-SAM3-I2C", "Read"),
     ("ARDUINO-SAM3-I2C", "Write"),
     ("ARDUINO-SAM3-PWM", "Write"),
     ("ARDUINO-SAM3-SPI", "Read"),
@@ -259,7 +310,9 @@ P2IM_REACHED = {
     ("SAM3-RIOT-TIMER", "Read"),
     ("SAM3-RIOT-USART", "Write"),
 }
-P2IM_EXPECT = {"none": P2IM_REACHED, "z3": P2IM_REACHED}
+P2IM_EXPECT = {"none": P2IM_REACHED, "z3": P2IM_REACHED | {("ARDUINO-F103-ADC", "Read")}}
+if P2IM_MODE != "target":
+    P2IM_EXPECT = {k: v - {("ARDUINO-SAM3-I2C", "Read"), ("ARDUINO-F103-ADC", "Read")} for k, v in P2IM_EXPECT.items()}
 
 
 def sums_bad():
@@ -456,6 +509,69 @@ def search(lb, machine, elf, cases, tmp, solver, counts, bad):
     return found, runs, len(queue)
 
 
+FLIP_NAMES = {"sat_reached": "sat+reached", "sat_missed": "sat+missed", "unsat": "unsat", "no_solver": "no-solver",
+              "failed": "failed", "unknown": "other", "timeout": "other"}
+
+
+def target_search(lb, machine, elf, cases, tmp, solver, counts, bad):
+    """`emu --sym-target` per case (S3): each alternative of its
+    requirement whole as the target (`--sym-target A,B,...`: its addresses
+    in that order), from the all-0x00 seed (at most P2IM_QUERIES queries)
+    and then the all-0xff one (P2IM_QUERIES_FF); the reaching input
+    confirmed by its own instruction trace in order -- a search that says
+    reached and a trace that disagrees is a failure. Returns ({testcase:
+    input}, runs, searches)."""
+    tag = os.path.basename(elf)[:-4]
+    seeds = []
+    for name, byte in (("00", 0), ("ff", 0xff)):
+        s = os.path.join(tmp, f"{tag}-seed{name}.bin")
+        with open(s, "wb") as f:
+            f.write(bytes([byte]) * P2IM_SEED)
+        seeds.append((name, s))
+    found, runs, searches = {}, 0, 0
+    for tc, alts in cases.items():
+        # Each alternative whole as the target: `--sym-target A,B,...`
+        # is reached when its addresses run in that order.
+        for alt in alts:
+            if tc in found:
+                break
+            t = ",".join(hex(a) for a in alt)
+            for sname, seed in seeds:
+                d = os.path.join(tmp, f"{tag}-t{searches}")
+                searches += 1
+                p = proc.run([lb, "emu", "-M", machine, elf, "--input", seed, "--max-insns", P2IM_INSNS, "--sym", "fuzz",
+                              "--sym-target", t, "--sym-max-queries",
+                              str(P2IM_QUERIES if sname == "00" else P2IM_QUERIES_FF), "--solve", d,
+                              "--solver", solver], 900, text=True, errors="replace")
+                try:
+                    rep = json.load(open(os.path.join(d, "solve.json")))
+                    s = rep["search"]
+                except (OSError, ValueError, KeyError):
+                    counts["failed"] += 1
+                    bad.append(f"{tag} {tc} target {t} from {sname}: no report ({p.returncode})")
+                    continue
+                runs += s["runs"]
+                for k, v in s["flips"].items():
+                    counts[FLIP_NAMES[k]] += v
+                for q in rep["queries"]:
+                    o = outcome(q)
+                    if o in ("sat+missed", "failed"):
+                        dv = (q["replay"] or {}).get("diverged") or {}
+                        bad.append(f"{tag} {q['pc']}#{q['occurrence']} (target {t} from {sname}): {o}"
+                                   + (f" ({q['message']})" if q.get("message") else "")
+                                   + (f", first branch otherwise {dv.get('pc')}#{dv.get('occurrence')}" if dv else ""))
+                if s["reached"]:
+                    # The search watched the sequence at every instruction
+                    # boundary: its input's own trace must agree.
+                    if not trace_meets(lb, machine, elf, s["input"], [alt]):
+                        bad.append(f"{tag} {tc}: target {t} said reached from {sname}, but its input's trace "
+                                   "does not meet it")
+                        continue
+                    found[tc] = s["input"] if s["by_query"] is not None else seed
+                    break
+    return found, runs, searches
+
+
 def run_p2im(lb, tmp, z3, solver):
     which = "z3" if z3 else "none"
     by = {}
@@ -477,7 +593,8 @@ def run_p2im(lb, tmp, z3, solver):
         for tc, req in cases:
             alts[tc] = [[int(e.strip(), 16) if e.strip().startswith("0x") else sy[e.strip()] for e in alt.split("->")]
                         for alt in req.split("||")]
-        found, runs, inputs = search(lb, machine, elf, alts, tmp, solver if z3 else "none", counts, bad)
+        found, runs, inputs = (target_search if P2IM_MODE == "target" else search)(
+            lb, machine, elf, alts, tmp, solver if z3 else "none", counts, bad)
         got = []
         for tc, inp in sorted(found.items()):
             # Again from the file the report names: what a user would run.
@@ -489,7 +606,7 @@ def run_p2im(lb, tmp, z3, solver):
                 got.append(tc if "-seed" not in os.path.basename(inp) else f"{tc} (seed)")
                 if "-seed" not in os.path.basename(inp):
                     solved.add((tag, tc))
-        print(f"  {tag}: {runs} runs, {inputs} inputs, reached {got or '-'} of {[tc for tc, _ in cases]}", flush=True)
+        print(f"  {tag}: {runs} runs, {inputs} {'searches' if P2IM_MODE == 'target' else 'inputs'}, reached {got or '-'} of {[tc for tc, _ in cases]}", flush=True)
     want = P2IM_EXPECT[which]
     total = sum(len(c) for c in by.values())
     check(want <= reached, f"p2im ({which}): the {len(want)} recorded case(s) reached; "

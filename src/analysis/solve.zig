@@ -95,6 +95,9 @@ pub const Outcome = enum {
     /// The branch was run, but its condition has no expression: the
     /// sources do not decide it.
     not_symbolic,
+    /// A search's query word for word as one asked before (internal: not
+    /// asked, not kept).
+    duplicate,
     /// The solver's answer does not satisfy the query under ladybug's own
     /// evaluator, or it could not be read: a bug, said as one.
     failed,
@@ -122,6 +125,8 @@ pub const Replay = struct {
 };
 
 pub const Changed = struct { name: []const u8, from: u128, to: u128 };
+pub const Set = struct { source: sym.Source, offset: u64, b: u8 };
+pub const Pin = struct { pc: u64, why: sym.Why };
 
 /// A path item as the report keeps it (the expressions go with a replay).
 pub const Seen = struct { kind: @FieldType(sym.Item, "kind"), pc: u64, occ: u32, taken: bool, why: ?sym.Why };
@@ -138,6 +143,13 @@ pub const Query = struct {
     used: []usize = &.{},
     vars: []u32 = &.{},
     changed: []Changed = &.{},
+    /// The pins among the constraints (the values an answer keeps).
+    pins: []Pin = &.{},
+    /// What the answer sets: every variable of the query, changed or not.
+    sets: []Set = &.{},
+    /// A target search's: the generation of the input the answer makes
+    /// (the seed's is 0).
+    generation: u32 = 0,
     script: []const u8 = "",
     input_file: []const u8 = "",
     console_file: []const u8 = "",
@@ -197,6 +209,37 @@ pub const Concolic = struct {
     first_unexplained: Unexplained = .{},
     first_nodes: usize = 0,
     first_vars: usize = 0,
+    /// `--sym-target`: the instruction the search looks for, whether this
+    /// run reached it, and the branch outcomes (`pc << 1 | taken`) every
+    /// run so far has taken -- the search's coverage.
+    target: ?u64 = null,
+    hit: bool = false,
+    /// `--sym-target A,B,...,T`: the addresses to pass, in this order, on
+    /// the way to the target T (empty: the target alone), and how many
+    /// of them this run has passed.
+    seq: []const u64 = &.{},
+    progress: usize = 0,
+    cov: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// Outcomes this run added to `cov` (its score).
+    new_cov: u64 = 0,
+    /// A branch's occurrences past this are not offered for flipping
+    /// (KLEE's loop bound).
+    loop_bound: u32 = default_loop_bound,
+    /// The most queries a command asks.
+    max_queries: u32 = default_max_queries,
+    result: ?SearchResult = null,
+    /// The solver the queries go to, once chosen; an incremental one's
+    /// process, kept across the queries.
+    solver: ?Resolved = null,
+    inc: ?*Incremental = null,
+    io: ?Io = null,
+    /// A search's queries by their script's hash: one asked before is not
+    /// asked again.
+    dedupe: bool = false,
+    asked: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The variables of each path item's condition, as far as a query of
+    /// this run has needed them.
+    ivars: std.ArrayList([]u32) = .empty,
     arena: std.heap.ArenaAllocator,
 
     pub const Unexplained = struct {
@@ -213,6 +256,11 @@ pub const Concolic = struct {
 
     pub fn deinit(self: *Concolic) void {
         self.detach();
+        if (self.inc) |p| p.stop(self.io.?);
+        self.cov.deinit(self.gpa);
+        self.asked.deinit(self.gpa);
+        self.clearIVars();
+        self.ivars.deinit(self.gpa);
         if (self.state_ids.len > 0) {
             self.tk.deinit();
             self.gpa.free(self.state_ids);
@@ -261,6 +309,18 @@ pub const Concolic = struct {
         self.takes.clearRetainingCapacity();
         self.settled = 0;
         self.seen = null;
+        self.hit = false;
+        self.new_cov = 0;
+        self.progress = 0;
+        if (self.target) |t| {
+            const seq = self.sequence();
+            self.tk.watch_pc = seq[0];
+            self.tk.on_watch = .{ .ctx = self, .func = onWatch };
+            // A target that starts a block is stopped before by the
+            // engine (the tracker sees the ones inside a block); the
+            // sequence's earlier addresses are only passed.
+            if (seq.len == 1) self.s.setStopAt(t);
+        }
         for (self.specs.items) |spec| switch (spec) {
             .mem => |m| {
                 const bytes = try self.gpa.alloc(u8, m.len);
@@ -284,6 +344,13 @@ pub const Concolic = struct {
     pub fn detach(self: *Concolic) void {
         if (!self.attached) return;
         self.s.setSym(null);
+        if (self.target != null) {
+            self.s.setStopAt(null);
+            if (!self.hit and self.progress + 1 == self.sequence().len and self.s.programCounter() == self.target.?) {
+                self.hit = true;
+                self.progress += 1;
+            }
+        }
         const sp = &self.s.sys.space;
         sp.input.watch = null;
         sp.removeHook(self, onWrite);
@@ -346,8 +413,42 @@ pub const Concolic = struct {
         self.first_vars = self.x.vars.items.len;
     }
 
+    /// A run's score in the search: how far along the sequence it got,
+    /// then the branch outcomes it added to the coverage.
+    fn score(self: *const Concolic) u64 {
+        return @as(u64, @intCast(self.progress)) << 40 | @min(self.new_cov, (1 << 40) - 1);
+    }
+
+    /// The addresses the target is reached through, in order (its last
+    /// the target).
+    pub fn sequence(self: *const Concolic) []const u64 {
+        return if (self.seq.len > 0) self.seq else (&self.target.?)[0..1];
+    }
+
+    /// The next address of the sequence starts: the next is watched, or,
+    /// the last, the search is over (the run stops on it).
+    fn onWatch(ctx: *anyopaque, pc: u64) bool {
+        _ = pc;
+        const self: *Concolic = @ptrCast(@alignCast(ctx));
+        if (self.hit) return false;
+        const seq = self.sequence();
+        self.progress += 1;
+        if (self.progress < seq.len) {
+            self.tk.watch_pc = seq[self.progress];
+            if (self.progress + 1 == seq.len) self.s.setStopAt(seq[self.progress]);
+            return false;
+        }
+        self.hit = true;
+        self.s.requestStop();
+        return true;
+    }
+
     fn onBranch(ctx: *anyopaque, pc: u64, occ: u32, taken: bool, item: ?usize) void {
         const self: *Concolic = @ptrCast(@alignCast(ctx));
+        if (self.target != null) {
+            const g = self.cov.getOrPut(self.gpa, pc << 1 | @intFromBool(taken)) catch return;
+            if (!g.found_existing) self.new_cov += 1;
+        }
         const f = self.flip orelse return;
         if (f.pc != pc or f.occ != occ or self.seen != null) return;
         self.seen = .{ .taken = taken, .item = item };
@@ -496,7 +597,68 @@ pub const Concolic = struct {
             q.outcome = .not_symbolic;
             return q;
         };
+        const nq = self.queries.items.len - 1;
+        _ = try self.ask(io, dir, nq, k, choice, timeout_ms, err) orelse return q;
+        const child = try self.answerFiles(io, dir, nq, .{ .input = self.input, .console = self.console });
+
+        // The replay: from the same start, with the answer.
+        const orig = try a.dupe(sym.Item, self.tk.path.items[0 .. k + 1]);
+        self.runInput(child, budget) catch |e| {
+            const qq = &self.queries.items[nq];
+            qq.message = try std.fmt.allocPrint(a, "the replay failed: {t}", .{e});
+            qq.replay = .{ .verdict = .missed, .taken = null };
+            return qq;
+        };
+        const qq = &self.queries.items[nq];
+        qq.replay = self.compare(orig, qq.branch);
+        qq.replay.?.retired = self.s.retired();
+        return qq;
+    }
+
+    /// An input to run from the start: the fuzz input, the console's, the
+    /// bytes of the `mem` sources.
+    pub const Input = struct {
+        input: []const u8,
+        console: []const u8,
+        mem: []const MemByte = &.{},
+    };
+    pub const MemByte = struct { addr: u64, b: u8 };
+
+    /// Run `in` from the start, the tracker attached (the path, the
+    /// coverage, the target as `attach` sets them), and detach.
+    pub fn runInput(self: *Concolic, in: Input, budget: ?u64) !void {
+        self.detach();
+        const sp = &self.s.sys.space;
+        if (self.has_fuzz) sp.input.setFuzz(in.input);
+        if (self.has_console) sp.console_in.reset(in.console);
+        try self.s.apply(&self.start.?, true);
+        for (in.mem) |m| sp.writeBytes(m.addr, &.{m.b}) catch {};
+        self.clearIVars();
+        self.x.reset();
+        self.tk.reset();
+        self.unexplained = .{};
+        try self.attach();
+        defer self.detach();
+        _ = try self.s.run(budget);
+        self.settle();
+    }
+
+    fn clearIVars(self: *Concolic) void {
+        for (self.ivars.items) |v| self.gpa.free(v);
+        self.ivars.clearRetainingCapacity();
+    }
+
+    /// Ask about path item `k` (a branch): the other outcome under the
+    /// constraints of the path before it that share a variable with it.
+    /// Fills `queries[nq]` (its outcome, its variables, the bytes an
+    /// answer changes) and returns the answer's values by variable index
+    /// -- checked under ladybug's own evaluator -- or null if there is no
+    /// answer to use.
+    fn ask(self: *Concolic, io: Io, dir: []const u8, nq: usize, k: usize, choice: SolverChoice, timeout_ms: u64, err: *Io.Writer) !?[]u128 {
+        const a = self.arena.allocator();
+        const q = &self.queries.items[nq];
         q.item = k;
+        q.taken = self.tk.path.items[k].taken;
         const path = self.tk.path.items;
         // The other outcome, and what of the path before it shares a
         // variable with it.
@@ -504,16 +666,17 @@ pub const Concolic = struct {
         var vars_in: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer vars_in.deinit(self.gpa);
         try self.addVars(&vars_in, target);
-        const item_vars = try self.gpa.alloc([]u32, k);
-        defer {
-            for (item_vars) |v| self.gpa.free(v);
-            self.gpa.free(item_vars);
-        }
-        for (path[0..k], 0..) |it, i| {
-            const c = try self.x.cone(self.gpa, &.{it.cond});
+        // Each item's variables, kept for the run's other queries.
+        while (self.ivars.items.len < k) {
+            const c = try self.x.cone(self.gpa, &.{path[self.ivars.items.len].cond});
             defer self.gpa.free(c);
-            item_vars[i] = try self.x.varsOf(self.gpa, c);
+            const vs = try self.x.varsOf(self.gpa, c);
+            self.ivars.append(self.gpa, vs) catch |e| {
+                self.gpa.free(vs);
+                return e;
+            };
         }
+        const item_vars = self.ivars.items[0..k];
         const used = try self.gpa.alloc(bool, k);
         defer self.gpa.free(used);
         @memset(used, false);
@@ -532,10 +695,13 @@ pub const Concolic = struct {
         var asserts: std.ArrayList(Id) = .empty;
         defer asserts.deinit(self.gpa);
         var used_list: std.ArrayList(usize) = .empty;
+        var pins: std.ArrayList(Pin) = .empty;
         for (0..k) |i| if (used[i]) {
             try asserts.append(self.gpa, try path[i].holds(&self.x));
             try used_list.append(a, i);
+            if (path[i].kind == .pin) try pins.append(a, .{ .pc = path[i].pc, .why = path[i].why.? });
         };
+        q.pins = pins.items;
         try asserts.append(self.gpa, target);
         q.used = used_list.items;
         const cone = try self.x.cone(self.gpa, asserts.items);
@@ -543,50 +709,66 @@ pub const Concolic = struct {
         q.vars = try a.dupe(u32, try self.x.varsOf(a, cone));
 
         // The script, kept whoever answers.
-        const nq = self.queries.items.len - 1;
-        q.script = try std.fmt.allocPrint(a, "{s}/query-{d}.smt2", .{ dir, nq });
         {
             var buf: Io.Writer.Allocating = .init(self.gpa);
             defer buf.deinit();
             try sym.writeScript(&self.x, self.gpa, &buf.writer, asserts.items, q.vars);
+            if (self.dedupe and (try self.asked.getOrPut(self.gpa, std.hash.Wyhash.hash(0, buf.written()))).found_existing) {
+                q.outcome = .duplicate;
+                return null;
+            }
+            q.script = try std.fmt.allocPrint(a, "{s}/query-{d}.smt2", .{ dir, nq });
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = q.script, .data = buf.written() });
         }
         const values = try a.alloc(u128, self.x.vars.items.len);
         for (self.x.vars.items, 0..) |v, i| values[i] = v.cur;
         q.outcome = try self.answer(io, q, choice, timeout_ms, asserts.items, values, err);
-        if (q.outcome != .sat) return q;
+        if (q.outcome != .sat) return null;
 
         // Checked under ladybug's own evaluator: a solver that reads the
         // script otherwise than the evaluator does is caught here.
         if (!self.holdsUnder(asserts.items, values)) {
             q.outcome = .failed;
             q.message = "the answer does not satisfy the query under ladybug's evaluator";
-            return q;
+            return null;
         }
         var ch: std.ArrayList(Changed) = .empty;
+        var sets: std.ArrayList(Set) = .empty;
         for (q.vars) |vi| {
             const v = self.x.vars.items[vi];
             if (values[vi] != v.cur) try ch.append(a, .{ .name = try std.fmt.allocPrint(a, "{f}", .{v}), .from = v.cur, .to = values[vi] });
+            try sets.append(a, .{ .source = v.source, .offset = v.offset, .b = @truncate(values[vi]) });
         }
         q.changed = ch.items;
+        q.sets = sets.items;
+        return values;
+    }
 
-        // The answer as input files.
-        const new_input = try a.dupe(u8, self.input);
-        const new_console = try a.dupe(u8, self.console);
-        var mem_bytes: std.ArrayList(struct { addr: u64, b: u8 }) = .empty;
-        for (q.vars) |vi| {
-            const v = self.x.vars.items[vi];
-            const b: u8 = @truncate(values[vi]);
-            switch (v.source) {
-                .fuzz => if (v.offset < new_input.len) {
-                    new_input[@intCast(v.offset)] = b;
-                },
-                .console => if (v.offset < new_console.len) {
-                    new_console[@intCast(v.offset)] = b;
-                },
-                .mem => try mem_bytes.append(a, .{ .addr = v.offset, .b = b }),
-            }
-        }
+    /// The answer of `queries[nq]` applied to the input `from`, written as
+    /// input files (`DIR/input-N.bin`, `DIR/console-N.bin`).
+    fn answerFiles(self: *Concolic, io: Io, dir: []const u8, nq: usize, from: Input) !Input {
+        const a = self.arena.allocator();
+        const q = &self.queries.items[nq];
+        const new_input = try a.dupe(u8, from.input);
+        const new_console = try a.dupe(u8, from.console);
+        var mem_bytes: std.ArrayList(MemByte) = .empty;
+        try mem_bytes.appendSlice(a, from.mem);
+        for (q.sets) |st| switch (st.source) {
+            .fuzz => if (st.offset < new_input.len) {
+                new_input[@intCast(st.offset)] = st.b;
+            },
+            .console => if (st.offset < new_console.len) {
+                new_console[@intCast(st.offset)] = st.b;
+            },
+            .mem => {
+                for (mem_bytes.items) |*m| {
+                    if (m.addr == st.offset) {
+                        m.b = st.b;
+                        break;
+                    }
+                } else try mem_bytes.append(a, .{ .addr = st.offset, .b = st.b });
+            },
+        };
         if (self.has_fuzz) {
             q.input_file = try std.fmt.allocPrint(a, "{s}/input-{d}.bin", .{ dir, nq });
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = q.input_file, .data = new_input });
@@ -595,30 +777,7 @@ pub const Concolic = struct {
             q.console_file = try std.fmt.allocPrint(a, "{s}/console-{d}.bin", .{ dir, nq });
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = q.console_file, .data = new_console });
         }
-
-        // The replay: from the same start, with the answer.
-        const orig = try a.alloc(sym.Item, k + 1);
-        @memcpy(orig, path[0 .. k + 1]);
-        self.detach();
-        const sp = &self.s.sys.space;
-        if (self.has_fuzz) sp.input.setFuzz(new_input);
-        if (self.has_console) sp.console_in.reset(new_console);
-        try self.s.apply(&self.start.?, true);
-        for (mem_bytes.items) |m| sp.writeBytes(m.addr, &.{m.b}) catch {};
-        self.x.reset();
-        self.tk.reset();
-        self.unexplained = .{};
-        try self.attach();
-        const st = self.s.run(budget) catch |e| {
-            q.message = try std.fmt.allocPrint(a, "the replay failed: {t}", .{e});
-            q.replay = .{ .verdict = .missed, .taken = null };
-            return q;
-        };
-        _ = st;
-        self.detach();
-        q.replay = self.compare(orig, q.branch);
-        q.replay.?.retired = self.s.retired();
-        return q;
+        return .{ .input = new_input, .console = new_console, .mem = mem_bytes.items };
     }
 
     fn addVars(self: *Concolic, set: *std.AutoHashMapUnmanaged(u32, void), e: Id) !void {
@@ -683,31 +842,313 @@ pub const Concolic = struct {
         return r;
     }
 
-    fn answer(self: *Concolic, io: Io, q: *Query, choice: SolverChoice, timeout_ms: u64, asserts: []const Id, values: []u128, err: *Io.Writer) !Outcome {
-        var bits: u32 = 0;
-        for (q.vars) |vi| bits += self.x.vars.items[vi].w;
-        const enumerate = struct {
-            fn f(c: *Concolic, qq: *Query, as: []const Id, vs: []u128) !Outcome {
-                qq.solver = "enumeration";
-                const r = try sym.enumerate(&c.x, c.gpa, as, qq.vars, vs, enum_bits) orelse return .no_solver;
-                return if (r) .sat else .unsat;
+    // -- the target search ----------------------------------------------------
+
+    /// The run so far is the seed's (its path in the tracker, `hit` if it
+    /// reached the target): search from it, SAGE's generational way, for
+    /// an input that reaches `target`. An input's run is expanded --
+    /// each symbolic branch on its path past its bound (the branch its
+    /// answer flipped), not past the loop bound, whose other outcome no
+    /// run has taken and no query has asked for, negated under its prefix
+    /// -- and every answer is a child input, run at once: the run is its
+    /// replay (the flipped branch must go the other way, or the answer is
+    /// `missed`, a bug), its score the branch outcomes it adds to the
+    /// coverage, and the target's check. The open input with the best
+    /// score is expanded next (the seed first; ties go to the older), its
+    /// run made again unless it was the last one made. Ends when the
+    /// target is reached, no input is left to expand, or `max_queries`
+    /// have been asked.
+    pub fn searchTarget(self: *Concolic, io: Io, dir: []const u8, choice: SolverChoice, timeout_ms: u64, budget: ?u64, err: *Io.Writer) !*SearchResult {
+        const a = self.arena.allocator();
+        self.result = .{ .target = self.target.? };
+        const res = &self.result.?;
+        res.runs = 1;
+        self.flip = null;
+        self.stop_at_flip = false;
+        var entries: std.ArrayList(Entry) = .empty;
+        defer entries.deinit(self.gpa);
+        var open: std.ArrayList(usize) = .empty;
+        defer open.deinit(self.gpa);
+        self.dedupe = true;
+        defer self.dedupe = false;
+        try entries.append(self.gpa, .{ .in = .{ .input = self.input, .console = self.console }, .score = self.score() });
+        // The entry whose run the tracker holds.
+        var live: ?usize = 0;
+        var reaching: ?usize = null;
+        if (self.hit) return self.reachedBy(io, dir, entries.items[0]);
+        try open.append(self.gpa, 0);
+        search: while (open.items.len > 0) {
+            var best: usize = 0;
+            for (open.items, 0..) |ei, i| {
+                if (entries.items[ei].score > entries.items[open.items[best]].score) best = i;
             }
-        }.f;
-        switch (choice) {
-            .none => return enumerate(self, q, asserts, values),
-            .cmd => |cmd| return self.external(io, q, cmd, timeout_ms, values, err),
-            .auto => |env_cmd| {
-                if (env_cmd) |cmd| return self.external(io, q, cmd, timeout_ms, values, err);
-                for ([_][]const u8{ "z3 -smt2", "bitwuzla", "cvc5 --lang smt2" }) |cmd| {
-                    const o = self.external(io, q, cmd, timeout_ms, values, null) catch |e| switch (e) {
+            const ei = open.orderedRemove(best);
+            const e = entries.items[ei];
+            if (live != ei) {
+                self.runInput(e.in, budget) catch |x| {
+                    try err.print("ladybug: --sym-target: an input's run failed: {t}\n", .{x});
+                    continue;
+                };
+                res.runs += 1;
+                live = ei;
+            }
+            res.expanded += 1;
+            // The flips: answered while the expressions are this run's.
+            var children: std.ArrayList(struct { q: usize, in: Input }) = .empty;
+            defer children.deinit(self.gpa);
+            var prefix: []const sym.Item = &.{};
+            const n_path = self.tk.path.items.len;
+            // Each branch's iteration: its runs at that pc since it last
+            // went the other way (a loop's visit, counted afresh at each
+            // visit: KLEE's loop bound, per context rather than per pc).
+            const iters = try self.gpa.alloc(u32, n_path);
+            defer self.gpa.free(iters);
+            {
+                var last: std.AutoHashMapUnmanaged(u64, struct { taken: bool, n: u32 }) = .empty;
+                defer last.deinit(self.gpa);
+                for (self.tk.path.items, iters) |it, *n| {
+                    n.* = 0;
+                    if (it.kind != .branch) continue;
+                    const g = try last.getOrPut(self.gpa, it.pc);
+                    if (!g.found_existing or g.value_ptr.taken != it.taken) g.value_ptr.* = .{ .taken = it.taken, .n = 0 };
+                    g.value_ptr.n += 1;
+                    n.* = g.value_ptr.n;
+                }
+            }
+            // A branch side is asked at most twice per expansion: its first
+            // run past the bound that is a loop visit's first iteration,
+            // and its first that is a later one (`A -> B` through a loop
+            // needs a visit's second iteration flipped after the first went
+            // one way; every iteration of every poll loop asked spent the
+            // budget on polls -- measured on P2IM).
+            var here: std.AutoHashMapUnmanaged(u128, void) = .empty;
+            defer here.deinit(self.gpa);
+            var k = e.bound;
+            while (k < n_path) : (k += 1) {
+                const it = self.tk.path.items[k];
+                if (it.kind != .branch or iters[k] > self.loop_bound) continue;
+                const key = @as(u128, @min(iters[k], 2)) << 64 | (it.pc << 1 | @intFromBool(!it.taken));
+                if ((try here.getOrPut(self.gpa, key)).found_existing) continue;
+                if (self.queries.items.len >= self.max_queries) {
+                    res.stopped = .max_queries;
+                    break;
+                }
+                try self.queries.append(self.gpa, .{ .branch = .{ .pc = it.pc, .occ = it.occ }, .generation = e.gen + 1 });
+                const nq = self.queries.items.len - 1;
+                _ = try self.ask(io, dir, nq, k, choice, timeout_ms, err) orelse {
+                    // Asked before, word for word (SAGE's dedupe): not
+                    // asked again, not counted.
+                    if (self.queries.items[nq].outcome == .duplicate) _ = self.queries.pop();
+                    continue;
+                };
+                if (prefix.len == 0) prefix = try a.dupe(sym.Item, self.tk.path.items);
+                try children.append(self.gpa, .{ .q = nq, .in = try self.answerFiles(io, dir, nq, e.in) });
+            }
+            // Each answer run: its replay, its score, the target. Once the
+            // target is reached the rest are still run (every answer is
+            // replayed), not queued.
+            for (children.items) |c| {
+                const q = &self.queries.items[c.q];
+                self.flip = q.branch;
+                defer self.flip = null;
+                live = null;
+                self.runInput(c.in, budget) catch |x| {
+                    q.message = try std.fmt.allocPrint(a, "the replay failed: {t}", .{x});
+                    q.replay = .{ .verdict = .missed, .taken = null };
+                    continue;
+                };
+                res.runs += 1;
+                q.replay = self.compare(prefix[0 .. q.item.? + 1], q.branch);
+                q.replay.?.retired = self.s.retired();
+                if (q.replay.?.verdict != .reached or res.reached()) continue;
+                try entries.append(self.gpa, .{ .in = c.in, .bound = q.item.? + 1, .gen = q.generation, .query = c.q, .score = self.score() });
+                live = entries.items.len - 1;
+                if (self.hit) {
+                    _ = try self.reachedBy(io, dir, entries.items[live.?]);
+                    reaching = live;
+                    continue;
+                }
+                try open.append(self.gpa, live.?);
+            }
+            if (res.reached() or res.stopped == .max_queries) break :search;
+        }
+        // The machine is left where the reaching input's run stopped.
+        if (res.reached() and live != reaching) {
+            try self.runInput(entries.items[reaching.?].in, budget);
+            res.runs += 1;
+        }
+        return res;
+    }
+
+    const Entry = struct {
+        in: Input,
+        /// Path items before this are its parent's prefix: not flipped
+        /// again.
+        bound: usize = 0,
+        gen: u32 = 0,
+        /// The query whose answer it is (null: the seed).
+        query: ?usize = null,
+        score: u64 = 0,
+    };
+
+    fn reachedBy(self: *Concolic, io: Io, dir: []const u8, e: Entry) !*SearchResult {
+        const a = self.arena.allocator();
+        const res = &self.result.?;
+        res.stopped = .reached;
+        res.by = e.query;
+        res.generation = e.gen;
+        res.retired = self.s.retired();
+        if (self.has_fuzz) {
+            res.input_file = try std.fmt.allocPrint(a, "{s}/target-input.bin", .{dir});
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = res.input_file, .data = e.in.input });
+        }
+        if (self.has_console) {
+            res.console_file = try std.fmt.allocPrint(a, "{s}/target-console.bin", .{dir});
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = res.console_file, .data = e.in.console });
+        }
+        res.mem = e.in.mem;
+        return res;
+    }
+
+    // -- the solver ------------------------------------------------------------
+
+    /// The solver, once chosen: the enumeration, a process per query on
+    /// its script file, or one process for every query (`push`/`pop`).
+    pub const Resolved = union(enum) {
+        enumeration,
+        oneshot: []const u8,
+        incremental: []const []const u8,
+    };
+
+    /// How `cmd` answers: z3 incrementally (its own `-in`, on stdin);
+    /// any other command a process per query, its script appended.
+    fn resolveCmd(self: *Concolic, cmd: []const u8) !Resolved {
+        const a = self.arena.allocator();
+        var argv: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.tokenizeScalar(u8, cmd, ' ');
+        while (it.next()) |w| try argv.append(a, w);
+        if (argv.items.len == 0) return error.NoSuchSolver;
+        if (std.mem.eql(u8, std.fs.path.basename(argv.items[0]), "z3")) {
+            var has_in = false;
+            for (argv.items) |w| {
+                if (std.mem.eql(u8, w, "-in")) has_in = true;
+            }
+            if (!has_in) try argv.append(a, "-in");
+            return .{ .incremental = argv.items };
+        }
+        return .{ .oneshot = cmd };
+    }
+
+    fn answer(self: *Concolic, io: Io, q: *Query, choice: SolverChoice, timeout_ms: u64, asserts: []const Id, values: []u128, err: *Io.Writer) !Outcome {
+        self.io = io;
+        if (self.solver == null) self.solver = switch (choice) {
+            .none => .enumeration,
+            .cmd => |cmd| try self.resolveCmd(cmd),
+            .auto => |env_cmd| if (env_cmd) |cmd| try self.resolveCmd(cmd) else auto: {
+                // The first of these that runs.
+                for ([_][]const u8{ "z3", "bitwuzla", "cvc5 --lang smt2" }) |cmd| {
+                    const r = try self.resolveCmd(cmd);
+                    const o = self.via(io, q, r, timeout_ms, asserts, values, null) catch |e| switch (e) {
                         error.NoSuchSolver => continue,
                         else => return e,
                     };
+                    self.solver = r;
                     return o;
                 }
-                return enumerate(self, q, asserts, values);
+                break :auto .enumeration;
             },
+        };
+        return self.via(io, q, self.solver.?, timeout_ms, asserts, values, err) catch |e| switch (e) {
+            error.NoSuchSolver => {
+                q.message = "the solver could not be run";
+                return .failed;
+            },
+            else => return e,
+        };
+    }
+
+    fn via(self: *Concolic, io: Io, q: *Query, r: Resolved, timeout_ms: u64, asserts: []const Id, values: []u128, err: ?*Io.Writer) !Outcome {
+        switch (r) {
+            .enumeration => {
+                q.solver = "enumeration";
+                const ok = try sym.enumerate(&self.x, self.gpa, asserts, q.vars, values, enum_bits) orelse return .no_solver;
+                return if (ok) .sat else .unsat;
+            },
+            .oneshot => |cmd| return self.external(io, q, cmd, timeout_ms, values, err),
+            .incremental => |argv| return self.incremental(io, q, argv, timeout_ms, asserts, values, err),
         }
+    }
+
+    /// Ask the incremental solver: the query between `push` and `pop`,
+    /// `check-sat`, and if sat `get-value`; killed (and started again for
+    /// the next query) past `timeout_ms`.
+    fn incremental(self: *Concolic, io: Io, q: *Query, argv: []const []const u8, timeout_ms: u64, asserts: []const Id, values: []u128, err: ?*Io.Writer) !Outcome {
+        const a = self.arena.allocator();
+        q.solver = std.fs.path.basename(argv[0]);
+        if (timeout_ms == 0 or timeout_ms > max_timeout_ms) return error.BadTimeout;
+        const p = self.inc orelse Incremental.start(self.gpa, io, argv) catch |e| switch (e) {
+            error.FileNotFound => {
+                if (err) |w| try w.print("ladybug: solver '{s}': not found\n", .{argv[0]});
+                return error.NoSuchSolver;
+            },
+            else => {
+                if (err) |w| try w.print("ladybug: solver '{s}': {t}\n", .{ argv[0], e });
+                return error.NoSuchSolver;
+            },
+        };
+        self.inc = p;
+        const deadline: Io.Timeout = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake } }).toDeadline(io);
+        var buf: Io.Writer.Allocating = .init(self.gpa);
+        defer buf.deinit();
+        try buf.writer.writeAll("(push 1)\n");
+        try sym.writeAsserts(&self.x, self.gpa, &buf.writer, asserts, q.vars);
+        try buf.writer.writeAll("(check-sat)\n");
+        const outcome: Outcome = done: {
+            const r1 = p.ask(io, buf.written(), deadline) catch |e| break :done self.lost(io, q, e);
+            defer self.gpa.free(r1);
+            const word = std.mem.trim(u8, r1, " \t\r\n");
+            if (std.mem.eql(u8, word, "unsat")) break :done .unsat;
+            if (std.mem.eql(u8, word, "unknown")) break :done .unknown;
+            if (!std.mem.eql(u8, word, "sat")) {
+                q.message = try std.fmt.allocPrint(a, "the solver's reply is not one: {s}", .{r1[0..@min(r1.len, 200)]});
+                break :done .failed;
+            }
+            if (q.vars.len == 0) break :done .sat;
+            buf.clearRetainingCapacity();
+            try sym.writeGetValue(&buf.writer, q.vars);
+            const r2 = p.ask(io, buf.written(), deadline) catch |e| break :done self.lost(io, q, e);
+            defer self.gpa.free(r2);
+            buf.clearRetainingCapacity();
+            try buf.writer.print("sat\n{s}", .{r2});
+            const ans = sym.parseReply(buf.written(), values) orelse {
+                q.message = try std.fmt.allocPrint(a, "the solver's reply is not one: {s}", .{r2[0..@min(r2.len, 200)]});
+                break :done .failed;
+            };
+            break :done switch (ans) {
+                .sat => .sat,
+                .unsat => .unsat,
+                .unknown => .unknown,
+            };
+        };
+        if (self.inc) |pp| pp.send(io, "(pop 1)\n") catch {
+            pp.stop(io);
+            self.inc = null;
+        };
+        return outcome;
+    }
+
+    /// The incremental solver did not answer: it goes (the next query
+    /// starts another).
+    fn lost(self: *Concolic, io: Io, q: *Query, e: anyerror) Outcome {
+        if (self.inc) |p| p.stop(io);
+        self.inc = null;
+        return switch (e) {
+            error.Timeout => .timeout,
+            else => blk: {
+                q.message = "the solver stopped answering";
+                break :blk .failed;
+            },
+        };
     }
 
     /// Run `cmd` on the query's script, killed past `timeout_ms`.
@@ -837,11 +1278,89 @@ pub const Concolic = struct {
         try jw.beginArray();
         for (self.queries.items) |*q| try self.writeQuery(&jw, q, syms);
         try jw.endArray();
+
+        try jw.objectField("search");
+        if (self.result) |r| {
+            try jw.beginObject();
+            try jw.objectField("target");
+            try agent_json.hex(&jw, r.target);
+            try jw.objectField("symbol");
+            if (syms) |sy| try sy.write(&jw, r.target) else try jw.write(null);
+            try jw.objectField("sequence");
+            try jw.beginArray();
+            for (self.sequence()) |pc| try agent_json.hex(&jw, pc);
+            try jw.endArray();
+            try jw.objectField("reached");
+            try jw.write(r.reached());
+            try jw.objectField("stopped");
+            try jw.write(switch (r.stopped) {
+                .reached => "reached",
+                .exhausted => "exhausted",
+                .max_queries => "max-queries",
+            });
+            try jw.objectField("by_query");
+            try jw.write(r.by);
+            try jw.objectField("generation");
+            try jw.write(if (r.reached()) r.generation else null);
+            try jw.objectField("input");
+            try jw.write(if (r.input_file.len > 0) r.input_file else null);
+            try jw.objectField("console");
+            try jw.write(if (r.console_file.len > 0) r.console_file else null);
+            try jw.objectField("retired");
+            try jw.write(if (r.reached()) r.retired else null);
+            try jw.objectField("runs");
+            try jw.write(r.runs);
+            try jw.objectField("expanded");
+            try jw.write(r.expanded);
+            try jw.objectField("loop_bound");
+            try jw.write(self.loop_bound);
+            try jw.objectField("max_queries");
+            try jw.write(self.max_queries);
+            // Every query's outcome, an answer's with its replay's.
+            const t = self.tally();
+            try jw.objectField("flips");
+            try jw.beginObject();
+            inline for (@typeInfo(Tally).@"struct".fields) |f| {
+                try jw.objectField(f.name);
+                try jw.write(@field(t, f.name));
+            }
+            try jw.endObject();
+            try jw.endObject();
+        } else try jw.write(null);
         try jw.endObject();
         try w.writeByte('\n');
     }
 
-    fn writeQuery(self: *Concolic, jw: *Stringify, q: *const Query, syms: ?*const agent_json.Symbols) !void {
+    /// The queries by outcome, a sat one by its replay's verdict.
+    pub const Tally = struct {
+        sat_reached: u64 = 0,
+        sat_missed: u64 = 0,
+        unsat: u64 = 0,
+        unknown: u64 = 0,
+        timeout: u64 = 0,
+        no_solver: u64 = 0,
+        failed: u64 = 0,
+    };
+
+    pub fn tally(self: *const Concolic) Tally {
+        var t: Tally = .{};
+        for (self.queries.items) |q| switch (q.outcome) {
+            .sat => if (q.replay != null and q.replay.?.verdict == .reached) {
+                t.sat_reached += 1;
+            } else {
+                t.sat_missed += 1;
+            },
+            .unsat => t.unsat += 1,
+            .unknown => t.unknown += 1,
+            .timeout => t.timeout += 1,
+            .no_solver => t.no_solver += 1,
+            .failed => t.failed += 1,
+            .not_reached, .not_symbolic, .duplicate => {},
+        };
+        return t;
+    }
+
+    fn writeQuery(_: *Concolic, jw: *Stringify, q: *const Query, syms: ?*const agent_json.Symbols) !void {
         try jw.beginObject();
         try jw.objectField("kind");
         try jw.write("flip");
@@ -853,6 +1372,8 @@ pub const Concolic = struct {
         try jw.write(q.branch.occ);
         try jw.objectField("taken");
         try jw.write(q.taken);
+        try jw.objectField("generation");
+        try jw.write(q.generation);
         try jw.objectField("result");
         try jw.write(q.outcome.name());
         try jw.objectField("solver");
@@ -885,17 +1406,14 @@ pub const Concolic = struct {
         // The values the answer keeps because the path pinned them.
         try jw.objectField("pins");
         try jw.beginArray();
-        for (q.used) |i| {
-            if (i >= self.first_path.items.len) continue;
-            const it = self.first_path.items[i];
-            if (it.kind != .pin) continue;
+        for (q.pins) |it| {
             try jw.beginObject();
             try jw.objectField("pc");
             try agent_json.hex(jw, it.pc);
             try jw.objectField("symbol");
             if (syms) |sy| try sy.write(jw, it.pc) else try jw.write(null);
             try jw.objectField("why");
-            try jw.write(@tagName(it.why.?));
+            try jw.write(@tagName(it.why));
             try jw.endObject();
         }
         try jw.endArray();
@@ -928,6 +1446,106 @@ pub const Concolic = struct {
             try jw.endObject();
         } else try jw.write(null);
         try jw.endObject();
+    }
+};
+
+/// `--sym-loop-bound`'s default: a branch's occurrences past 8 are not
+/// flipped.
+pub const default_loop_bound: u32 = 8;
+/// `--sym-max-queries`'s default.
+pub const default_max_queries: u32 = 1000;
+
+/// What a target search (`--sym-target`) found.
+pub const SearchResult = struct {
+    target: u64,
+    stopped: enum { reached, exhausted, max_queries } = .exhausted,
+    /// The query whose answer reached it (null: the seed did, or nothing).
+    by: ?usize = null,
+    /// The reaching input's generation (the seed's is 0).
+    generation: u32 = 0,
+    /// The reaching input, as files (`DIR/target-input.bin`, ...).
+    input_file: []const u8 = "",
+    console_file: []const u8 = "",
+    mem: []const Concolic.MemByte = &.{},
+    /// Inputs run (the seed's first run included), and expanded.
+    runs: u64 = 0,
+    expanded: u64 = 0,
+    /// The retired count where the reaching run stopped.
+    retired: u64 = 0,
+
+    pub fn reached(r: SearchResult) bool {
+        return r.stopped == .reached;
+    }
+};
+
+/// One solver process for a command's queries, on its stdin and stdout:
+/// each query a `push`, its assertions, `check-sat` (and `get-value`), an
+/// `echo` of a marker that ends the reply, and a `pop`. Its own process
+/// group, killed whole at the end.
+pub const Incremental = struct {
+    gpa: Allocator,
+    child: std.process.Child,
+    pgid: std.posix.pid_t,
+    mr_buf: Io.File.MultiReader.Buffer(1) = undefined,
+    mr: Io.File.MultiReader = undefined,
+
+    const marker = "ladybug-reply-end";
+
+    pub fn start(gpa: Allocator, io: Io, argv: []const []const u8) !*Incremental {
+        const self = try gpa.create(Incremental);
+        errdefer gpa.destroy(self);
+        const child = try std.process.spawn(io, .{
+            .argv = argv,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+            .pgid = 0,
+        });
+        self.* = .{ .gpa = gpa, .child = child, .pgid = child.id.? };
+        self.mr.init(gpa, io, self.mr_buf.toStreams(), &.{self.child.stdout.?});
+        errdefer self.stop(io);
+        try self.send(io, sym.script_header);
+        return self;
+    }
+
+    pub fn send(self: *Incremental, io: Io, text: []const u8) !void {
+        try self.child.stdin.?.writeStreamingAll(io, text);
+    }
+
+    /// Send `text`, then the marker's `echo`: the reply is what comes
+    /// before the marker's line (the caller frees it).
+    pub fn ask(self: *Incremental, io: Io, text: []const u8, deadline: Io.Timeout) ![]u8 {
+        try self.send(io, text);
+        try self.send(io, "(echo \"" ++ marker ++ "\")\n");
+        const r = self.mr.reader(0);
+        var scanned: usize = 0;
+        while (true) {
+            const got = r.buffered();
+            // A line that is the marker (z3 prints it bare, others quoted).
+            while (std.mem.indexOfScalarPos(u8, got, scanned, '\n')) |nl| {
+                const line = std.mem.trim(u8, got[scanned..nl], " \t\r\"");
+                if (std.mem.eql(u8, line, marker)) {
+                    const reply = try self.gpa.dupe(u8, got[0..scanned]);
+                    r.toss(nl + 1);
+                    return reply;
+                }
+                scanned = nl + 1;
+            }
+            if (got.len > 1 << 20) return error.StreamTooLong;
+            self.mr.fill(64, deadline) catch |e| switch (e) {
+                error.EndOfStream => return error.SolverExited,
+                else => |x| return x,
+            };
+            if (self.mr.streams.contexts()[0].err != null and r.buffered().len == got.len) return error.SolverExited;
+        }
+    }
+
+    /// Kill it (its group) and free it.
+    pub fn stop(self: *Incremental, io: Io) void {
+        self.mr.deinit();
+        std.posix.kill(-self.pgid, .KILL) catch {};
+        self.child.kill(io);
+        self.gpa.destroy(self);
     }
 };
 
@@ -1237,4 +1855,146 @@ test "a write the IR did not make drops a memory shadow, an equal value included
         }
         try testing.expectEqual(@as(usize, if (host_write) 0 else 1), branches);
     }
+}
+
+/// 0x100 ldr r3, =0x40000000
+/// 0x102 ldrb r0, [r3]         ; fuzz[0]
+/// 0x104 cmp r0, #0x41
+/// 0x106 bne 0x112
+/// 0x108 ldrb r1, [r3]         ; fuzz[1], read only past the first check
+/// 0x10a cmp r1, #0x42
+/// 0x10c bne 0x112
+/// 0x10e b 0x114
+/// 0x110 nop
+/// 0x112 b .                   ; fail
+/// 0x114 b .                   ; the target
+/// 0x118 .word 0x40000000
+const two_checks = thumb(&.{ 0x4B05, 0x7818, 0x2841, 0xD104, 0x7819, 0x2942, 0xD101, 0xE001, 0xBF00, 0xE7FE, 0xE7FE, 0xBF00, 0x0000, 0x4000 });
+
+/// A target search over `two_checks` from an all-zero input.
+const Searched = struct { s: *Session, c: *Concolic };
+
+fn searchTwoChecks(tmp: *std.testing.TmpDir, target: u64, max_queries: u32) !Searched {
+    return searchTwoChecksSeq(tmp, &.{target}, max_queries);
+}
+
+fn searchTwoChecksSeq(tmp: *std.testing.TmpDir, seq: []const u64, max_queries: u32) !Searched {
+    const input = [_]u8{0} ** 4;
+    const s = try testSession(tmp, &two_checks, &input);
+    errdefer s.destroy();
+    const c = try testing.allocator.create(Concolic);
+    errdefer testing.allocator.destroy(c);
+    c.* = try Concolic.init(testing.allocator, s);
+    errdefer c.deinit();
+    try c.addSource(.fuzz);
+    c.target = seq[seq.len - 1];
+    if (seq.len > 1) c.seq = seq;
+    c.max_queries = max_queries;
+    c.input = &input;
+    try c.prepare();
+    try c.attach();
+    _ = try s.run(40);
+    try c.ranFirst();
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir);
+    var ebuf: [512]u8 = undefined;
+    var ew = Io.Writer.fixed(&ebuf);
+    _ = try c.searchTarget(testing.io, dir, .none, 1000, 40, &ew);
+    return .{ .s = s, .c = c };
+}
+
+test "the target search reaches a target two generations away, every answer replayed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r = try searchTwoChecks(&tmp, 0x114, default_max_queries);
+    defer {
+        r.c.deinit();
+        testing.allocator.destroy(r.c);
+        r.s.destroy();
+    }
+    const res = r.c.result.?;
+    try testing.expect(res.reached());
+    // The first answer passes the first check; the second, from its run,
+    // the second check.
+    try testing.expectEqual(@as(u32, 2), res.generation);
+    try testing.expectEqual(@as(?usize, 1), res.by);
+    const t = r.c.tally();
+    try testing.expectEqual(@as(u64, 2), t.sat_reached);
+    try testing.expectEqual(@as(u64, 0), t.sat_missed + t.failed);
+    const got = try tmp.dir.readFileAlloc(testing.io, "target-input.bin", testing.allocator, .limited(64));
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0x42, 0, 0 }, got);
+    // The machine is left where the reaching run stopped: at the target.
+    try testing.expectEqual(@as(u64, 0x114), r.s.programCounter());
+}
+
+test "a target inside a block stops the run on it" {
+    // 0x10a, the second compare: inside the block that starts at 0x108.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r = try searchTwoChecks(&tmp, 0x10a, default_max_queries);
+    defer {
+        r.c.deinit();
+        testing.allocator.destroy(r.c);
+        r.s.destroy();
+    }
+    try testing.expect(r.c.result.?.reached());
+    try testing.expectEqual(@as(u32, 1), r.c.result.?.generation);
+    try testing.expectEqual(@as(u64, 0x10a), r.s.programCounter());
+}
+
+test "a target reached through a sequence, in its order only" {
+    for ([_][2]u64{ .{ 0x108, 0x114 }, .{ 0x114, 0x108 } }, [_]bool{ true, false }) |seq, want| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const r = try searchTwoChecksSeq(&tmp, &seq, default_max_queries);
+        defer {
+            r.c.deinit();
+            testing.allocator.destroy(r.c);
+            r.s.destroy();
+        }
+        try testing.expectEqual(want, r.c.result.?.reached());
+        if (want) {
+            try testing.expectEqual(@as(u32, 2), r.c.result.?.generation);
+            try testing.expectEqual(@as(u64, 0x114), r.s.programCounter());
+        } else try testing.expect(r.c.result.?.stopped == .exhausted);
+    }
+}
+
+test "the target search stops at --sym-max-queries" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r = try searchTwoChecks(&tmp, 0x114, 1);
+    defer {
+        r.c.deinit();
+        testing.allocator.destroy(r.c);
+        r.s.destroy();
+    }
+    try testing.expect(!r.c.result.?.reached());
+    try testing.expect(r.c.result.?.stopped == .max_queries);
+    try testing.expectEqual(@as(usize, 1), r.c.queries.items.len);
+}
+
+test "an incremental solver answers each query between push and pop, and is killed past its timeout" {
+    const io = testing.io;
+    // A stand-in that says unsat to every check-sat and echoes the marker.
+    const fake = "while IFS= read -r l; do case \"$l\" in *check-sat*) echo unsat;; *'(echo '*) echo '\"ladybug-reply-end\"';; esac; done";
+    const p = try Incremental.start(testing.allocator, io, &.{ "sh", "-c", fake });
+    const far: Io.Timeout = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(20000), .clock = .awake } }).toDeadline(io);
+    for (0..3) |_| {
+        const r = try p.ask(io, "(push 1)\n(assert true)\n(check-sat)\n", far);
+        defer testing.allocator.free(r);
+        try testing.expectEqualStrings("unsat\n", r);
+        try p.send(io, "(pop 1)\n");
+    }
+    p.stop(io);
+    // One that never answers: a timeout, not a hang.
+    const mute = try Incremental.start(testing.allocator, io, &.{ "sh", "-c", "cat >/dev/null" });
+    defer mute.stop(io);
+    const soon: Io.Timeout = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }).toDeadline(io);
+    try testing.expectError(error.Timeout, mute.ask(io, "(check-sat)\n", soon));
+    // One that exits: said so.
+    const gone = try Incremental.start(testing.allocator, io, &.{ "sh", "-c", "read l; exit 0" });
+    defer gone.stop(io);
+    try testing.expectError(error.SolverExited, gone.ask(io, "(check-sat)\n", far));
 }

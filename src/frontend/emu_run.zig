@@ -691,11 +691,23 @@ pub const Run = struct {
 
         // A concolic run (PLAN.md M33 FT-13): the symbolic tracker over the
         // exact interpreter, from where the run starts (kept for replays).
-        if (opts.sym_len > 0 or opts.sym_flip.len > 0 or opts.solve.len > 0) {
+        if (opts.sym_len > 0 or opts.sym_flip.len > 0 or opts.sym_target.len > 0 or opts.solve.len > 0) {
             if (opts.solve.len == 0) {
-                try err.writeAll("ladybug: --sym and --sym-flip need --solve DIR for the answers and the report\n");
+                try err.writeAll("ladybug: --sym, --sym-flip and --sym-target need --solve DIR for the answers and the report\n");
                 return 2;
             }
+            if (opts.sym_flip.len > 0 and opts.sym_target.len > 0) {
+                try err.writeAll("ladybug: --sym-flip and --sym-target are one at a time\n");
+                return 2;
+            }
+            if (opts.sym_loop_bound) |k| if (k == 0 or k > std.math.maxInt(u32)) {
+                try err.print("ladybug: --sym-loop-bound {d}: expected 1 to {d}\n", .{ k, std.math.maxInt(u32) });
+                return 2;
+            };
+            if (opts.sym_max_queries) |n| if (n == 0 or n > std.math.maxInt(u32)) {
+                try err.print("ladybug: --sym-max-queries {d}: expected 1 to {d}\n", .{ n, std.math.maxInt(u32) });
+                return 2;
+            };
             if (self.flow != null or opts.triage) {
                 try err.writeAll("ladybug: a concolic run (--sym) and taint tracking (--triage, --taint, --dataflow) are one at a time\n");
                 return 2;
@@ -724,6 +736,22 @@ pub const Run = struct {
                     return 2;
                 };
             }
+            if (opts.sym_target.len > 0) {
+                // `A,B,...,T`: T reached after A, B, ... in that order.
+                var seq: std.ArrayList(u64) = .empty;
+                var it = std.mem.splitScalar(u8, opts.sym_target, ',');
+                while (it.next()) |part| {
+                    const pc = flowAddr(s, std.mem.trim(u8, part, " ")) orelse {
+                        try err.print("ladybug: --sym-target {s}: expected ADDR[,ADDR...], each a number or SYMBOL[+OFF] of the image\n", .{opts.sym_target});
+                        return 2;
+                    };
+                    try seq.append(c.arena.allocator(), pc);
+                }
+                c.target = seq.items[seq.items.len - 1];
+                if (seq.items.len > 1) c.seq = seq.items;
+            }
+            if (opts.sym_loop_bound) |k| c.loop_bound = @intCast(k);
+            if (opts.sym_max_queries) |n| c.max_queries = @intCast(n);
             for (c.specs.items) |sp| switch (sp) {
                 .fuzz => if (s.sys.space.input.typed.len > 0) {
                     try err.writeAll("ladybug: --sym fuzz: a typed input's named streams are not symbolic yet (PLAN.md M33 FT-13 S5)\n");
@@ -995,14 +1023,44 @@ pub const Run = struct {
         const io = self.io;
         try c.ranFirst();
         var ok = true;
+        const choice: ladybug.solve.SolverChoice = if (opts.solver.len == 0)
+            .{ .auto = if (std.c.getenv("LADYBUG_SMT")) |v| std.mem.span(v) else null }
+        else if (std.mem.eql(u8, opts.solver, "none")) .none else .{ .cmd = opts.solver };
+        if (c.target) |t| {
+            self.gate.interface.flush() catch {};
+            self.gate.muted = true;
+            defer self.gate.muted = false;
+            const r = c.searchTarget(io, opts.solve, choice, opts.sym_timeout orelse 10_000, self.budget, err) catch |e| {
+                try err.print("ladybug: --sym-target: {t}\n", .{e});
+                return EXIT_SETUP;
+            };
+            const tl = c.tally();
+            try err.print("solve: target 0x{x}: {s} after {d} run(s), {d} query(ies): {d} sat+reached, {d} sat+missed, {d} unsat, {d} unknown, {d} timeout, {d} no-solver, {d} failed\n", .{
+                t,              if (r.reached()) "reached" else if (r.stopped == .max_queries) "not reached (--sym-max-queries)" else "not reached (nothing left to flip)",
+                r.runs,         c.queries.items.len,
+                tl.sat_reached, tl.sat_missed,
+                tl.unsat,       tl.unknown,
+                tl.timeout,     tl.no_solver,
+                tl.failed,
+            });
+            if (r.reached()) {
+                if (r.by) |qi| try err.print("solve: reached by query {d}'s answer (generation {d})", .{ qi, r.generation }) else try err.writeAll("solve: reached by the seed");
+                if (r.input_file.len > 0) try err.print(" -> {s}", .{r.input_file});
+                try err.writeByte('\n');
+            }
+            // An answer that does not replay is a bug, said as one.
+            for (c.queries.items) |q| if (q.outcome == .sat and (q.replay == null or q.replay.?.verdict != .reached)) {
+                try err.print("solve: query 0x{x}#{d}: its answer did not take the branch the other way", .{ q.branch.pc, q.branch.occ });
+                if (q.replay) |rp| if (rp.diverged) |d| try err.print(" (first branch otherwise than predicted: 0x{x}#{d})", .{ d.pc, d.occ });
+                try err.writeByte('\n');
+            };
+            ok = r.reached();
+        }
         if (c.flip) |f| {
             // The replay's console is not this run's.
             self.gate.interface.flush() catch {};
             self.gate.muted = true;
             defer self.gate.muted = false;
-            const choice: ladybug.solve.SolverChoice = if (opts.solver.len == 0)
-                .{ .auto = if (std.c.getenv("LADYBUG_SMT")) |v| std.mem.span(v) else null }
-            else if (std.mem.eql(u8, opts.solver, "none")) .none else .{ .cmd = opts.solver };
             const q = c.solveFlip(io, opts.solve, choice, opts.sym_timeout orelse 10_000, self.budget, err) catch |e| {
                 try err.print("ladybug: --sym-flip: {t}\n", .{e});
                 return EXIT_SETUP;

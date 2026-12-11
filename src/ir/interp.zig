@@ -488,7 +488,8 @@ fn runWith(comptime with_sym: bool, block: *const Block, env: *Env, scratch: []u
                 cur = .{ .pc = inst.imm, .extra = inst.extra, .op = @intCast(ip - 1) };
                 if (env.taint) |tk| tk.pc = cur.pc;
                 if (with_sym) {
-                    if (env.sym) |sy| sy.pc = cur.pc;
+                    // A concolic search's target: the run stops on it.
+                    if (env.sym) |sy| if (sy.boundary(cur.pc) and in_insn) return .{ .interrupted = cur };
                 }
                 if (env.exit_request) |f| if (f.*) {
                     f.* = false;

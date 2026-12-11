@@ -56,7 +56,7 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 
 | Tool | What it does | Returns |
 |---|---|---|
-| `open` | a machine file (or a directory with `machine.json`, or `machine_json`) and an image; without a machine, `ladybug scaffold` writes one first. `svd`, `plugins`, `report` (default on), `console_in` | `ladybug.session/1` |
+| `open` | a machine file (or a directory with `machine.json`, or `machine_json`) and an image; without a machine, `ladybug scaffold` writes one first. `svd`, `plugins`, `report` (default on), `console_in`, `input_hex`/`input_file` (the fuzz input stream) | `ladybug.session/1` |
 | `status` | the open machine | `ladybug.session/1` |
 | `run` | until something stops it: `max_insns` (default 5,000,000), `until_pc`, `until_output`, `until_unmodelled` (with `new_only`, default true: only addresses not stopped at before), `console_in` | `ladybug.emu/1`, with this run's `console`, ladybug's `log`, the report's top `report_patterns` |
 | `step` | `count` instructions | `ladybug.emu/1` |
@@ -82,6 +82,7 @@ as everywhere in [json.md](json.md). Results are JSON objects, returned as
 | `model_from_log` | a draft Lua model of each device in a recording (`ladybug model --from-log`, [hw-trace.md](hw-trace.md)): `recording`, `output` (the Lua; default in the session's directory), `machine` (default the open one's), `window` (`[NAME=]LO+LEN`, repeatable), `name`; `load` puts the draft in place of the window's peripheral and reloads the machine (fresh state), `check` runs the open image on the drafted machine against the recording (`max_insns`, default 30M) (PLAN.md M31 RE-2) | `ladybug.model-draft/1` |
 | `close` | close the machine | |
 | `dataflow` | a run (as `run`, with its arguments) tracking taint from `sources` -- `console`, `fuzz`, `devices`, `mmio:ADDR[+LEN]`, `mem:ADDR+LEN[:bytes]` -- and what decides the `branches` | the run's `stop`, `console`, and `dataflow`: `ladybug.dataflow/1` |
+| `solve` | a concolic query from where the machine is: `sources` (`fuzz`, `console`, `mem:ADDR+LEN`; default `fuzz`) symbolic, then `flip` (`"ADDR[#N]"`: the N-th run of that branch the other way) or `reach` (an address: the generational search for an input that gets there); `max_insns` per run, `timeout_ms` per query, `max_queries`, `loop_bound`, `solver` (a command, or `none` for the in-tree enumeration) (PLAN.md M33 FT-13) | the machine's `pc`, `symbol`, `retired`, and `solve`: `ladybug.solve/1` |
 | `reverse` | `start` a timeline (`keyframe_every`), then `last_write` (`address`, `size`, `count`, `goto`), `registers` / `memory` `ago` N or `at` N, `last_change` (`register`, `max_back`), `goto`, `status`, `stop` | `ladybug.timeline/1`, `ladybug.last-write/1`, `ladybug.last-change/1` |
 | `machines` | `list` (each machine, its process and private memory), `select` (`target`), `open` (`name`, `open`'s arguments in `open`), `close` (`target`) | `{current, machines}` |
 | `fork` | copy `target` (default the current machine) from snapshot `from` into `count` forks or one per `candidates` entry (`{name, machine, plugins, hle}`) | `ladybug.fork/1` |
@@ -176,6 +177,41 @@ interpreter's exact form: several times slower); it is detached when the
 run returns. With no `sources`: console, fuzz and every device read. A
 branch's `decided_by` names the sources its condition depends on; empty,
 no source reaches it. docs/json.md has the whole object.
+
+### Which input gets there: `solve`
+
+```
+open {machine: "fz-heap-cm.json", image: "fz-sym-cm.elf", input_hex: "00000000000000000000000000000000"}
+run {until_pc: "main"}
+snapshot {action: "save", name: "main"}
+solve {reach: "win_lin", solver: "none", max_insns: 200000}
+  -> search: reached by query 0 (generation 1), input DIR/target-input.bin;
+     queries[0]: check_lin+0xc flipped, fuzz[0] 0 -> 170, replay reached;
+     the machine at win_lin, its fuzz input the answer
+snapshot {action: "restore", name: "main"}
+solve {flip: "check_lin+0xc#1", solver: "none"}
+```
+
+Where `dataflow` says which input bytes decide a branch, `solve` says
+what they must be -- including where the input is not compared as it
+came in (a checksum, `a*3 + b == K`), which a fuzzer's comparison
+logging cannot pass. The run goes in the exact interpreter with an
+expression beside every value the sources reached; `flip` negates one
+branch under the path before it, `reach` searches (SAGE's generational
+search: every branch of a run flipped, each answer run at once and
+scored by the branches it covers anew, the best expanded next; a
+branch's runs past `loop_bound` in one visit of its loop are not
+flipped). Every answer is checked by ladybug's own evaluator and
+replayed from the same start: a replay that does not take the branch
+the other way is counted (`search.flips.sat_missed`) and is a bug. The
+queries and answers are files in the session's directory (`solve-N/`).
+The machine moves on -- it is left where the last run stopped, at the
+target when one is reached, the reaching input as its fuzz input:
+snapshot first to ask again. `reach`, not `target`: `target` picks the
+machine (`machines`). z3 on the PATH answers in one process for the
+whole query (`push`/`pop`); without a solver the enumeration answers up
+to 16 bits and the rest are `no-solver`, their SMT-LIB2 kept.
+docs/json.md has the whole object.
 
 ### Going back: `reverse`
 

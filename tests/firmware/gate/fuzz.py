@@ -46,10 +46,16 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  with exit 5 and its query kept), every answer replayed
                  in the run and alone from the snapshot to its win_*;
                  on the M3 also through a bitextract MMIO model, from
-                 two seeds (4 bits unsat, 7 bits shifted answered)
+                 two seeds (4 bits unsat, 7 bits shifted answered); and
+                 (S3) each win_* as --sym-target from the zero seed,
+                 reached by the generational search alone (the CRC's not
+                 by the enumeration: exit 5), every query counted, none
+                 sat+missed or failed, the reaching input alone reaching it
   sym-z3         sym_check.py --z3: the same with z3 as the solver, all
-                 three answered, CRC included (skipped without z3 on the
-                 PATH or $LADYBUG_SMT)
+                 three answered, CRC included, and all three targets
+                 reached by the search, z3 answering a run's queries in
+                 one process (skipped without z3 on the PATH or
+                 $LADYBUG_SMT)
   sym-p2im       sym_check.py --p2im (ReleaseFast): Fuzzware's own
                  targets (groundtruth.csv) on its 46 P2IM unit-test images,
                  pinned by sym_p2im.sha256, each searched by --sym-flip

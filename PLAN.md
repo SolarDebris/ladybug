@@ -9934,6 +9934,62 @@ and are kept, so they have gaps.
   timeout and waits up to 10 s for the child; unit and fmt rerun: 0
   failed, 0 skipped. sym 58, sym-z3 61, sym-p2im and -z3 38 each,
   link-uart all passed.
+
+  *Details decided in S3 (2026-12-10).* The loop bound counts a
+  branch's iteration -- its runs at that pc since it last went the other
+  way -- so each visit of a loop counts afresh (S2's per-pc occurrence
+  past 8 left every poll after the eighth unflippable). An expansion
+  asks each branch side at most twice: at a visit's first iteration and
+  at a later one (once only, `A -> B` through a loop's second iteration
+  was out of reach; every iteration spent the budget on clock polls:
+  both measured on P2IM); a query whose script is word for word one
+  asked before (its Wyhash) is not asked or counted. Every child is run
+  at once (replay, score, target), those after the target is reached
+  too, so no sat answer goes unreplayed; the reaching input is run
+  again at the end, so the machine is left stopped on the target (the
+  tracker's `boundary` interrupts the interpreter at a target inside a
+  block, the engine's `stop_at` before one that starts a block).
+  `--sym-target A,B,...,T`: T reached after A, B, ... in that order
+  (Fuzzware's requirements are sequences); a run's score is how far
+  along the sequence it got, then the branch outcomes it adds. z3 (a
+  command whose basename is z3) answers a run's queries in one `z3 -in`
+  process, each between push and pop, a marker echoed after each reply,
+  the process group killed on a timeout and restarted; any other
+  command keeps a process per query (bitwuzla's and cvc5's incremental
+  modes not tried). The C API is version 4 (`lb_solve`: the flip or the
+  search on a live machine, its runs quiet); the MCP tool `solve`
+  names its address `reach`, as `target` picks the Hub's machine.
+
+  *Done (2026-12-10): S3.* `--sym-target ADDR[,ADDR...]`,
+  `--sym-loop-bound K` (8), `--sym-max-queries N` (1000), exit 5 when the
+  target is not reached; `ladybug.solve/1`'s `search` object
+  (docs/json.md); `lb_solve`, `Machine.solve`, MCP `solve` (flip or
+  reach; `open`'s `input_hex`) in docs/mcp.md and docs/python.md.
+  Tests: solve.zig (the generational search two generations deep to a
+  Thumb check behind another, a target inside a block, a sequence in
+  its order only, --sym-max-queries stopping it, the incremental solver
+  against a fake one, its timeout and its exit), test_mcp.py (a flip and
+  a reach on fz-sym-cm). Gate: `sym` and `sym-z3` each search for every
+  win_* of sym.c on M3, RV32 and MIPS from the zero seed -- all reached
+  by generation 1, but check_crc with the enumeration (no-solver, exit
+  5, as designed) -- the reaching input alone reaching it. `sym-p2im`
+  and `-z3` use the target search (each requirement whole as the
+  sequence; 80 queries from the 0x00 seed, 5 from the 0xff one; a
+  reached search whose input's own trace disagrees fails): the
+  enumeration 33 of 66 (S2: 32), 22 by a solved input, 598 s on
+  ReleaseFast, flips 4019 sat+reached, 0 sat+missed, 301 unsat, 145
+  no-solver, 0 failed; z3 34 of 66, 23 solved, 479 s, 4105
+  sat+reached, 0 sat+missed, 315 unsat. Of S2's 34 unreached, now
+  reached: ARDUINO-SAM3-I2C's Read (both), ARDUINO-F103-ADC's Read (z3
+  only). The 13 interrupt cases and the K64F images stay out of reach
+  until S4 (no interrupts are raised; kinetis_mcg_init's byte-wide
+  polls), as do USART-Read, Serial and the NuttX ADC/I2C reads. Push/pop
+  against a process per query (`--solver "env z3 -smt2"`), whole
+  ReleaseFast searches, 3 runs each on a loaded host:
+  ARDUINO-SAM3-I2C, 70 queries, 0.62-0.70 s against 1.14-1.28 s;
+  NUTTX-SPI, 59 queries, 1.59-1.60 s against 2.10-2.14 s (about 8 ms a
+  query saved). Not done: `fuzz:STREAM` and `mmio:` sources (with
+  FT-5's streams), S4 (`--sym-mmio`), S5 (`fuzz --solve-stalled`).
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not

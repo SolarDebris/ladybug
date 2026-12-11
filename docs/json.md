@@ -56,7 +56,7 @@ The same with and without `--json`; stable.
 | 2 | The command line was wrong. |
 | 3 | ladybug could not set up or run the machine: a bad machine file, a plugin that would not load or raised an error (`plugin_error`), an image that does not fit, an internal error. Never the guest's doing. |
 | 4 | `emu --stop-on unmodelled`: the run stopped at the first access that no device or memory region claims. |
-| 5 | `emu --sym-flip`: the query was not answered `sat`, or its answer's replay did not take the branch the other way (`ladybug.solve/1`). |
+| 5 | `emu --sym-flip`: the query was not answered `sat`, or its answer's replay did not take the branch the other way; `emu --sym-target`: no input reached the target (`ladybug.solve/1`). |
 
 When `emu --json` ends before it has a stop to report (exit 2 or 3 at
 setup), stdout is still one object:
@@ -831,7 +831,9 @@ A concolic run (PLAN.md M33 FT-13): `emu --sym SRC ... [--sym-flip
 ADDR[#N]] --solve DIR`, written to `DIR/solve.json`. The run goes in the
 interpreter's exact form with an expression beside every value a source
 reached; `--sym-flip` asks for an input that takes the N-th run (from 1)
-of the conditional branch at ADDR the other way, and replays it.
+of the conditional branch at ADDR the other way, and replays it;
+`--sym-target ADDR` searches for an input that reaches ADDR (`search`,
+below).
 
 ```json
 {
@@ -847,8 +849,9 @@ of the conditional branch at ADDR the other way, and replays it.
                  "query": "DIR/query-0.smt2", "variables": 4, "constraints": 1,
                  "input": "DIR/input-0.bin", "console": null,
                  "changed": [ { "source": "fuzz[2]", "from": 0, "to": 124 } ],
-                 "pins": [],
-                 "replay": { "verdict": "reached", "taken": true, "retired": 112, "diverged": null } } ]
+                 "pins": [], "generation": 0,
+                 "replay": { "verdict": "reached", "taken": true, "retired": 112, "diverged": null } } ],
+  "search": null
 }
 ```
 
@@ -884,10 +887,46 @@ of the conditional branch at ADDR the other way, and replays it.
   `bitwuzla`, `cvc5` on the PATH; `--solver none`: the enumeration
   alone). The query is QF_BV SMT-LIB2: the flipped branch's condition
   negated, with the path's constraints that share a variable with it.
+  z3 answers a command's queries in one process (`z3 -in`, each query
+  between `push` and `pop`, killed and started again past a timeout);
+  any other command runs once per query on its `.smt2` file. Every
+  query's script is kept, whoever answers it.
 - `input`/`console`: the answer as a whole input file (the original with
   the changed bytes); `replay`: the answer run from the start again,
   `reached` when the branch went the other way (`diverged`: the first
   branch on the path that went otherwise than the answer predicted).
+- `search` (`--sym-target`, else null): SAGE's generational search. The
+  seed's run is expanded: each symbolic branch on its path whose
+  iteration -- its runs at that pc since it last went the other way, so
+  a loop's every visit counts afresh -- is at most `loop_bound`
+  (`--sym-loop-bound`, default 8), is flipped, each branch side at most
+  twice per expansion -- at a visit's first iteration and at a later one
+  (a query, `generation` its parent's plus one; a query
+  word for word as one asked before is not asked again); each answer
+  is run at once from the start -- its replay, which must take the
+  branch the other way (`replay.verdict` `missed` is a bug), its score
+  (the branch outcomes it adds to the search's coverage) and the
+  target's check (an instruction boundary at ADDR, inside a block or
+  not; `sequence`: `--sym-target A,B,...,T`'s addresses, reached when
+  they run in that order, and a run's score is first how far along them
+  it got). The machine is left stopped on the target. The best-scoring input not yet expanded is expanded next (only
+  past the branch its answer flipped). `stopped`: `reached`,
+  `exhausted` (nothing left to flip) or `max-queries`
+  (`--sym-max-queries`, default 1000). `by_query`: the index in
+  `queries` of the answer that reached it (null: the seed); `input`
+  (`DIR/target-input.bin`), `console`: the reaching input; `runs`: the
+  inputs run, `expanded`: the inputs expanded; `flips`: the queries by
+  outcome (`sat_reached`, `sat_missed`, `unsat`, `unknown`, `timeout`,
+  `no_solver`, `failed`). Every answer is run, those after the target
+  is reached too.
+
+```json
+"search": { "target": "0x00000090", "symbol": "win_lin", "sequence": ["0x00000090"], "reached": true, "stopped": "reached",
+            "by_query": 0, "generation": 1, "input": "DIR/target-input.bin", "console": null,
+            "retired": 151, "runs": 7, "expanded": 1, "loop_bound": 8, "max_queries": 1000,
+            "flips": { "sat_reached": 5, "sat_missed": 0, "unsat": 0, "unknown": 0, "timeout": 0,
+                       "no_solver": 0, "failed": 0 } }
+```
 
 ## `ladybug.timeline/1`, `ladybug.last-write/1`, `ladybug.last-change/1`
 

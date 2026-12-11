@@ -197,6 +197,8 @@ TOOLS = [
            "svd": {"type": "string", "description": "A CMSIS-SVD file: names the report's registers (and scaffold's devices)."},
            "report": {"type": "boolean", "description": "Keep the peripheral report (default true)."},
            "console_in": {"type": "string", "description": "Bytes the UART receives from the start."},
+           "input_hex": {"type": "string", "description": 'The fuzz input stream (what unmapped reads return under "unmapped": "fuzz"; `solve`\'s seed), hex.'},
+           "input_file": {"type": "string", "description": "... or a file of it."},
            "scaffold_out": {"type": "string", "description": "Without `machine`: where scaffold writes (default: a session directory)."}},
           required=["image"]),
     _tool("status", "Session status",
@@ -443,6 +445,29 @@ TOOLS = [
            "until_output": {"type": "string"},
            "console_in": {"type": "string", "description": "Bytes to give the UART before running."},
            "limit": {"type": "integer", "minimum": 1, "description": "At most this many decisions, pointers, ... (default 50 each)."}}),
+    # M33 FT-13: concolic queries over the symbolic tracker.
+    _tool("solve", "Solve for an input",
+          "Which input takes a branch the other way, or reaches an address -- where comparing the input with a "
+          "constant does not (a checksum, arithmetic on the input). From where the machine is, run with "
+          "`sources` symbolic (fuzz: the fuzz input the machine was opened with; console; mem:ADDR+LEN; default "
+          "fuzz), then either `flip` (\"ADDR\" or \"ADDR#N\": the N-th run of the conditional branch at ADDR "
+          "taken the other way) or `reach` (an address: a generational search, every branch of each run "
+          "flipped and each answer run, until one reaches it). Every answer is checked by ladybug's own "
+          "evaluator and replayed from the same start. Returns a ladybug.solve/1 report: `queries` (each "
+          "branch flipped: sat/unsat/no-solver/..., the input bytes changed, the replay's verdict, the answer's "
+          "input file) and for `reach` a `search` (reached, by which query, the reaching input file, runs and "
+          "flips by outcome). The machine moves on: it is left where the last run stopped -- at the target "
+          "when reached, with the reaching input as its fuzz input. Snapshot first to ask again from the same "
+          "place. Runs in the exact interpreter, several times slower than `run`.",
+          {"sources": {"type": "array", "items": {"type": "string"}},
+           "flip": {"type": "string", "description": 'A branch: "0x8000400", "check+0x1c#3" (its 3rd run).'},
+           "reach": ADDR,
+           "max_insns": {"type": "integer", "minimum": 1, "description": "Per run (default 1000000)."},
+           "timeout_ms": {"type": "integer", "minimum": 1, "description": "Per query (default 10000)."},
+           "max_queries": {"type": "integer", "minimum": 1, "description": "A target search's queries (default 1000)."},
+           "loop_bound": {"type": "integer", "minimum": 1, "description": "A branch's runs past this are not flipped (default 8)."},
+           "solver": {"type": "string", "description": 'An SMT-LIB2 solver command, or "none" for the in-tree '
+                                                      'enumeration (up to 16 bits); default z3 on the PATH.'}}),
     # M28 AN-2: reverse execution over the C API's timeline.
     _tool("reverse", "Reverse execution",
           "Go back in time (M12.SI's reverse execution, docs/mcp.md). `start` keeps a timeline from now on "
@@ -566,6 +591,13 @@ class Session:
                   console=self._on_console, log=self._on_log)
         if a.get("console_in"):
             kw["console_in"] = a["console_in"].encode("latin-1")
+        try:
+            if a.get("input_hex") is not None:
+                kw["input"] = bytes.fromhex(a["input_hex"])
+            elif a.get("input_file"):
+                kw["input"] = open(a["input_file"], "rb").read()
+        except (ValueError, OSError) as e:
+            raise ToolError(f"input: {e}") from None
         try:
             if a.get("machine_json") is not None:
                 m = self.lb.Machine(machine_json=a["machine_json"], image=a["image"], **kw)
@@ -759,7 +791,8 @@ class Session:
             raise ToolError(f"no machine file {machine!r}")
         args = {"image": image, "machine": machine, "machine_json": mjson,
                 "plugins": list(a.get("plugins") or []), "plugin_dirs": list(a.get("plugin_dirs") or []),
-                "svd": a.get("svd"), "report": a.get("report", True), "console_in": a.get("console_in")}
+                "svd": a.get("svd"), "report": a.get("report", True), "console_in": a.get("console_in"),
+                "input_hex": a.get("input_hex"), "input_file": a.get("input_file")}
         # The new machine is built before the open one is closed: one that
         # does not load leaves the session as it was (PLAN.md M32 BUG-4).
         self._replace(args, fresh=True)
@@ -1322,6 +1355,35 @@ class Session:
                 flow[k + "_dropped"] = len(flow[k]) - limit
                 flow[k] = flow[k][:limit]
         return {"stop": r.get("stop"), "retired": m.retired, "console": r.get("console", ""), "dataflow": flow}
+
+    # -- concolic queries (M33 FT-13) --
+
+    def t_solve(self, a):
+        m = self.live()
+        if (a.get("flip") is None) == (a.get("reach") is None):
+            raise ToolError("one of flip (\"ADDR\" or \"ADDR#N\") and reach (an address)")
+        kw = {}
+        if a.get("flip") is not None:
+            text = str(a["flip"]).strip()
+            where, _, occ = text.rpartition("#") if "#" in text else (text, "", "")
+            pc = self._code_addr(where)
+            kw["flip"] = f"0x{pc:x}" + (f"#{parse_int(occ, 'flip occurrence')}" if occ else "")
+        else:
+            kw["target"] = self._code_addr(a["reach"])
+        for k in ("timeout_ms", "max_queries", "loop_bound"):
+            if a.get(k) is not None:
+                kw[k] = parse_int(a[k], k)
+        if a.get("solver"):
+            kw["solver"] = str(a["solver"])
+        self.solves = getattr(self, "solves", 0) + 1
+        d = os.path.join(self.dir, f"solve-{self.solves}")
+        try:
+            rep = m.solve(d, sources=a.get("sources") or (), max_insns=parse_int(a.get("max_insns", 1_000_000),
+                                                                                  "max_insns"), **kw)
+        except self.lb.LadybugError as e:
+            raise ToolError(str(e)) from None
+        rep["path"]["listed"] = rep["path"]["listed"][:50]
+        return {"retired": m.retired, **self.where(m.pc), "solve": rep}
 
     def _code_addr(self, v) -> int:
         """An address of code: on the M profile a Thumb symbol's bit 0 dropped."""

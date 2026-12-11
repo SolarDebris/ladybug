@@ -1038,6 +1038,30 @@ class Machine:
         h = self._live()
         _check(self._v2("lb_dataflow_end")(h), h, "lb_dataflow_end")
 
+    # -- concolic queries (C API version 4) --
+
+    def solve(self, dir: str, *, flip: str | None = None, target: int | None = None, sources=(),
+              max_insns: int = 1_000_000, timeout_ms: int | None = None, max_queries: int | None = None,
+              loop_bound: int | None = None, solver: str | None = None) -> dict:
+        """A concolic query from here (`ladybug.solve/1`): `flip`
+        ("ADDR[#N]": the N-th run of the branch at ADDR taken the other
+        way) or `target` (an address: the generational search for an input
+        that reaches it), the `sources` ("fuzz", "console", "mem:ADDR+LEN";
+        none: fuzz) symbolic; the queries and answers go to `dir`. The
+        machine is left where the last run stopped."""
+        import json
+
+        spec = {"dir": dir, "sources": list(sources), "max_insns": max_insns}
+        if flip is not None:
+            spec["flip"] = flip
+        if target is not None:
+            spec["target"] = f"0x{target:x}"
+        for k, v in (("timeout_ms", timeout_ms), ("max_queries", max_queries), ("loop_bound", loop_bound),
+                     ("solver", solver)):
+            if v is not None:
+                spec[k] = v
+        return json.loads(self._json_call("lb_solve", json.dumps(spec).encode(), what="lb_solve"))
+
     def symbol_at(self, addr: int) -> str | None:
         """The symbol `addr` is in, as `name` or `name+0x1c`; None if none."""
         out = ctypes.c_char_p()
