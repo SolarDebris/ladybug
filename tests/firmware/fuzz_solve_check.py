@@ -36,6 +36,11 @@ FIFO count as a reply of the stream i2c1.sensor), not with --z3:
     bytes (sat+reached above 0, none missed), finds among them, twice the
     same result and queue.
 
+`--console-input` (not with --z3): fuzz_boot_check.py's ESP-IDF packet
+parser from its boot snapshot and its well-formed packet, 60 execs with
+`--solve-stalled 5`: queries on console bytes, every answer sat+reached,
+finds among them, twice the same.
+
 --measure prints, per image and budget, what each campaign reached (the
 numbers PLAN.md records), and checks nothing.
 
@@ -145,6 +150,17 @@ def run_arch(lb, tag, machine, image, tmp, solver):
           f"{s['finds']} finds)")
     if solver:
         check(f["no_solver"] == 0 and s["solver"] == solver, f"{tag}: z3 answered every query ({s['solver']})")
+        # The query files are numbered through the campaign: one a query,
+        # none overwritten by a later hand-off.
+        # (4 queries a hand-off, so that there are several.)
+        dq = os.path.join(tmp, f"{tag}-q4")
+        rq, _ = campaign(lb, machine, image, dq, opt + ["--solve-queries", "4"])
+        sq = (rq or {}).get("solve", {"hand_offs": 0, "queries": -1})
+        qd = os.path.join(dq, "out", "solve")
+        files = sorted(n for n in os.listdir(qd) if n.startswith("query-")) if os.path.isdir(qd) else []
+        check(sq["hand_offs"] > 1 and len(files) == sq["queries"],
+              f"{tag}: with --solve-queries 4 each query's script is kept, numbered through the hand-offs "
+              f"({len(files)} files, {sq['queries']} queries in {sq['hand_offs']} hand-offs)")
     else:
         check(f["no_solver"] > 0 and s["solver"] == "enumeration" and "win_crc" not in got,
               f"{tag}: the CRC's query is past the enumeration (no-solver {f['no_solver']}), win_crc not reached")
@@ -167,6 +183,54 @@ def run_arch(lb, tag, machine, image, tmp, solver):
         got0 = reached(lb, machine, image, d0, tmp)
         check(not got0, f"{tag}: without it no queue entry reaches a win_* in the same {BUDGET} execs "
               f"({r0['edges']} edges against {r1['edges']}; reached: {sorted(got0) or 'none'})")
+
+
+def console_case(lb, tmp):
+    """`--console-input` with `--solve-stalled`: the console's bytes are
+    the variables, and an answer's byte is put where the console reads
+    it in the input. fuzz_boot_check.py's ESP-IDF target (the packet
+    parser behind the console, fuzzed from the boot's snapshot), from its
+    well-formed packet: queries are asked on console bytes, every answer
+    takes its branch the other way, some are finds, twice the same."""
+    import fuzz_boot_check as fb
+    t = fb.TARGETS["esp32c3"]
+    d = os.path.join(tmp, "console")
+    os.makedirs(d, exist_ok=True)
+    snap = os.path.join(d, "boot.snap")
+    try:
+        fb.snapshot(lb, t, snap)
+    except RuntimeError as e:
+        check(False, f"console: the ESP32-C3 boot snapshot: {e}")
+        return
+
+    def camp(tag):
+        cd = os.path.join(d, tag)
+        shutil.rmtree(cd, ignore_errors=True)
+        os.makedirs(os.path.join(cd, "seeds"))
+        with open(os.path.join(cd, "seeds", "packet"), "wb") as f:
+            f.write(fb.PACKET)
+        p = proc.run([lb, "fuzz", "--machine", t["machine"], t["image"], "--start", "snapshot:" + snap,
+                      "--console-input", "--end-output", fb.PROMPT, "--corpus", "seeds", "--out", "out", "--seed", "2",
+                      "--iters", "60", "--max-insns", str(t["max_insns"]), "--solve-stalled", "5", "--json"], 600,
+                     text=True, errors="replace", cwd=cd)
+        try:
+            return cd, json.loads(p.stdout), p
+        except ValueError:
+            return cd, None, p
+
+    c1, r1, p1 = camp("camp1")
+    if not check(r1 is not None and "solve" in r1, f"console: a --console-input campaign of 60 execs with "
+                 f"--solve-stalled 5 (exit {p1.returncode})"):
+        print(p1.stderr[-600:])
+        return
+    s = r1["solve"]
+    f = s["flips"]
+    check(s["queries"] > 0 and f["sat_reached"] > 0 and f["sat_missed"] == 0 and f["failed"] == 0 and s["finds"] > 0,
+          f"console: the hand-offs ask about console bytes and every answer takes its branch the other way "
+          f"({s['queries']} queries: {f['sat_reached']} sat+reached, {f['sat_missed']} sat+missed, {f['unsat']} unsat; "
+          f"{s['finds']} finds)")
+    c2, r2, _ = camp("camp2")
+    check(r2 == r1 and same_queue(c1, c2), "console: the campaign again gives the same result and queue")
 
 
 def stream_cases(lb, tmp):
@@ -262,6 +326,16 @@ def refusals(lb, tmp):
                  60, text=True, errors="replace", cwd=d)
     check(p.returncode == 2 and "--solve-stalled" in p.stderr, f"--solver without --solve-stalled refused, exit 2 "
           f"({p.returncode})")
+    p = proc.run([lb, "fuzz", "-M", machine, "--corpus", "c", "--out", "o", "--solve-queries", "8", "--iters", "1",
+                  image], 60, text=True, errors="replace", cwd=d)
+    check(p.returncode == 2 and "--solve-stalled" in p.stderr, f"--solve-queries without --solve-stalled refused, "
+          f"exit 2 ({p.returncode})")
+    os.makedirs(os.path.join(d, "c"), exist_ok=True)
+    for cmd in ("no-such-solver-xyz", "/nonexistent/z3 -in"):
+        p = proc.run([lb, "fuzz", "-M", machine, "--corpus", "c", "--out", "o", "--solve-stalled", "5", "--solver",
+                      cmd, "--iters", "10", image], 60, text=True, errors="replace", cwd=d)
+        check(p.returncode == 2 and "no such command" in p.stderr and not os.path.exists(os.path.join(d, "o")),
+              f"--solver {cmd!r}, which is not there, refused before the campaign, exit 2 ({p.returncode})")
 
 
 def measure(lb, tmp, solver):
@@ -295,6 +369,13 @@ def main():
     if not a.z3 and not a.measure and not os.path.exists(bus):
         return proc.skip(f"{name}: skipped (no firmware/images/io/stm32g474-busfuzz/app.elf: "
                          "firmware/build_io.sh g474busfuzz)")
+    if not a.z3 and not a.measure:
+        import fuzz_boot_check as fbc
+        esp = fbc.TARGETS["esp32c3"]
+        for need in [esp["image"], *esp["needs"]]:
+            if not os.path.exists(need):
+                return proc.skip(f"{name}: skipped (no {os.path.relpath(need, os.path.dirname(os.path.dirname(HERE)))}: "
+                                 "the ESP32-C3 fuzz image, as the fuzz-boot check's)")
     solver = None
     if a.z3:
         solver = os.environ.get("LADYBUG_SMT") or shutil.which("z3")
@@ -311,6 +392,7 @@ def main():
             run_arch(lb, tag, machine, image, tmp, solver)
         if not a.z3:
             stream_cases(lb, tmp)
+            console_case(lb, tmp)
             refusals(lb, tmp)
     finally:
         if not a.keep:

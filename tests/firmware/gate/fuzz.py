@@ -10,8 +10,10 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  --input; with MMIO models the status poll is inferred; and
                  the Cortex-M parser campaign's stats and queue are FZ-1's
                  parent's; the P2IM PLC and CNC with inferred models give
-                 their recorded stats and models (M27 AG-3) (Xtensa and
-                 the C3 skipped without their toolchain and ROM)
+                 their recorded stats and models (M27 AG-3), and Zephyr's
+                 CVE-2021-3329 sample its 13 inferred value sets, site by
+                 site (M33 FT-13) (Xtensa and the C3 skipped without their
+                 toolchain and ROM)
   fuzz-boot      fuzz_boot_check.py: snapshot fuzzing of a booted system
                  (PLAN.md M23 FZ-2) -- RV32 Linux booted to a user program's
                  prompt, and an ESP-IDF app on the ESP32-C3 to its own,
@@ -86,8 +88,11 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  sensor task: `emu --sym fuzz:i2c1.sensor` flips a branch
                  through the FIFO count the device handed over, the answer
                  the seed's container with that record's byte changed,
-                 and a campaign's hand-offs answer through it; the
-                 option's refusals (skipped without the images: make in
+                 and a campaign's hand-offs answer through it; a
+                 --console-input campaign of the ESP32-C3 fuzz app, its
+                 queries on console bytes all sat+reached; the option's
+                 refusals (--solve-queries or --solver without it, a
+                 solver that is not there) (skipped without the images: make in
                  tests/firmware/fuzz/arch, firmware/build_io.sh
                  g474busfuzz)
   fuzz-solve-z3  the same with --solver z3: win_crc too, every query

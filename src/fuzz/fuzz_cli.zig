@@ -218,8 +218,8 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         try err.writeByte('\n');
         return 2;
     };
-    if (opts.solve_stalled == 0 and (opts.solver.len > 0 or opts.sym_timeout != null)) {
-        try err.writeAll("ladybug: --solver and --sym-timeout are --solve-stalled's\n");
+    if (opts.solve_stalled == 0 and (opts.solver.len > 0 or opts.sym_timeout != null or opts.solve_queries != null)) {
+        try err.writeAll("ladybug: --solver, --solve-queries and --sym-timeout are --solve-stalled's\n");
         return 2;
     }
     if (opts.solve_stalled > 0) {
@@ -227,8 +227,14 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             try err.writeAll("ladybug: --solve-stalled is the standalone loop's (--corpus, --out): under --afl the queue is AFL's\n");
             return 2;
         }
-        if (opts.solve_queries == 0 or opts.solve_queries > std.math.maxInt(u32)) {
-            try err.print("ladybug: --solve-queries {d}: expected 1 or more\n", .{opts.solve_queries});
+        if (opts.solve_queries) |q| if (q == 0 or q > std.math.maxInt(u32)) {
+            try err.print("ladybug: --solve-queries {d}: expected 1 or more\n", .{q});
+            return 2;
+        };
+        // A solver that is not there would answer every query `failed`
+        // and the campaign run to its end as if asked: said now.
+        if (opts.solver.len > 0 and !std.mem.eql(u8, opts.solver, "none") and !solverThere(io, opts.solver)) {
+            try err.print("ladybug: --solver {s}: no such command\n", .{opts.solver});
             return 2;
         }
         if (opts.sym_timeout) |ms| if (ms == 0 or ms > solve.max_timeout_ms) {
@@ -241,6 +247,24 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
 }
 
 // -- the solver's hand-offs (--solve-stalled, PLAN.md M33 FT-13 S5) -----------
+
+/// Is `cmd`'s first word a file: as it is spelled when it has a '/', on
+/// the PATH otherwise? (The PATH is read for a solver that was asked
+/// for by name, never to choose one.)
+fn solverThere(io: Io, cmd: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, cmd, ' ');
+    const prog = it.next() orelse return false;
+    const cwd = Io.Dir.cwd();
+    if (std.mem.indexOfScalar(u8, prog, '/') != null) return if (cwd.access(io, prog, .{})) |_| true else |_| false;
+    const path = if (std.c.getenv("PATH")) |v| std.mem.span(v) else return false;
+    var dirs = std.mem.tokenizeScalar(u8, path, ':');
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    while (dirs.next()) |d| {
+        const full = std.fmt.bufPrint(&buf, "{s}/{s}", .{ d, prog }) catch continue;
+        if (cwd.access(io, full, .{})) |_| return true else |_| {}
+    }
+    return false;
+}
 
 const solve = ladybug.solve;
 
@@ -353,34 +377,66 @@ const Solver = struct {
 
     const Ended = enum { go_on, stop, failed };
 
-    /// The campaign has stalled: the oldest entry not done is expanded.
-    /// `i` is the index of the last exec made (the loop's), advanced by
-    /// each exec made here; none is made at or past `limit`.
+    /// The campaign has stalled: queue entries not yet done are
+    /// expanded, the newest first (a find is the entry whose path has
+    /// the most that was never asked about; a solver's own find is
+    /// taken up at once, as the generational search does), one after
+    /// another until the hand-off's queries (`--solve-queries`) are
+    /// spent or none is left. `i` is the index of the last exec made
+    /// (the loop's), advanced by each exec made here; none is made at
+    /// or past `limit`.
     fn handOff(self: *Solver, camp: *Campaign, io: Io, i: *u64, limit: u64) !Ended {
+        var budget: u64 = camp.opts.solve_queries orelse 64;
+        var first = true;
+        while (budget > 0) {
+            while (self.entries.items.len < camp.queue.items.len) try self.entries.append(camp.gpa, .{});
+            var ei = self.entries.items.len;
+            while (ei > 0 and self.entries.items[ei - 1].done) ei -= 1;
+            if (ei == 0) break;
+            if (limit != 0 and i.* + 1 >= limit) break;
+            if (first) self.stats.hand_offs += 1;
+            first = false;
+            var asked: u64 = 0;
+            const ended = try self.expandEntry(camp, io, i, limit, ei - 1, @intCast(budget), &asked);
+            if (ended != .go_on) return ended;
+            // An entry not done with nothing asked: the exec budget ran
+            // out under it.
+            if (asked == 0 and !self.entries.items[ei - 1].done) break;
+            budget -|= asked;
+        }
+        return .go_on;
+    }
+
+    /// One entry's turn: its run, at most `max_queries` queries from
+    /// where its last turn stopped, and each answer's run.
+    fn expandEntry(self: *Solver, camp: *Campaign, io: Io, i: *u64, limit: u64, ei: usize, max_queries: u32, asked: *u64) !Ended {
         const gpa = camp.gpa;
         const err = camp.err;
-        while (self.entries.items.len < camp.queue.items.len) try self.entries.append(gpa, .{});
-        const ei = for (self.entries.items, 0..) |e, idx| {
-            if (!e.done) break idx;
-        } else return .go_on;
-        if (limit != 0 and i.* + 1 >= limit) return .go_on;
-        self.stats.hand_offs += 1;
         const cc = self.conc;
         const input = camp.queue.items[ei];
         i.* += 1;
         self.stats.execs += 1;
-        const ex = cc.expandBegin(io, self.dir, input, self.entries.items[ei].next, @intCast(camp.opts.solve_queries), self.choice, self.timeout_ms, err) catch |e| {
+        self.runner.result = null;
+        const ex = cc.expandBegin(io, self.dir, input, self.entries.items[ei].next, max_queries, self.choice, self.timeout_ms, err) catch |e| {
             if (self.runner.failed != null) return .failed;
             // The solver's side failed (its process, a file): this entry
             // is given up, the campaign goes on.
             try err.print("  solve: queue entry {d}: {t}\n", .{ ei + 1, e });
             self.entries.items[ei].done = true;
             self.stats.entries_done += 1;
+            self.stats.add(cc.tally());
             cc.expandEnd();
-            if (self.runner.result) |r| if (try camp.account(i.* + 1, input, r, true, false)) return .stop;
+            if (self.runner.result) |r| {
+                if (try camp.account(i.* + 1, input, r, true, false)) return .stop;
+            } else {
+                // No run was made: no exec to count.
+                i.* -= 1;
+                self.stats.execs -= 1;
+            }
             return .go_on;
         };
         defer cc.expandEnd();
+        asked.* = ex.asked;
         self.stats.queries += ex.asked;
         self.entries.items[ei].next = ex.next;
         self.entries.items[ei].done = ex.done;

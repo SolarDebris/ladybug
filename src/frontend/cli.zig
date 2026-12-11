@@ -1115,7 +1115,7 @@ pub const FuzzOptions = struct {
     /// M33 FT-13 S5). 0: never -- the campaign is the one it was.
     solve_stalled: u64 = 0,
     /// `--solve-queries Q`: the queries one hand-off asks, at most.
-    solve_queries: u64 = 64,
+    solve_queries: ?u64 = null,
     /// `--solver CMD`: who answers them. Empty (or `none`): the in-tree
     /// enumeration, whatever is installed -- a campaign does not depend
     /// on the host's PATH.
@@ -1257,9 +1257,10 @@ pub const fuzz_table = [_]Row(FuzzOptions){
     },
     .{ .names = &.{"--solve-stalled"}, .value = true, .set = F.addr("solve_stalled"), .help =
     \\      --solve-stalled N  standalone: after N execs in a row without new
-    \\                         coverage, the oldest queue entry not yet done is
-    \\                         run concolically and the branches on its path
-    \\                         solved the other way; each answer is an input,
+    \\                         coverage, the queue entries not yet done are
+    \\                         run concolically, the newest first, and the
+    \\                         branches on their paths solved the other way
+    \\                         (--solve-queries); each answer is an input,
     \\                         run at once (every such run counts against
     \\                         --iters); the input on "unmapped": "fuzz", the
     \\                         console with --console-input, a typed input's
@@ -2242,10 +2243,10 @@ test "fuzz parses its modes and start points" {
     try testing.expectEqual(0, a.solve_stalled);
     const sv = try parseFuzz(&.{ "--machine", "m.json", "--corpus", "in", "--out", "out", "--solve-stalled", "200", "--solve-queries", "16", "--solver", "z3", "--sym-timeout", "500", "fw.elf" }, &diag);
     try testing.expectEqual(200, sv.solve_stalled);
-    try testing.expectEqual(16, sv.solve_queries);
+    try testing.expectEqual(@as(?u64, 16), sv.solve_queries);
     try testing.expectEqualStrings("z3", sv.solver);
     try testing.expectEqual(@as(?u64, 500), sv.sym_timeout);
-    try testing.expectEqual(64, a.solve_queries);
+    try testing.expectEqual(@as(?u64, null), a.solve_queries);
     try testing.expectEqualStrings("", a.solver);
     const b = try parseFuzz(&.{ "--machine", "m.json", "--afl", "--start", "mmio=uart0", "fw.elf", "@@" }, &diag);
     try testing.expect(b.afl);
