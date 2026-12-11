@@ -9069,6 +9069,78 @@ and are kept, so they have gaps.
   allow; QEMU's arm_gic.c (gic_update) appears to choose by priority
   alone and only then check the winner's group enables -- to compare
   against QEMU before changing (no v2 suite case covers it).
+
+  *Design, the R52's leftovers (2026-12-11).* Five pieces, each its own
+  commit, each a test program first whose UART and trace are QEMU
+  11.1.1's (`arch-r52`; the GICv2 one in `arch-v7a`/`arch-a64`).
+  (1) *The second core.* QEMU's mps3-an536 takes `-smp 2`; for a bare
+  ELF (not Linux) hw/arm/boot.c's do_cpu_reset puts every core at the
+  entry, in Hyp mode, at once -- no PSCI, no power-off (mps3r.c's
+  write_secondary_boot is the Linux path's). Each core has its own view
+  of 0xe7c00000 (its CMSDK UART: core 1's is QEMU's serial 1) and of
+  0xe7c01000 (its RAM page), its own MPUs and its redistributor frame
+  (0xf0100000 + 0x20000 n). So: tests/firmware/machines/
+  mps3-an536-smp2.json (`"cpus": 2`, `"schedule": "qemu-rr-icount"`,
+  the timebase, the per-core RAM by `"cores"`); a peripheral takes
+  `"cores"` as a memory region does, so core 1 gets a UART of its own
+  that prints nowhere; a/frontend.zig lets several A-profile cores start
+  together without PSCI when the core has Hyp mode (as a64's do at EL3),
+  with `Gic.createBanked` for the GICv3 as a64 uses it. The test, t_smp
+  (QEMU `-smp 2`): each core's MPIDR and mode, an SGI each way by
+  ICC_SGI1R (target list and IRM), an SPI routed by GICD_IROUTER to core
+  1, each core's MPU and per-core RAM its own, GICR_TYPER of both
+  frames, WFE/SEV across the cores. Its UART prints only what the
+  schedule cannot change, as v7a's t_smp; the trace of two cores is
+  compared if the qemu-rr-icount schedule reproduces QEMU's turns from
+  reset, and otherwise skipped by name with the reason (as v7a's and
+  a64's SMP tests are), which this paragraph's Done says.
+  (2) *Virtual interrupts.* gic.zig's GICv3 virtual CPU interface (the
+  list registers, ICH_*, the ICV views, the maintenance PPI 25: M29
+  CV-1, a64's t_vgic3) is already what the R52's ICH/ICV encodings
+  reach; what is missing is the core taking them: `hypInterrupts` gains
+  VIRQ and VFIQ after the physical two (arm_cpu_exec_interrupt's order),
+  below Hyp mode, under HCR.IMO/FMO and not TGE, masked by CPSR.I/F,
+  taken as EL1's IRQ/FIQ; the line is the GIC's or HCR.VI/VF
+  (arm_cpu_update_virq); ISR, WFI's wake and the WFI trap's "already
+  pending" read the same lines. Test t_vgic (and as Thumb): a hypervisor
+  injecting through four list registers, acknowledge/EOI/DIR, EOIcount,
+  a hardware list register's deactivation, nested preemption and the
+  virtual binary point, HCR.VI/VF, IMO clear, Hyp mode itself, the
+  virtual group enables, every maintenance condition taken as PPI 25 in
+  Hyp mode, a WFI woken by a virtual IRQ.
+  (3)+(4) *The active priorities as QEMU keeps them.* QEMU's two GICs
+  hold the running priority in the active-priority registers (v2:
+  gic_activate_irq / gic_drop_prio / gic_get_prio_from_apr_bits; v3:
+  icc_activate_irq / icc_drop_prio / icc_highest_active_prio): a bit per
+  group priority set at the acknowledge, the *lowest set bit* cleared at
+  the EOI whatever interrupt it names, the registers the guest's to
+  write. ladybug keeps a stack of acknowledged INTIDs and derives the
+  registers. gic.zig's stack goes; `apr` (group 0, group 1) is the
+  state, for both versions, and the running priority is read from it.
+  They agree for every LIFO acknowledge/EOI at unchanged priorities
+  (Linux: the kernel fingerprints must not move); they differ for an EOI
+  out of order, a priority rewritten while active, a written APR. The
+  GICv2's selection (gic_update): the best pending by priority alone
+  (ties to the lower INTID), nothing while neither group is enabled at
+  the distributor or at the CPU interface; under PMR it is HPPIR's and
+  IAR's interrupt even when its own group is disabled, and only the IRQ/
+  FIQ line needs that group's two enables. Tests: r52 t_apr (reading
+  AP0R/AP1R in a handler and nested, a written APR raising the running
+  priority, an out-of-order EOI, a priority rewritten while active) and
+  the same through a64's ICC registers (t_gicv3c); v7a t_gic2b on
+  virt's GICv2 (equal and different priorities, the two groups and
+  their enables, PMR, the running priority and the binary point, APR).
+  The GIC's snapshot bytes change (a `Core` layout change, documented).
+  (5) *HCR.TGE* as QEMU's AArch32 EL2 has it: every exception EL1 would
+  take goes to Hyp mode's trap vector with its own syndrome
+  (raise_exception; a trapped FP access as uncategorized), stage 1 is
+  off for EL1&0 (regime_translation_disabled), HCR's VI, VF, HCD, TSC
+  and the ID/TVM traps read as clear (arm_hcr_el2_eff), no virtual
+  interrupt is taken. Test t_tge: User mode under TGE -- SVC, UNDEF, a
+  CP15 access, WFI, an alignment and an MPU fault, HVC -- each to Hyp
+  mode with QEMU's HSR.
+  Out of scope: a third core (QEMU's board stops at two), the GICv2's
+  virtual interface beyond what t_vgic has, NMIs, GICv4.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
