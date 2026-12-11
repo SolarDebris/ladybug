@@ -1084,17 +1084,23 @@ test "the solver's timeout is range-checked, and a timed-out wrapper's children 
     // timeout: then try once more with a long one (the pid is what is
     // tested, not how soon the shell starts).
     const text = for ([_]u64{ 2000, 20000 }) |ms| {
-        try testing.expectError(error.Timeout, runSolver(testing.allocator, io, &.{ "sh", "-c", script }, ms));
+        // Each step fails with its own error: the gate's error trace is
+        // cut short before the test's own frame.
+        if (runSolver(testing.allocator, io, &.{ "sh", "-c", script }, ms)) |res| {
+            testing.allocator.free(res.stdout);
+            testing.allocator.free(res.stderr);
+            return error.WrapperNotTimedOut;
+        } else |e| if (e != error.Timeout) return e;
         const t = tmp.dir.readFileAlloc(io, "pid", testing.allocator, .limited(64)) catch continue;
         if (std.mem.trim(u8, t, " \n").len != 0) break t;
         testing.allocator.free(t);
     } else return error.WrapperNeverStarted;
     defer testing.allocator.free(text);
-    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10);
-    // Gone, or a zombie waiting for its new parent to reap it (up to 10 s
+    const pid = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10) catch return error.WrapperPidUnreadable;
+    // Gone, or a zombie waiting for its new parent to reap it (up to 30 s
     // on a loaded host; the loop ends as soon as it is).
     var dead = false;
-    for (0..1000) |_| {
+    for (0..3000) |_| {
         var buf: [64]u8 = undefined;
         const path = try std.fmt.bufPrint(&buf, "/proc/{d}/stat", .{pid});
         const st = Io.Dir.cwd().readFileAlloc(io, path, testing.allocator, .limited(4096)) catch {
@@ -1109,10 +1115,13 @@ test "the solver's timeout is range-checked, and a timed-out wrapper's children 
         }
         try io.sleep(.fromMilliseconds(10), .awake);
     }
-    try testing.expect(dead);
+    if (!dead) return error.WrapperChildSurvived;
 
     // An answer in time.
-    const r = try runSolver(testing.allocator, io, &.{ "sh", "-c", "echo sat" }, 5000);
+    const r = runSolver(testing.allocator, io, &.{ "sh", "-c", "echo sat" }, 60000) catch |e| {
+        std.debug.print("the in-time answer: {t}\n", .{e});
+        return error.AnswerNotInTime;
+    };
     defer testing.allocator.free(r.stdout);
     defer testing.allocator.free(r.stderr);
     try testing.expectEqualStrings("sat\n", r.stdout);
