@@ -645,6 +645,48 @@ test "the shipped manifest knows the STM32WB: ST's SVD names, not the WB0x or WB
     // The L4's USART1 is as it was.
     try testing.expectEqual(37, (try lib.match(aa, "stm32l4", "USART1", 0x4001_3800, 0x400, &amb))[0].irq.?);
 }
+test "the shipped manifest knows the STM32U5: its SVD's device, the non-secure bases, its map, ICACHE (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    // cmsis-svd-data's STM32U575.svd; a HAL build's stm32u5xx_hal_rcc.c.
+    try testing.expectEqualStrings("stm32u5", lib.familyOfDevice("STM32U575").?);
+    try testing.expectEqualStrings("stm32u5", lib.familyOfImage("..stm32u5xx_hal_rcc.c..").?.id);
+    // Its own memory map: no ITCM, SRAM4 in the smart run domain.
+    const fam = lib.family("stm32u5").?;
+    try testing.expect(fam.memory != null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    // No SVD: PWR and RCC share the page at 0x46020000 + 0x800.
+    const page = try lib.match(aa, "stm32u5", null, 0x4602_0000, 0x1000, &amb);
+    try testing.expectEqual(2, page.len);
+    var seen_rcc = false;
+    for (page) |m| {
+        if (std.mem.eql(u8, m.model.id, "stm32u5.rcc")) {
+            seen_rcc = true;
+            try testing.expectEqualStrings("u5", m.args.?.object.get("family").?.string);
+        } else try testing.expectEqualStrings("stm32u5.pwr", m.model.id);
+    }
+    try testing.expect(seen_rcc);
+    // GPIOA at its non-secure alias with the debug pins' reset MODER; the
+    // SVD's "ICache"; LPUART1 and I2C3 in the APB3 domain.
+    const g = try lib.match(aa, "stm32u5", null, 0x4202_0000, 0x400, &amb);
+    try testing.expectEqualStrings("stm32u5.gpio", g[0].model.id);
+    try testing.expectEqualStrings("0xabffffff", g[0].args.?.object.get("moder").?.string);
+    try testing.expectEqualStrings("stm32u5.icache", (try lib.match(aa, "stm32u5", "ICache", 0x4003_0400, 0x400, &amb))[0].model.id);
+    const u = try lib.match(aa, "stm32u5", "LPUART1", 0x4600_2400, 0x400, &amb);
+    try testing.expectEqualStrings("stm32u5.usart", u[0].model.id);
+    try testing.expectEqual(66, u[0].irq.?);
+    try testing.expectEqual(88, (try lib.match(aa, "stm32u5", "I2C3", 0x4600_2800, 0x400, &amb))[0].irq.?);
+    try testing.expectEqual(50, (try lib.match(aa, "stm32u5", "TIM7", 0x4000_1400, 0x400, &amb))[0].irq.?);
+    try testing.expectEqualStrings("u5", (try lib.match(aa, "stm32u5", "FLASH", 0x4002_2000, 0x400, &amb))[0].args.?.object.get("family").?.string);
+    // The U5's SPI is the H7's generation: no model claims it.
+    try testing.expectEqual(0, (try lib.match(aa, "stm32u5", "SPI1", 0x4001_3000, 0x400, &amb)).len);
+}
 test "an instance's several interrupt lines, a family's note and machine keys (M31 RE-3, M32 RE-6)" {
     var diag: []const u8 = "";
     var lib = try parse(testing.allocator, "/lib",

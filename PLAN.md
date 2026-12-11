@@ -9604,6 +9604,47 @@ and are kept, so they have gaps.
   model) and TIM16/TIM17 no interrupt (the manifest's are used, as for
   the L0); (2) stm32.lua's header said the `l4` RCC and PWR covered the
   WB, which they do not: corrected.
+
+  *Done, the STM32U5 (2026-12-11).* As designed, with one design call
+  wrong again: scaffold did need code. Family `stm32u5` with its memory
+  map (36 instances on the first round); in stm32.lua `rcc`, `pwr` and
+  `flash` family `u5`, each from stm32u575xx.h's struct and `_Pos`
+  definitions (nothing shared with the L4 by name); ICACHE a register
+  file with the SVD's resets and SR reading "invalidation done"; GPIO,
+  USART, TIM and I2C the existing models after the struct comparison
+  with the H7's header (USART and I2C: equal but for a new AUTOCR; GPIO:
+  HSLVR and SECCFGR added; TIM: CR1..ARR at the same offsets, the
+  CCR5/CCR6/CCMR3/DCR/DMAR the model only stores moved; SPI: the H7's
+  struct, which no model here has -- left out). Reset values are the
+  SVD's less the bits the U575's header does not define. The scaffold
+  fix: from the image alone (no SVD, no --cpu) scaffold took the
+  default Cortex-M4, and the machine did not load -- `BadMemoryMap
+  (gpioa)`, the U5's GPIO at 0x42020000 being inside an M4's bit-band
+  alias. Now, with neither --cpu, --arch nor an SVD, an M-profile image
+  of a family whose name cpuAlias knows gets that core (stm32u5: the
+  M33). This changes what scaffold writes for the other families' images
+  without an SVD too, on purpose: an STM32F0/L0 image now gets its
+  Cortex-M0/M0+ and an F1/F2 its M3 where it got the M4 (the F4, G4, L4
+  and WB are M4s either way; the gate's image-only targets, P2IM PLC and
+  CNC, are F4s and their machine files are byte-identical). A
+  scaffold.zig test (failing first: `cortex-m4` for `--family stm32u5`)
+  covers the rule and that --cpu and --arch still win. The reference:
+  the examples' consoles and the HAL's arithmetic, QEMU having no U5
+  board -- u5-printf (also on machines/nucleo-u575zi-q.json),
+  u5-printf-image (no SVD: the family from the image, the M33 from the
+  family) and u5-timebase (TIM7: PSC 159, ARR 999, an interrupt every
+  160000 instructions) in library_check.py. build_library.sh pins the
+  Cube's files, four submodule tarballs, the SVD and each ELF (two clean
+  builds, the same bytes). The existing families' runs are again
+  byte-identical with the base commit's plugins/lib and the new one (the
+  same eleven cases). Unit tests: the U5 RCC, PWR and FLASH
+  (lua_plugin.zig), the shipped manifest's U5 (modellib.zig). Not done:
+  TrustZone (the secure aliases, GTZC), GPDMA/LPDMA (so no UART over
+  DMA), SPI, the ADCs, OTG; EXTI is storage; OPTKEYR/SECKEYR. Findings:
+  cmsis-svd-data's STM32U575.svd carries reset bits the U575 does not
+  have (CFGR2 0x6000, AHB1ENR bit 21, AHB2ENR2 bit 31: other U5 parts')
+  and writes its interrupt numbers with leading zeros (`009`); the
+  first round uses the manifest's.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

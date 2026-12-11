@@ -111,6 +111,22 @@ own SVD. QEMU has no WB board:
                      999 from the 64 MHz the HAL reads back, its interrupt
                      every 64000 instructions
 
+And the STM32U5's (PLAN.md M33 FT-7), STM32CubeU5 v1.9.0's examples as
+their STM32CubeIDE projects build them (no TrustZone: the non-secure
+addresses), on the family's memory map. QEMU has no U5 board:
+
+  u5-printf          STM32U575I-EV UART_Printf: the SMPS supply and voltage
+                     range 1 with the booster (PWR's SVMSR and VOSR), MSI and
+                     PLL1 to 160 MHz, ICACHE, USART1, printf to its "Test
+                     finished successfully" line
+  u5-printf-image    the same from the image alone (no SVD): the family
+                     from its strings and the Cortex-M33 from the family --
+                     the default M4 cannot map the U5's GPIO at 0x42020000,
+                     inside its bit-band alias
+  u5-timebase        NUCLEO-U575ZI-Q HAL_TimeBase_TIM: TIM7 as the HAL tick,
+                     PSC 159 and ARR 999 from the 160 MHz the HAL reads
+                     back, its interrupt every 160000 instructions
+
 Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
 images in firmware/images/agent-trial/; firmware/build_library.sh's).
 """
@@ -208,6 +224,14 @@ EXAMPLES = {
                               "using keyboard :\n\r0123456789\n\r Example Finished\n\r"]),
     "wb-timebase": (os.path.join(LIB, "stm32wb/timebase_tim.elf"), os.path.join(LIB, "stm32wb/STM32WB55_CM4.svd"), None,
                     3_000_000, []),
+    "u5-printf": (os.path.join(LIB, "stm32u5/uart_printf.elf"), os.path.join(LIB, "stm32u5/STM32U575.svd"), None,
+                  3_000_000, ["\n\r UART Printf Example: retarget the C library printf function to the UART\n\r",
+                              "** Test finished successfully. **"]),
+    "u5-printf-image": (os.path.join(LIB, "stm32u5/uart_printf.elf"), None, None,
+                        3_000_000, ["\n\r UART Printf Example: retarget the C library printf function to the UART\n\r",
+                                    "** Test finished successfully. **"]),
+    "u5-timebase": (os.path.join(LIB, "stm32u5/timebase_tim.elf"), os.path.join(LIB, "stm32u5/STM32U575.svd"), None,
+                    3_000_000, []),
 }
 
 
@@ -284,6 +308,12 @@ EXAMPLE_RUNS = {
     # TIM17 (exception 16 + 26, TIM1_TRG_COM_TIM17) at 64 MHz.
     "wb-timebase": {"mmio_log": "0x40014800+0x400",
                     "check": tim_tick(0x40014800, 63, 999, 42, 64_000, ("TIM1_TRG_COM_TIM17_IRQHandler",))},
+    "u5-printf": {"end": "Test finished successfully. **",
+                  "shipped": os.path.join(ROOT, "machines", "nucleo-u575zi-q.json")},
+    "u5-printf-image": {"end": "Test finished successfully. **", "cpu": "cortex-m33"},
+    # TIM7 (exception 16 + 50) at 160 MHz.
+    "u5-timebase": {"mmio_log": "0x40001400+0x400",
+                    "check": tim_tick(0x40001400, 159, 999, 66, 160_000, ("TIM7_IRQHandler",))},
 }
 
 
@@ -449,7 +479,7 @@ def example(lb, name, tmp):
     image, svd, rom, budget, want = EXAMPLES[name]
     t0 = time.time()
     out = os.path.join(tmp, name)
-    rc, sj, err = jrun(lb, ["scaffold", image, "--out", out, "--force", "--svd", svd])
+    rc, sj, err = jrun(lb, ["scaffold", image, "--out", out, "--force"] + (["--svd", svd] if svd else []))
     mpath = os.path.join(out, "machine.json")
     if rc != 0 or not os.path.exists(mpath):
         return name, [(False, f"{name}: scaffold failed: exit {rc} {err.strip()[-300:]}")], time.time() - t0
@@ -495,6 +525,16 @@ def example(lb, name, tmp):
         cok, cline = extra["check"](log, st)
         ok = ok and cok
         line += "; " + cline
+    if extra.get("cpu"):
+        # From the image alone: the family's core (PLAN.md M33 FT-7).
+        ok = ok and m.get("cpu") == extra["cpu"]
+        line += f"; cpu {m.get('cpu')}"
+    if sj.get("family") == "stm32u5":
+        # The family's map: no boot alias of flash at 0, SRAM4.
+        mem = {r.get("name"): r for r in m.get("memory", [])}
+        mok = "flash_alias" not in mem and mem.get("sram4", {}).get("base") == "0x28000000"
+        ok = ok and mok
+        line += f"; memory {', '.join(sorted(mem))}"
     if sj.get("family") == "stm32h7":
         # The family's map: ITCM at 0, where scaffold would otherwise put
         # an STM32's boot alias of flash (PLAN.md M33 FT-7).

@@ -46,6 +46,7 @@ says).
 | STM32F0 (M33 FT-7) | RCC (HSI/HSE/HSI14/HSI48, the PLL; the clock tree as the HAL reads it back), PWR and FLASH (the F1's: storage; the key sequence, ACR at RM0091's reset), GPIOA-F, USART1-4 (v2), TIM1/2/3/6/7/14-17, the channel DMA (`dma_ch`: seven channels, USART1/2's DMAT/DMAR requests on their fixed channels, memory to memory, the NVIC's three shared lines), EXTI (`exti`: SWIER/PR and the EXTI0_1/2_3/4_15 lines), SYSCFG as storage, I2C v2, SPI v2. machines/nucleo-f072rb.json is the family's first round; cmsis-svd-data's STM32F0 SVDs have no `<cpu>`, so scaffold takes the core from the device's name |
 | STM32L0 (M33 FT-7) | RCC (MSI with its range, HSI16, HSE, the PLL, HSI48, LSI/LSE; the clock tree as the HAL reads it back), PWR (the voltage range: VOSF never busy), FLASH (ACR's latency, PECR's three key pairs, SR ready), GPIOA-E/H on the IOPORT bus, USART1/2/4/5 and LPUART1 (v2; cmsis-svd-data's `LPUSART1`), TIM2/3/6/7/21/22, the channel DMA with CSELR choosing each channel's request (USART1/2's and LPUART1's), EXTI, SYSCFG as storage, I2C v2, SPI v1. machines/nucleo-l073rz.json is the family's first round (its data EEPROM as RAM). cmsis-svd-data's STM32L0x3.svd has wrong interrupt numbers: the manifest's are used |
 | STM32WB (M33 FT-7) | the WB55's application core: RCC (MSI/HSI16/HSE/HSI48, the PLL and PLLSAI1, LSI1/LSI2/LSE; the prescaler-applied flags of CFGR and EXTCFGR; the clock tree as the HAL reads it back), PWR (VOSF never busy, the SMPS ready), FLASH (the L4's layout at 0x58004000), GPIOA-E/H, USART1 and LPUART1 (v2), TIM1/2/16/17, the channel DMA (`dma_ch`: DMA1/DMA2, each channel's request chosen by DMAMUX1 -- the USARTs' DMAT/DMAR) and DMAMUX1, EXTI/SYSCFG as storage, I2C v2, SPI v2. machines/nucleo-wb55rg.json is the family's first round. The family is matched by `stm32wbxx`, `stm32wb5`/`3`/`1`, not by `stm32wb`: the STM32WB0x and STM32WBA are other parts. Not the radio's core (CPU2), IPCC or HSEM: a BLE or Thread application stops where it waits for CPU2. cmsis-svd-data has no WB SVD; ST's own names FLASH `Flash` and SYSCFG `SYSCFG_VREFBUF`, which the models' globs match |
+| STM32U5 (M33 FT-7) | the U575/U585 without TrustZone, at the non-secure addresses: RCC (the U5's own layout: MSIS/MSIK with their ranges, HSI16, HSI48, SHSI, HSE, PLL1-3, LSE/LSI in BDCR; the clock tree as the HAL reads it back), PWR (VOSR's range ready and the booster, SVMSR's active range and regulator), FLASH (ACR's latency, NSCR's key, NSSR never busy), GPIOA-I at 0x42020000, USART1-3, UART4/5 and LPUART1 (v2), TIM1-8/15-17, ICACHE (enabled and disabled as the HAL asks; nothing is cached), EXTI/SYSCFG as storage, I2C v2; the memory map (2 MiB flash, SRAM1-3 as one region, SRAM4; no boot alias at 0). machines/nucleo-u575zi-q.json is the family's first round. With no SVD and no `--cpu` scaffold takes the Cortex-M33 from the family: the default M4 cannot map the U5's GPIO, which is inside an M4's bit-band alias. Not the secure aliases or GTZC, GPDMA/LPDMA, the U5's SPI (the H7's generation), its ADCs |
 | nRF51/nRF52 | CLOCK/POWER, UART/UARTE, RTC, TIMER, RNG, TWI, GPIOTE/TEMP/ECB/ADC (events at once), NVMC (with the flash's stores routed to it), the PPI (an `nrf.lua` model's event triggers the tasks its channels name: Zephyr's UARTE driver waits for TXSTOPPED through ENDTX -> STOPTX; M31 RE-3), GPIO/WDT as storage, nRF51 FICR, an nRF52 UICR with PSELRESET programmed (M31 RE-3) |
 | ESP32-C3 | UART, TIMG, SYSTIMER, AES, SHA, RSA, HMAC, DS, GDMA (`plugins/esp32c3.lua`'s) |
 | ESP32-S3 (M29 CV-2) | AES, SHA (with the SHA-512 family), RSA and DS (4096 bits), HMAC, GDMA (the S3's map): `plugins/esp32c3.lua`'s with the S3's args |
@@ -71,7 +72,11 @@ receiving from the console), the FE310's in `plugins/lib/sifive.lua`
 1. **The family.** `--family`, else the SVD's device name (`STM32G474xx`:
    `stm32g4`), else the family the image's bytes name most often (a HAL
    build carries `stm32f4xx_hal_rcc.c` in its asserts; freedom-e-sdk names
-   `freedom-e300-hifive1`). Scaffold's notes say which and why.
+   `freedom-e300-hifive1`). Scaffold's notes say which and why. With
+   neither `--cpu` nor an SVD, a Cortex-M image's core is the family's
+   (an `stm32u5` is a Cortex-M33, an `stm32l0` a Cortex-M0+) where the
+   family's name is a part `"cpu"` knows (docs/machine-file.md), else the
+   architecture's default.
 2. **The device.** With an SVD, a report window is one peripheral: the
    first model of the family whose `svd` globs match its name (`USART*`),
    at the peripheral's base, with the SVD's interrupt. Without one, a window
@@ -182,3 +187,12 @@ selects them, ten characters echoed back, "Example Finished", its LEDs;
 also on machines/nucleo-wb55rg.json) and `HAL_TimeBase_TIM` (TIM17's
 prescaler 63 from the 64 MHz the HAL reads back, a tick every 64000
 instructions).
+
+The STM32U5's are STM32CubeU5 v1.9.0's, built as their STM32CubeIDE
+projects list them (TrustZone disabled); QEMU has no U5 board.
+STM32U575I-EV's `UART_Printf` (the SMPS supply and voltage range 1 with
+its booster, MSI and PLL1 to 160 MHz, ICACHE, USART1, printf; also on
+machines/nucleo-u575zi-q.json, and once from the image alone, where the
+family gives the Cortex-M33) and NUCLEO-U575ZI-Q's `HAL_TimeBase_TIM`
+(TIM7's prescaler 159 from the 160 MHz the HAL reads back, a tick every
+160000 instructions).

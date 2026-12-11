@@ -3618,6 +3618,69 @@ test "stm32 WB RCC and PWR: the ready bits, the prescaler-applied flags and VOSF
     try testing.expectEqualStrings("hi!hi", ts.out.buffered());
     try testing.expect(IrqLevels.level[57]);
 }
+test "stm32 U5 RCC, PWR and FLASH: the ready bits, the booster, the active range and regulator, NSCR's key the HAL waits on (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv8m.main", "cpu": "cortex-m33", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "rcc", "plugin": "lib-stm32", "model": "rcc", "base": "0x46020c00", "size": "0x400", "args": { "family": "u5" } },
+        \\    { "name": "pwr", "plugin": "lib-stm32", "model": "pwr", "base": "0x46020800", "size": "0x400", "args": { "family": "u5" } },
+        \\    { "name": "flash", "plugin": "lib-stm32", "model": "flash", "base": "0x40022000", "size": "0x400", "args": { "family": "u5" } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    const rcc = 0x4602_0c00;
+    // RCC (stm32u575xx.h): MSIS and MSIK on and ready at reset, both at
+    // range 4 in ICSCR1 and in CSR's standby ranges.
+    try testing.expectEqual(0x35, try ts.load(rcc));
+    try testing.expectEqual(0x4400_0000, try ts.load(rcc + 0x08));
+    try testing.expectEqual(0x0c00_4400, try ts.load(rcc + 0xf4));
+    // Every oscillator and PLL ready once enabled, not ready once disabled.
+    try ts.store(rcc, (1 << 8) | (1 << 12) | (1 << 14) | (1 << 16) | (1 << 24) | (1 << 26) | (1 << 28));
+    try testing.expectEqual((5 << 8) | (3 << 12) | (3 << 14) | (3 << 16) | (3 << 24) | (3 << 26) | (3 << 28), try ts.load(rcc));
+    try ts.store(rcc, 0x11); // MSISON, MSIKON
+    try testing.expectEqual(0x35, try ts.load(rcc));
+    // CFGR1 at 0x1c: SWS follows SW; CFGR2's prescalers are storage.
+    try ts.store(rcc + 0x1c, 0x3);
+    try testing.expectEqual(0xf, try ts.load(rcc + 0x1c));
+    try ts.store(rcc + 0x20, 0x8);
+    try testing.expectEqual(0x8, try ts.load(rcc + 0x20));
+    // PLL1DIVR's reset; PLL1CFGR as written.
+    try testing.expectEqual(0x0101_0280, try ts.load(rcc + 0x34));
+    try ts.store(rcc + 0x28, 0x0007_0001);
+    try testing.expectEqual(0x0007_0001, try ts.load(rcc + 0x28));
+    // BDCR at 0xf0: LSE, LSESYS and LSI ready bits.
+    try ts.store(rcc + 0xf0, 1 | (1 << 7) | (1 << 26));
+    try testing.expectEqual(3 | (1 << 7) | (1 << 11) | (3 << 26), try ts.load(rcc + 0xf0));
+    // PWR: VOSR's VOSRDY always, BOOSTRDY with BOOSTEN; SVMSR's ACTVOS
+    // follows VOSR.VOS with ACTVOSRDY set, REGS follows CR3.REGSEL.
+    const pwr = 0x4602_0800;
+    try testing.expectEqual(0x8000, try ts.load(pwr + 0x0c));
+    try testing.expectEqual(0x8000, try ts.load(pwr + 0x3c));
+    try ts.store(pwr + 0x0c, 3 << 16); // range 1
+    try testing.expectEqual(0x8000 | (3 << 16), try ts.load(pwr + 0x0c));
+    try testing.expectEqual(0x8000 | (3 << 16), try ts.load(pwr + 0x3c));
+    try ts.store(pwr + 0x0c, (3 << 16) | (1 << 18)); // BOOSTEN
+    try testing.expectEqual(0xc000 | (7 << 16), try ts.load(pwr + 0x0c));
+    try ts.store(pwr + 0x08, 0x2); // CR3.REGSEL: the SMPS
+    try testing.expectEqual(0x8002 | (3 << 16), try ts.load(pwr + 0x3c));
+    try ts.store(pwr + 0x08, 0);
+    try testing.expectEqual(0x8000 | (3 << 16), try ts.load(pwr + 0x3c));
+    try ts.store(pwr + 0x28, 1); // DBPR.DBP: storage
+    try testing.expectEqual(1, try ts.load(pwr + 0x28));
+    // FLASH: ACR's latency kept, NSSR never busy, NSCR's LOCK cleared by
+    // NSKEYR's pair (and only by it); SECCR stays at its reset.
+    const fl = 0x4002_2000;
+    try ts.store(fl, 0x4);
+    try testing.expectEqual(0x4, try ts.load(fl));
+    try testing.expectEqual(0, try ts.load(fl + 0x20));
+    try testing.expectEqual(0xc000_0000, try ts.load(fl + 0x28));
+    try ts.store(fl + 0x08, 0x4567_0123);
+    try ts.store(fl + 0x08, 0x1234_5678);
+    try testing.expectEqual(0xc000_0000, try ts.load(fl + 0x28));
+    try ts.store(fl + 0x08, 0x4567_0123);
+    try ts.store(fl + 0x08, 0xcdef_89ab);
+    try testing.expectEqual(0x4000_0000, try ts.load(fl + 0x28));
+    try testing.expectEqual(0x8000_0000, try ts.load(fl + 0x2c));
+}
 test "stm32 bxCAN: only normal mode, not silent, transmits; leaving the bus or an abort takes a frame back; reset drops it (M33 FT-12)" {
     var b: CanBench = undefined;
     try b.init();

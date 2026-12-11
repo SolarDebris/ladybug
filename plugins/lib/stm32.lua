@@ -4,18 +4,21 @@
 -- register file) and AG-7's STM32G4 trial model (the G4 RCC); PWR, FLASH,
 -- GPIO and TIM are new.
 --
---   rcc    args.family f1 | f4 (F2/F4/F7) | l4 (L4/L4+) | g4 | h7 | f0 | l0 | wb:
+--   rcc    args.family f1 | f4 (F2/F4/F7) | l4 (L4/L4+) | g4 | h7 | f0 | l0 | wb | u5:
 --          reset values from the reference manuals, every ready bit
 --          following its enable bit (HSI, HSE, PLL, PLLI2S/SAI1, PLLSAI/SAI2,
 --          LSE, LSI, HSI48, MSI; the H7's CSI and PLL1-3; the F0's HSI14,
---          the L0's HSI16 and its divider), CFGR.SWS following SW
+--          the L0's HSI16 and its divider, the U5's MSIS/MSIK/SHSI), CFGR.SWS
+--          following SW
 --   pwr    args.family f4: CSR ODRDY/ODSWRDY follow CR ODEN/ODSWEN, VOSRDY
 --          and BRR set; l4 (L4/G4) and wb: SR2.VOSF clear, REGLPF following
 --          CR1.LPR (wb: its own reset values, SR2.SMPSF); h7: CR3's supply configuration kept, D3CR.VOSRDY and
 --          CSR1.ACTVOSRDY set, CSR1.ACTVOS following D3CR.VOS; l0:
---          CSR.VOSF clear, VREFINTRDYF set, REGLPF following CR.LPRUN; f1
---          (and the F0): storage
---   flash  args.family f1 | f4 | l4 (L4/G4) | h7: ACR kept (HAL reads
+--          CSR.VOSF clear, VREFINTRDYF set, REGLPF following CR.LPRUN; u5:
+--          VOSR's VOSRDY set and BOOSTRDY following BOOSTEN, SVMSR's
+--          ACTVOS following VOSR.VOS and REGS following CR3.REGSEL; f1 (and
+--          the F0): storage
+--   flash  args.family f1 | f4 | l4 (L4/G4/WB) | h7 | u5: ACR kept (HAL reads
 --          LATENCY back), SR never busy, CR.LOCK cleared by the key
 --          sequence; h7: two banks (KEYR2/CR2/SR2 at 0x100 on), ACR's
 --          mirror at 0x100, OPTCR unlocked by OPTKEYR; l0: PECR's three
@@ -218,8 +221,33 @@ local rcc = rule_model(function(s, args)
     mir(s, 0x00, 0, 1); mir(s, 0x00, 8, 10); mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27)
     fld(s, 0x08, 0, 2); mir(s, 0x90, 0, 1); mir(s, 0x94, 0, 1); mir(s, 0x94, 2, 3); mir(s, 0x98, 0, 1)
     return
+  elseif fam == "u5" then
+    -- The U575/U585 (stm32u575xx.h's RCC_TypeDef and _Pos; RM0456 11.8), a
+    -- layout of its own. Reset values from cmsis-svd-data's STM32U575.svd,
+    -- less the bits the U575's header does not define. CR 0x35 (MSISON,
+    -- MSISRDY, MSIKON, MSIKRDY): MSISRDY 2 <- MSISON 0, MSIKRDY 5 <-
+    -- MSIKON 4, HSIRDY 10 <- HSION 8, HSI48RDY 13 <- 12, SHSIRDY 15 <-
+    -- 14, HSERDY 17 <- 16, PLL1RDY 25 <- 24, PLL2RDY 27 <- 26, PLL3RDY 29
+    -- <- 28. ICSCR1 (0x08) 0x44000000: MSISRANGE and MSIKRANGE 4 (4 MHz),
+    -- which HAL_RCC_GetSysClockFreq reads once MSIRGSEL is set -- before
+    -- that CSR's (0xf4) MSISSRANGE/MSIKSRANGE 4, with the power-on reset's
+    -- flags. CFGR1 (0x1c) SWS (2-3) <- SW (0-1). PLLnDIVR 0x01010280. BDCR
+    -- (0xf0): LSERDY 1 <- LSEON 0, LSESYSRDY 11 <- LSESYSEN 7, LSIRDY 27
+    -- <- LSION 26. AHB1ENR (0x88) FLASHEN, BKPSRAMEN, DCACHE1EN, SRAM1EN;
+    -- AHB2ENR1 (0x8c) SRAM2EN, SRAM3EN; AHB3ENR (0x94) SRAM4EN; the sleep
+    -- enables all set. The rest -- the prescalers, the PLLs' registers, the
+    -- kernel clock selections -- is storage the HAL reads back.
+    ini(s, 0x00, 0x35); ini(s, 0x08, 0x44000000); ini(s, 0x0c, 0x00084210); ini(s, 0x10, 0x00100000)
+    ini(s, 0x34, 0x01010280); ini(s, 0x3c, 0x01010280); ini(s, 0x44, 0x01010280)
+    ini(s, 0x88, 0xd0000100); ini(s, 0x8c, 0xc0000000); ini(s, 0x94, 0x80000000)
+    for _, o in ipairs({ 0xb0, 0xb4, 0xb8, 0xbc, 0xc4, 0xc8, 0xcc, 0xd0 }) do ini(s, o, 0xffffffff) end
+    ini(s, 0xf4, 0x0c004400)
+    mir(s, 0x00, 0, 2); mir(s, 0x00, 4, 5); mir(s, 0x00, 8, 10); mir(s, 0x00, 12, 13); mir(s, 0x00, 14, 15)
+    mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27); mir(s, 0x00, 28, 29)
+    fld(s, 0x1c, 0, 2); mir(s, 0xf0, 0, 1); mir(s, 0xf0, 7, 11); mir(s, 0xf0, 26, 27)
+    return
   else
-    return "rcc: args.family must be f1, f4, l4, g4, h7, f0, l0 or wb, not " .. tostring(fam)
+    return "rcc: args.family must be f1, f4, l4, g4, h7, f0, l0, wb or u5, not " .. tostring(fam)
   end
   mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27); mir(s, 0x00, 28, 29)
   fld(s, cfgr, 0, 2); mir(s, bdcr, 0, 1); mir(s, csr, 0, 1)
@@ -246,6 +274,16 @@ local pwr = rule_model(function(s, args)
     -- VOSF (10) clear, REGLPF (9) following CR1.LPR (14), and SMPSF (1:
     -- the step-down converter ready, the SVD's reset state) set.
     ini(s, 0x00, 0x200); ini(s, 0x08, 0x8000); ini(s, 0x1c, 0x4270); ini(s, 0x84, 0x8000)
+  elseif fam == "u5" then
+    -- The U575/U585 (stm32u575xx.h's PWR_TypeDef; RM0456 10.10; resets
+    -- from the SVD): VOSR (0x0c) 0x8000 -- VOSRDY (15) always set, BOOSTRDY
+    -- (14) following BOOSTEN (18), VOS (16-17) range 4 at reset; SVMSR
+    -- (0x3c): ACTVOSRDY (15) set, ACTVOS (16-17) following VOSR.VOS, REGS
+    -- (1: the SMPS selected) following CR3.REGSEL (0x08 bit 1). What
+    -- HAL_PWREx_ControlVoltageScaling, HAL_PWREx_ConfigSupply and
+    -- HAL_RCC_OscConfig's booster wait on. The rest is storage (DBPR's DBP,
+    -- UCPDR).
+    ini(s, 0x0c, 0x8000); ini(s, 0x3c, 0x8000)
   elseif fam == "h7" then
     -- RM0433 6.8: CR1 0xf000c000; CR3 0x6 (SCUEN, LDOEN: the LDO, the
     -- supply configuration not yet locked) kept as written -- what
@@ -263,7 +301,7 @@ local pwr = rule_model(function(s, args)
     -- (14); the rest of CSR (WUF, SBF, PVDO, EWUPn) as written.
     ini(s, 0x00, 0x1000)
   elseif fam ~= "f1" then
-    return "pwr: args.family must be f1, f4, l4, g4, h7, l0 or wb, not " .. tostring(fam)
+    return "pwr: args.family must be f1, f4, l4, g4, h7, l0, wb or u5, not " .. tostring(fam)
   end
   s.family = fam
   s.no_fast = true
@@ -284,6 +322,16 @@ function pwr.read(self, dev, offset, size)
   end
   if self.family == "wb" and w == 0x14 then
     local v = 0x2 | (((self.regs[0] or 0) >> 14 & 1) << 9)
+    return extract(v, offset, size)
+  end
+  if self.family == "u5" and w == 0x0c then
+    local r = self.regs[0x0c] or 0
+    local v = (r & ~0xc000) | (1 << 15) | (((r >> 18) & 1) << 14)
+    return extract(v, offset, size)
+  end
+  if self.family == "u5" and w == 0x3c then
+    local v = ((self.regs[0x3c] or 0) & ~0x00038002) | (1 << 15) | ((self.regs[0x0c] or 0) & 0x30000)
+      | ((self.regs[0x08] or 0) & 0x2)
     return extract(v, offset, size)
   end
   if self.family == "h7" and w == 0x4 then
@@ -321,11 +369,16 @@ local FLASH = {
          keys = { { 0x0c, 0x89abcdef, 0x02030405, 1 }, { 0x10, 0x8c9daebf, 0x13141516, 2, 1 },
                   { 0x14, 0xfbead9c8, 0x24252627, 4, 1 } } },
 }
+-- The U575/U585 (stm32u575xx.h's FLASH_TypeDef; RM0456 7.9): ACR 0x00;
+-- NSKEYR 0x08 unlocks NSCR (0x28: LOCK 31, OPTLOCK 30 at reset), NSSR 0x20
+-- never busy; the secure side's SECCR (0x2c) at its reset, locked, and the
+-- rest storage.
+FLASH.u5 = { keyr = 0x08, sr = 0x20, cr = 0x28, lock = 1 << 31, cr_reset = 0xc0000000, init = { [0x2c] = 0x80000000 } }
 FLASH.g4 = FLASH.l4
 local flash = {}
 function flash.create(dev, args)
   local lay = FLASH[args.family or "f4"]
-  if not lay then dev:log("flash: args.family must be f1, f4, l4, g4, h7 or l0"); return nil end
+  if not lay then dev:log("flash: args.family must be f1, f4, l4, g4, h7, l0 or u5"); return nil end
   local s = { lay = lay, banks = lay.banks or { 0 }, regs = {}, keys = {},
               acr_reset = num(args.acr) or lay.acr_reset or (args.family == "g4" and 0x600 or 0) }
   flash.reset(s, dev)

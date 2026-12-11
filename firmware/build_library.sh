@@ -83,6 +83,16 @@
 #   stm32wb/STM32WB55_CM4.svd    ST's own (modm-io/cmsis-svd-stm32's copy,
 #                                Apache-2.0): cmsis-svd-data has no WB
 #
+# And the STM32U5's (PLAN.md M33 FT-7): STM32CubeU5 v1.9.0's examples the
+# same way (no TrustZone: the projects' non-secure configuration):
+#
+#   stm32u5/uart_printf.elf      STM32U575I-EV UART/UART_Printf: printf on
+#                                USART1 after the SMPS supply, range 1 and
+#                                the 160 MHz clock tree, ICACHE on
+#   stm32u5/timebase_tim.elf     NUCLEO-U575ZI-Q HAL/HAL_TimeBase_TIM: the
+#                                HAL tick from TIM7's interrupt
+#   stm32u5/STM32U575.svd        cmsis-svd-data's
+#
 #   firmware/build_library.sh           build them
 #   firmware/build_library.sh --verify  only check what is present
 #
@@ -191,6 +201,19 @@ STM32WB_EXAMPLES=(
     "timebase_tim 367ab7f662d405fb13d8fdbea41719fb7ac6422f44a87dfec6a7f12de47fabbd"
 )
 
+CUBEU5_COMMIT=d88042df24f16799957c24f00c2b234c9e306188   # STM32CubeU5 v1.9.0
+CUBEU5_SUBS=(
+    "Drivers/STM32U5xx_HAL_Driver stm32u5xx_hal_driver 2552682ee5a0d6f826a6435750fc9267be65868b bfec36e28f032d0c1742a94b1f1a3567b98f5a28750b2d37c19c749471322d21"
+    "Drivers/CMSIS/Device/ST/STM32U5xx cmsis_device_u5 624374fa1e21ca195d6f2102ac0caaa50d0ea4c8 2acf79a2ae6a6773a2213ca61117febda7054c19682bf26b0b98ba5bd87b6354"
+    "Drivers/BSP/STM32U575I-EV stm32u575i-ev-bsp 83d8fb77a80a4c6d458f37f6ec10471ba95ddc96 42b80e8deefbaab4dbbfb663b670a2804df3575d9c3a8f572d129ffcfc06c4a8"
+    "Drivers/BSP/STM32U5xx_Nucleo stm32u5xx-nucleo-bsp ed50f1d2d4940e4efe23104027b8008ce79037f5 bc69b0ec838df2347f912363e086ecf293a99a551fab0cb894dbdedb1abb4997"
+)
+U575_SVD_SHA=2e45c70a3387a46a07092b145301e7bee3e95480377e67e252db6bf4ecfd701a
+STM32U5_EXAMPLES=(
+    "uart_printf 9aa4cf04faee364b8b6bcf2d0f369baa625d438fecf26bb6e1e3dcd64b52b8a3"
+    "timebase_tim c843c629c995f0949d9cf7dffd7fb3f91a03f38302a44237c268d0cfd35927f0"
+)
+
 say() { printf '==> %s\n' "$*" >&2; }
 
 fetch() {
@@ -253,8 +276,12 @@ verify() {
         check "${2:-}" "$DEST/stm32wb/$1.elf"
     done
     check "$WB55_SVD_SHA" "$DEST/stm32wb/STM32WB55_CM4.svd"
+    for e in "${STM32U5_EXAMPLES[@]}"; do
+        set -- $e
+        check "${2:-}" "$DEST/stm32u5/$1.elf"
+    done
+    check "$U575_SVD_SHA" "$DEST/stm32u5/STM32U575.svd"
 }
-
 
 arm_toolchain() {
     local t="$TOOLS/arm-gnu-toolchain-$ARMGCC_VER-x86_64-arm-none-eabi"
@@ -556,13 +583,34 @@ build_stm32wb() {
     "$tc/bin/arm-none-eabi-size" "$DEST"/stm32wb/*.elf >&2
 }
 
+build_stm32u5() {
+    local tc; tc="$(arm_toolchain)" || exit 1
+    local t; t="$(cube_tree STM32CubeU5 "$CUBEU5_COMMIT" stm32u5 "${CUBEU5_SUBS[@]}")" || exit 1
+    local hal=Drivers/STM32U5xx_HAL_Driver/Src/stm32u5xx_hal
+    local cpu="-mcpu=cortex-m33 -mfpu=fpv5-sp-d16 -mfloat-abi=hard"
+    local core=("$hal.c" "${hal}_cortex.c" "${hal}_dma.c" "${hal}_dma_ex.c" "${hal}_exti.c" "${hal}_flash.c" "${hal}_flash_ex.c"
+        "${hal}_gpio.c" "${hal}_gtzc.c" "${hal}_i2c.c" "${hal}_i2c_ex.c" "${hal}_icache.c" "${hal}_pwr.c" "${hal}_pwr_ex.c"
+        "${hal}_rcc.c" "${hal}_rcc_ex.c" "${hal}_tim.c" "${hal}_tim_ex.c")
+    local app=(Src/main.c Src/stm32u5xx_hal_msp.c Src/stm32u5xx_it.c Src/system_stm32u5xx.c)
+    build_cubeide_example "$tc" "$t" stm32u5 uart_printf STM32U575I-EV/Examples/UART/UART_Printf "$cpu" -DSTM32U575xx STM32U575I-EV \
+        STM32U575AIIXQ_FLASH.ld startup_stm32u575aiixq.s Drivers/BSP/STM32U575I-EV/stm32u575i_eval.c "${core[@]}" \
+        "${hal}_uart.c" "${hal}_uart_ex.c" "${app[@]}"
+    build_cubeide_example "$tc" "$t" stm32u5 timebase_tim NUCLEO-U575ZI-Q/Examples/HAL/HAL_TimeBase_TIM "$cpu" -DSTM32U575xx STM32U5xx_Nucleo \
+        STM32U575ZITXQ_FLASH.ld startup_stm32u575zitxq.s Drivers/BSP/STM32U5xx_Nucleo/stm32u5xx_nucleo.c "${core[@]}" \
+        "${app[@]}" Src/stm32u5xx_hal_timebase_tim.c
+    fetch "https://raw.githubusercontent.com/cmsis-svd/cmsis-svd-data/$SVD_COMMIT/data/STMicro/STM32U575.svd" "$U575_SVD_SHA" "$DL/stm32u5/STM32U575.svd"
+    cp "$DL/stm32u5/STM32U575.svd" "$DEST/stm32u5/STM32U575.svd"
+    "$tc/bin/arm-none-eabi-size" "$DEST"/stm32u5/*.elf >&2
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; build_stm32wb; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; build_stm32wb; build_stm32u5; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     rp2040) build_rp2040 ;;
     stm32h7) build_stm32h7 ;;
     stm32f0) build_stm32f0 ;;
     stm32l0) build_stm32l0 ;;
     stm32wb) build_stm32wb ;;
-    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0|stm32wb]" >&2; exit 2 ;;
+    stm32u5) build_stm32u5 ;;
+    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0|stm32wb|stm32u5]" >&2; exit 2 ;;
 esac
