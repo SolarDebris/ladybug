@@ -1203,25 +1203,31 @@ end
 -- ---- radio: the nRF52 RADIO, BLE and Nordic 1 Mb/s and 2 Mb/s -------------
 -- Its machine-file entry needs a packet port ("net": {}), the end of a
 -- linked set's radio link; alone it transmits to nobody and hears nothing.
--- References: the nRF52840 Product Specification v1.7, 6.20 RADIO (the
--- states, 6.20.5; the packet, 6.20.1-4; the device address match, 6.20.9;
--- the bit counter, 6.20.10; the register reset values); Nordic's
--- register-level model of it, nrf_hw_models' NHW_RADIO.c (the revision
--- firmware/build_radio_bsim.sh pins), where the specification does not
--- say when; Zephyr's radio_nrf52840.h for the times.
--- Times: TXEN to the first bit on air 40.9 us with MODECNF0.RU fast and
--- 140.9 us without at 1 Mb/s (40.0 and 144.9 at 2), of which the last 0.6
--- us is the transmit chain (READY and a transmitter's END come that much
--- before the air does); RXEN to READY 40.3 and 140.3 us (144.8 at 2
--- Mb/s); a receiver's events 9.4 us after the air's (5.0 at 2 Mb/s);
--- TXDISABLE 6 us (4 at 2 Mb/s), RXDISABLE none. The Nordic modes take the
+-- References: the nRF52840 Product Specification's RADIO chapter (the
+-- states, the packet, the device address match, the bit counter);
+-- Nordic's register-level model of it, nrf_hw_models' NHW_RADIO.c and
+-- NHW_RADIO_timings.c (the revision firmware/build_radio_bsim.sh pins),
+-- where the specification does not say when; the MDK's nrf52840.svd for
+-- the reset values; Zephyr 3.7.1's radio_nrf52840.h for the times, which
+-- are measured on the part.
+-- Times at 1 Mb/s (at 2 in brackets). TXEN to the first bit on air: 40.9
+-- us (40.0) with MODECNF0.RU fast, 130.3 (129.4) without, and 140.9
+-- (144.9) without while the hardware's TIFS is in use (below); the last
+-- 0.6 us of each is the transmit chain (READY and a transmitter's END
+-- come that much before the air does). RXEN to READY: 40.3, 129.7,
+-- 140.3 (40.3, 129.7, 144.8). A receiver's events 9.4 us (5.0) after the
+-- air's. TXDISABLE 6 us (4), RXDISABLE none. The Nordic modes take the
 -- BLE times of their rate.
--- TIFS (through a DISABLED_TXEN or DISABLED_RXEN shortcut) is counted, as
--- the Bluetooth specification defines it and as NHW_RADIO.c's
--- maybe_prepare_TIFS does, from the last bit on air of the packet before to
--- the first bit of the next: after a reception the END event is a receive
--- chain late, and the ramp-up is timed to make up for it.
--- The packet (6.20.1): preamble (PCNF0.PLEN: 8 or 16 bits), address (BALEN
+-- TIFS is in use (NHW_RADIO_utils.c's nhwra_is_HW_TIFS_enabled) when the
+-- ramp-up is not fast and SHORTS has END_DISABLE and DISABLED_TXEN or
+-- DISABLED_RXEN. Then a DISABLED shortcut's ramp-up ends so that the
+-- first bit is TIFS after the last bit on air of the packet before, as
+-- the Bluetooth specification defines T_IFS and as NHW_RADIO.c's
+-- maybe_prepare_TIFS times it -- from the air's end, not from a
+-- receiver's END event a receive chain later (and never sooner than the
+-- ramp-up takes); a receiver so enabled is ready 3 us before that. With
+-- the fast ramp-up the shortcut enables at once and TIFS is not looked at.
+-- The packet: preamble (PCNF0.PLEN: 8 or 16 bits), address (BALEN
 -- base bytes and the prefix), S0 (0 or 8 bits), LENGTH (LFLEN bits), S1
 -- (S1LEN bits), the payload, the CRC -- a stream of bits, S0 to the
 -- payload least significant bit first or (PCNF1.ENDIAN) most significant
@@ -1232,7 +1238,7 @@ end
 -- ADDRESS, BCMATCH, DEVMATCH or PAYLOAD reads what has been received by
 -- then. Events of a reception: ADDRESS a receive chain after the
 -- address's last bit; DEVMATCH or DEVMISS when the 48 bits after S0,
--- LENGTH and S1 are in (6.20.9); PAYLOAD at the payload's last bit; END,
+-- LENGTH and S1 are in; PAYLOAD at the payload's last bit; END,
 -- with CRCOK or CRCERROR, at the CRC's. RXCRC is the CRC received.
 -- A frame on the link (docs/link.md): frequency (u16 MHz), mode (0: BLE 1
 -- Mb/s, 1: BLE 2 Mb/s, 2: Nrf 1 Mb/s, 3: Nrf 2 Mb/s), flags (bit 0:
@@ -1258,9 +1264,10 @@ local RD = { DISABLED = 0, RXRU = 1, RXIDLE = 2, RX = 3, RXDISABLE = 4,
 local RD_LINKMODE = { [0] = 2, [1] = 3, [3] = 0, [4] = 1 }
 local RD_RATE = { [0] = 0, 1, 0, 1 }
 local RD_MODENAME = { [2] = "Nrf_250Kbit", [5] = "Ble_LR125Kbit", [6] = "Ble_LR500Kbit", [15] = "Ieee802154_250Kbit" }
--- ns: [rate][fast] TXEN to air, RXEN to READY; the chains; TX disable; a bit.
-local RD_TXRU = { [0] = { [true] = 40900, [false] = 140900 }, { [true] = 40000, [false] = 144900 } }
-local RD_RXRU = { [0] = { [true] = 40300, [false] = 140300 }, { [true] = 40300, [false] = 144800 } }
+-- ns: [rate] = { fast, with the hardware's TIFS, without }: TXEN to air,
+-- RXEN to READY; the chains; TX disable; a bit.
+local RD_TXRU = { [0] = { 40900, 140900, 130300 }, { 40000, 144900, 129400 } }
+local RD_RXRU = { [0] = { 40300, 140300, 129700 }, { 40300, 144800, 129700 } }
 local RD_TXCHAIN = 600
 local RD_RXCHAIN = { [0] = 9400, 5000 }
 local RD_TXDIS = { [0] = 6000, 4000 }
@@ -1551,14 +1558,18 @@ local function rd_enable(self, dev, t, tx, short)
   self.mode = m
   local rate = RD_RATE[m]
   local fast = rd_reg(self, 0x650) & 1 ~= 0
+  local sh = rd_reg(self, 0x200)
+  local tifs = not fast and sh & 2 ~= 0 and sh & 0xc ~= 0
+  -- The turn itself takes the bare ramp-up at least; any other enable
+  -- while TIFS is in use takes the longer one.
+  local k = fast and 1 or (tifs and not short) and 2 or 3
   local ru
-  if tx then ru = rd_ticks(self, RD_TXRU[rate][fast] - RD_TXCHAIN) else ru = rd_ticks(self, RD_RXRU[rate][fast]) end
+  if tx then ru = rd_ticks(self, RD_TXRU[rate][k] - RD_TXCHAIN) else ru = rd_ticks(self, RD_RXRU[rate][k]) end
   local ready = t + ru
-  -- Through a DISABLED shortcut: the first bit TIFS after the last bit on
-  -- air at the earliest (READY a transmit chain before that).
-  if short and self.air_end then
-    local tifs = self.air_end + rd_ticks(self, (rd_reg(self, 0x544) & 0x3ff) * 1000) - rd_ticks(self, RD_TXCHAIN)
-    if tifs > ready then ready = tifs end
+  if short and tifs and self.air_end then
+    local at = self.air_end + rd_ticks(self, (rd_reg(self, 0x544) & 0x3ff) * 1000)
+    if tx then at = at - rd_ticks(self, RD_TXCHAIN) else at = at - rd_ticks(self, 3000) end
+    if at > ready then ready = at end
   end
   self.st = tx and RD.TXRU or RD.RXRU
   rd_push(self, ready, "ready")

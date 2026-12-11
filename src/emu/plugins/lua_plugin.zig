@@ -5747,15 +5747,54 @@ test "nrf radio: hardware TIFS is from the last bit on air to the first, after a
     const frame = [_]u8{ 0x62, 0x09, 0, 0 } ++ [_]u8{0} ** 8 ++ [_]u8{ 0xd6, 0xbe, 0x89, 0x8e } ++ body;
     try ts.sys.space.writeBytes(0x2000_0200, &.{ 0x42, 3, 'a', 'b', 'c' });
     try ts.store(r + 0x544, 150); // TIFS
+    try ts.store(r + 0x650, 0x200); // MODECNF0: the default ramp-up
     try ts.store(r + 0x200, 1 | 2 | 4); // READY_START, END_DISABLE, DISABLED_TXEN
+    // TIFS in use: RXEN to READY 140.3 us (8979 ticks), not the bare 129.7.
+    try ts.store(r + 0x004, 1);
+    b.at(8978);
+    try testing.expectEqual(1, try ts.load(r + 0x550)); // RXRU
+    b.at(8979);
+    try testing.expectEqual(3, try ts.load(r + 0x550)); // RX
+    // ADDRESS on air at 20000: the last bit 8 bytes later, the answer's
+    // first bit 150 us (9600 ticks) after that.
+    try b.arrive(1, 20000, &frame);
+    b.at(20000 + 8 * 512 + 9600 + 64);
+    try testing.expectEqual(@as(usize, 1), b.n[1]);
+    try testing.expectEqual(@as(u64, 20000 + 8 * 512 + 9600), std.mem.readInt(u64, b.sent[1][0][4..12], .little));
+    // The other radio, no TIFS shortcuts: TXEN to the first bit 130.3 us
+    // by the default ramp-up (READY 8300 ticks on, the chain 38 more).
+    const r0 = RadioBench.radio[0];
+    try ts.sys.space.writeBytes(0x2000_0100, &.{ 0x42, 0 });
+    try ts.store(r0 + 0x650, 0x200);
+    try ts.store(r0 + 0x200, 1);
+    const t0 = ts.clock;
+    try ts.store(r0 + 0x000, 1);
+    b.at(t0 + 9000);
+    try testing.expectEqual(@as(usize, 1), b.n[0]);
+    try testing.expectEqual(t0 + 8300 + 38, std.mem.readInt(u64, b.sent[0][0][4..12], .little));
+}
+
+test "nrf radio: with the fast ramp-up a DISABLED_TXEN shortcut does not wait for TIFS (M33 FT-12 proofreading 2)" {
+    var b: RadioBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = RadioBench.radio[1];
+    var body = [_]u8{ 0x42, 3, 'a', 'b', 'c', 0, 0, 0 };
+    body[5..8].* = RadioBench.crc24(body[0..5]);
+    RadioBench.whiten(37, &body);
+    const frame = [_]u8{ 0x62, 0x09, 0, 0 } ++ [_]u8{0} ** 8 ++ [_]u8{ 0xd6, 0xbe, 0x89, 0x8e } ++ body;
+    try ts.sys.space.writeBytes(0x2000_0200, &.{ 0x42, 3, 'a', 'b', 'c' });
+    try ts.store(r + 0x544, 150);
+    try ts.store(r + 0x200, 1 | 2 | 4);
     try ts.store(r + 0x004, 1);
     b.at(2579);
-    // ADDRESS on air at 10000: the last bit 8 bytes later, the answer's
-    // first bit 150 us (9600 ticks) after that.
+    // END 601 ticks after the last bit on air, DISABLED with it, the first
+    // bit a fast ramp-up (40.9 us: 2579 ticks and the chain's 38) later.
     try b.arrive(1, 10000, &frame);
-    b.at(10000 + 8 * 512 + 9600 + 64);
+    b.at(10000 + 8 * 512 + 9600);
     try testing.expectEqual(@as(usize, 1), b.n[1]);
-    try testing.expectEqual(@as(u64, 10000 + 8 * 512 + 9600), std.mem.readInt(u64, b.sent[1][0][4..12], .little));
+    try testing.expectEqual(@as(u64, 10000 + 8 * 512 + 601 + 2579 + 38), std.mem.readInt(u64, b.sent[1][0][4..12], .little));
 }
 
 test "nrf radio: a reception's bytes in RAM as they come, at the pointer START read; PAYLOAD, DEVMATCH and RXCRC; the registers (M33 FT-12 proofreading 3, 4)" {
