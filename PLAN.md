@@ -9206,6 +9206,22 @@ and are kept, so they have gaps.
   AArch64's ICC_AP0R1-3/AP1R1-3_EL1 read zero and ignore writes where
   QEMU, with five priority bits, has no such registers (UNDEFINED); the
   a64 suite has no test that takes that exception at EL1 by name yet.
+  *Done (2026-12-11), (5) HCR.TGE.* a/cpu.zig: below Hyp mode with TGE
+  set (`tge`; QEMU lets SVC mode run so, and the test does) an SVC, an
+  UNDEFINED instruction and an abort go to Hyp mode's trap vector with
+  the syndrome EL1's exception had -- syn_aa32_svc, uncategorized (a
+  CPACR-denied FP access too), a data abort's as arm_deliver_fault made
+  it for EL1 (EC 0x25 from SVC mode, 0x24 from User mode, no ISV), HDFAR
+  set and DFSR/DFAR left; User mode's WFI under SCTLR.nTWI keeps its WFx
+  syndrome (`raiseSyn`); `hcrEff` clears what arm_hcr_el2_eff clears
+  (HCD's HVC among them). The design above was wrong in one thing and the
+  test, written first, said so: QEMU does *not* turn the EL1 MPU off
+  under TGE on this core -- an access no region covers is still a
+  permission fault (0x9600000c), taken to Hyp mode -- so nothing changed
+  in the PMSAv8 lookup. Covered by r52's t_tge (163 lines, each case in
+  SVC mode and in User mode; UART and trace equal QEMU's) and a unit
+  test. Not done: BKPT and the debug exceptions under TGE (no test), and
+  nothing in Thumb.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console

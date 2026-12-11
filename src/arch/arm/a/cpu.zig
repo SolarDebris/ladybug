@@ -1295,9 +1295,37 @@ pub const Cpu = struct {
         return self.cfg.model.el2 and self.curMode() == MODE_HYP;
     }
 
+    /// HCR.TGE below Hyp mode: what EL1 would take, Hyp mode's trap vector
+    /// takes, with the syndrome it had (QEMU's raise_exception). QEMU does
+    /// not stop SVC mode from running with TGE set, so "below" is EL1 too.
+    fn tge(self: *const Cpu) bool {
+        return self.cfg.model.el2 and self.cp15.hyp.hcr & HCR_TGE != 0 and self.curMode() != MODE_HYP;
+    }
+
     /// An exception raised inside a helper at the instruction `at`: taken,
     /// or a stop.
     fn raise(self: *Cpu, e: Exception, lr: u32, at: u32, why: Stop) interp.HelperError!u64 {
+        return self.raiseSyn(e, lr, at, why, (EC_UNCATEGORIZED << 26) | HSR_IL);
+    }
+
+    /// `raise`, with the syndrome Hyp mode reads if HCR.TGE sends the
+    /// exception there: uncategorized for an UNDEFINED instruction (a
+    /// trapped FP access too: raise_exception), its own for User mode's
+    /// WFI or WFE under SCTLR.nTWI/nTWE.
+    fn raiseSyn(self: *Cpu, e: Exception, lr: u32, at: u32, why: Stop, syn: u32) interp.HelperError!u64 {
+        if (e == .undef and self.tge()) {
+            if (why == .undefined_instruction and why.undefined_instruction.insn != 0) {
+                if (self.cfg.fault_log) |w| {
+                    w.print("fault: undef at pc=0x{x:0>8} (insn 0x{x:0>8})\n", .{ at, why.undefined_instruction.insn }) catch {};
+                    w.flush() catch {};
+                }
+            } else self.logFault(e, at);
+            if (self.cfg.stop_on_fault) return self.stopWith(why);
+            self.takeHyp(.trap, syn, at);
+            self.redirect = true;
+            self.exc_timed = true;
+            return interp.HelperError.Stop;
+        }
         if (e == .undef and self.atHyp()) {
             // UNDEFINED in Hyp mode: HVBAR + 4, the syndrome uncategorized
             // (IL set on ARMv8), ELR_hyp the instruction itself.
@@ -1338,7 +1366,7 @@ pub const Cpu = struct {
             return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
         }
         self.state.r[15] = at;
-        if (self.cfg.model.el2 and (self.stage2(f) or self.curMode() == MODE_HYP)) {
+        if (self.cfg.model.el2 and (self.stage2(f) or self.curMode() == MODE_HYP or self.tge())) {
             self.hypAbort(f);
             return null;
         }
@@ -1405,7 +1433,10 @@ pub const Cpu = struct {
         const at: u32 = @truncate(f.pc);
         const va: u32 = @truncate(f.va);
         const s2 = self.stage2(f);
-        const same: u32 = @intFromBool(self.curMode() == MODE_HYP);
+        // Stage 1's own fault from SVC mode under HCR.TGE: its syndrome was
+        // made for EL1 (arm_deliver_fault's same_el) before raise_exception
+        // sent it here, so it says "same EL"; DFSR and DFAR stay.
+        const same: u32 = @intFromBool(self.curMode() == MODE_HYP or (!s2 and self.curMode() != MODE_USR));
         const fsc: u32 = switch (f.err) {
             error.Translation => self.mmu_fault.fs,
             error.Unaligned => mmu_mod.LongFs.alignment,
@@ -1482,7 +1513,11 @@ pub const Cpu = struct {
     /// VI, VF, the traps -- are not used through it.)
     fn hcrEff(self: *const Cpu) u32 {
         const h = self.cp15.hyp.hcr;
-        return if (h & HCR_TGE != 0) h | HCR_IMO | HCR_FMO | HCR_AMO else h;
+        if (h & HCR_TGE == 0) return h;
+        // SWIO, PTW, VF, VI, VA, FB, TID1, TID3, TSC, TACR, TSW, TTLB, TVM,
+        // HCD and TRVM read as clear.
+        const gone: u32 = (1 << 1) | (1 << 2) | HCR_VF | HCR_VI | (1 << 8) | (1 << 9) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 21) | (1 << 22) | (1 << 25) | (1 << 26) | HCR_HCD | (1 << 30);
+        return (h | HCR_IMO | HCR_FMO | HCR_AMO) & ~gone;
     }
 
     /// IRQ and FIQ on a core with Hyp mode (QEMU's arm_excp_unmasked for
@@ -1759,7 +1794,7 @@ pub const Cpu = struct {
             // and with HCR.HCD; else the hypervisor call, after the
             // instruction -- HVBAR + 8 from Hyp mode, the Hyp trap from
             // below -- with ELR_hyp the next instruction.
-            if (self.curMode() == MODE_USR or self.cp15.hyp.hcr & HCR_HCD != 0) {
+            if (self.curMode() == MODE_USR or self.hcrEff() & HCR_HCD != 0) {
                 self.state.r[15] = at;
                 return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
             }
@@ -1866,6 +1901,13 @@ pub const Cpu = struct {
             self.takeHyp(.svc, (EC_SVC << 26) | il | (imm & 0xffff), self.state.r[15]);
             return 0;
         }
+        if (self.tge()) {
+            // HCR.TGE: Hyp mode's trap vector, syn_aa32_svc.
+            const imm: u32 = @truncate(args[1]);
+            const il: u32 = if (self.thumb()) 0 else HSR_IL;
+            self.takeHyp(.trap, (EC_SVC << 26) | il | (imm & 0xffff), self.state.r[15]);
+            return 0;
+        }
         // r15 already holds the next instruction: the return address.
         self.takeException(.svc, self.state.r[15]);
         return 0;
@@ -1882,14 +1924,15 @@ pub const Cpu = struct {
         // before any trap.
         if (!is_wfe) if (self.gic) |g| if (g.irqOut() or g.fiqOut() or self.virqLine() or self.vfiqLine()) return null;
         const el = self.curEl();
+        const il: u32 = if (self.thumb() and !self.thumb32At(at)) 0 else HSR_IL;
+        const syn: u32 = (EC_WFX << 26) | il | (1 << 24) | (0xe << 20) | @intFromBool(is_wfe);
         if (el == 0 and self.sctlr & (@as(u32, 1) << if (is_wfe) 18 else 16) == 0) {
             self.state.r[15] = at;
-            return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            return self.raiseSyn(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } }, syn);
         }
         if (el < 2 and self.cp15.hyp.hcr & (if (is_wfe) HCR_TWE else HCR_TWI) != 0) {
             self.state.r[15] = at;
-            const il: u32 = if (self.thumb() and !self.thumb32At(at)) 0 else HSR_IL;
-            self.takeHyp(.trap, (EC_WFX << 26) | il | (1 << 24) | (0xe << 20) | @intFromBool(is_wfe), at);
+            self.takeHyp(.trap, syn, at);
             self.redirect = true;
             self.exc_timed = true;
             return interp.HelperError.Stop;
@@ -4220,6 +4263,55 @@ test "the Cortex-R52's virtual interrupts (QEMU's arm_cpu_exec_interrupt): HCR.V
     c.hypInterrupts(false, false, settle);
     try std.testing.expectEqual(MODE_USR, c.curMode());
     try std.testing.expect(!c.virqLine() and !c.vfiqLine());
+}
+
+test "the Cortex-R52's HCR.TGE (QEMU's raise_exception): what EL1 would take -- SVC, UNDEFINED, an abort -- goes to Hyp mode's trap vector with its syndrome, from SVC mode and from User mode (PLAN.md M33 FT-2)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 } });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    c.cp15.hyp.hvbar = 0x2000_1000;
+    c.cp15.vbar = 0x2000_2000;
+    c.cp15.hyp.hcr = HCR_TGE | HCR_HCD | HCR_VI;
+    try std.testing.expectEqual(HCR_TGE | HCR_IMO | HCR_FMO | HCR_AMO, c.hcrEff());
+    // SVC #5 in User mode: the trap vector, syn_aa32_svc, ELR_hyp the
+    // next instruction.
+    c.setMode(MODE_USR);
+    c.state.r[15] = 0x2000_0104;
+    _ = try Cpu.hSvc(c, &.{ 0x2000_0100, 5 });
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_1014), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x4600_0005), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u32, 0x2000_0104), c.cp15.hyp.elr);
+    try std.testing.expectEqual(MODE_USR, @as(u5, @truncate(c.state.spsr)));
+    // UNDEFINED in SVC mode: uncategorized, ELR_hyp the instruction.
+    c.setMode(MODE_SVC);
+    c.state.r[15] = 0x2000_0200;
+    try std.testing.expectError(interp.HelperError.Stop, Cpu.hUndefined(c, &.{ 0x2000_0200, 0xe7f0_00f0 }));
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_1014), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x0200_0000), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u32, 0x2000_0200), c.cp15.hyp.elr);
+    // An alignment fault: a data abort's syndrome as EL1 would have had
+    // it -- "same EL" from SVC mode, "lower EL" from User mode -- HDFAR
+    // set, DFSR and DFAR left.
+    c.setMode(MODE_SVC);
+    try std.testing.expect(c.onMemFault(.{ .kind = .read, .va = 0x2800_0101, .pa = null, .pc = 0x2000_0300, .err = error.Unaligned }) == null);
+    try std.testing.expectEqual(@as(u32, 0x9600_0021), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u32, 0x2800_0101), c.cp15.hyp.hdfar);
+    try std.testing.expectEqual(@as(u32, 0), c.cp15.dfsr);
+    c.setMode(MODE_USR);
+    try std.testing.expect(c.onMemFault(.{ .kind = .write, .va = 0x2800_0101, .pa = null, .pc = 0x2000_0300, .err = error.Unaligned }) == null);
+    try std.testing.expectEqual(@as(u32, 0x9200_0061), c.cp15.hyp.hsr);
+    // Without TGE they are EL1's.
+    c.cp15.hyp.hcr = 0;
+    c.setMode(MODE_USR);
+    c.state.r[15] = 0x2000_0104;
+    _ = try Cpu.hSvc(c, &.{ 0x2000_0100, 5 });
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_2008), c.state.r[15]);
 }
 
 test "two Cortex-R52s (QEMU's mps3-an536 -smp 2): both start at the entry in Hyp mode with no PSCI, each with its MPIDR, VMPIDR, MPU registers and redistributor frame (PLAN.md M33 FT-2)" {
