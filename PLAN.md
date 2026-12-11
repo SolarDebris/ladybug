@@ -10862,6 +10862,98 @@ and are kept, so they have gaps.
   **Out of scope:** `--afl`; symbolic addresses; the interrupt trigger's
   soundness (S4's finding: a fuzzed campaign whose interrupts move with
   the input can show `sat+missed`, counted, not fatal).
+  *Done (2026-12-11): S5 and S4's leftovers.* (1) `fuzz
+  --solve-stalled N` as designed above (`--solve-queries`, `--solver`,
+  `--sym-timeout`; cli.md, json.md's `solve` object, plugins.md and
+  devices.md for `dev:fuzz_took`). `solve.Concolic` gained a `Runner`
+  (the fuzzer's exec in place of the session's capture and apply) and
+  `expandBegin`/`replayChild`/`expandEnd`; fuzz_cli.zig's per-exec
+  bookkeeping moved into `Campaign.account`, unchanged, so a hand-off's
+  runs are judged as any exec is. (2) `fuzz:STREAM` and `fuzz:*`
+  sources, in `emu --sym` and in the hand-offs; `emu --sym fuzz` takes
+  a typed input. (3) `lb_solve`'s `"mmio": true` (Python
+  `solve(mmio=True)`, MCP `solve {mmio: true}`): `--sym-mmio`'s rounds
+  on the machine's registry, made on demand (`Session.ensureModels`)
+  and kept for its later runs; `lb_solve` no longer refuses a typed
+  input. (4) M24's `inferSet` counts a compare only of the loaded value
+  itself (a copy, a zero extension no narrower than the load): the Z
+  flag of `lsls #27` is a compare of the shifted value and adds nothing,
+  so `ldrb; lsls #27; bpl` infers no set (unit test first, in
+  mmio_infer.zig).
+  **The measure, sym.c** (`fuzz_solve_check.py --measure`; ReleaseFast,
+  a 16-byte all-zero seed, `--seed 1`, `--start pc=main`, `--solve-stalled
+  20`; Cortex-M, RV32 and MIPS agree in every cell):
+
+  | execs | without | enumeration | `--solver z3` |
+  |---|---|---|---|
+  | 120 | no win | win_lin, win_rec | win_crc, win_lin, win_rec |
+  | 1,000 | win_crc | win_lin, win_rec | all three |
+  | 10,000 | win_crc, win_rec | all three | all three |
+  | 100,000 | all three | all three | all three |
+
+  The checks are a byte or two wide, so havoc and the cmplog stage pass
+  each by chance in the end (win_lin takes them between 10,000 and
+  100,000 execs); the hand-offs pass the two the enumeration can answer
+  in the first 120 (3 hand-offs, 7 to 9 of the 120 execs) and z3 the
+  CRC as well. The enumeration's campaign finds win_crc later than the
+  plain one does (after 1,000 execs, not before): the hand-offs' finds
+  change which entries havoc draws from.
+  **The measure, P2IM and Zephyr** (ReleaseFast, a 64-byte all-zero
+  seed, 10,000 execs, `--solve-stalled 200`, seeds 1 to 5; edges of each
+  seed sorted, and what the five campaigns' hand-offs did in all; z3
+  gave the enumeration's numbers in every run):
+
+  | app | without | with | hand-offs' execs, queries, finds |
+  |---|---|---|---|
+  | P2IM PLC (p2im-plc.json, models inferred in the run, 20,000 insns) | 565 647 694 725 819 | 558 639 643 685 819 | 938, 793 (all sat+reached), 2 |
+  | P2IM CNC (the same way) | 373 391 461 467 468 | 391 432 445 455 468 | 867, 729 (all sat+reached), 10 |
+  | PLC, M10f machine (recorded models, round-robin interrupts, 200,000 insns) | 306 364 377 385 395 | 328 364 366 386 395 | 546, 368, 4 |
+  | Soldering_Iron, M10f machine | 270 276 276 276 277 | 270 276 277 277 279 | 1996, 1856, 3 |
+  | Zephyr CVE-2020-10064, M10f machine | 88 x5 | 88 x5 | 127, 56, 0 |
+
+  One seed at 100,000 execs (`--solve-stalled 500`): PLC 852 edges
+  without, 816 with; CNC 493 both; at 50,000 on the M10f machines PLC
+  402 against 412, Soldering_Iron 279 both, CVE-2020-10064 88 both.
+  Heat_Press and Soldering_Iron on the plain machines stop at 21 and 8
+  edges either way (no symbolic branch: 0 queries). **No gain on these
+  apps:** the differences are inside the spread between seeds. Nearly
+  every query is answered and replays (0 sat+missed in all of it, with
+  the round-robin trigger too), but the answers' paths are ones havoc
+  already had: these campaigns stall on peripheral state and time, not
+  on a check of the input. What the hand-offs cost is their execs (1 to
+  4% of the budget here).
+  **A stream:** on stm32g474-busfuzz's sensor task, 40 execs with
+  `--solve-stalled 5` from the typed seed: 4 answers through
+  `i2c1.sensor`'s count byte, each a find (the gate's case).
+  Not done, and findings:
+  - no uEmu app was measured: the tree has no machine file for one
+    (the P2IM units and Fuzzware's own are what tests/firmware/fuzz has);
+  - the interrupt trigger's soundness is as S4 left it (not needed: a
+    `sat+missed` in a campaign is counted, and none showed);
+  - Finding: MCP `solve`, `snapshot restore`, `solve` again does not
+    ask from the same input: on sym_mmio.c the second query's seed run
+    passed the status poll at once where a fresh machine's all-zero
+    input waits in it (seen writing the `mmio` test) -- the machine
+    keeps the fuzz input the last `solve` left, and the restore does
+    not bring the first one back. docs/mcp.md's "snapshot first to ask
+    again from the same place" holds for the machine, not its input.
+  - `--sym-mmio` still switches M24's set inference off
+    (`Registry.infer_values`, S4): with the fix it could come back on,
+    which would move sym-p2im's recorded models; left for a change of
+    its own.
+  Gate (Debug and ReleaseFast of this code against the reference's
+  ReleaseFast, z3 on PATH), two runs, each 0 failed, 0 skipped. After
+  (1) and (2): --only unit, fmt, corpus, tracecheck, trace, trace-opt1,
+  trace-defer, snapshot, jit, fuzz, fuzz-bugs, fuzz-bus, sym, sym-z3,
+  fuzz-solve, fuzz-solve-z3, mcp, python, io. After (3) and (4): unit,
+  fmt, corpus, trace, jit, fastmem, fuzz, fuzz-bugs, fuzz-bus,
+  fuzz-boot, sym, sym-z3, sym-p2im, sym-p2im-z3, fuzz-solve,
+  fuzz-solve-z3, agent, library, mcp, python (trace-opt1, trace-defer,
+  snapshot and io were not run again). The full gate was not run.
+  Corpus 127 of 127, the traces 127 identical each, fuzz 17, fuzz-bugs
+  16, fuzz-bus 15, sym 143, sym-z3 158, sym-p2im 47, sym-p2im-z3 48 (no
+  recorded model or count moved with the `inferSet` fix), fuzz-solve 42
+  (46 s Debug), fuzz-solve-z3 30, mcp 28, python 170.
 - **SP. `ladybug diff --console-in` against a `qemu-m:` board depended
   on host timing** (S; the finding above, and two full gates since).
   QEMU read the file chardev's input-path on its main loop, while the
