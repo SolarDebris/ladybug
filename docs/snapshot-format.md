@@ -212,4 +212,6 @@ snapshot from another ladybug build: VERSION)`, exit 3 (`--json`: that
 frontend's cores share one `Core`, so a change for one moves them all:
 PLAN.md M33 FT-2 stage 3 (the Cortex-R52's Hyp mode, MPUs and PMU) did,
 and snapshots of ARMv4T, ARMv5TE, ARMv7-A and Cortex-R5 machines taken
-before it are refused.
+before it are refused. Its stage C (the R52's Hyp timer, and the GIC's
+interrupt count, which the A-profile and AArch64 `Core`s both hold as
+the GIC's bytes) did again, for those and for every AArch64 machine.
