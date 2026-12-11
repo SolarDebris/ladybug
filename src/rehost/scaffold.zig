@@ -1860,6 +1860,10 @@ test "with no SVD and no --cpu the family names the core (an STM32U5 is a Cortex
         .{ .args = &.{ "--family", "stm32u5", "--cpu", "cortex-m4" }, .cpu = "cortex-m4", .arch = "armv7m" },
         .{ .args = &.{ "--family", "stm32l0", "--arch", "armv7m" }, .cpu = "cortex-m4", .arch = "armv7m" },
         // A family cpuAlias has no core for: the default.
+        // The non-ST families: the SAM3X is a Cortex-M3, the K64F an M4
+        // by its own alias, not by the default.
+        .{ .args = &.{ "--family", "sam3x" }, .cpu = "cortex-m3", .arch = "armv7m" },
+        .{ .args = &.{ "--family", "k64f" }, .cpu = "cortex-m4", .arch = "armv7m" },
         .{ .args = &.{ "--family", "mps2" }, .cpu = "cortex-m4", .arch = "armv7m" },
     };
     for (cases, 0..) |c, i| {

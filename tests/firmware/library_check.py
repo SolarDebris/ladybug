@@ -524,6 +524,10 @@ EXAMPLE_RUNS = {
                     "check": tim_tick(0x40001400, 159, 999, 66, 160_000, ("TIM7_IRQHandler",))},
     "k64-usart": {"mmio_log": "0x4006a000+0x1000", "check": k64_usart,
                   "shipped": os.path.join(ROOT, "machines", "frdm-k64f.json"), "shipped_stop": "halt"},
+    # From the image alone the core is the family's too (machine_file's
+    # cpu_aliases: k64f, sam3x).
+    "k64-usart-image": {"cpu": "cortex-m4"},
+    "sam3-usart-image": {"cpu": "cortex-m3"},
     "k64-usart-read": {"console_in": "0123456789", "mmio_log": "0x4006a000+0x1000",
                        "check": k64_usart_read("0123456789")},
     "k64-gpio": {"mmio_log": "0x400ff000+0x1000", "check": k64_gpio},

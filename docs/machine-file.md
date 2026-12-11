@@ -58,7 +58,8 @@ start of its part number: `STM32F0` (M0), `STM32F1`/`F2`/`L1` (M3),
 `STM32F3`/`F4`/`G4`/`L4`/`WB`/`WL` (M4), `STM32F7`/`H7` (M7),
 `STM32G0`/`L0`/`C0` (M0+), `STM32L5`/`U5`/`H5` (M33), `nRF51` (M0),
 `nRF52` (M4), `nRF53`/`nRF91` (M33), `RP2040` (M0+), `RP2350` (M33),
-`ATSAMD21`/`SAMD21` (M0+), `ATSAMD51`/`SAMD51` (M4), `LM3S` (M3),
+`ATSAMD21`/`SAMD21` (M0+), `ATSAMD51`/`SAMD51` (M4), `ATSAM3`/`SAM3`
+(M3), `MK64F`/`K64F` (M4), `LM3S` (M3),
 `LPC11` (M0), `LPC17` (M3), `LPC55` (M33), `GD32F1` (M3), `GD32F3`/`F4`
 (M4), `MIMXRT10` (M7) -- so `"cpu": "STM32F407VG"` is a Cortex-M4 and
 `"nRF52840"` one too. A part whose core has no FPU (`STM32WL`, `nRF52805`,
