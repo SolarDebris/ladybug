@@ -9623,10 +9623,17 @@ and are kept, so they have gaps.
   alias. Now, with neither --cpu, --arch nor an SVD, an M-profile image
   of a family whose name cpuAlias knows gets that core (stm32u5: the
   M33). This changes what scaffold writes for the other families' images
-  without an SVD too, on purpose: an STM32F0/L0 image now gets its
-  Cortex-M0/M0+ and an F1/F2 its M3 where it got the M4 (the F4, G4, L4
-  and WB are M4s either way; the gate's image-only targets, P2IM PLC and
-  CNC, are F4s and their machine files are byte-identical). A
+  without an SVD too, on purpose. Every family whose result changed
+  (each got `cortex-m4`, `armv7m` before; `scaffold IMAGE --family F` on
+  one M-profile ELF, listed from the run): stm32f1 and stm32f2
+  cortex-m3; stm32f7 and stm32h7 cortex-m7; stm32f0 cortex-m0 and
+  stm32l0 cortex-m0+ (armv6m); stm32u5 cortex-m33 (armv8m.main); nrf51
+  cortex-m0 and rp2040 cortex-m0+ (armv6m); and, since the proofreading
+  added its alias, sam3x cortex-m3. Unchanged, M4s either way: stm32f4,
+  stm32l4, stm32g4, stm32wb, nrf52, k64f, and mps2 (no alias: the
+  default). The other families are not Cortex-M. The gate's image-only
+  targets, P2IM PLC and CNC, are F4s and their machine files are
+  byte-identical. A
   scaffold.zig test (failing first: `cortex-m4` for `--family stm32u5`)
   covers the rule and that --cpu and --arch still win. The reference:
   the examples' consoles and the HAL's arithmetic, QEMU having no U5
@@ -9785,6 +9792,35 @@ and are kept, so they have gaps.
   struct comparison; K64F-RIOT-ADC and the two SAM3 ADC tests are
   ready-made images for an ADC (the K64F's spins in
   kinetis_adc_calibrate reading ADC0 at 0x4003b000).
+
+  *Proofreading (2026-12-11).* Six findings, each fixed with its test
+  first. (1) Bug, the Kinetis PIT: a channel's base never moved on an
+  ordinary expiry, so a new LDVAL written after the first period loaded
+  at the wrong instruction (LDVAL 99, then 69 at t=950: expiries at
+  1000, 1010, 1080 for 1000, 1070, 1140). The tick now moves the base to
+  the period under way and loads a new LDVAL at the first expiry after
+  its write, late ticks included; a unit test does it in the tenth
+  period and late. (2) Gap: cpu_aliases had no SAM3 (nor the K64F by
+  name), so the family-to-core rule gave an image-only SAM3X the default
+  M4 against machines/arduino-due.json's M3. `atsam3`/`sam3` and
+  `mk64f`/`k64f` added; sam3-usart-image and k64-usart-image assert the
+  cpu as u5-printf-image did. (3) Gap: the SAM3X TC ignored CMR's
+  CPCSTOP and CPCDIS, so a one-shot was periodic. Implemented: the first
+  RC compare stops (or disables) the clock, by the same arithmetic from
+  a tick or a read; unit test. (4) The U5's Done paragraph understated
+  the scaffold change: it now lists every family (above). (5) BMR's
+  TC2XC2S: the model had the datasheet's block diagram (2, 3 = TIOA0,
+  TIOA1); the datasheet's field table, the SVD and Atmel's header
+  (sam3xa component_tc.h) say TIOA1, TIOA2. The model follows the
+  header, and says so; XC2 = 3 is then the channel's own output and the
+  counter stands. Not checkable against silicon here. (6) Minor: the
+  PIT's MCR bit 2 reads 1 after a write too (set in the SVD's reset
+  value, no field; the manual was not at hand -- the SVD is the source);
+  the Kinetis UART's S2 flags (RXEDGIF, LBKDIF: w1c; RAF: read-only)
+  read 0 instead of what was written; the U5's ICACHE is a model of its
+  own (`icache`): CACHEINV a command that reads 0, BSYENDF set by an
+  invalidation and cleared through FCR; the WB RCC's sleep-mode enables
+  reset to ST's SVD values, both cores'. Unit tests for each.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

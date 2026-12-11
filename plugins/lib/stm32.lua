@@ -217,6 +217,12 @@ local rcc = rule_model(function(s, args)
     ini(s, 0x0c, 0x22040100); ini(s, 0x10, 0x22040100); ini(s, 0x24, 0x301)
     ini(s, 0x50, 0x02080000); ini(s, 0x58, 0x400); ini(s, 0x94, 0x0c000000); ini(s, 0x9c, 0x30)
     ini(s, 0x108, 0x00030000)
+    -- The sleep-mode clock enables (AHB1/2/3, APB1 1 and 2, APB2; the
+    -- second core's at +0x100, with its APB3): ST's reset values.
+    ini(s, 0x68, 0x00011207); ini(s, 0x6c, 0x0001209f); ini(s, 0x70, 0x03070100)
+    ini(s, 0x78, 0x85a04e01); ini(s, 0x7c, 0x21); ini(s, 0x80, 0x00265800)
+    ini(s, 0x168, 0x00011207); ini(s, 0x16c, 0x0001209f); ini(s, 0x170, 0x03070000)
+    ini(s, 0x178, 0x85a04601); ini(s, 0x17c, 0x21); ini(s, 0x180, 0x00265800); ini(s, 0x184, 0x3)
     s.set[0x08] = 0x00070000; s.set[0x108] = 0x00030000
     mir(s, 0x00, 0, 1); mir(s, 0x00, 8, 10); mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27)
     fld(s, 0x08, 0, 2); mir(s, 0x90, 0, 1); mir(s, 0x94, 0, 1); mir(s, 0x94, 2, 3); mir(s, 0x98, 0, 1)
@@ -1844,6 +1850,38 @@ function can.write(self, dev, offset, size, value)
   can_irq(self, dev)
 end
 
+-- ---------------- icache ----------------
+-- The instruction cache's registers (U5/H5/L5; RM0456 ch. 8): CR 0x00 (EN 0
+-- and WAYSEL 2 as written, the monitors' bits 16-19; CACHEINV 1 is a
+-- command and reads 0), SR 0x04 read-only (BUSYF 0 never set; BSYENDF 1 set
+-- by the reset's invalidation and by each CACHEINV, done at once; ERRF 2
+-- never), IER 0x08, FCR 0x0c (CBSYENDF 1 and CERRF 2 clear SR's flags;
+-- reads 0), the monitors 0x10/0x14 reading 0, the remap regions CRR0-3
+-- 0x20-0x2c as written. Nothing is cached or remapped; no interrupt.
+local icache = {}
+function icache.create(dev, args) local s = {}; icache.reset(s, dev); return s end
+function icache.reset(self, dev, kind)
+  self.cr, self.sr, self.ier = 0x4, 0x2, 0
+  self.regs = { [0x20] = 0x200, [0x24] = 0x200, [0x28] = 0x200, [0x2c] = 0x200 }
+end
+function icache.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v = 0
+  if w == 0x00 then v = self.cr elseif w == 0x04 then v = self.sr elseif w == 0x08 then v = self.ier
+  elseif w >= 0x20 then v = self.regs[w] or 0 end
+  return extract(v, offset, size)
+end
+function icache.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  if w == 0x00 then
+    local v = merge(self.cr, offset, size, value)
+    if v & 0x2 ~= 0 then self.sr = self.sr | 0x2 end
+    self.cr = v & 0x000f0005
+  elseif w == 0x08 then self.ier = merge(self.ier, offset, size, value) & 0x6
+  elseif w == 0x0c then self.sr = self.sr & ~(merge(0, offset, size, value) & 0x6)
+  elseif w >= 0x20 then self.regs[w] = merge(self.regs[w] or 0, offset, size, value) end
+end
+
 -- ---------------- tim ----------------
 -- CR1 0x00 (CEN 0), DIER 0x0c (UIE 0), SR 0x10 (UIF 0, rc_w0), EGR 0x14
 -- (UG 0), CNT 0x24, PSC 0x28, ARR 0x2c; the rest storage.
@@ -1913,4 +1951,4 @@ function tim.write(self, dev, offset, size, value)
 end
 
 return { name = "lib-stm32", models = { rcc = rcc, pwr = pwr, flash = flash, gpio = gpio, usart = usart, tim = tim, regfile = regfile,
-  i2c = i2c, spi = spi, dma = dma, dmamux = dmamux, dma_ch = dmac, exti = exti, can = can } }
+  i2c = i2c, spi = spi, dma = dma, dmamux = dmamux, dma_ch = dmac, exti = exti, can = can, icache = icache } }

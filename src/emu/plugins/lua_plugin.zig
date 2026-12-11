@@ -3570,6 +3570,17 @@ test "stm32 WB RCC and PWR: the ready bits, the prescaler-applied flags and VOSF
     try testing.expectEqual(0x63, try ts.load(0x5800_0000));
     try testing.expectEqual(0x0007_0000, try ts.load(0x5800_0008));
     try testing.expectEqual(0x0003_0000, try ts.load(0x5800_0108));
+    // The sleep-mode clock enables at ST's reset values (STM32WB55_CM4.svd),
+    // the second core's too.
+    try testing.expectEqual(0x0001_1207, try ts.load(0x5800_0068));
+    try testing.expectEqual(0x0001_209f, try ts.load(0x5800_006c));
+    try testing.expectEqual(0x0307_0100, try ts.load(0x5800_0070));
+    try testing.expectEqual(0x85a0_4e01, try ts.load(0x5800_0078));
+    try testing.expectEqual(0x21, try ts.load(0x5800_007c));
+    try testing.expectEqual(0x0026_5800, try ts.load(0x5800_0080));
+    try testing.expectEqual(0x0307_0000, try ts.load(0x5800_0170));
+    try testing.expectEqual(0x85a0_4601, try ts.load(0x5800_0178));
+    try testing.expectEqual(0x3, try ts.load(0x5800_0184));
     try ts.store(0x5800_0000, 0x61 | (1 << 8) | (1 << 16) | (1 << 24)); // HSION, HSEON, PLLON
     try testing.expectEqual(0x63 | (5 << 8) | (3 << 16) | (3 << 24), try ts.load(0x5800_0000));
     try ts.store(0x5800_0008, 0x3 | (0x8 << 4)); // SW = PLL, HPRE /2: the flags written 0
@@ -3618,6 +3629,43 @@ test "stm32 WB RCC and PWR: the ready bits, the prescaler-applied flags and VOSF
     try testing.expectEqualStrings("hi!hi", ts.out.buffered());
     try testing.expect(IrqLevels.level[57]);
 }
+test "stm32 ICACHE: CACHEINV is a command, BSYENDF is set by an invalidation and cleared through FCR (M33 FT-7 proofreading)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv8m.main", "cpu": "cortex-m33", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "icache", "plugin": "lib-stm32", "model": "icache", "base": "0x40030400", "size": "0x400" } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    const ic = 0x4003_0400;
+    // Reset: one way selected, the power-on invalidation done.
+    try testing.expectEqual(0x4, try ts.load(ic));
+    try testing.expectEqual(0x2, try ts.load(ic + 0x04));
+    try testing.expectEqual(0x200, try ts.load(ic + 0x20));
+    // FCR's CBSYENDF clears the flag; FCR reads 0.
+    try ts.store(ic + 0x0c, 0x2);
+    try testing.expectEqual(0, try ts.load(ic + 0x04));
+    try testing.expectEqual(0, try ts.load(ic + 0x0c));
+    // EN and WAYSEL as written. CACHEINV is write-only: it reads 0, and
+    // the invalidation it starts is done at once (BSYENDF, never BUSYF).
+    try ts.store(ic, 0x1);
+    try testing.expectEqual(0x1, try ts.load(ic));
+    try testing.expectEqual(0, try ts.load(ic + 0x04));
+    try ts.store(ic, 0x3);
+    try testing.expectEqual(0x1, try ts.load(ic));
+    try testing.expectEqual(0x2, try ts.load(ic + 0x04));
+    try ts.store(ic + 0x0c, 0x4); // CERRF: not BSYENDF's bit
+    try testing.expectEqual(0x2, try ts.load(ic + 0x04));
+    try ts.store(ic + 0x0c, 0x2);
+    try testing.expectEqual(0, try ts.load(ic + 0x04));
+    // SR is read-only; IER and a remap region are storage.
+    try ts.store(ic + 0x04, 0x7);
+    try testing.expectEqual(0, try ts.load(ic + 0x04));
+    try ts.store(ic + 0x08, 0x6);
+    try testing.expectEqual(0x6, try ts.load(ic + 0x08));
+    try ts.store(ic + 0x20, 0x8200);
+    try testing.expectEqual(0x8200, try ts.load(ic + 0x20));
+}
+
 test "stm32 U5 RCC, PWR and FLASH: the ready bits, the booster, the active range and regulator, NSCR's key the HAL waits on (M33 FT-7)" {
     const ts = try TestSys.init(
         \\{ "arch": "armv8m.main", "cpu": "cortex-m33", "memory": [],

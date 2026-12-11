@@ -316,20 +316,9 @@
     {
       "name": "icache",
       "plugin": "../plugins/lib/stm32.lua",
-      "model": "regfile",
+      "model": "icache",
       "base": "0x40030400",
-      "size": "0x00000400",
-      "args": {
-        "size": "0x400",
-        "init": {
-          "0x0": "0x4",
-          "0x4": "0x2",
-          "0x20": "0x200",
-          "0x24": "0x200",
-          "0x28": "0x200",
-          "0x2c": "0x200"
-        }
-      }
+      "size": "0x00000400"
     },
     {
       "name": "exti",
