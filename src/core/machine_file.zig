@@ -29,6 +29,7 @@ const std = @import("std");
 const hostio = @import("../emu/io/hostio.zig");
 const netdev = @import("../emu/io/netdev.zig");
 const usbdev = @import("../emu/io/usbdev.zig");
+const candev = @import("../emu/io/candev.zig");
 const Allocator = std.mem.Allocator;
 
 const UnmappedPolicy = @import("../emu/space.zig").UnmappedPolicy;
@@ -200,6 +201,9 @@ pub const Peripheral = struct {
     /// A USB port for a device controller model (`"usb"`,
     /// src/emu/io/usbdev.zig). Null: none.
     usb: ?usbdev.Spec = null,
+    /// A CAN port (`"can": {}`, src/emu/io/candev.zig): its frames come
+    /// from a linked set's CAN link.
+    can: bool = false,
 };
 
 pub const Machine = struct {
@@ -907,6 +911,14 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
                 diag.set("peripherals[{d}].net.{s}", .{ i, why });
                 return Error.BadValue;
             };
+        }
+        if (p.get("can")) |cv| {
+            var why: []const u8 = "";
+            candev.parseSpec(cv, &why) catch {
+                diag.set("peripherals[{d}].{s}", .{ i, why });
+                return Error.BadValue;
+            };
+            out[i].can = true;
         }
         if (p.get("usb")) |uv| {
             var why: []const u8 = "";

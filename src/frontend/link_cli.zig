@@ -262,6 +262,8 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             if (e.member == &set.members[k]) break true;
         } else for (set.eth_ends) |e| {
             if (e.member == &set.members[k]) break true;
+        } else for (set.can_ends) |e| {
+            if (e.member == &set.members[k]) break true;
         } else false;
         if (!has_end) {
             try err.print("ladybug link: --replay-member {s}: it is the end of no link, so no link log holds its run (it ran as `emu` runs it)\n", .{o.replay_member});
@@ -279,12 +281,14 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         }
         logs.deinit(gpa);
     }
-    // UART ends, then Ethernet ends.
-    if (o.link_log.len > 0) for (0..set.ends.len + set.eth_ends.len) |ei| {
+    // UART ends, then Ethernet ends, then CAN ends.
+    if (o.link_log.len > 0) for (0..set.ends.len + set.eth_ends.len + set.can_ends.len) |ei| {
+        const n_ue = set.ends.len + set.eth_ends.len;
         const uart: ?*linkset.End = if (ei < set.ends.len) set.ends[ei] else null;
-        const eth: ?*linkset.EthEnd = if (uart == null) set.eth_ends[ei - set.ends.len] else null;
-        const member = if (uart) |e| e.member else eth.?.member;
-        const device = if (uart) |e| e.device else eth.?.device;
+        const eth: ?*linkset.EthEnd = if (uart == null and ei < n_ue) set.eth_ends[ei - set.ends.len] else null;
+        const can: ?*linkset.CanEnd = if (ei >= n_ue) set.can_ends[ei - n_ue] else null;
+        const member = if (uart) |e| e.member else if (eth) |e| e.member else can.?.member;
+        const device = if (uart) |e| e.device else if (eth) |e| e.device else can.?.device;
         if (member.s == null) continue;
         var name_buf: [512]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "{s}.{s}", .{ member.name, device }) catch {
@@ -302,7 +306,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                 return EXIT_SETUP;
             };
             defer gpa.free(bytes);
-            (if (uart) |e| set.replayFrom(e, bytes, &diag) else set.replayEthFrom(eth.?, bytes, &diag)) catch |x| switch (x) {
+            (if (uart) |e| set.replayFrom(e, bytes, &diag) else if (eth) |e| set.replayEthFrom(e, bytes, &diag) else set.replayCanFrom(can.?, bytes, &diag)) catch |x| switch (x) {
                 error.OutOfMemory => return x,
                 else => {
                     try err.print("ladybug link: cannot replay '{s}': {s}\n", .{ path, diag.message() });
@@ -322,14 +326,20 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
                 gpa.destroy(l);
                 return x;
             };
-            if (uart) |e| set.logTo(e, &l.fw.interface) catch {} else set.logEthTo(eth.?, &l.fw.interface) catch {};
+            if (uart) |e| {
+                set.logTo(e, &l.fw.interface) catch {};
+            } else if (eth) |e| {
+                set.logEthTo(e, &l.fw.interface) catch {};
+            } else set.logCanTo(can.?, &l.fw.interface) catch {};
         }
     };
 
-    // Each Ethernet link's pcap, where the link file names one (not for a
-    // member replayed alone: the others' frames are not there).
-    if (only == null) for (set.eth_links) |l| {
-        const path = l.spec.pcap orelse continue;
+    // Each Ethernet and CAN link's pcap, where the link file names one
+    // (not for a member replayed alone: the others' frames are not there).
+    if (only == null) for (0..set.eth_links.len + set.can_links.len) |li| {
+        const eth: ?*linkset.EthLink = if (li < set.eth_links.len) set.eth_links[li] else null;
+        const can: ?*linkset.CanLink = if (eth == null) set.can_links[li - set.eth_links.len] else null;
+        const path = (if (eth) |l| l.spec.pcap else can.?.spec.pcap) orelse continue;
         const f = Io.Dir.cwd().createFile(io, path, .{}) catch |x| {
             try err.print("ladybug link: cannot create the pcap '{s}': {t}\n", .{ path, x });
             return EXIT_SETUP;
@@ -345,8 +355,10 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             gpa.destroy(p);
             return x;
         };
-        l.pcapTo(&p.fw.interface) catch {
+        if (eth) |l| l.pcapTo(&p.fw.interface) catch {
             l.pcap_failed = true;
+        } else can.?.pcapTo(&p.fw.interface) catch {
+            can.?.pcap_failed = true;
         };
     };
 
@@ -393,11 +405,18 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             for (l.ends) |e| try out.print(" {s}:{s} ({d} frame(s), {d} bytes)", .{ e.member.name, e.device, e.frames, e.bytes });
             try out.writeAll(" sent\n");
         }
+        for (set.can_links) |l| {
+            try out.writeAll("link can");
+            for (l.ends) |e| try out.print(" {s}:{s} ({d} frame(s), {d} data bytes)", .{ e.member.name, e.device, e.frames, e.bytes });
+            try out.writeAll(" sent\n");
+        }
         try out.print("link: {s} at {d} ns (quantum {d} ns)\n", .{ @tagName(ended), set.now_ns, set.quantum_ns });
     }
     for (set.ends) |e| if (e.log_failed) try err.print("ladybug link: could not write all of {s}:{s}'s link log\n", .{ e.member.name, e.device });
     for (set.eth_ends) |e| if (e.log_failed) try err.print("ladybug link: could not write all of {s}:{s}'s link log\n", .{ e.member.name, e.device });
     for (set.eth_links) |l| if (l.pcap_failed) try err.print("ladybug link: could not write all of the pcap '{s}'\n", .{l.spec.pcap orelse ""});
+    for (set.can_ends) |e| if (e.flog.failed) try err.print("ladybug link: could not write all of {s}:{s}'s link log\n", .{ e.member.name, e.device });
+    for (set.can_links) |l| if (l.pcap_failed) try err.print("ladybug link: could not write all of the pcap '{s}'\n", .{l.spec.pcap orelse ""});
     return code;
 }
 
@@ -497,6 +516,31 @@ fn writeJson(out: *Io.Writer, set: *linkset.Set, lf: *const linkset.LinkFile, pa
         try jw.endArray();
         try jw.objectField("rate");
         try jw.write(l.spec.rate);
+        try jw.objectField("latency_ns");
+        try jw.write(l.spec.latencyNs());
+        try jw.objectField("frames");
+        try jw.beginArray();
+        for (l.ends) |e| try jw.write(e.frames);
+        try jw.endArray();
+        try jw.objectField("bytes");
+        try jw.beginArray();
+        for (l.ends) |e| try jw.write(e.bytes);
+        try jw.endArray();
+        try jw.endObject();
+    }
+    for (set.can_links) |l| {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(@tagName(l.spec.kind));
+        try jw.objectField("ends");
+        try jw.beginArray();
+        for (l.ends) |e| {
+            var nb: [256]u8 = undefined;
+            try jw.write(std.fmt.bufPrint(&nb, "{s}:{s}", .{ e.member.name, e.device }) catch e.device);
+        }
+        try jw.endArray();
+        try jw.objectField("bitrate");
+        try jw.write(l.spec.bitrate);
         try jw.objectField("latency_ns");
         try jw.write(l.spec.latencyNs());
         try jw.objectField("frames");

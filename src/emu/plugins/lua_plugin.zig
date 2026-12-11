@@ -51,6 +51,7 @@ const Allocator = std.mem.Allocator;
 const hostio = @import("../io/hostio.zig");
 const netdev = @import("../io/netdev.zig");
 const usbdev = @import("../io/usbdev.zig");
+const candev = @import("../io/candev.zig");
 const device = @import("device.zig");
 const Instance = device.Instance;
 const space_mod = @import("../space.zig");
@@ -2249,6 +2250,10 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "net_send", devNetSend },
     .{ "net_recv", devNetRecv },
     .{ "net_pending", devNetPending },
+    .{ "can_send", devCanSend },
+    .{ "can_recv", devCanRecv },
+    .{ "can_pending", devCanPending },
+    .{ "can_online", devCanOnline },
     // The USB port (PLAN.md M28 IO-3).
     .{ "usb_next", devUsbNext },
     .{ "usb_done", devUsbDone },
@@ -2747,6 +2752,55 @@ fn devNetPending(L0: ?*State) callconv(.c) c_int {
     };
     c.lua_pushboolean(L, @intFromBool(port.pending(d.inst.icount(), d.inst.host.input)));
     return 1;
+}
+
+fn canPort(L: *State, d: *LuaDev) *candev.Port {
+    return d.inst.host.can orelse {
+        _ = c.luaL_error(L, "this peripheral has no CAN port (give it \"can\": {} in the machine file)");
+        unreachable;
+    };
+}
+
+/// dev:can_send(frame): offer a 16-byte frame (candev.zig) to the bus.
+fn devCanSend(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const frame = checkBytes(L, 2);
+    if (candev.check(frame)) |why| return c.luaL_argerror(L, 2, why.ptr);
+    canPort(L, d).send(frame[0..candev.FRAME_LEN]);
+    return 0;
+}
+
+/// dev:can_recv(): the next frame for the controller (16 bytes), or nil.
+fn devCanRecv(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    if (canPort(L, d).recv(d.inst.icount())) |f| {
+        _ = c.lua_pushlstring(L, f, f.len);
+    } else c.lua_pushnil(L);
+    return 1;
+}
+
+/// dev:can_pending(): is a frame waiting? False with no port.
+fn devCanPending(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const port = d.inst.host.can orelse {
+        c.lua_pushboolean(L, 0);
+        return 1;
+    };
+    c.lua_pushboolean(L, @intFromBool(port.pending(d.inst.icount())));
+    return 1;
+}
+
+/// dev:can_online(mode): 0 off the bus, 1 on it, 2 listening only.
+fn devCanOnline(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const m = c.luaL_checkinteger(L, 2);
+    if (m < 0 or m > 2) return c.luaL_argerror(L, 2, "0 (off the bus), 1 (on it) or 2 (listening only)");
+    canPort(L, d).setMode(@enumFromInt(@as(u8, @intCast(m))));
+    return 0;
 }
 
 fn usbPort(L: *State, d: *LuaDev) *usbdev.Port {
