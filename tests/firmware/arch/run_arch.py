@@ -294,7 +294,10 @@ ARCHES = {
         elfs="build/*.elf",
         trace="pc r0-r12 sp lr cpsr  (as A32)",
         oracle="oracle_a32.py", omachine="mps3-an536", unicorn=False, oflags=["--mem", "3G"],
-        lmachine="../machines/mps3-an536.json"),
+        lmachine="../machines/mps3-an536.json",
+        # Hyp mode's own prefetch aborts leave a line's state as it was
+        # (fold_fetch_faults' `hyp_fetch`).
+        hyp_fetch_fold=True),
     # The M-profile MPU (PLAN.md M33 FT-2): one source tree, built for each
     # core QEMU has an MPU on, on the board that has it -- PMSAv7 on the
     # M3/M4/M7, PMSAv8 on the M33 and M55 (Secure state).
@@ -388,7 +391,7 @@ def ladybug_trace(ladybug, machine, elf, max_insns, out, timeout=900):
         n = sum(1 for l in open(out) if l.startswith("pc="))
         return WhyNothing(f"no end within {timeout:g}s ({n} instructions traced)")
     lines = open(out).read().splitlines()
-    pcs = [l for l in lines if l.startswith("pc=")]
+    pcs = trace_lines(lines)
     if pcs:
         return pcs
     why = [l for l in lines if not l.startswith("pc=")][-2:]
@@ -407,6 +410,33 @@ def ladybug_uart(ladybug, machine, elf, max_insns=50_000_000, timeout=300):
     return p.stdout.decode("latin-1"), (stop[-1] if stop else f"exit {p.returncode}")
 
 
+class Trace(list):
+    """ladybug's trace lines, and `fetch_faults`: the indices of the lines
+    that are a fetch fault ladybug logged ("fault: pabt at pc=X", then the
+    line at X that the fault retired)."""
+
+    def __init__(self, lines=(), fetch_faults=()):
+        super().__init__(lines)
+        self.fetch_faults = set(fetch_faults)
+
+
+def trace_lines(lines) -> Trace:
+    """The `pc=` lines of ladybug's --trace stderr, each logged fetch
+    fault's own marked. The log line comes before the trace line of the
+    branch into the address (held until the next instruction), the fault's
+    line after it: the first line at the logged address that follows."""
+    out, faults, pending = [], [], None
+    for line in lines:
+        if line.startswith("fault: pabt at pc="):
+            pending = int(line.split("pc=", 1)[1].split()[0], 16)
+        elif line.startswith("pc="):
+            if pending is not None and int(line[3:].split(" ", 1)[0], 16) == pending:
+                faults.append(len(out))
+                pending = None
+            out.append(line)
+    return Trace(out, faults)
+
+
 class WhyNothing(list):
     """An empty trace that knows why it is empty."""
 
@@ -415,7 +445,7 @@ class WhyNothing(list):
         self.why = why
 
 
-def fold_fetch_faults(ref, got):
+def fold_fetch_faults(ref, got, hyp_fetch=False):
     """ladybug's trace in the oracle's convention for a prefetch abort.
 
     ladybug retires a fetch that faults as an event of its own: the branch
@@ -424,11 +454,17 @@ def fold_fetch_faults(ref, got):
     was taken). QEMU's oracle writes a line per instruction it executes,
     with the state before the next one -- so the branch's line already
     shows the abort taken, and the fetch has none. Where ladybug has that
-    pair and the oracle the one line, fold the pair into it. An abort that
-    changes nothing a line shows (Hyp mode's own on the Cortex-R52: same
-    mode, A/I/F already set, ELR_hyp and HSR not traced) leaves the branch
-    lines equal and ladybug's fault line extra, its state the same as the
-    oracle's next line: drop it."""
+    pair and the oracle the one line, fold the pair into it.
+
+    With `hyp_fetch` (the Cortex-R52's suite alone): an abort that changes
+    nothing a line shows (Hyp mode's own: same mode, A/I/F already set,
+    ELR_hyp and HSR not traced) leaves the branch lines equal and
+    ladybug's fault line extra, its state the same as the oracle's next
+    line -- drop that line, and only that one: a line `got.fetch_faults`
+    names (a fetch fault ladybug logged at that pc). Any other extra line
+    with the next line's state (a store retired twice, an extra NOP) is a
+    difference, and stays one."""
+    faults = getattr(got, "fetch_faults", set())
     def split(line):
         pc, _, rest = line.partition(" ")
         return pc, rest
@@ -450,7 +486,7 @@ def fold_fetch_faults(ref, got):
                 j += 2
                 continue
             _, grest = split(got[j])
-            if got[j + 1] == want and grest == wrest and gpc != wpc:
+            if hyp_fetch and j in faults and got[j + 1] == want and grest == wrest and gpc != wpc:
                 out.append(want)
                 j += 2
                 continue
@@ -458,6 +494,35 @@ def fold_fetch_faults(ref, got):
         return out
     out.extend(got[j:])
     return out
+
+
+def fold_self_test() -> list:
+    """What fold_fetch_faults must and must not fold (PLAN.md M33 FT-2's
+    proofreading): run before every comparison. The failures, if any."""
+    def L(pc, r0):
+        return f"pc={pc:08x} r0={r0:08x} cpsr=0000001a"
+    bad = []
+
+    def check(what, ref, stderr, hyp, want_same):
+        got = fold_fetch_faults(ref, trace_lines(stderr), hyp)
+        if (got[:len(ref)] == ref) != want_same:
+            bad.append(what)
+    ref = [L(0x100, 1), L(0x104, 2), L(0x200, 2), L(0x204, 3)]
+    # Hyp mode's prefetch abort at 0x300: the branch's line, then the
+    # logged fault's line with the oracle's next state -- folded.
+    hyp = ["pc=" + ref[0][3:], "fault: pabt at pc=0x00000300", "pc=" + ref[1][3:], L(0x300, 2), L(0x200, 2), L(0x204, 3)]
+    check("a logged Hyp fetch fault folded", ref, hyp, True, True)
+    check("... but only on the core that has them", ref, hyp, False, False)
+    # A store retired twice (no fault logged): kept, a difference.
+    twice = [L(0x100, 1), L(0x104, 2), L(0x104, 2), L(0x200, 2), L(0x204, 3)]
+    check("a store retired twice not folded", ref, twice, True, False)
+    # An extra line at another pc than the logged fault's: not folded.
+    other = [L(0x100, 1), "fault: pabt at pc=0x00000300", L(0x104, 2), L(0x180, 2), L(0x200, 2), L(0x204, 3)]
+    check("an extra line at another pc not folded", ref, other, True, False)
+    # An extra NOP between two lines of equal state: not folded.
+    nop = [L(0x100, 1), L(0x104, 2), L(0x108, 2), L(0x200, 2), L(0x204, 3)]
+    check("an extra NOP not folded", ref, nop, True, False)
+    return bad
 
 
 def first_diff(ref, got):
@@ -483,7 +548,16 @@ def main(argv=None):
     ap.add_argument("--lb-timeout", type=float, default=900,
                     help="seconds a ladybug trace may take before it counts as a hang")
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--self-test", action="store_true",
+                    help="only check what the trace fold folds and what it must not")
     args = ap.parse_args(argv)
+    bad = fold_self_test()
+    for b in bad:
+        print(f"fold self-test FAILED: {b}")
+    if bad or args.self_test:
+        if not bad:
+            print("fold self-test: ok")
+        return 1 if bad else 0
     names = list(ARCHES) if args.arch == "all" else [args.arch]
     total_pass = total = 0
     broken = []   # suites whose programs did not all build: a failure, not fewer tests
@@ -553,7 +627,7 @@ def main(argv=None):
                     else:
                         raw = other
                         if who == "ladybug":
-                            other = fold_fetch_faults(ref, other)
+                            other = fold_fetch_faults(ref, other, a.get("hyp_fetch_fold", False))
                         n = min(len(ref), len(other))
                         fd = first_diff(ref[:n], other[:n])
                         # An oracle on host time is not always the same twice
@@ -564,7 +638,7 @@ def main(argv=None):
                         retried = ""
                         for k in range(a.get("oracle_retries", ORACLE_RETRIES) if who == "ladybug" and fd else 0):
                             again = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))
-                            mine = fold_fetch_faults(again, raw)
+                            mine = fold_fetch_faults(again, raw, a.get("hyp_fetch_fold", False))
                             m = min(len(again), len(mine))
                             if m == n and first_diff(again[:m], mine[:m]) is None:
                                 fd, retried = None, f" (QEMU's run {k + 2}; its first differed)"
