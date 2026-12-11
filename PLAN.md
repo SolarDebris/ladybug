@@ -10207,6 +10207,11 @@ and are kept, so they have gaps.
   this host's 3.14) is revisited before the coverage stage. The other
   open questions take the design's recommendations.
 
+  *The user's decision on angr (2026-12-11):* not used. No angr
+  reference, for S4's models or for S5's coverage: S5 is measured
+  against the fuzzer without `--solve-stalled` and against Fuzzware's
+  published targets only.
+
   *Details decided in S1-S2 (2026-12-10).* `occurrence` counts every
   run of the `brcond` at that pc, symbolic or not, so `ADDR#N` names
   the same execution in the run and in its replay. A shadow is kept
