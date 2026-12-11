@@ -5,8 +5,12 @@
 //! restored from it goes on as the set that was saved went on.
 //!
 //! The file, little-endian: magic `LBLINK\0\0`, u16 version, u16 zero, then
-//! sections `tag[4] u64-length payload`. Nothing in it is optional to a
-//! restore, so a reader refuses a tag it does not know.
+//! sections `tag[4] u64-length payload`, then the SHA-256 of everything
+//! before it (version 2 on): a file changed or cut anywhere is refused
+//! before anything in it is believed. Nothing in it is optional to a
+//! restore, so a reader refuses a tag it does not know. Every count is a
+//! u64 bounded by the bytes left in its section before anything is
+//! allocated for it.
 //!
 //!   HEAD  ladybug's version; a SHA-256 of the set's description
 //!         (`describe`: the members in order, each one's `hz` or that it
@@ -14,7 +18,10 @@
 //!         stop rule or the slice); the set time; the slice; the layout
 //!         hash of `Stop`; how many members and links of each kind follow
 //!   MEMB  per member, in the set's order: its name, what stopped it (if
-//!         anything: `Stop`'s canonical bytes) and the boundary it stopped
+//!         anything: `Stop` field by field, tags as numbers, checked on
+//!         the way in -- no pointer is taken from a file) and the boundary
+//!         the set sees the stop at (after set time when `--max-time` cut
+//!         the slice short); the boundary it stopped
 //!         at, its console so far, the pc of the trace line each core
 //!         holds (a traced run's: the last instruction's line is not final
 //!         until the next starts, so the restored run writes it), and its
@@ -56,7 +63,8 @@ const candev = emu.candev;
 const snapfile = emu.snapfile;
 
 pub const magic = "LBLINK\x00\x00";
-pub const version: u16 = 1;
+pub const version: u16 = 2;
+const sum_len = 32;
 
 pub const Error = error{Refused} || Allocator.Error;
 
@@ -182,6 +190,33 @@ const W = struct {
         try self.bytes(data);
     }
 
+    /// `v` field by field: integers as u64, an enum or a union's tag as
+    /// its number, an error by its name. A slice (a plugin error's text)
+    /// has no place in a file: nothing is written for it, and `R.value`
+    /// refuses its tag.
+    fn value(self: *W, comptime T: type, v: T) Allocator.Error!void {
+        switch (@typeInfo(T)) {
+            .void => {},
+            .bool => try self.int(u8, @intFromBool(v)),
+            .int => try self.int(u64, v),
+            .@"enum" => try self.int(u64, @intFromEnum(v)),
+            .error_set => try self.bytes(@errorName(v)),
+            .optional => |o| {
+                try self.int(u8, @intFromBool(v != null));
+                if (v) |x| try self.value(o.child, x);
+            },
+            .@"struct" => |s| inline for (s.fields) |f| try self.value(f.type, @field(v, f.name)),
+            .@"union" => {
+                try self.int(u64, @intFromEnum(v));
+                switch (v) {
+                    inline else => |x| try self.value(@TypeOf(x), x),
+                }
+            },
+            .pointer => {},
+            else => @compileError("LBLINK cannot hold a " ++ @typeName(T)),
+        }
+    }
+
     fn begin(self: *W, tag: *const [4]u8) Allocator.Error!usize {
         try self.b.appendSlice(self.gpa, tag);
         try self.int(u64, 0);
@@ -247,8 +282,9 @@ pub fn save(gpa: Allocator, set: *Set, extra: Extra, diag: *Diagnostic) Error![]
                 diag.set("member \"{s}\" was stopped by a plugin error: there is nothing to resume", .{m.name});
                 return error.Refused;
             }
-            try w.optBytes(&snapfile.canonicalBytes(Stop, &st));
-        } else try w.optBytes(null);
+            try w.int(u8, 1);
+            try w.value(Stop, st);
+        } else try w.int(u8, 0);
         try w.int(u64, m.stop_ns);
         const con: Extra.Console = if (i < extra.consoles.len) extra.consoles[i] else .{};
         try w.bytes(con.bytes);
@@ -266,7 +302,7 @@ pub fn save(gpa: Allocator, set: *Set, extra: Extra, diag: *Diagnostic) Error![]
         } else if (m.s) |s| {
             const held = try s.heldTraces(gpa);
             defer gpa.free(held);
-            try w.int(u32, @intCast(held.len));
+            try w.int(u64, held.len);
             for (held) |h| try w.opt(h);
             var snap = s.capture() catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -314,7 +350,7 @@ pub fn save(gpa: Allocator, set: *Set, extra: Extra, diag: *Diagnostic) Error![]
 
     for (set.eth_links) |l| {
         at = try w.begin("ETH ");
-        try w.int(u32, @intCast(l.ends.len));
+        try w.int(u64, l.ends.len);
         for (l.ends) |e| {
             try w.int(u64, e.free_at);
             try w.int(u64, e.frames);
@@ -350,7 +386,7 @@ pub fn save(gpa: Allocator, set: *Set, extra: Extra, diag: *Diagnostic) Error![]
             try w.b.appendSlice(gpa, &o.frame);
             try w.opt(o.gone);
         }
-        try w.int(u32, @intCast(l.ends.len));
+        try w.int(u64, l.ends.len);
         for (l.ends) |e| {
             try w.int(u8, @intFromEnum(e.mode));
             try w.int(u8, if (e.port) |p| @intFromEnum(p.mode) else 0);
@@ -377,11 +413,12 @@ pub fn save(gpa: Allocator, set: *Set, extra: Extra, diag: *Diagnostic) Error![]
         std.debug.assert(lg.eth_pcap.len == set.eth_links.len and lg.can_pcap.len == set.can_links.len);
         at = try w.begin("LOGS");
         for ([_][]const ?[]const u8{ lg.uart, lg.eth, lg.can, lg.eth_pcap, lg.can_pcap }) |list| {
-            try w.int(u32, @intCast(list.len));
+            try w.int(u64, list.len);
             for (list) |x| try w.optBytes(x);
         }
         w.end(at);
     }
+    try w.b.appendSlice(gpa, &snapfile.sha256(w.b.items));
     return w.b.toOwnedSlice(gpa);
 }
 
@@ -391,7 +428,59 @@ const R = struct {
     b: []const u8,
     at: usize = 0,
 
-    const Bad = error{Truncated};
+    const Bad = error{ Truncated, Corrupt };
+
+    /// What `W.value` wrote, every tag and flag checked: a value no
+    /// ladybug writes is `Corrupt`, never a `T` with bits out of range.
+    fn value(self: *R, comptime T: type, out: *T) Bad!void {
+        switch (@typeInfo(T)) {
+            .void => {},
+            .bool => out.* = switch (try self.int(u8)) {
+                0 => false,
+                1 => true,
+                else => return error.Corrupt,
+            },
+            .int => out.* = std.math.cast(T, try self.int(u64)) orelse return error.Corrupt,
+            .@"enum" => |e| {
+                const n = std.math.cast(e.tag_type, try self.int(u64)) orelse return error.Corrupt;
+                out.* = std.enums.fromInt(T, n) orelse return error.Corrupt;
+            },
+            .error_set => |es| {
+                const name = try self.bytes();
+                inline for (es.?) |e| if (std.mem.eql(u8, name, e.name)) {
+                    out.* = @field(T, e.name);
+                    return;
+                };
+                return error.Corrupt;
+            },
+            .optional => |o| switch (try self.int(u8)) {
+                0 => out.* = null,
+                1 => {
+                    var x: o.child = undefined;
+                    try self.value(o.child, &x);
+                    out.* = x;
+                },
+                else => return error.Corrupt,
+            },
+            .@"struct" => |st| inline for (st.fields) |f| try self.value(f.type, &@field(out.*, f.name)),
+            .@"union" => |u| {
+                const n = try self.int(u64);
+                inline for (u.fields) |f| {
+                    if (n == @intFromEnum(@field(u.tag_type.?, f.name))) {
+                        // A slice would be a pointer out of a file.
+                        if (@typeInfo(f.type) == .pointer) return error.Corrupt;
+                        var x: f.type = undefined;
+                        try self.value(f.type, &x);
+                        out.* = @unionInit(T, f.name, x);
+                        return;
+                    }
+                }
+                return error.Corrupt;
+            },
+            .pointer => return error.Corrupt,
+            else => @compileError("LBLINK cannot hold a " ++ @typeName(T)),
+        }
+    }
 
     fn take(self: *R, n: u64) Bad![]const u8 {
         if (self.b.len - self.at < n) return error.Truncated;
@@ -429,6 +518,13 @@ const R = struct {
         return .{ .at = try self.int(u64), .ns = try self.int(u64), .ord = try self.int(u64), .data = try self.bytes() };
     }
 
+    /// A CAN controller's place on its bus: one of the three there are.
+    fn mode(self: *R) Bad!candev.Mode {
+        const b = try self.int(u8);
+        if (b > @intFromEnum(candev.Mode.listen)) return error.Corrupt;
+        return @enumFromInt(b);
+    }
+
     /// A count of items each at least `min` bytes: never more than the
     /// payload could hold, so a corrupt count cannot ask for the moon.
     fn count(self: *R, min: usize) Bad!usize {
@@ -442,7 +538,7 @@ pub const MemberImage = struct {
     name: []const u8,
     /// 0: a machine (its state an LBSNAP file); 1: a scripted peer.
     kind: u8,
-    stop: ?[]const u8,
+    stop: ?Stop,
     stop_ns: u64,
     console: []const u8,
     console_dropped: u64,
@@ -478,11 +574,11 @@ pub const EthImage = struct { ends: []EthEndImage, unwritten: []EthFrameImage };
 
 pub const CanOfferImage = struct { ready: u64, from: u32, seq: u64, key: u64, frame: candev.Frame, gone: ?u64 };
 
-pub const CanChange = struct { t: u64, mode: u8 };
+pub const CanChange = struct { t: u64, mode: candev.Mode };
 
 pub const CanEndImage = struct {
-    mode: u8,
-    port_mode: u8,
+    mode: candev.Mode,
+    port_mode: candev.Mode,
     offers: u64,
     frames: u64,
     bytes: u64,
@@ -539,12 +635,21 @@ pub const Image = struct {
             diag.set("LBLINK version {d}; this ladybug reads version {d}", .{ v, version });
             return error.Refused;
         }
+        // The checksum first: nothing in a file that fails it is looked at.
+        if (bytes.len < 12 + sum_len or !std.mem.eql(u8, bytes[bytes.len - sum_len ..], &snapfile.sha256(bytes[0 .. bytes.len - sum_len]))) {
+            diag.set("truncated or corrupt: its checksum does not match its {d} bytes (cut short, or changed after it was written)", .{bytes.len});
+            return error.Refused;
+        }
         const a = img.arena.allocator();
-        const own = try a.dupe(u8, bytes);
+        const own = try a.dupe(u8, bytes[0 .. bytes.len - sum_len]);
         img.parse(a, own) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Truncated => {
                 diag.set("truncated or corrupt: a section runs past the file's {d} bytes, or a count past its section", .{bytes.len});
+                return error.Refused;
+            },
+            error.Corrupt => {
+                diag.set("corrupt: a value no ladybug writes (a stop, a mode or a flag out of range)", .{});
                 return error.Refused;
             },
             error.UnknownSection => {
@@ -585,17 +690,21 @@ pub const Image = struct {
             }
             if (!head) return error.UnknownSection;
             if (std.mem.eql(u8, tag, "MEMB")) {
+                const m_name = try r.bytes();
+                const m_kind = try r.int(u8);
+                var m_stop: ?Stop = null;
+                try r.value(?Stop, &m_stop);
                 var m: MemberImage = .{
-                    .name = try r.bytes(),
-                    .kind = try r.int(u8),
-                    .stop = try r.optBytes(),
+                    .name = m_name,
+                    .kind = m_kind,
+                    .stop = m_stop,
                     .stop_ns = try r.int(u64),
                     .console = try r.bytes(),
                     .console_dropped = try r.int(u64),
                     .state = &.{},
                 };
                 if (m.kind == 0) {
-                    m.held = try a.alloc(?u64, try r.int(u32));
+                    m.held = try a.alloc(?u64, try r.count(9));
                     for (m.held) |*h| h.* = try r.opt();
                 }
                 m.state = try r.bytes();
@@ -617,7 +726,7 @@ pub const Image = struct {
                 try uart.append(a, u);
             } else if (std.mem.eql(u8, tag, "ETH ")) {
                 var l: EthImage = undefined;
-                l.ends = try a.alloc(EthEndImage, try r.int(u32));
+                l.ends = try a.alloc(EthEndImage, try r.count(53));
                 for (l.ends) |*e| {
                     e.free_at = try r.int(u64);
                     e.frames = try r.int(u64);
@@ -644,15 +753,15 @@ pub const Image = struct {
                     .frame = (try r.take(candev.FRAME_LEN))[0..candev.FRAME_LEN].*,
                     .gone = try r.opt(),
                 };
-                l.ends = try a.alloc(CanEndImage, try r.int(u32));
+                l.ends = try a.alloc(CanEndImage, try r.count(63));
                 for (l.ends) |*e| {
-                    e.mode = try r.int(u8);
-                    e.port_mode = try r.int(u8);
+                    e.mode = try r.mode();
+                    e.port_mode = try r.mode();
                     e.offers = try r.int(u64);
                     e.frames = try r.int(u64);
                     e.bytes = try r.int(u64);
                     e.changes = try a.alloc(CanChange, try r.count(9));
-                    for (e.changes) |*ch| ch.* = .{ .t = try r.int(u64), .mode = try r.int(u8) };
+                    for (e.changes) |*ch| ch.* = .{ .t = try r.int(u64), .mode = try r.mode() };
                     e.timed = try a.alloc(netdev.Timed, try r.count(32));
                     for (e.timed) |*t| t.* = try r.timed();
                     e.unlogged = try a.alloc(netdev.Timed, try r.count(32));
@@ -664,7 +773,7 @@ pub const Image = struct {
                 if (img.logs != null) return error.UnknownSection;
                 var lists: [5][]?[]const u8 = undefined;
                 for (&lists) |*list| {
-                    list.* = try a.alloc(?[]const u8, try r.int(u32));
+                    list.* = try a.alloc(?[]const u8, try r.count(9));
                     for (list.*) |*x| x.* = try r.optBytes();
                 }
                 img.logs = .{ .uart = lists[0], .eth = lists[1], .can = lists[2], .eth_pcap = lists[3], .can_pcap = lists[4] };
@@ -708,10 +817,18 @@ fn check(gpa: Allocator, set: *Set, img: *const Image, snaps: []?Session.Snapsho
             img.members.len, img.uart.len + img.eth.len + img.can.len,
             set.members.len, set.links.len + set.eth_links.len + set.can_links.len,
         });
-    if (img.quantum_ns == 0) return refuse(diag, "corrupt: a slice of 0 ns", .{});
+    {
+        // The slice the set would go on at: within what `Set.init` allows.
+        var qd: Diagnostic = .{};
+        set.file.checkQuantum(img.quantum_ns, &qd) catch return refuse(diag, "corrupt: its slice is not one this set can run at: {s}", .{qd.message()});
+    }
+    // A stop is seen at the slice's next boundary at the latest.
+    const next_boundary = (img.now_ns / img.quantum_ns +| 1) *| img.quantum_ns;
     for (img.members, set.members, snaps) |mi, *m, *slot| {
         if (!std.mem.eql(u8, mi.name, m.name)) return refuse(diag, "corrupt: member \"{s}\" where the set has \"{s}\"", .{ mi.name, m.name });
-        if (mi.stop) |b| if (b.len != @sizeOf(Stop)) return refuse(diag, "corrupt: member \"{s}\"'s stop is {d} bytes", .{ m.name, b.len });
+        if (mi.kind > 1) return refuse(diag, "corrupt: member \"{s}\" is neither a machine nor a scripted peer", .{m.name});
+        if (if (mi.stop != null) mi.stop_ns > next_boundary else mi.stop_ns != 0)
+            return refuse(diag, "corrupt: member \"{s}\" stopped at {d} ns, the set is at {d}", .{ m.name, mi.stop_ns, img.now_ns });
         if (m.peer) |p| {
             if (mi.kind != 1) return refuse(diag, "member \"{s}\" is a scripted peer, the snapshot's a machine", .{m.name});
             if (mi.stop != null) return refuse(diag, "corrupt: the scripted peer \"{s}\" stopped", .{m.name});
@@ -726,6 +843,9 @@ fn check(gpa: Allocator, set: *Set, img: *const Image, snaps: []?Session.Snapsho
         };
         if (s.threads != null) return refuse(diag, "member \"{s}\": restoring a snapshot{s}", .{ m.name, Session.threads_refused });
         if (try s.checkSnapshot(&slot.*.?)) |why| return refuse(diag, "member \"{s}\": {s}", .{ m.name, why });
+        const held = try s.heldTraces(gpa);
+        defer gpa.free(held);
+        if (mi.held.len != held.len) return refuse(diag, "corrupt: member \"{s}\" has {d} core(s), the snapshot trace lines for {d}", .{ m.name, held.len, mi.held.len });
     }
     for (img.uart) |u| for (u.ends) |e| {
         var last: usize = 0;
@@ -785,7 +905,7 @@ pub fn restore(gpa: Allocator, set: *Set, img: *const Image, diag: *Diagnostic) 
             error.Refused => return refuse(diag, "member \"{s}\": {s}; the set is part restored and cannot run", .{ m.name, s.snap_diag.message() }),
         };
         s.holdTraces(mi.held);
-        m.stop = if (mi.stop) |b| std.mem.bytesToValue(Stop, b[0..@sizeOf(Stop)]) else null;
+        m.stop = mi.stop;
         m.stop_ns = mi.stop_ns;
     }
     // The coordinator's, last: a device restoring itself may have spoken
@@ -844,14 +964,14 @@ pub fn restore(gpa: Allocator, set: *Set, img: *const Image, diag: *Diagnostic) 
         l.pending.clearRetainingCapacity();
         for (li.pending) |o| try l.pending.append(lg, .{ .ready = o.ready, .from = o.from, .seq = o.seq, .key = o.key, .frame = o.frame, .gone = o.gone });
         for (li.ends, l.ends) |ei, e| {
-            e.mode = @enumFromInt(ei.mode);
+            e.mode = ei.mode;
             e.offers = ei.offers;
             e.frames = ei.frames;
             e.bytes = ei.bytes;
             e.changes.clearRetainingCapacity();
-            for (ei.changes) |ch| try e.changes.append(lg, .{ .t = ch.t, .mode = @enumFromInt(ch.mode) });
+            for (ei.changes) |ch| try e.changes.append(lg, .{ .t = ch.t, .mode = ch.mode });
             if (e.port) |p| {
-                p.mode = @enumFromInt(ei.port_mode);
+                p.mode = ei.port_mode;
                 for (p.timed.items) |t| p.gpa.free(t.data);
                 p.timed.clearRetainingCapacity();
                 for (ei.timed) |t| try p.arrive(t);
@@ -914,11 +1034,124 @@ test "LBLINK: a file that is not one, of another version, cut short or with a se
     try testing.expect(std.mem.indexOf(u8, d.message(), "version 9") != null);
     // Cut anywhere: never a short file taken for a whole one.
     for (0..good.len) |n| try testing.expectError(error.Refused, Image.read(gpa, good[0..n], &d));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "checksum") != null);
+    // Any one bit changed, anywhere after the version: the checksum.
+    const flip = try gpa.dupe(u8, good);
+    defer gpa.free(flip);
+    for (12..good.len) |n| {
+        flip[n] ^= @as(u8, 1) << @intCast(n % 8);
+        try testing.expectError(error.Refused, Image.read(gpa, flip, &d));
+        try testing.expect(std.mem.indexOf(u8, d.message(), "checksum") != null);
+        flip[n] = good[n];
+    }
+    // What the checksum cannot tell: a file some other writer summed. A
+    // section cut short inside, and one this ladybug does not know.
+    const body = good[0 .. good.len - sum_len];
+    for (12..body.len) |n| {
+        const cut = try sealed(gpa, &.{body[0..n]});
+        defer gpa.free(cut);
+        try testing.expectError(error.Refused, Image.read(gpa, cut, &d));
+    }
     try testing.expect(std.mem.indexOf(u8, d.message(), "truncated") != null);
-    const more = try std.mem.concat(gpa, u8, &.{ good, "WHAT", &std.mem.toBytes(@as(u64, 0)) });
+    const more = try sealed(gpa, &.{ body, "WHAT", &std.mem.toBytes(@as(u64, 0)) });
     defer gpa.free(more);
     try testing.expectError(error.Refused, Image.read(gpa, more, &d));
     try testing.expect(std.mem.indexOf(u8, d.message(), "does not know") != null);
+}
+
+/// `parts` in a row with the checksum a writer would put after them.
+fn sealed(gpa: Allocator, parts: []const []const u8) ![]u8 {
+    const body = try std.mem.concat(gpa, u8, parts);
+    defer gpa.free(body);
+    return std.mem.concat(gpa, u8, &.{ body, &snapfile.sha256(body) });
+}
+
+/// A MEMB section of a machine with `stop` (already encoded) and `held`
+/// trace lines claimed, for a file a writer never made.
+fn membSection(gpa: Allocator, stop: []const u8, held: u64) ![]u8 {
+    var w: W = .{ .gpa = gpa };
+    errdefer w.b.deinit(gpa);
+    const at = try w.begin("MEMB");
+    try w.bytes("a");
+    try w.int(u8, 0);
+    try w.b.appendSlice(gpa, stop);
+    try w.int(u64, 0);
+    try w.bytes("");
+    try w.int(u64, 0);
+    try w.int(u64, held);
+    w.end(at);
+    return w.b.toOwnedSlice(gpa);
+}
+
+test "LBLINK: a stop no ladybug writes, a pointer in one, a count past its section and a mode there is not are refused, not believed" {
+    const gpa = testing.allocator;
+    var lf: linkset.LinkFile = .{ .arena = undefined };
+    var set = bareSet(gpa, &lf);
+    var d: Diagnostic = .{};
+    const good = try save(gpa, &set, .{}, &d);
+    defer gpa.free(good);
+    // The header says one member (the count is after the description).
+    const head = try gpa.dupe(u8, good[0 .. good.len - sum_len]);
+    defer gpa.free(head);
+    std.mem.writeInt(u32, head[head.len - 16 ..][0..4], 1, .little);
+
+    // A stop round trip, every tag: what is written is what is read.
+    inline for (.{
+        Stop{ .halt = 0x1234 },
+        Stop{ .mem_fault = .{ .pc = 1, .addr = 2, .kind = .write, .err = error.Unmapped } },
+        Stop{ .security_fault = .{ .pc = 3, .sfsr = 4, .addr = null } },
+        Stop{ .security_fault = .{ .pc = 3, .sfsr = 4, .addr = 5 } },
+        Stop{ .bkpt = .{ .pc = 6, .imm = 0xab } },
+        Stop.max_insns,
+    }) |st| {
+        var w: W = .{ .gpa = gpa };
+        defer w.b.deinit(gpa);
+        try w.value(?Stop, st);
+        var r: R = .{ .b = w.b.items };
+        var back: ?Stop = null;
+        try r.value(?Stop, &back);
+        try testing.expectEqual(@as(?Stop, st), back);
+        try testing.expectEqual(w.b.items.len, r.at);
+    }
+
+    const Case = struct { stop: []const u8, held: u64, want: []const u8 };
+    const ff = [_]u8{0xff} ** 9;
+    var plugin: [9]u8 = undefined;
+    plugin[0] = 1;
+    std.mem.writeInt(u64, plugin[1..9], @intFromEnum(std.meta.Tag(Stop).plugin_error), .little);
+    for ([_]Case{
+        // A tag there is not; a flag that is neither 0 nor 1.
+        .{ .stop = &ff, .held = 0, .want = "no ladybug writes" },
+        .{ .stop = &.{ 1, 0xff, 0xff, 0, 0, 0, 0, 0, 0 }, .held = 0, .want = "no ladybug writes" },
+        // A plugin error's text would be a pointer out of the file.
+        .{ .stop = &plugin, .held = 0, .want = "no ladybug writes" },
+        // 2^32 - 1 and 2^64 - 1 trace lines in a section of a few bytes.
+        .{ .stop = &.{0}, .held = 0xffff_ffff, .want = "truncated" },
+        .{ .stop = &.{0}, .held = std.math.maxInt(u64), .want = "truncated" },
+    }) |c| {
+        const memb = try membSection(gpa, c.stop, c.held);
+        defer gpa.free(memb);
+        const file = try sealed(gpa, &.{ head, memb });
+        defer gpa.free(file);
+        // No allocation follows the count: the testing allocator would
+        // fail the test on 2^32 optionals (and leak-check the rest).
+        try testing.expectError(error.Refused, Image.read(gpa, file, &d));
+        try testing.expect(std.mem.indexOf(u8, d.message(), c.want) != null);
+    }
+    // Ends and log lists by the billion.
+    for ([_][]const u8{ "ETH ", "LOGS" }) |tag| {
+        var w: W = .{ .gpa = gpa };
+        defer w.b.deinit(gpa);
+        const at = try w.begin(tag[0..4]);
+        try w.int(u64, 0xffff_ffff);
+        w.end(at);
+        const file = try sealed(gpa, &.{ good[0 .. good.len - sum_len], w.b.items });
+        defer gpa.free(file);
+        try testing.expectError(error.Refused, Image.read(gpa, file, &d));
+        try testing.expect(std.mem.indexOf(u8, d.message(), "truncated") != null);
+    }
+    var r: R = .{ .b = &.{3} };
+    try testing.expectError(error.Corrupt, r.mode());
 }
 
 test "LBLINK: a set saved in a sleep and restored into a fresh one runs on as the set that was not cut; another link file is refused untouched" {
@@ -962,6 +1195,22 @@ test "LBLINK: a set saved in a sleep and restored into a fresh one runs on as th
     try testing.expectEqual(@as(u64, 0), set_x.now_ns);
     try testing.expectEqual(@as(u64, 0), second.machineClock());
     set_x.deinit();
+
+    // A slice or a stop's boundary no run could have left: refused too.
+    {
+        const set_y = try Set.init(gpa, &lf, &.{second}, .{}, &d);
+        defer set_y.deinit();
+        const q = img.quantum_ns;
+        img.quantum_ns = 0;
+        try testing.expectError(error.Refused, restore(gpa, set_y, &img, &d));
+        try testing.expect(std.mem.indexOf(u8, d.message(), "slice") != null);
+        img.quantum_ns = q;
+        img.members[0].stop_ns = 5;
+        try testing.expectError(error.Refused, restore(gpa, set_y, &img, &d));
+        try testing.expect(std.mem.indexOf(u8, d.message(), "stopped at") != null);
+        img.members[0].stop_ns = 0;
+        try testing.expectEqual(@as(u64, 0), set_y.now_ns);
+    }
 
     const set_b = try Set.init(gpa, &lf, &.{second}, .{}, &d);
     defer set_b.deinit();
@@ -1136,7 +1385,7 @@ test "LBLINK: a CAN bus saved with a frame on it, offers waiting and two taken b
     try testing.expect(img.can[0].pending.len >= 1);
     try testing.expectEqual(@as(u64, 1), img.can[0].rounds);
     try testing.expect(img.can[0].ends[0].timed.len >= 1 and img.can[0].ends[0].unlogged.len >= 1);
-    try testing.expectEqual(@as(u8, @intFromEnum(candev.Mode.off)), img.can[0].ends[1].mode);
+    try testing.expectEqual(candev.Mode.off, img.can[0].ends[1].mode);
 
     var b: TestBus = undefined;
     try b.init(gpa);
