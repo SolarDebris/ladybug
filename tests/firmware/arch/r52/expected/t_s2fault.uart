@@ -1,0 +1,100 @@
+t_s2fault: hyp rd 00000000
+t_s2fault: hyp ldrt deadbeef
+t_s2fault: s1 t 00020000
+t_s2fault: hsr 9600004c
+t_s2fault: fsr 00000000
+t_s2fault: far 00000000
+t_s2fault: hyp ldrt s2 deadbeef
+t_s2fault: s2 ldrt 00030000
+t_s2fault: hsr 9600000c
+t_s2fault: fsr 00000000
+t_s2fault: far 00000000
+t_s2fault: hpfar 00280080
+t_s2fault: hdfar 28008000
+t_s2fault: s2 strt 00040000
+t_s2fault: hsr 9600004c
+t_s2fault: fsr 00000000
+t_s2fault: far 00000000
+t_s2fault: hpfar 00280090
+t_s2fault: hdfar 28009004
+t_s2fault: hyp unal deadbeef
+t_s2fault: hyp unal 00050000
+t_s2fault: hsr 96000021
+t_s2fault: fsr 00000000
+t_s2fault: far 00000000
+t_s2fault: ldr 00000007
+t_s2fault: unal 00060100
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000001
+t_s2fault: ldr 00000007
+t_s2fault: aligned 00070100
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000001
+t_s2fault: ldr 00000007
+t_s2fault: unal again 00080200
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000002
+t_s2fault: ldrex 00000007
+t_s2fault: unal 00090300
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000001
+t_s2fault: ldrex 00000007
+t_s2fault: aligned 000a0300
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000001
+t_s2fault: ldrex 00000007
+t_s2fault: unal again 000b0400
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000002
+t_s2fault: ldrd 00000007
+t_s2fault: unal 000c0500
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000001
+t_s2fault: ldrd 00000007
+t_s2fault: aligned 000d0500
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000001
+t_s2fault: ldrd 00000007
+t_s2fault: unal again 000e0600
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000002
+t_s2fault: ldm 00000007
+t_s2fault: unal 000f0700
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000001
+t_s2fault: ldm 00000007
+t_s2fault: aligned 00100700
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000001
+t_s2fault: ldm 00000007
+t_s2fault: unal again 00110800
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000221
+t_s2fault: far 28000002
+t_s2fault: str 00000007
+t_s2fault: unal 00120900
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000a21
+t_s2fault: far 28000001
+t_s2fault: str 00000007
+t_s2fault: aligned 00130900
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000a21
+t_s2fault: far 28000001
+t_s2fault: str 00000007
+t_s2fault: unal again 00140a00
+t_s2fault: hsr 8200000c
+t_s2fault: fsr 00000a21
+t_s2fault: far 28000002
+DONE 8e23fd0b
