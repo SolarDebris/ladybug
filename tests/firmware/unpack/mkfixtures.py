@@ -56,6 +56,8 @@ def main() -> int:
     put("text.txt", t)
     put("text.xz", run(["xz", "-c", "--check=crc32"], input=t))
     put("text.lzma", run(["xz", "-c", "--format=lzma"], input=t))
+    # Longer than its dictionary: the decoder's window wraps.
+    put("text-dict4k.lzma", run(["xz", "-c", "--format=lzma", "--lzma1=dict=4096"], input=t))
     put("text.zst", run(["zstd", "-q", "-c", "--no-check"], input=t))
     put("text.gz", run(["gzip", "-n", "-c"], input=t))
     put("text.lzo1x", lzo.compress(t, 9, False))

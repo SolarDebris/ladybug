@@ -86,6 +86,7 @@ const specs = [_]Spec{
     .{ .format = .mcuboot, .magic = mcuboot.magic, .alignment = 4, .parse = mcuboot.parse },
     .{ .format = .zip, .magic = zip.magic, .parse = zip.parse },
     .{ .format = .squashfs, .magic = squashfs.magic, .parse = squashfs.parse },
+    .{ .format = .squashfs, .magic = squashfs.magic_be, .parse = squashfs.parse },
     .{ .format = .jffs2, .magic = jffs2.magic_le, .alignment = 4, .parse = jffs2.parse },
     .{ .format = .jffs2, .magic = jffs2.magic_be, .alignment = 4, .parse = jffs2.parse },
     .{ .format = .ubi, .magic = ubi.magic, .alignment = 2048, .parse = ubi.parse },
@@ -417,7 +418,8 @@ const usage =
     \\  must not exist, or be empty), recursing into what it wrote: TRX and
     \\  the TP-Link, D-Link SEAMA and Broadcom BCM63xx headers, UF2, CPIO,
     \\  ESP partition tables and app images, MCUboot, zip and nRF DFU
-    \\  packages, SquashFS (every compressor), JFFS2, UBI volumes, gzip,
+    \\  packages, SquashFS (4.0 with every compressor; 3.x in either byte
+    \\  order with zlib or OpenWrt's LZMA), JFFS2, UBI volumes, gzip,
     \\  xz, lzma and zstd streams.
     \\
     \\  Names that would leave DIR are refused; links, device nodes, fifos

@@ -28,6 +28,11 @@ the directories -- with what a reference tool extracts from the same image:
   squashfs-*   mksquashfs with each compressor (and without fragments, with
                small blocks and fragments always, uncompressed tables), and
                the OpenWrt rootfs: unsquashfs -d, its listing's devices
+  squashfs3-*  SquashFS 3.x, both byte orders: OpenWrt Kamikaze 8.09's ar71xx
+               rootfs (3.0, big-endian, LZMA; fetch.sh --unpack) and images
+               of the same tree from unpack/images.py's writer (zlib and
+               LZMA, fragments or none, the long inodes; no 3.x mksquashfs
+               here): 7-Zip's `7z x -so` and its listing's kinds
   jffs2-*      JFFS2 images of the same tree, both endians, each compressor
                (zlib, rtime, lzo, none; unpack/images.py's writer: no
                mkfs.jffs2 here) and a small one with versions, a deletion,
@@ -73,6 +78,7 @@ OPENWRT = os.path.join(IMG, "linux", "openwrt-23.05.5-ath79-generic-tplink_arche
 DFU = os.path.join(IMG, "dl", "products", "pinetime-mcuboot-app-dfu-1.16.1.zip")
 UF2 = os.path.join(IMG, "dl", "unpack", "RPI_PICO-20241129-v1.24.1.uf2")
 UF2CONV = os.path.join(IMG, "dl", "unpack", "uf2conv.py")
+KAMIKAZE = os.path.join(IMG, "dl", "unpack", "openwrt-kamikaze-8.09-ar71xx-root.squashfs")
 ESP32C3 = os.path.join(IMG, "esp32c3")
 GEN_PART = os.path.join(IMG, "_tools", "esp-idf-v5.5.6", "components", "partition_table", "gen_esp32part.py")
 OTATOOL = os.path.join(IMG, "_tools", "esp-idf-v5.5.6", "components", "app_update", "otatool.py")
@@ -663,6 +669,77 @@ def case_squashfs(c: Check) -> None:
             compare_squash(c, "squashfs-openwrt", sq, out, img, os.path.join(d, "ow"))
 
 
+def sevenzip_tree(img: str) -> dict:
+    """7-Zip's tree of a SquashFS: its technical listing for what each
+    name is and how long, `7z x -so` for the bytes -- every file's
+    contents and every link's target, one after another in the listing's
+    order. (Extracted to a directory, 7-Zip rewrites a link's absolute
+    target and drops one that climbs out, so the disk is not asked.)"""
+    lst = subprocess.run(["timeout", "-s", "KILL", "300", "7z", "l", "-slt", img], stdout=subprocess.PIPE,
+                         text=True, errors="surrogateescape").stdout
+    data = subprocess.run(["timeout", "-s", "KILL", "300", "7z", "x", "-so", img], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL).stdout
+    out, pos = {}, 0
+    for block in lst.split("----------", 1)[-1].split("\n\n"):
+        f = dict(l.split(" = ", 1) for l in block.splitlines() if " = " in l)
+        if "Path" not in f or "Mode" not in f:
+            continue
+        rel, kind = norm(f["Path"]), f["Mode"][0]
+        if kind == "d":
+            out[rel] = ("dir",)
+            continue
+        body = data[pos:pos + int(f["Size"])]
+        pos += len(body)
+        if kind == "l":
+            out[rel] = ("link", body.decode(errors="surrogateescape"))
+        elif kind == "-":
+            out[rel] = ("file", sha(body))
+        else:
+            out[rel] = ("node",)
+    if pos != len(data):
+        raise RuntimeError(f"7z gave {len(data)} bytes for a listing of {pos}")
+    return out
+
+
+def case_squashfs3(c: Check) -> None:
+    d = c.dir("squashfs3")
+    src = os.path.join(d, "src")
+    os.makedirs(src)
+    source_tree(src)
+    extra = [("console", 5, 0o600, 5, 1), ("sda", 4, 0o660, 8, 0), ("pipe", 6, 0o644, 0, 0)]
+    variants = [("be-zlib", ">", {}), ("le-zlib", "<", {}),
+                ("be-lzma", ">", dict(comp="lzma", block=65536)), ("le-lzma-check", "<", dict(comp="lzma", check=True)),
+                ("be-long-3.1", ">", dict(long=True, minor=1)), ("le-long-nofrag", "<", dict(long=True, fragments=False)),
+                ("be-none", ">", dict(comp="none")), ("le-64k", "<", dict(block=65536))]
+    imgs = []
+    for tag, endian, kw in variants:
+        s = images.Squashfs3(endian, **kw)
+        s.add_tree(src, extra)
+        p = os.path.join(d, f"{tag}.sqfs")
+        with open(p, "wb") as f:
+            f.write(s.image())
+        imgs.append((tag, p, endian == ">", kw.get("comp", "zlib")))
+    if c.ok("squashfs3-kamikaze present", os.path.exists(KAMIKAZE), f"{KAMIKAZE} missing (firmware/fetch.sh --unpack)"):
+        imgs.append(("kamikaze", KAMIKAZE, True, "lzma"))
+    for tag, p, be, comp in imgs:
+        sub = os.path.join(d, tag)
+        os.makedirs(sub)
+        out = os.path.join(sub, "out")
+        j = c.unpack(p, out)
+        node = first(j, "squashfs")
+        compare_tree(c, f"squashfs3-{tag}", node, out, sevenzip_tree(p), nodes_ok=False)
+        if node is None:
+            continue
+        facts = node["facts"]
+        c.ok(f"squashfs3-{tag} facts", facts.get("big_endian") is be and facts.get("compression") == comp and
+             facts.get("version", "").startswith("3."), f"{facts}")
+        if tag != "kamikaze":
+            devs = {norm(f["path"]): (f["kind"], f.get("major"), f.get("minor")) for f in node["files"]
+                    if f["kind"] in ("chardev", "blockdev", "fifo")}
+            c.ok(f"squashfs3-{tag} devices", devs == {"console": ("chardev", 5, 1), "sda": ("blockdev", 8, 0),
+                                                       "pipe": ("fifo", None, None)}, f"{devs}")
+
+
 def case_jffs2(c: Check) -> None:
     d = c.dir("jffs2")
     src = os.path.join(d, "src")
@@ -732,7 +809,7 @@ def case_ubi(c: Check) -> None:
 CASES = {
     "cpio": case_cpio, "hostile": case_hostile, "dfu": case_dfu, "mcuboot": case_mcuboot, "esp": case_esp,
     "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams,
-    "bcmtag": case_bcmtag, "squashfs": case_squashfs, "jffs2": case_jffs2, "ubi": case_ubi,
+    "bcmtag": case_bcmtag, "squashfs": case_squashfs, "squashfs3": case_squashfs3, "jffs2": case_jffs2, "ubi": case_ubi,
     "otadata": case_otadata, "adversarial": case_adversarial,
 }
 
@@ -744,7 +821,7 @@ def main() -> int:
     ap.add_argument("--keep", default="")
     a = ap.parse_args()
     venv = os.environ.get("LADYBUG_UNPACK_VENV", os.path.join(ROOT, ".tmp", "unpack-venv"))
-    missing = [t for t in ("cpio", "binwalk", "zstd", "mksquashfs", "unsquashfs") if not shutil.which(t)]
+    missing = [t for t in ("cpio", "binwalk", "zstd", "mksquashfs", "unsquashfs", "7z") if not shutil.which(t)]
     if missing:
         print(f"unpack_check: skipped: {', '.join(missing)} not installed")
         return SKIP
@@ -758,7 +835,7 @@ def main() -> int:
     if os.path.realpath(sys.prefix) != os.path.realpath(venv):
         os.execv(vpy, [vpy, os.path.abspath(__file__), *sys.argv[1:]])
     for need, what in [(OPENWRT, "firmware/fetch.sh --linux"), (DFU, "firmware/fetch.sh --products"),
-                       (UF2, "firmware/fetch.sh --unpack"), (GEN_PART, "firmware/build_esp32c3.sh"),
+                       (UF2, "firmware/fetch.sh --unpack"), (KAMIKAZE, "firmware/fetch.sh --unpack"), (GEN_PART, "firmware/build_esp32c3.sh"),
                        (OTATOOL, "firmware/build_esp32c3.sh"),
                        (os.path.join(ESP32C3, "hello_world", "flash.bin"), "firmware/build_esp32c3.sh")]:
         if not os.path.exists(need):

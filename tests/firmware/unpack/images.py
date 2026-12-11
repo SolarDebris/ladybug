@@ -429,6 +429,224 @@ def ubi(volumes: list, peb: int = 8192, vid_off: int = 64, data_off: int = 128, 
     return b"".join(pebs)
 
 
+# --- SquashFS 3.x (squashfs-tools 3.x squashfs_fs.h; no 3.x mksquashfs here) ---
+
+class Squashfs3:
+    """A SquashFS 3.0/3.1 image in either byte order: packed bitfield
+    headers (filled from the top bit on a big-endian image, from the
+    bottom on a little-endian one), zlib or OpenWrt's bare LZMA blocks,
+    fragments, the long directory and file inodes when `long`."""
+
+    META = 8192
+
+    def __init__(self, endian: str = ">", block: int = 4096, minor: int = 0, comp: str = "zlib",
+                 fragments: bool = True, long: bool = False, check: bool = False):
+        self.e, self.block, self.minor, self.comp = endian, block, minor, comp
+        self.fragments, self.long, self.check = fragments, long, check
+        self.data = bytearray(119)          # the superblock's room, then data blocks
+        self.inodes = [bytearray(), []]     # uncompressed tail, finished blocks
+        self.dirs = [bytearray(), []]
+        self.frag_buf = bytearray()
+        self.frag_table = []                # (start, size word)
+        self.count = 0
+
+    def _z(self, raw: bytes) -> bytes | None:
+        """`raw` compressed, or None when that is no smaller."""
+        if self.comp == "none":
+            return None
+        if self.comp == "lzma":
+            import lzma
+            c = lzma.compress(raw, format=lzma.FORMAT_RAW, filters=[{
+                "id": lzma.FILTER_LZMA1, "lc": 3, "lp": 0, "pb": 2, "dict_size": 1 << 20}])
+        else:
+            import zlib
+            c = zlib.compress(raw, 9)
+        return c if len(c) < len(raw) else None
+
+    # -- metadata streams: a position's reference is (bytes of the finished
+    # blocks before its block, its offset in the block) --
+    def _meta_put(self, st: list, b: bytes) -> None:
+        st[0] += b
+        while len(st[0]) >= self.META:
+            st[1].append(self._meta_block(bytes(st[0][:self.META])))
+            del st[0][:self.META]
+
+    def _meta_block(self, raw: bytes) -> bytes:
+        c = self._z(raw)
+        hdr = struct.pack(self.e + "H", len(c) if c is not None else len(raw) | 0x8000)
+        return hdr + (b"E" if self.check else b"") + (c if c is not None else raw)
+
+    def _meta_ref(self, st: list) -> tuple:
+        return sum(len(b) for b in st[1]), len(st[0])
+
+    def _meta_done(self, st: list) -> bytes:
+        if st[0]:
+            st[1].append(self._meta_block(bytes(st[0])))
+            st[0] = bytearray()
+        return b"".join(st[1])
+
+    def _block_word(self, raw: bytes) -> int:
+        """A data block appended: its size word."""
+        c = self._z(raw)
+        self.data += c if c is not None else raw
+        return len(c) if c is not None else len(raw) | 1 << 24
+
+    def _flush_fragment(self) -> None:
+        if self.frag_buf:
+            start = len(self.data)
+            self.frag_table.append((start, self._block_word(bytes(self.frag_buf))))
+            self.frag_buf = bytearray()
+
+    def _hdr(self, ty: int, mode: int) -> bytes:
+        self.count += 1
+        t = ty << 12 | mode & 0xFFF if self.e == ">" else ty | (mode & 0xFFF) << 4
+        # uid index 0; guid 255: the uid's (what Kamikaze's images hold).
+        return struct.pack(self.e + "HBBII", t, 0, 0xFF, 0, self.count)
+
+    def _file(self, mode: int, content: bytes) -> tuple:
+        start, words = len(self.data), []
+        full = len(content) // self.block * self.block
+        tail = content[full:]
+        frag, frag_off = 0xFFFFFFFF, 0
+        for i in range(0, full, self.block):
+            words.append(self._block_word(content[i:i + self.block]))
+        if tail and self.fragments:
+            if len(self.frag_buf) + len(tail) > self.block:
+                self._flush_fragment()
+            frag, frag_off = len(self.frag_table), len(self.frag_buf)
+            self.frag_buf += tail
+        elif tail:
+            words.append(self._block_word(tail))
+        ref = self._meta_ref(self.inodes)
+        e = self.e
+        if self.long:
+            b = self._hdr(9, mode) + struct.pack(e + "IQIIQ", 1, start, frag, frag_off, len(content))
+        else:
+            b = self._hdr(2, mode) + struct.pack(e + "QIII", start, frag, frag_off, len(content))
+        self._meta_put(self.inodes, b + b"".join(struct.pack(e + "I", w) for w in words))
+        return ref, 2, self.count
+
+    def _simple(self, ty: int, mode: int, body: bytes) -> tuple:
+        ref = self._meta_ref(self.inodes)
+        self._meta_put(self.inodes, self._hdr(ty, mode) + struct.pack(self.e + "I", 1) + body)
+        return ref, ty, self.count
+
+    def _dir(self, mode: int, children: list) -> tuple:
+        """`children`: (name, (ref, type, number)) of inodes already written."""
+        e, be = self.e, self.e == ">"
+        listing = bytearray()
+        children = sorted(children)
+        i = 0
+        while i < len(children):
+            # A run under one header: the same inode block, at most 256.
+            blk, base = children[i][1][0][0], children[i][1][2]
+            run = [children[i]]
+            for c in children[i + 1:i + 256]:
+                if c[1][0][0] != blk or not -32768 <= c[1][2] - base <= 32767:
+                    break
+                run.append(c)
+            listing += struct.pack(e + "BII", len(run) - 1, blk, base)
+            for name, ((_, off), ty, num) in run:
+                n = name.encode()
+                t = off << 3 | ty if be else off | ty << 13
+                listing += struct.pack(e + "HBh", t, len(n) - 1, num - base) + n
+            i += len(run)
+        blk, off = self._meta_ref(self.dirs) if listing else (0, 0)
+        self._meta_put(self.dirs, bytes(listing))
+        size = len(listing) + 3
+        ref = self._meta_ref(self.inodes)
+        if self.long:
+            w = size << 13 | off if be else size | off << 27
+            b = self._hdr(8, mode) + struct.pack(e + "I", 2) + w.to_bytes(5, "big" if be else "little") + \
+                struct.pack(e + "IHI", blk, 0, 0)
+        else:
+            w = size << 13 | off if be else size | off << 19
+            b = self._hdr(1, mode) + struct.pack(e + "IIII", 2, w, blk, 0)
+        self._meta_put(self.inodes, b)
+        return ref, 1, self.count
+
+    def add_tree(self, src: str, extra: list = ()) -> None:
+        """The tree under `src`, and `extra` nodes in its root: (name,
+        type 4 block/5 char/6 fifo, mode, major, minor)."""
+        import os
+        import stat as st
+
+        def walk(d: str, top: bool) -> tuple:
+            kids = []
+            for name in sorted(os.listdir(d)):
+                p = os.path.join(d, name)
+                s = os.lstat(p)
+                if st.S_ISLNK(s.st_mode):
+                    t = os.readlink(p).encode()
+                    kids.append((name, self._simple(3, 0o777, struct.pack(self.e + "H", len(t)) + t)))
+                elif st.S_ISDIR(s.st_mode):
+                    kids.append((name, walk(p, False)))
+                elif st.S_ISREG(s.st_mode):
+                    with open(p, "rb") as f:
+                        kids.append((name, self._file(s.st_mode, f.read())))
+            if top:
+                for name, ty, mode, major, minor in extra:
+                    body = struct.pack(self.e + "H", major << 8 | minor) if ty in (4, 5) else b""
+                    kids.append((name, self._simple(ty, mode, body)))
+            return self._dir(0o755, kids)
+
+        self.root = walk(src, True)
+
+    def image(self) -> bytes:
+        e = self.e
+        self._flush_fragment()
+        out = self.data
+        inode_start = len(out)
+        out += self._meta_done(self.inodes)
+        dir_start = len(out)
+        out += self._meta_done(self.dirs)
+        # The fragment table: 16-byte entries in metadata blocks, then the
+        # index of those blocks.
+        index, st = [], [bytearray(), []]
+        for i in range(0, len(self.frag_table), 512):
+            index.append(len(out))
+            raw = b"".join(struct.pack(e + "QII", s, w, 0) for s, w in self.frag_table[i:i + 512])
+            out += self._meta_block(raw)
+        frag_start = len(out)
+        out += b"".join(struct.pack(e + "Q", x) for x in index)
+        uid_start = len(out)
+        out += struct.pack(e + "I", 0)
+        used = len(out)
+        (blk, off), _, _ = self.root
+        log = self.block.bit_length() - 1
+        flags = (0x04 if self.check else 0) | (0 if self.fragments else 0x10) | \
+            (0x0B if self.comp == "none" else 0)
+        sb = (b"sqsh" if e == ">" else b"hsqs") + struct.pack(
+            e + "IIIIIIHHHHBBBIQIIIQQQQQQQ", self.count, used & 0xFFFFFFFF, uid_start, 0, inode_start, dir_start,
+            3, self.minor, self.block if self.block < 65536 else 0, log, flags, 1, 0, 0x49973A8A, blk << 16 | off,
+            self.block, len(self.frag_table), frag_start, used, uid_start, 0, inode_start, dir_start, frag_start,
+            0xFFFFFFFFFFFFFFFF)
+        assert len(sb) == 119, len(sb)
+        out[:119] = sb
+        return bytes(out) + b"\0" * (-len(out) % 4096)
+
+
+def squashfs3_small(endian: str, **kw) -> bytes:
+    """A few inodes of each kind (the unit tests' fixture)."""
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "bin"))
+        os.makedirs(os.path.join(d, "etc", "init.d"))
+        with open(os.path.join(d, "bin", "busybox"), "wb") as f:
+            f.write(payload(9000, 1))
+        with open(os.path.join(d, "etc", "init.d", "rcS"), "w") as f:
+            f.write("#!/bin/sh\necho hi\n")
+        open(os.path.join(d, "etc", "empty"), "wb").close()
+        os.symlink("busybox", os.path.join(d, "bin", "sh"))
+        os.chmod(os.path.join(d, "bin", "busybox"), 0o755)
+        os.chmod(os.path.join(d, "etc", "init.d", "rcS"), 0o755)
+        os.chmod(os.path.join(d, "etc", "empty"), 0o644)
+        s = Squashfs3(endian, **kw)
+        s.add_tree(d, [("console", 5, 0o600, 5, 1), ("sda", 4, 0o660, 8, 0), ("pipe", 6, 0o644, 0, 0)])
+        return s.image()
+
+
 def fixtures() -> dict:
     p = payload
     k, r = p(700, 1), p(1500, 2)
@@ -458,6 +676,10 @@ def fixtures() -> dict:
         "fs-le.jffs2": jffs2_small("<"),
         "fs-be.jffs2": jffs2_small(">"),
         "fs.ubi": ubi([("rootfs", p(12000, 30), False), ("cfg", p(3000, 31), True)], stale=True),
+        "fs3-be.sqfs": squashfs3_small(">"),
+        "fs3-le.sqfs": squashfs3_small("<", long=True, minor=1),
+        "fs3-be-lzma.sqfs": squashfs3_small(">", comp="lzma", check=True),
+        "fs3-le-none.sqfs": squashfs3_small("<", comp="none", fragments=False),
     }
 
 

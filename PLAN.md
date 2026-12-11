@@ -8415,6 +8415,38 @@ and are kept, so they have gaps.
   and inside a UBI. Unit tests: a committed fixture from the writer,
   the mutation test, the sweep with node CRCs made good, and crafted
   loops (an index node naming itself, a directory holding its parent).
+  *Done, stage 1 (2026-12-11): SquashFS 3.x and big-endian.* As
+  designed: squashfs.zig reads 3.0 and 3.1 in both byte orders (`sqsh`
+  is a second strong magic in the walk) and a `sqsh` 4.0 big-endian;
+  `decomp.lzmaRaw` is OpenWrt's bare LZMA block. Facts: `version`,
+  `big_endian`, and for 3.x the `compression` its blocks turned out to
+  be. Tests: four committed 3.x fixtures (both orders; zlib, LZMA with
+  the check byte, stored without fragments; the long inodes) read to
+  the same tree and the 4.0 fixture's bytes, mutated (1600 rounds), and
+  swept -- the stored one at every byte, word and long of its
+  superblock and tables; the 4.0 crafted image built big-endian reads
+  as the little-endian one. Gate `unpack` (275 cases): `squashfs3`,
+  eight images from images.py's `Squashfs3` writer and Kamikaze 8.09's
+  ar71xx root.squashfs (416 files, 178 links, 689 names) against 7-Zip
+  26.03 -- `7z x -so` for every file's bytes and every link's target,
+  the listing for the kinds (extracted to a directory 7-Zip rewrites
+  absolute link targets and drops climbing ones, so its stdout is
+  compared instead). Not compared: device numbers (7-Zip does not list
+  them; the fixtures' are checked in the unit test). Not done: 1.x/2.x,
+  the other vendors' LZMA framings. **Found by the fuzzing, fixed:**
+  std's LZMA1 dictionary (`lzma.Decode.CircularBuffer.set`) appends
+  where it should overwrite once it has wrapped, so *any* `.lzma` or
+  SquashFS-LZMA stream longer than its dictionary ran into an assertion
+  (Debug) or memory it did not own (ReleaseFast): `xz --format=lzma
+  --lzma1=dict=4096` of 20 kB dumped core on the base's build, a valid
+  file, no mutation needed. decomp.zig now drives std's `Decode.process`
+  over its own flat output (`LzmaOut`: bounded by the caller's maximum,
+  a distance checked against the output and the dictionary size); test
+  "an .lzma stream longer than its dictionary" on a committed stream.
+  Fuzzing through the command (Debug build, byte flips and cuts,
+  `--max-bytes` 64 MiB): 1200 runs over the Kamikaze image, the four
+  fixtures and the small-dictionary stream, every exit 0 or 1, the
+  slowest 0.8 s -- after the fix; before it, 1 panic in 750.
 - **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
   No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
   region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's

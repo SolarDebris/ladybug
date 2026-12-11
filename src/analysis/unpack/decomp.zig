@@ -143,25 +143,97 @@ fn lzma(gpa: Allocator, data: []const u8, max: usize, size: ?u64, made: *usize) 
     const L = std.compress.lzma;
     var r = Io.Reader.fixed(data);
     const params = L.Decode.Params.readHeader(&r, if (size) |s| .{ .unpacked_size = .{ .use_provided = s } } else .{}) catch return Error.Corrupt;
+    return lzmaParams(gpa, &r, max, params, made);
+}
+
+/// A bare LZMA1 stream -- no properties, no size, ended by its end
+/// marker -- with lc=3 lp=0 pb=2: a block of OpenWrt's squashfs-lzma
+/// (SquashFS 3.x). `out` filled at most; the bytes made.
+pub fn lzmaRaw(gpa: Allocator, data: []const u8, out: []u8) Error!usize {
+    var meter = types.Meter{ .child = gpa, .quota = memoryFor(out.len) };
+    var made: usize = 0;
+    var r = Io.Reader.fixed(data);
+    const got = lzmaParams(meter.allocator(), &r, out.len, .{
+        .properties = .{ .lc = 3, .lp = 0, .pb = 2 },
+        .dict_size = std.math.maxInt(u32),
+        .unpacked_size = null,
+    }, &made) catch |e| return if (meter.hit) Error.TooLarge else e;
+    defer gpa.free(got);
+    @memcpy(out[0..got.len], got);
+    return got.len;
+}
+
+/// What an LZMA1 stream has made so far, as the dictionary too. std's
+/// own (lzma.Decode.CircularBuffer) appends where it should overwrite
+/// once it has wrapped, so any stream longer than its dictionary --
+/// `xz --format=lzma --lzma1=dict=4096` of 20 kB -- ran into an
+/// assertion (PLAN.md M33 FT-1): the decoder (std's `Decode.process`,
+/// which takes its buffer as `anytype`) is driven over this instead.
+const LzmaOut = struct {
+    list: std.ArrayList(u8) = .empty,
+    /// The format's name for `list.items.len`.
+    len: usize = 0,
+    max: usize,
+    dict_size: usize,
+    /// More than `max` was asked for.
+    over: bool = false,
+
+    pub fn lastOr(o: LzmaOut, lit: u8) u8 {
+        return if (o.len == 0) lit else o.list.items[o.len - 1];
+    }
+
+    pub fn lastN(o: LzmaOut, dist: usize) !u8 {
+        if (dist == 0 or dist > o.len or dist > o.dict_size) return error.CorruptInput;
+        return o.list.items[o.len - dist];
+    }
+
+    pub fn appendLiteral(o: *LzmaOut, gpa: Allocator, lit: u8, _: *Io.Writer) !void {
+        if (o.len >= o.max) {
+            o.over = true;
+            return error.CorruptInput;
+        }
+        try o.list.append(gpa, lit);
+        o.len += 1;
+    }
+
+    pub fn appendLz(o: *LzmaOut, gpa: Allocator, len: usize, dist: usize, _: *Io.Writer) !void {
+        if (dist == 0 or dist > o.len or dist > o.dict_size) return error.CorruptInput;
+        if (len > o.max - o.len) {
+            o.over = true;
+            return error.CorruptInput;
+        }
+        try o.list.ensureUnusedCapacity(gpa, len);
+        // Byte by byte: a match may overlap what it writes.
+        for (0..len) |_| o.list.appendAssumeCapacity(o.list.items[o.list.items.len - dist]);
+        o.len += len;
+    }
+};
+
+fn lzmaParams(gpa: Allocator, r: *Io.Reader, max: usize, params: std.compress.lzma.Decode.Params, made: *usize) Error![]u8 {
+    const L = std.compress.lzma;
     if (params.unpacked_size) |s| if (s > max) return Error.TooLarge;
-    // The dictionary is allocated as it fills: bounded by the output.
-    const buf = try gpa.alloc(u8, 1 << 16);
-    var d = L.Decompress.initParams(&r, gpa, buf, params, std.math.maxInt(usize)) catch |e| {
-        gpa.free(buf);
-        return switch (e) {
+    var out = LzmaOut{ .max = max, .dict_size = params.dict_size };
+    errdefer out.list.deinit(gpa);
+    defer made.* = out.len;
+    var rc = L.RangeDecoder.init(r) catch return Error.Corrupt;
+    var dec = L.Decode.init(gpa, params.properties) catch return Error.OutOfMemory;
+    defer dec.deinit(gpa);
+    // `process` asks for a writer for its buffer's sake: unused here.
+    var unused = Io.Writer.Allocating.init(gpa);
+    defer unused.deinit();
+    var n_read: u64 = 0;
+    while (true) {
+        if (params.unpacked_size) |size| {
+            if (out.len >= size) break;
+        } else if (rc.isFinished()) break;
+        const status = dec.process(r, &unused, &out, &rc, &n_read) catch |e| return switch (e) {
             error.OutOfMemory => Error.OutOfMemory,
-            else => Error.Corrupt,
+            else => if (out.over) Error.TooLarge else Error.Corrupt,
         };
-    };
-    defer d.deinit();
-    return drain(gpa, &d.reader, max, made) catch |e| switch (e) {
-        error.StreamTooLong => Error.TooLarge,
-        error.OutOfMemory => Error.OutOfMemory,
-        error.ReadFailed => if (d.err) |de| switch (de) {
-            error.OutOfMemory => Error.OutOfMemory,
-            else => Error.Corrupt,
-        } else Error.Corrupt,
-    };
+        if (status == .finished) break;
+    }
+    if (params.unpacked_size) |size| if (out.len != size) return Error.Corrupt;
+    return out.list.toOwnedSlice(gpa);
 }
 
 /// The length of the zstd frame at the start of `data`, from its block
@@ -422,6 +494,41 @@ test "lz4 block: literals and an overlapping match" {
     try testing.expectEqual(12, n);
     try testing.expectEqualStrings("ababababab" ++ "xy", &out);
     try testing.expectError(Error.Corrupt, lz4Block("\x24ab\x03\x00\x20xy", &out, false));
+}
+
+test "an .lzma stream longer than its dictionary (std's buffer asserted once it wrapped)" {
+    // xz -c --format=lzma --lzma1=dict=4096 < testdata/text.txt
+    const text = @embedFile("testdata/text.txt");
+    const o = try stream(testing.allocator, .lzma, @embedFile("testdata/text-dict4k.lzma"), 1 << 20, null);
+    defer testing.allocator.free(o);
+    try testing.expectEqualStrings(text, o);
+    try testing.expectError(Error.TooLarge, stream(testing.allocator, .lzma, @embedFile("testdata/text-dict4k.lzma"), text.len - 1, null));
+    try mutateBlock(.lzma, @embedFile("testdata/text-dict4k.lzma"), text.len);
+}
+
+test "a bare LZMA stream: to its end marker, an error without one or past the room" {
+    // python3: lzma.compress(b"squashfs-lzma " * 40, format=FORMAT_RAW,
+    // filters=[{id: FILTER_LZMA1, lc: 3, lp: 0, pb: 2, dict_size: 1 << 20}])
+    const z = "\x00\x39\x9c\x4b\x02\x08\x68\x2d\x1c\x39\x4e\x6d\xa5\x84\x64\xe1\x02\x47\x63\x87\x22\xe0\x4f\xff\xff\xf5\x73\x00\x00";
+    var out: [600]u8 = undefined;
+    try testing.expectEqual(560, try lzmaRaw(testing.allocator, z, &out));
+    try testing.expectEqualStrings("squashfs-lzma " ** 40, out[0..560]);
+    // Room for less than it makes; cut before its end marker; nothing.
+    try testing.expectError(Error.TooLarge, lzmaRaw(testing.allocator, z, out[0..559]));
+    try testing.expectError(Error.Corrupt, lzmaRaw(testing.allocator, z[0 .. z.len - 6], &out));
+    try testing.expectError(Error.Corrupt, lzmaRaw(testing.allocator, "", &out));
+    var prng = std.Random.DefaultPrng.init(0x3a);
+    const rand = prng.random();
+    var copy: [z.len]u8 = undefined;
+    for (0..2000) |round| {
+        @memcpy(&copy, z);
+        for (0..1 + rand.uintLessThan(usize, 3)) |_| copy[rand.uintLessThan(usize, copy.len)] = rand.int(u8);
+        const len = if (round % 2 == 0) rand.uintLessThan(usize, copy.len + 1) else copy.len;
+        _ = lzmaRaw(testing.allocator, copy[0..len], &out) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => {},
+        };
+    }
 }
 
 test "rtime: a run copies from the last place of the byte" {

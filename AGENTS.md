@@ -131,7 +131,8 @@ worktree needs, before its first run:
   --require-hashes -r tests/firmware/unpack/requirements.txt` (or
   `LADYBUG_UNPACK_VENV`), `firmware/fetch.sh --linux --products
   --unpack`, the ESP32-C3 images (and ESP-IDF's tree beside them),
-  and mksquashfs, unsquashfs, cpio, binwalk and zstd on the PATH.
+  and mksquashfs, unsquashfs, cpio, binwalk, zstd and 7z (7-Zip, the
+  reference for SquashFS 3.x) on the PATH.
 
 Run every ladybug and QEMU process under `timeout -s KILL N`: a guest that
 spins forever is an ordinary outcome. `emu --json` writes its one object
