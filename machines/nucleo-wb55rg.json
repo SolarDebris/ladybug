@@ -1,0 +1,303 @@
+{
+  "name": "nucleo-wb55rg",
+  "description": "ST P-NUCLEO-WB55 (the Nucleo-68 board: STM32WB55RG, the Cortex-M4 application core, RM0434): the model library's stm32wb family (plugins/lib, PLAN.md M33 FT-7) as `ladybug scaffold --svd STM32WB55_CM4.svd` wires it on its first round -- 1 MiB flash at 0x08000000 and its boot alias at 0, SRAM1 and SRAM2a/2b as one 256 KiB region; RCC (MSI/HSI16/HSE, the PLL, the prescaler flags; the clock tree as the HAL reads it back), PWR, FLASH (latency, the key sequence), GPIOA-E/H, USART1 (the ST-LINK console, PB6/PB7) and LPUART1 (every USART writes the one console), TIM1/2/16/17, DMA1/DMA2 with DMAMUX1 (the USARTs' requests), EXTI and SYSCFG as storage, I2C1/3, SPI1/2. No QEMU board to compare with: tests/firmware/library_check.py runs STM32CubeWB's examples on it to their consoles. Not modelled: the radio and its Cortex-M0+ (CPU2), IPCC, HSEM -- a BLE or Thread application stops where it waits for CPU2 --, ADC, USB, AES/PKA/RNG, the LCD, QUADSPI, flash programming.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x08000000",
+      "size": "1M"
+    },
+    {
+      "name": "flash_alias",
+      "kind": "alias",
+      "base": "0x00000000",
+      "size": "1M",
+      "target": "0x08000000"
+    },
+    {
+      "name": "ram",
+      "kind": "ram",
+      "base": "0x20000000",
+      "size": "256K"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x08000000",
+  "nvic_prio_bits": 4,
+  "nvic_irqs": 63,
+  "peripherals": [
+    {
+      "name": "rcc",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "rcc",
+      "base": "0x58000000",
+      "size": "0x00000400",
+      "args": {
+        "family": "wb"
+      }
+    },
+    {
+      "name": "pwr",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "pwr",
+      "base": "0x58000400",
+      "size": "0x00000400",
+      "args": {
+        "family": "wb"
+      }
+    },
+    {
+      "name": "flash",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "flash",
+      "base": "0x58004000",
+      "size": "0x00000400",
+      "args": {
+        "family": "l4",
+        "acr": "0x600"
+      }
+    },
+    {
+      "name": "gpioa",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "gpio",
+      "base": "0x48000000",
+      "size": "0x00000400",
+      "args": {
+        "layout": "v2",
+        "moder": "0xabffffff",
+        "pupdr": "0x64000000"
+      }
+    },
+    {
+      "name": "gpiob",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "gpio",
+      "base": "0x48000400",
+      "size": "0x00000400",
+      "args": {
+        "layout": "v2",
+        "moder": "0xfffffebf",
+        "pupdr": "0x00000100"
+      }
+    },
+    {
+      "name": "gpioc",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "gpio",
+      "base": "0x48000800",
+      "size": "0x00000400",
+      "args": {
+        "layout": "v2",
+        "moder": "0xffffffff"
+      }
+    },
+    {
+      "name": "gpiod",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "gpio",
+      "base": "0x48000c00",
+      "size": "0x00000400",
+      "args": {
+        "layout": "v2",
+        "moder": "0xffffffff"
+      }
+    },
+    {
+      "name": "gpioe",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "gpio",
+      "base": "0x48001000",
+      "size": "0x00000400",
+      "args": {
+        "layout": "v2",
+        "moder": "0x000003ff"
+      }
+    },
+    {
+      "name": "gpioh",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "gpio",
+      "base": "0x48001c00",
+      "size": "0x00000400",
+      "args": {
+        "layout": "v2",
+        "moder": "0x000000cf"
+      }
+    },
+    {
+      "name": "usart1",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "usart",
+      "base": "0x40013800",
+      "size": "0x00000400",
+      "irq": 36,
+      "args": {
+        "layout": "v2",
+        "dma_rx": 14,
+        "dma_tx": 15
+      }
+    },
+    {
+      "name": "lpuart1",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "usart",
+      "base": "0x40008000",
+      "size": "0x00000400",
+      "irq": 37,
+      "args": {
+        "layout": "v2",
+        "dma_rx": 16,
+        "dma_tx": 17
+      }
+    },
+    {
+      "name": "tim1",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "tim",
+      "base": "0x40012c00",
+      "size": "0x00000400",
+      "irq": 25
+    },
+    {
+      "name": "tim2",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "tim",
+      "base": "0x40000000",
+      "size": "0x00000400",
+      "irq": 28
+    },
+    {
+      "name": "tim16",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "tim",
+      "base": "0x40014400",
+      "size": "0x00000400",
+      "irq": 25
+    },
+    {
+      "name": "tim17",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "tim",
+      "base": "0x40014800",
+      "size": "0x00000400",
+      "irq": 26
+    },
+    {
+      "name": "dma1",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "dma_ch",
+      "base": "0x40020000",
+      "size": "0x00000400",
+      "irqs": [
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17
+      ],
+      "args": {
+        "mux": 0
+      }
+    },
+    {
+      "name": "dma2",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "dma_ch",
+      "base": "0x40020400",
+      "size": "0x00000400",
+      "irqs": [
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61
+      ],
+      "args": {
+        "mux": 7
+      }
+    },
+    {
+      "name": "dmamux1",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "dmamux",
+      "base": "0x40020800",
+      "size": "0x00000400"
+    },
+    {
+      "name": "exti",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "regfile",
+      "base": "0x58000800",
+      "size": "0x00000400",
+      "args": {
+        "size": "0x400"
+      }
+    },
+    {
+      "name": "syscfg",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "regfile",
+      "base": "0x40010000",
+      "size": "0x00000400",
+      "args": {
+        "size": "0x400"
+      }
+    },
+    {
+      "name": "i2c1",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "i2c",
+      "base": "0x40005400",
+      "size": "0x00000400",
+      "irq": 30,
+      "args": {
+        "layout": "v2",
+        "devices": []
+      }
+    },
+    {
+      "name": "i2c3",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "i2c",
+      "base": "0x40005c00",
+      "size": "0x00000400",
+      "irq": 32,
+      "args": {
+        "layout": "v2",
+        "devices": []
+      }
+    },
+    {
+      "name": "spi1",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "spi",
+      "base": "0x40013000",
+      "size": "0x00000400",
+      "irq": 34,
+      "args": {
+        "layout": "v2",
+        "devices": []
+      }
+    },
+    {
+      "name": "spi2",
+      "plugin": "../plugins/lib/stm32.lua",
+      "model": "spi",
+      "base": "0x40003800",
+      "size": "0x00000400",
+      "irq": 35,
+      "args": {
+        "layout": "v2",
+        "devices": []
+      }
+    }
+  ]
+}

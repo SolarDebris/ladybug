@@ -1,0 +1,209 @@
+{
+  "name": "arduino-due",
+  "description": "Arduino Due (Atmel SAM3X8E, Cortex-M3; datasheet Atmel-11057): the model library's sam3x family (plugins/lib/sam3x.lua, PLAN.md M33 FT-7) as `ladybug scaffold --svd ATSAM3X8E.svd` wires it on its first round -- 512 KiB flash at 0x00080000, SRAM0 and SRAM1 as one region at 0x20070000; PMC (every oscillator and PLL stable and every switch done at once), the UART (the programming port's console) and USART0-3 (every one writes the one console), PIOA-D, TC0-2 (nine timer channels, RIOT's chained prescaler), and the system controller, EFC0/1, CHIPID, the bus matrix and the ADC as registers only. No QEMU board to compare with: tests/firmware/library_check.py runs the P2IM unit tests' RIOT and Arduino images on it. Not modelled: SPI, TWI, PWM, the ADC and DAC conversions, the PDC, pin interrupts, USB, Ethernet, CAN, the flash commands, the RTT and RTC.",
+  "arch": "armv7m",
+  "cpu": "cortex-m3",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x00080000",
+      "size": "512K"
+    },
+    {
+      "name": "sram",
+      "kind": "ram",
+      "base": "0x20070000",
+      "size": "96K"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00080000",
+  "nvic_prio_bits": 4,
+  "nvic_irqs": 45,
+  "peripherals": [
+    {
+      "name": "pmc",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "pmc",
+      "base": "0x400e0600",
+      "size": "0x00000200",
+      "irq": 5
+    },
+    {
+      "name": "uart",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "uart",
+      "base": "0x400e0800",
+      "size": "0x00000140",
+      "irq": 8
+    },
+    {
+      "name": "usart0",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "uart",
+      "base": "0x40098000",
+      "size": "0x00000140",
+      "irq": 17
+    },
+    {
+      "name": "usart1",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "uart",
+      "base": "0x4009c000",
+      "size": "0x00000140",
+      "irq": 18
+    },
+    {
+      "name": "usart2",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "uart",
+      "base": "0x400a0000",
+      "size": "0x00000140",
+      "irq": 19
+    },
+    {
+      "name": "usart3",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "uart",
+      "base": "0x400a4000",
+      "size": "0x00000140",
+      "irq": 20
+    },
+    {
+      "name": "pioa",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "pio",
+      "base": "0x400e0e00",
+      "size": "0x00000200"
+    },
+    {
+      "name": "piob",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "pio",
+      "base": "0x400e1000",
+      "size": "0x00000200"
+    },
+    {
+      "name": "pioc",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "pio",
+      "base": "0x400e1200",
+      "size": "0x00000200"
+    },
+    {
+      "name": "piod",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "pio",
+      "base": "0x400e1400",
+      "size": "0x00000200"
+    },
+    {
+      "name": "sysc",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "regfile",
+      "base": "0x400e1a00",
+      "size": "0x00000200",
+      "args": {
+        "init": {
+          "0x8": "0x1",
+          "0x18": "0x5a00",
+          "0x30": "0x8000",
+          "0x34": "0xffffffff",
+          "0x54": "0x3fff2fff"
+        }
+      }
+    },
+    {
+      "name": "efc0",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "regfile",
+      "base": "0x400e0a00",
+      "size": "0x00000200",
+      "args": {
+        "init": {
+          "0x8": "0x1"
+        }
+      }
+    },
+    {
+      "name": "efc1",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "regfile",
+      "base": "0x400e0c00",
+      "size": "0x00000200",
+      "args": {
+        "init": {
+          "0x8": "0x1"
+        }
+      }
+    },
+    {
+      "name": "matrix",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "regfile",
+      "base": "0x400e0400",
+      "size": "0x00000200"
+    },
+    {
+      "name": "adc",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "regfile",
+      "base": "0x400c0000",
+      "size": "0x00000200",
+      "args": {
+        "init": {
+          "0x94": "0x100"
+        }
+      }
+    },
+    {
+      "name": "chipid",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "regfile",
+      "base": "0x400e0940",
+      "size": "0x000000c0",
+      "args": {
+        "init": {
+          "0x0": "0x285e0a60"
+        }
+      }
+    },
+    {
+      "name": "tc0",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "tc",
+      "base": "0x40080000",
+      "size": "0x00000100",
+      "irqs": [
+        27,
+        28,
+        29
+      ]
+    },
+    {
+      "name": "tc1",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "tc",
+      "base": "0x40084000",
+      "size": "0x00000100",
+      "irqs": [
+        30,
+        31,
+        32
+      ]
+    },
+    {
+      "name": "tc2",
+      "plugin": "../plugins/lib/sam3x.lua",
+      "model": "tc",
+      "base": "0x40088000",
+      "size": "0x00000100",
+      "irqs": [
+        33,
+        34,
+        35
+      ]
+    }
+  ]
+}

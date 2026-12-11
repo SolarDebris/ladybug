@@ -601,6 +601,212 @@ test "the shipped manifest knows the STM32L0: its SVD's LPUSART1, the IOPORT's G
     try testing.expectEqualStrings("l0", (try lib.match(aa, "stm32l0", "Flash", 0x4002_2000, 0x400, &amb))[0].args.?.object.get("family").?.string);
 }
 
+test "the shipped manifest knows the STM32WB: ST's SVD names, not the WB0x or WBA, its DMA through DMAMUX1 (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    // ST's STM32WB55_CM4.svd; a HAL build's stm32wbxx_hal_rcc.c.
+    try testing.expectEqualStrings("stm32wb", lib.familyOfDevice("STM32WB55_CM4").?);
+    try testing.expectEqualStrings("stm32wb", lib.familyOfDevice("STM32WB35_CM4").?);
+    try testing.expectEqualStrings("stm32wb", lib.familyOfImage("..stm32wbxx_hal_rcc.c..").?.id);
+    // The STM32WB0x (Cortex-M0+) and the STM32WBA (Cortex-M33) are other
+    // parts with other register maps: no family here.
+    try testing.expect(lib.familyOfDevice("STM32WB09") == null);
+    try testing.expect(lib.familyOfDevice("STM32WBA52") == null);
+    try testing.expect(lib.familyOfImage("..stm32wbaxx_hal_rcc.c..stm32wb0x_hal_rcc.c..") == null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    // No SVD: the RCC's page has RCC, PWR and EXTI (0x58000000-0x58000bff).
+    const page = try lib.match(aa, "stm32wb", null, 0x5800_0000, 0x1000, &amb);
+    try testing.expectEqual(3, page.len);
+    try testing.expectEqualStrings("stm32wb.rcc", page[0].model.id);
+    try testing.expectEqualStrings("wb", page[0].args.?.object.get("family").?.string);
+    // The SVD's names: "Flash" (the L4's layout, the WB's ACR reset),
+    // "SYSCFG_VREFBUF".
+    const f = try lib.match(aa, "stm32wb", "Flash", 0x5800_4000, 0x400, &amb);
+    try testing.expectEqualStrings("l4", f[0].args.?.object.get("family").?.string);
+    try testing.expectEqualStrings("0x600", f[0].args.?.object.get("acr").?.string);
+    try testing.expectEqualStrings("stm32wb.storage", (try lib.match(aa, "stm32wb", "SYSCFG_VREFBUF", 0x4001_0000, 0x400, &amb))[0].model.id);
+    // DMA2: the channel DMA from DMAMUX1's channel 7 on, a line a channel.
+    const d = try lib.match(aa, "stm32wb", "DMA2", 0x4002_0400, 0x400, &amb);
+    try testing.expectEqualStrings("dma_ch", d[0].model.model.?);
+    try testing.expectEqual(7, d[0].args.?.object.get("mux").?.integer);
+    try testing.expectEqual(7, d[0].irqs.?.array.items.len);
+    // USART1 at the WB's interrupt with its DMAMUX request ids; TIM17
+    // (no interrupt in the SVD) on TIM1_TRG_COM_TIM17.
+    const u = try lib.match(aa, "stm32wb", "USART1", 0x4001_3800, 0x400, &amb);
+    try testing.expectEqual(36, u[0].irq.?);
+    try testing.expectEqual(15, u[0].args.?.object.get("dma_tx").?.integer);
+    try testing.expectEqual(26, (try lib.match(aa, "stm32wb", "TIM17", 0x4001_4800, 0x400, &amb))[0].irq.?);
+    // The L4's USART1 is as it was.
+    try testing.expectEqual(37, (try lib.match(aa, "stm32l4", "USART1", 0x4001_3800, 0x400, &amb))[0].irq.?);
+}
+test "the shipped manifest knows the STM32U5: its SVD's device, the non-secure bases, its map, ICACHE (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    // cmsis-svd-data's STM32U575.svd; a HAL build's stm32u5xx_hal_rcc.c.
+    try testing.expectEqualStrings("stm32u5", lib.familyOfDevice("STM32U575").?);
+    try testing.expectEqualStrings("stm32u5", lib.familyOfImage("..stm32u5xx_hal_rcc.c..").?.id);
+    // Its own memory map: no ITCM, SRAM4 in the smart run domain.
+    const fam = lib.family("stm32u5").?;
+    try testing.expect(fam.memory != null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    // No SVD: PWR and RCC share the page at 0x46020000 + 0x800.
+    const page = try lib.match(aa, "stm32u5", null, 0x4602_0000, 0x1000, &amb);
+    try testing.expectEqual(2, page.len);
+    var seen_rcc = false;
+    for (page) |m| {
+        if (std.mem.eql(u8, m.model.id, "stm32u5.rcc")) {
+            seen_rcc = true;
+            try testing.expectEqualStrings("u5", m.args.?.object.get("family").?.string);
+        } else try testing.expectEqualStrings("stm32u5.pwr", m.model.id);
+    }
+    try testing.expect(seen_rcc);
+    // GPIOA at its non-secure alias with the debug pins' reset MODER; the
+    // SVD's "ICache"; LPUART1 and I2C3 in the APB3 domain.
+    const g = try lib.match(aa, "stm32u5", null, 0x4202_0000, 0x400, &amb);
+    try testing.expectEqualStrings("stm32u5.gpio", g[0].model.id);
+    try testing.expectEqualStrings("0xabffffff", g[0].args.?.object.get("moder").?.string);
+    try testing.expectEqualStrings("stm32u5.icache", (try lib.match(aa, "stm32u5", "ICache", 0x4003_0400, 0x400, &amb))[0].model.id);
+    const u = try lib.match(aa, "stm32u5", "LPUART1", 0x4600_2400, 0x400, &amb);
+    try testing.expectEqualStrings("stm32u5.usart", u[0].model.id);
+    try testing.expectEqual(66, u[0].irq.?);
+    try testing.expectEqual(88, (try lib.match(aa, "stm32u5", "I2C3", 0x4600_2800, 0x400, &amb))[0].irq.?);
+    try testing.expectEqual(50, (try lib.match(aa, "stm32u5", "TIM7", 0x4000_1400, 0x400, &amb))[0].irq.?);
+    try testing.expectEqualStrings("u5", (try lib.match(aa, "stm32u5", "FLASH", 0x4002_2000, 0x400, &amb))[0].args.?.object.get("family").?.string);
+    // The U5's SPI is the H7's generation: no model claims it.
+    try testing.expectEqual(0, (try lib.match(aa, "stm32u5", "SPI1", 0x4001_3000, 0x400, &amb)).len);
+}
+test "the GD32F10x family, the ADC and bxCAN where the parts have them (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    // GigaDevice's names (RCU, FMC, PMU; USART0, TIMER1, CAN0, ADC0: from 0)
+    // on the STM32F1's models, at the STM32F1's bases and interrupts.
+    try testing.expectEqualStrings("gd32f1", lib.familyOfDevice("GD32F103xx").?);
+    try testing.expectEqualStrings("gd32f1", lib.familyOfImage("..\x00GD32F10x USART0: CK_SYS %lu\x00..").?.id);
+    try testing.expectEqualStrings("gd32f1.rcu", (try lib.match(aa, "gd32f1", "RCU", 0x4002_1000, 0x400, &amb))[0].model.id);
+    try testing.expectEqualStrings("gd32f1.fmc", (try lib.match(aa, "gd32f1", "FMC", 0x4002_2000, 0x400, &amb))[0].model.id);
+    try testing.expectEqualStrings("gd32f1.pmu", (try lib.match(aa, "gd32f1", "PMU", 0x4000_7000, 0x400, &amb))[0].model.id);
+    const us0 = try lib.match(aa, "gd32f1", "USART0", 0x4001_3800, 0x400, &amb);
+    try testing.expectEqualStrings("gd32f1.usart", us0[0].model.id);
+    try testing.expectEqual(37, us0[0].irq.?);
+    try testing.expectEqual(38, (try lib.match(aa, "gd32f1", "USART1", 0x4000_4400, 0x400, &amb))[0].irq.?);
+    try testing.expectEqual(28, (try lib.match(aa, "gd32f1", "TIMER1", 0x4000_0000, 0x400, &amb))[0].irq.?);
+    try testing.expectEqualStrings("gd32f1.can", (try lib.match(aa, "gd32f1", "CAN0", 0x4000_6400, 0x400, &amb))[0].model.id);
+    const a0 = try lib.match(aa, "gd32f1", "ADC0", 0x4001_2400, 0x400, &amb);
+    try testing.expectEqualStrings("gd32f1.adc", a0[0].model.id);
+    try testing.expectEqual(18, a0[0].irq.?);
+    // The STM32 ADCs: the F1's a page each, the F2/F4's three in one.
+    try testing.expectEqualStrings("stm32.adc_f1", (try lib.match(aa, "stm32f1", "ADC1", 0x4001_2400, 0x400, &amb))[0].model.id);
+    try testing.expectEqualStrings("stm32.adc_f4", (try lib.match(aa, "stm32f4", "ADC1", 0x4001_2000, 0x400, &amb))[0].model.id);
+    try testing.expectEqualStrings("stm32.adc_f4", (try lib.match(aa, "stm32f2", null, 0x4001_2000, 0x400, &amb))[0].model.id);
+    // TIM5 / TIMER4 on the F1s too (high-density parts; interrupt 50).
+    try testing.expectEqual(50, (try lib.match(aa, "stm32f1", "TIM5", 0x4000_0c00, 0x400, &amb))[0].irq.?);
+    const t4 = try lib.match(aa, "gd32f1", "TIMER4", 0x4000_0c00, 0x400, &amb);
+    try testing.expectEqualStrings("gd32f1.timer", t4[0].model.id);
+    try testing.expectEqual(50, t4[0].irq.?);
+    // The F1's ADC1 raises DMA1's channel 1 request; ADC3 none here.
+    const a1 = try lib.match(aa, "stm32f1", "ADC1", 0x4001_2400, 0x400, &amb);
+    try testing.expectEqualStrings("adc1", a1[0].args.?.object.get("dma").?.string);
+    try testing.expectEqualStrings("f1", a1[0].args.?.object.get("layout").?.string);
+    try testing.expect((try lib.match(aa, "stm32f1", "ADC3", 0x4001_3c00, 0x400, &amb))[0].args.?.object.get("dma") == null);
+    try testing.expectEqualStrings("adc0", a0[0].args.?.object.get("dma").?.string);
+    const d1 = try lib.match(aa, "stm32f1", "DMA1", 0x4002_0000, 0x400, &amb);
+    try testing.expectEqualStrings("stm32f1.dma", d1[0].model.id);
+    try testing.expectEqual(7, d1[0].irqs.?.array.items.len);
+    try testing.expectEqual(11, d1[0].irqs.?.array.items[0].integer);
+    try testing.expectEqualStrings("gd32f1.dma", (try lib.match(aa, "gd32f1", "DMA0", 0x4002_0000, 0x400, &amb))[0].model.id);
+    // bxCAN: the F7's and the L4's CAN1, as the F4's (28 banks) and the
+    // F1's (14).
+    for ([_][]const u8{ "stm32f1", "stm32f2", "stm32f4", "stm32f7", "stm32l4" }) |f| {
+        const c = try lib.match(aa, f, "CAN1", 0x4000_6400, 0x400, &amb);
+        try testing.expectEqualStrings("stm32.bxcan", c[0].model.id);
+        try testing.expectEqual(4, c[0].irqs.?.array.items.len);
+        try testing.expectEqual(19, c[0].irqs.?.array.items[0].integer);
+    }
+    // No bxCAN on the parts with FDCAN or none.
+    for ([_][]const u8{ "stm32g4", "stm32h7", "stm32wb", "stm32u5", "stm32l0" }) |f|
+        try testing.expectEqual(0, (try lib.match(aa, f, null, 0x4000_6400, 0x400, &amb)).len);
+}
+
+test "the shipped manifest knows the Kinetis K64F: NXP's SVD device, RIOT's board string, its map, the PIT's four lines (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    try testing.expectEqualStrings("k64f", lib.familyOfDevice("MK64F12").?);
+    try testing.expectEqualStrings("k64f", lib.familyOfImage("..a(n) %s board.\x00frdm-k64f\x00kinetis\x00..").?.id);
+    try testing.expect(lib.family("k64f").?.memory != null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    const u = try lib.match(aa, "k64f", "UART0", 0x4006_a000, 0x1000, &amb);
+    try testing.expectEqualStrings("k64f.uart", u[0].model.id);
+    try testing.expect(std.mem.endsWith(u8, u[0].model.plugin.?, "kinetis.lua"));
+    try testing.expectEqual(31, u[0].irq.?);
+    try testing.expectEqual(66, (try lib.match(aa, "k64f", "UART4", 0x400e_a000, 0x1000, &amb))[0].irq.?);
+    try testing.expectEqualStrings("k64f.mcg", (try lib.match(aa, "k64f", null, 0x4006_4000, 0x1000, &amb))[0].model.id);
+    // SIM is two pages: SOPT1 in the first, the clock gates in the second.
+    try testing.expectEqualStrings("k64f.sim", (try lib.match(aa, "k64f", null, 0x4004_8000, 0x1000, &amb))[0].model.id);
+    try testing.expectEqualStrings("k64f.gpio", (try lib.match(aa, "k64f", "GPIOB", 0x400f_f040, 0x40, &amb))[0].model.id);
+    const pit = try lib.match(aa, "k64f", "PIT", 0x4003_7000, 0x1000, &amb);
+    try testing.expectEqualStrings("k64f.pit", pit[0].model.id);
+    try testing.expectEqual(4, pit[0].irqs.?.array.items.len);
+    try testing.expectEqual(51, pit[0].irqs.?.array.items[3].integer);
+    // No model for the LPTMR, the FTMs or the ADC.
+    try testing.expectEqual(0, (try lib.match(aa, "k64f", "LPTMR0", 0x4004_0000, 0x1000, &amb)).len);
+    try testing.expectEqual(0, (try lib.match(aa, "k64f", "ADC0", 0x4003_b000, 0x1000, &amb)).len);
+}
+test "the shipped manifest knows the SAM3X: Atmel's SVD device, RIOT's board string, its map, UART and USARTs, the TC's lines (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    try testing.expectEqualStrings("sam3x", lib.familyOfDevice("ATSAM3X8E").?);
+    try testing.expectEqualStrings("sam3x", lib.familyOfImage("..a(n) %s board.\x00arduino-due\x00sam3\x00..").?.id);
+    try testing.expect(lib.family("sam3x").?.memory != null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    const u = try lib.match(aa, "sam3x", "UART", 0x400e_0800, 0x140, &amb);
+    try testing.expectEqualStrings("sam3x.uart", u[0].model.id);
+    try testing.expectEqual(8, u[0].irq.?);
+    const us = try lib.match(aa, "sam3x", "USART1", 0x4009_c000, 0x4000, &amb);
+    try testing.expectEqualStrings("sam3x.uart", us[0].model.id);
+    try testing.expectEqual(18, us[0].irq.?);
+    try testing.expectEqualStrings("sam3x.pmc", (try lib.match(aa, "sam3x", null, 0x400e_0600, 0x200, &amb))[0].model.id);
+    try testing.expectEqualStrings("sam3x.pio", (try lib.match(aa, "sam3x", "PIOD", 0x400e_1400, 0x200, &amb))[0].model.id);
+    // CHIPID sits between the UART and EFC0, a model of its own size.
+    try testing.expectEqualStrings("sam3x.chipid", (try lib.match(aa, "sam3x", "CHIPID", 0x400e_0940, 0xc0, &amb))[0].model.id);
+    const t = try lib.match(aa, "sam3x", "TC1", 0x4008_4000, 0x4000, &amb);
+    try testing.expectEqualStrings("sam3x.tc", t[0].model.id);
+    try testing.expectEqual(3, t[0].irqs.?.array.items.len);
+    try testing.expectEqual(30, t[0].irqs.?.array.items[0].integer);
+    // No model for SPI, TWI or the PWM.
+    try testing.expectEqual(0, (try lib.match(aa, "sam3x", "SPI0", 0x4000_8000, 0x4000, &amb)).len);
+    try testing.expectEqual(0, (try lib.match(aa, "sam3x", "PWM", 0x4009_4000, 0x4000, &amb)).len);
+}
 test "an instance's several interrupt lines, a family's note and machine keys (M31 RE-3, M32 RE-6)" {
     var diag: []const u8 = "";
     var lib = try parse(testing.allocator, "/lib",

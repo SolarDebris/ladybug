@@ -4,18 +4,21 @@
 -- register file) and AG-7's STM32G4 trial model (the G4 RCC); PWR, FLASH,
 -- GPIO and TIM are new.
 --
---   rcc    args.family f1 | f4 (F2/F4/F7) | l4 (L4/L4+/WB) | g4 | h7 | f0 | l0:
+--   rcc    args.family f1 | f4 (F2/F4/F7) | l4 (L4/L4+) | g4 | h7 | f0 | l0 | wb | u5:
 --          reset values from the reference manuals, every ready bit
 --          following its enable bit (HSI, HSE, PLL, PLLI2S/SAI1, PLLSAI/SAI2,
 --          LSE, LSI, HSI48, MSI; the H7's CSI and PLL1-3; the F0's HSI14,
---          the L0's HSI16 and its divider), CFGR.SWS following SW
+--          the L0's HSI16 and its divider, the U5's MSIS/MSIK/SHSI), CFGR.SWS
+--          following SW
 --   pwr    args.family f4: CSR ODRDY/ODSWRDY follow CR ODEN/ODSWEN, VOSRDY
---          and BRR set; l4 (L4/G4/WB): SR2.VOSF clear, REGLPF following
---          CR1.LPR; h7: CR3's supply configuration kept, D3CR.VOSRDY and
+--          and BRR set; l4 (L4/G4) and wb: SR2.VOSF clear, REGLPF following
+--          CR1.LPR (wb: its own reset values, SR2.SMPSF); h7: CR3's supply configuration kept, D3CR.VOSRDY and
 --          CSR1.ACTVOSRDY set, CSR1.ACTVOS following D3CR.VOS; l0:
---          CSR.VOSF clear, VREFINTRDYF set, REGLPF following CR.LPRUN; f1
---          (and the F0): storage
---   flash  args.family f1 | f4 | l4 (L4/G4) | h7: ACR kept (HAL reads
+--          CSR.VOSF clear, VREFINTRDYF set, REGLPF following CR.LPRUN; u5:
+--          VOSR's VOSRDY set and BOOSTRDY following BOOSTEN, SVMSR's
+--          ACTVOS following VOSR.VOS and REGS following CR3.REGSEL; f1 (and
+--          the F0): storage
+--   flash  args.family f1 | f4 | l4 (L4/G4/WB) | h7 | u5: ACR kept (HAL reads
 --          LATENCY back), SR never busy, CR.LOCK cleared by the key
 --          sequence; h7: two banks (KEYR2/CR2/SR2 at 0x100 on), ACR's
 --          mirror at 0x100, OPTCR unlocked by OPTKEYR; l0: PECR's three
@@ -40,8 +43,9 @@
 --          the H7's DMAMUX1 (dmamux) and this script's USARTs (args.dma_rx,
 --          args.dma_tx: the request ids), served at once
 --   dmamux the H7's DMAMUX1: each stream's request id
---   dma_ch the channel DMA (F0/L0): seven channels, each serving a fixed
---          request (args.map) or the one CSELR selects (args.csel), by name
+--   dma_ch the channel DMA (F0/L0/WB): seven channels, each serving a fixed
+--          request (args.map) or the one CSELR selects (args.csel), by name,
+--          or the one its DMAMUX1 channel selects (args.mux), by id
 --   exti   IMR/EMR/RTSR/FTSR storage, SWIER setting PR, PR write-1-to-clear,
 --          the interrupt lines over groups of lines (args.lines)
 --   spi    args.layout v1 | v2 (the RX FIFO, FRXTH, DS): full-duplex master
@@ -195,8 +199,61 @@ local rcc = rule_model(function(s, args)
     mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27); mir(s, 0x00, 28, 29)
     fld(s, 0x10, 0, 3, 3); mir(s, 0x70, 0, 1); mir(s, 0x74, 0, 1)
     return
+  elseif fam == "wb" then
+    -- The WB55 (stm32wb55xx.h's RCC_TypeDef and _Pos; RM0434 8.4; reset
+    -- values from ST's STM32WB55_CM4.svd): the L4's offsets for CR, CFGR,
+    -- PLLCFGR, BDCR, CSR and CRRCR, without a PLLSAI2. CR 0x61 (MSION,
+    -- MSIRANGE 6: 4 MHz) with MSIRDY (1) <- MSION (0), HSIRDY 10 <- HSION
+    -- 8, HSERDY 17 <- 16, PLLRDY 25 <- 24, PLLSAI1RDY 27 <- 26; CFGR
+    -- (0x08) SWS <- SW, and its HPREF/PPRE1F/PPRE2F (16-18: "prescaler
+    -- applied") always set, as EXTCFGR's (0x108) SHDHPREF/C2HPREF (16,
+    -- 17): HAL_RCC_ClockConfig waits on each after writing the prescaler.
+    -- BDCR (0x90) LSERDY 1 <- LSEON 0; CSR (0x94) LSI1RDY 1 <- LSI1ON 0,
+    -- LSI2RDY 3 <- LSI2ON 2, the power-on reset's flags; CRRCR (0x98)
+    -- HSI48RDY 1 <- HSI48ON 0. AHB3ENR (0x50) FLASHEN and HSEMEN, APB1ENR1
+    -- (0x58) RTCAPBEN at reset. (The SVD's AHB1ENR reset 0x100 is the
+    -- L4's FLASHEN: the WB's header has no such bit, so it is 0 here.)
+    ini(s, 0x00, 0x61); ini(s, 0x04, 0x40000000); ini(s, 0x08, 0x00070000)
+    ini(s, 0x0c, 0x22040100); ini(s, 0x10, 0x22040100); ini(s, 0x24, 0x301)
+    ini(s, 0x50, 0x02080000); ini(s, 0x58, 0x400); ini(s, 0x94, 0x0c000000); ini(s, 0x9c, 0x30)
+    ini(s, 0x108, 0x00030000)
+    -- The sleep-mode clock enables (AHB1/2/3, APB1 1 and 2, APB2; the
+    -- second core's at +0x100, with its APB3): ST's reset values.
+    ini(s, 0x68, 0x00011207); ini(s, 0x6c, 0x0001209f); ini(s, 0x70, 0x03070100)
+    ini(s, 0x78, 0x85a04e01); ini(s, 0x7c, 0x21); ini(s, 0x80, 0x00265800)
+    ini(s, 0x168, 0x00011207); ini(s, 0x16c, 0x0001209f); ini(s, 0x170, 0x03070000)
+    ini(s, 0x178, 0x85a04601); ini(s, 0x17c, 0x21); ini(s, 0x180, 0x00265800); ini(s, 0x184, 0x3)
+    s.set[0x08] = 0x00070000; s.set[0x108] = 0x00030000
+    mir(s, 0x00, 0, 1); mir(s, 0x00, 8, 10); mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27)
+    fld(s, 0x08, 0, 2); mir(s, 0x90, 0, 1); mir(s, 0x94, 0, 1); mir(s, 0x94, 2, 3); mir(s, 0x98, 0, 1)
+    return
+  elseif fam == "u5" then
+    -- The U575/U585 (stm32u575xx.h's RCC_TypeDef and _Pos; RM0456 11.8), a
+    -- layout of its own. Reset values from cmsis-svd-data's STM32U575.svd,
+    -- less the bits the U575's header does not define. CR 0x35 (MSISON,
+    -- MSISRDY, MSIKON, MSIKRDY): MSISRDY 2 <- MSISON 0, MSIKRDY 5 <-
+    -- MSIKON 4, HSIRDY 10 <- HSION 8, HSI48RDY 13 <- 12, SHSIRDY 15 <-
+    -- 14, HSERDY 17 <- 16, PLL1RDY 25 <- 24, PLL2RDY 27 <- 26, PLL3RDY 29
+    -- <- 28. ICSCR1 (0x08) 0x44000000: MSISRANGE and MSIKRANGE 4 (4 MHz),
+    -- which HAL_RCC_GetSysClockFreq reads once MSIRGSEL is set -- before
+    -- that CSR's (0xf4) MSISSRANGE/MSIKSRANGE 4, with the power-on reset's
+    -- flags. CFGR1 (0x1c) SWS (2-3) <- SW (0-1). PLLnDIVR 0x01010280. BDCR
+    -- (0xf0): LSERDY 1 <- LSEON 0, LSESYSRDY 11 <- LSESYSEN 7, LSIRDY 27
+    -- <- LSION 26. AHB1ENR (0x88) FLASHEN, BKPSRAMEN, DCACHE1EN, SRAM1EN;
+    -- AHB2ENR1 (0x8c) SRAM2EN, SRAM3EN; AHB3ENR (0x94) SRAM4EN; the sleep
+    -- enables all set. The rest -- the prescalers, the PLLs' registers, the
+    -- kernel clock selections -- is storage the HAL reads back.
+    ini(s, 0x00, 0x35); ini(s, 0x08, 0x44000000); ini(s, 0x0c, 0x00084210); ini(s, 0x10, 0x00100000)
+    ini(s, 0x34, 0x01010280); ini(s, 0x3c, 0x01010280); ini(s, 0x44, 0x01010280)
+    ini(s, 0x88, 0xd0000100); ini(s, 0x8c, 0xc0000000); ini(s, 0x94, 0x80000000)
+    for _, o in ipairs({ 0xb0, 0xb4, 0xb8, 0xbc, 0xc4, 0xc8, 0xcc, 0xd0 }) do ini(s, o, 0xffffffff) end
+    ini(s, 0xf4, 0x0c004400)
+    mir(s, 0x00, 0, 2); mir(s, 0x00, 4, 5); mir(s, 0x00, 8, 10); mir(s, 0x00, 12, 13); mir(s, 0x00, 14, 15)
+    mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27); mir(s, 0x00, 28, 29)
+    fld(s, 0x1c, 0, 2); mir(s, 0xf0, 0, 1); mir(s, 0xf0, 7, 11); mir(s, 0xf0, 26, 27)
+    return
   else
-    return "rcc: args.family must be f1, f4, l4, g4, h7, f0 or l0, not " .. tostring(fam)
+    return "rcc: args.family must be f1, f4, l4, g4, h7, f0, l0, wb or u5, not " .. tostring(fam)
   end
   mir(s, 0x00, 16, 17); mir(s, 0x00, 24, 25); mir(s, 0x00, 26, 27); mir(s, 0x00, 28, 29)
   fld(s, cfgr, 0, 2); mir(s, bdcr, 0, 1); mir(s, csr, 0, 1)
@@ -216,6 +273,23 @@ local pwr = rule_model(function(s, args)
     -- REGLPF following CR1.LPR (14); G4 CR5 (0x80) R1MODE (0x100).
     ini(s, 0x00, 0x200); ini(s, 0x80, 0x100)
     s.clear[0x14] = 1 << 10
+  elseif fam == "wb" then
+    -- The WB55 (stm32wb55xx.h; RM0434 6.6; resets from ST's SVD): CR1 VOS
+    -- range 1 (0x200), CR3 EIWUL (0x8000), CR5 at 0x1c (0x4270: the SMPS
+    -- step-down's settings), C2CR3 (0x84) 0x8000; SR2 (0x14) as the L4's:
+    -- VOSF (10) clear, REGLPF (9) following CR1.LPR (14), and SMPSF (1:
+    -- the step-down converter ready, the SVD's reset state) set.
+    ini(s, 0x00, 0x200); ini(s, 0x08, 0x8000); ini(s, 0x1c, 0x4270); ini(s, 0x84, 0x8000)
+  elseif fam == "u5" then
+    -- The U575/U585 (stm32u575xx.h's PWR_TypeDef; RM0456 10.10; resets
+    -- from the SVD): VOSR (0x0c) 0x8000 -- VOSRDY (15) always set, BOOSTRDY
+    -- (14) following BOOSTEN (18), VOS (16-17) range 4 at reset; SVMSR
+    -- (0x3c): ACTVOSRDY (15) set, ACTVOS (16-17) following VOSR.VOS, REGS
+    -- (1: the SMPS selected) following CR3.REGSEL (0x08 bit 1). What
+    -- HAL_PWREx_ControlVoltageScaling, HAL_PWREx_ConfigSupply and
+    -- HAL_RCC_OscConfig's booster wait on. The rest is storage (DBPR's DBP,
+    -- UCPDR).
+    ini(s, 0x0c, 0x8000); ini(s, 0x3c, 0x8000)
   elseif fam == "h7" then
     -- RM0433 6.8: CR1 0xf000c000; CR3 0x6 (SCUEN, LDOEN: the LDO, the
     -- supply configuration not yet locked) kept as written -- what
@@ -233,7 +307,7 @@ local pwr = rule_model(function(s, args)
     -- (14); the rest of CSR (WUF, SBF, PVDO, EWUPn) as written.
     ini(s, 0x00, 0x1000)
   elseif fam ~= "f1" then
-    return "pwr: args.family must be f1, f4, l4, g4, h7 or l0, not " .. tostring(fam)
+    return "pwr: args.family must be f1, f4, l4, g4, h7, l0, wb or u5, not " .. tostring(fam)
   end
   s.family = fam
   s.no_fast = true
@@ -250,6 +324,20 @@ function pwr.read(self, dev, offset, size)
   end
   if (self.family == "l4" or self.family == "g4") and w == 0x14 then
     local v = ((self.regs[0] or 0) >> 14 & 1) << 9
+    return extract(v, offset, size)
+  end
+  if self.family == "wb" and w == 0x14 then
+    local v = 0x2 | (((self.regs[0] or 0) >> 14 & 1) << 9)
+    return extract(v, offset, size)
+  end
+  if self.family == "u5" and w == 0x0c then
+    local r = self.regs[0x0c] or 0
+    local v = (r & ~0xc000) | (1 << 15) | (((r >> 18) & 1) << 14)
+    return extract(v, offset, size)
+  end
+  if self.family == "u5" and w == 0x3c then
+    local v = ((self.regs[0x3c] or 0) & ~0x00038002) | (1 << 15) | ((self.regs[0x0c] or 0) & 0x30000)
+      | ((self.regs[0x08] or 0) & 0x2)
     return extract(v, offset, size)
   end
   if self.family == "h7" and w == 0x4 then
@@ -287,11 +375,16 @@ local FLASH = {
          keys = { { 0x0c, 0x89abcdef, 0x02030405, 1 }, { 0x10, 0x8c9daebf, 0x13141516, 2, 1 },
                   { 0x14, 0xfbead9c8, 0x24252627, 4, 1 } } },
 }
+-- The U575/U585 (stm32u575xx.h's FLASH_TypeDef; RM0456 7.9): ACR 0x00;
+-- NSKEYR 0x08 unlocks NSCR (0x28: LOCK 31, OPTLOCK 30 at reset), NSSR 0x20
+-- never busy; the secure side's SECCR (0x2c) at its reset, locked, and the
+-- rest storage.
+FLASH.u5 = { keyr = 0x08, sr = 0x20, cr = 0x28, lock = 1 << 31, cr_reset = 0xc0000000, init = { [0x2c] = 0x80000000 } }
 FLASH.g4 = FLASH.l4
 local flash = {}
 function flash.create(dev, args)
   local lay = FLASH[args.family or "f4"]
-  if not lay then dev:log("flash: args.family must be f1, f4, l4, g4, h7 or l0"); return nil end
+  if not lay then dev:log("flash: args.family must be f1, f4, l4, g4, h7, l0 or u5"); return nil end
   local s = { lay = lay, banks = lay.banks or { 0 }, regs = {}, keys = {},
               acr_reset = num(args.acr) or lay.acr_reset or (args.family == "g4" and 0x600 or 0) }
   flash.reset(s, dev)
@@ -1196,7 +1289,10 @@ end
 -- the part has it (args.csel). A channel serves a request by name: the
 -- ones wired to it (args.map[c], a list: the F0's fixed mapping) or the one
 -- CSELR's 4-bit field selects (args.csel[c][sel]); REQ answers them (this
--- script's USARTs' dma_tx/dma_rx). An enabled channel moves its items at
+-- script's USARTs' dma_tx/dma_rx) -- or, on a part with a DMAMUX (the
+-- WB; args.mux: this DMA's first DMAMUX1 channel, 0 for DMA1, 7 for the
+-- WB's DMA2), the request id in the channel's DMAMUX CxCR, as the stream
+-- DMA's. An enabled channel moves its items at
 -- once while its request is active, memory-to-memory (MEM2MEM) always;
 -- source read at its size, destination written at its, PINC/MINC, normal
 -- (EN stays set, CNDTR 0) and circular mode, TCIF/HTIF. Interrupt line
@@ -1209,7 +1305,12 @@ function dmac.reset(self, dev, kind)
 end
 local function dmac_req(self, c)
   local names
-  if self.csel then
+  if self.mux then
+    -- The channel's DMAMUX1 channel names the request (the WB, L4+, G4).
+    if not MUX then return false end
+    local f = REQ[(MUX.self.ccr[self.mux + c - 1] or 0) & 0x7f]
+    return f ~= nil and f()
+  elseif self.csel then
     local t = self.csel[c]
     local n = t and t[tostring((self.cselr >> (4 * (c - 1))) & 0xf)]
     names = n and { n } or {}
@@ -1265,7 +1366,7 @@ local function dmac_run(self, dev)
   dmac_irq(self, dev)
 end
 function dmac.create(dev, args)
-  local s = { n = num(args.channels) or 7, map = {}, line = {}, nlines = 0, ch = {} }
+  local s = { n = num(args.channels) or 7, map = {}, line = {}, nlines = 0, ch = {}, mux = num(args.mux) }
   for c = 1, s.n do
     s.map[c] = args.map and args.map[c] or nil
     local l = (args.lines and num(args.lines[c])) or (c - 1)
@@ -1749,6 +1850,275 @@ function can.write(self, dev, offset, size, value)
   can_irq(self, dev)
 end
 
+-- ---------------- adc ----------------
+-- The 12-bit ADC of the F1 (RM0008 ch. 11; the GD32F10x's has the same
+-- registers and bits, gd32f10x_adc.h) and of the F2/F4 (RM0090 ch. 13).
+-- args.layout f1: one ADC a page. f4: ADC1-3 at 0x000, 0x100 and 0x200 of
+-- one page on one interrupt, the common CSR (0x300, read-only) and CCR
+-- (0x304).
+--   SR 0x00 (rc_w0): EOC 1, JEOC 2, JSTRT 3, STRT 4; CR1 0x04: EOCIE 5,
+--   JEOCIE 7, SCAN 8, the F4's RES 24-25; CR2 0x08: ADON 0, CONT 1, ALIGN 11
+--   and, F1: CAL 2 and RSTCAL 3 (commands, done at once: they read 0),
+--   JEXTSEL 12-14, JEXTTRIG 15, EXTSEL 17-19, EXTTRIG 20, JSWSTART 21,
+--   SWSTART 22, TSVREFE 23; F4: JSWSTART 22, SWSTART 30 (TSVREFE 23 and
+--   VBATE 22 in CCR); SMPRx, JOFRx 0x14-0x20, HTR, LTR, SQR1-3 0x2c-0x34,
+--   JSQR 0x38, JDR1-4 0x3c-0x48, DR 0x4c.
+-- A regular conversion starts on SWSTART with ADON set -- on the F1 only
+-- if EXTTRIG is set and EXTSEL is 7 (SWSTART), and also when 1 is written
+-- to an ADON that is 1 with nothing else in CR2 changed -- and is done at
+-- once: SQ1 alone, or with SCAN the L+1 channels of SQR1-3, DR keeping the
+-- last; EOC and STRT set, EOC cleared by reading DR. With CONT the next is
+-- done args.period instructions (default 1000) later, and so on.
+-- The F4's EOCS (CR2 10): EOC after each channel of a scan, not after the
+-- sequence -- the first at once, each next args.period instructions after
+-- the one before -- and overrun detection: a conversion done while EOC is
+-- still set sets OVR (SR 5; OVRIE CR1 26) instead of replacing DR, and the
+-- conversions stop; SWSTART is ignored until OVR is cleared (RM0090
+-- 13.8).
+-- DMA (CR2 8): each conversion raises the request args.dma names, and a
+-- channel DMA wired to it (the F1's DMA1 channel 1) reads DR at once, a
+-- conversion of the scan at a time. On the F4, whose stream DMA has no
+-- request from the ADC here, the second conversion finds the first
+-- unread and sets OVR, as an unserved request does on the part. An
+-- injected conversion (JSWSTART; F1: JEXTTRIG and JEXTSEL 7) fills JDR1..
+-- with the JL+1 last channels of JSQR less their JOFRx, and sets JEOC and
+-- JSTRT (the F1 EOC too: its EOC is for either group).
+-- A channel reads args.channels["N"] (0-4095), or args.value (default
+-- 2048); 16 and 17 (the temperature sensor and VREFINT; the F4's 18,
+-- VBAT) read 0 unless TSVREFE (VBATE) is set, and default to the
+-- datasheets' typical values at 3.3 V. The result is cut to RES bits and
+-- left-aligned if ALIGN. The interrupt is EOC and EOCIE, JEOC and JEOCIE,
+-- or the F4's OVR and OVRIE, of any of the page's ADCs.
+-- args.source "fuzz": a sample is the next two bytes of the fuzz input
+-- (little-endian, its low twelve bits) instead of args.channels' value --
+-- the default stream, as the usart's rx "fuzz"; the run ends when the
+-- input is used up. The internal channels while disabled still read 0
+-- and take nothing.
+local adc = {}
+local ADC_LAY = {
+  f1 = { units = 1, sw = 22, jsw = 21, internal = { [16] = 1775, [17] = 1489 } },
+  f4 = { units = 3, sw = 30, jsw = 22, internal = { [16] = 943, [17] = 1502, [18] = 1024 } },
+}
+local function adc_irq(self, dev)
+  local level = false
+  for _, u in ipairs(self.u) do
+    local cr1 = u.r[0x04] or 0
+    if (u.sr & 0x2 ~= 0 and cr1 & 0x20 ~= 0) or (u.sr & 0x4 ~= 0 and cr1 & 0x80 ~= 0)
+      or (u.sr & 0x20 ~= 0 and cr1 & 0x4000000 ~= 0) then level = true end
+  end
+  dev:irq(0, level)
+end
+local function adc_sample(self, dev, u, ch)
+  local def = self.lay.internal[ch]
+  if def then
+    local on
+    if self.f4 then on = (self.ccr >> (ch == 18 and 22 or 23)) & 1 else on = ((u.r[0x08] or 0) >> 23) & 1 end
+    if on == 0 then return 0 end
+  end
+  local v = self.values[ch] or def or self.value
+  if self.fuzz then
+    local f = dev:fuzz_input(2)
+    if f then v = f & 0xfff end
+  end
+  if self.f4 then v = v >> (2 * (((u.r[0x04] or 0) >> 24) & 3)) end
+  return v
+end
+-- Conversion i of the regular sequence into DR; false on an overrun.
+local function adc_one(self, dev, u, i, last)
+  local cr1, cr2 = u.r[0x04] or 0, u.r[0x08] or 0
+  if self.f4 and ((cr2 & 0x400 ~= 0 and u.sr & 0x2 ~= 0) or (cr2 & 0x100 ~= 0 and u.full)) then
+    u.sr = u.sr | 0x20
+    u.seq = nil
+    return false
+  end
+  local reg = i <= 6 and 0x34 or (i <= 12 and 0x30 or 0x2c)
+  local v = adc_sample(self, dev, u, ((u.r[reg] or 0) >> (5 * ((i - 1) % 6))) & 0x1f)
+  if cr2 & 0x800 ~= 0 then
+    local res = self.f4 and ((cr1 >> 24) & 3) or 0
+    v = v << (res == 3 and 2 or 4 + 2 * res)
+  end
+  u.dr, u.full = v & 0xffff, true
+  if last or (self.f4 and cr2 & 0x400 ~= 0) then u.sr = u.sr | 0x2 end
+  if cr2 & 0x100 ~= 0 and self.dma then dma_kick() end
+  return true
+end
+local function adc_regular(self, dev, u, idx)
+  if u.sr & 0x20 ~= 0 then return end
+  local cr2 = u.r[0x08] or 0
+  local n = 1
+  if (u.r[0x04] or 0) & 0x100 ~= 0 then n = (((u.r[0x2c] or 0) >> 20) & 0xf) + 1 end
+  u.sr = u.sr | 0x10
+  u.seq = nil
+  if self.f4 and cr2 & 0x400 ~= 0 and cr2 & 0x100 == 0 and n > 1 then
+    -- EOCS: a channel now, the rest one by one on the timer.
+    if adc_one(self, dev, u, 1, false) then
+      u.seq, u.n = 2, n
+      dev:schedule(idx - 1, dev:icount() + self.period)
+    end
+    return
+  end
+  for i = 1, n do
+    if not adc_one(self, dev, u, i, i == n) then return end
+  end
+  if cr2 & 0x2 ~= 0 then dev:schedule(idx - 1, dev:icount() + self.period) end
+end
+local function adc_injected(self, dev, u)
+  local jsqr = u.r[0x38] or 0
+  local n = ((jsqr >> 20) & 3) + 1
+  for i = 1, n do
+    local v = adc_sample(self, dev, u, (jsqr >> (5 * (4 - n + i - 1))) & 0x1f)
+    u.jdr[i] = (v - ((u.r[0x10 + 4 * i] or 0) & 0xfff)) & 0xffff
+  end
+  u.sr = u.sr | 0xc | (self.f4 and 0 or 0x2)
+end
+function adc.create(dev, args)
+  local lay = ADC_LAY[args.layout or "f1"]
+  if not lay then dev:log("adc: args.layout must be f1 or f4, not " .. tostring(args.layout)); return nil end
+  local self = { lay = lay, f4 = lay.units == 3, values = {}, value = (num(args.value) or 2048) & 0xfff,
+                 period = num(args.period) or 1000, fuzz = args.source == "fuzz", dma = args.dma }
+  if args.source ~= nil and args.source ~= "fuzz" and args.source ~= "args" then
+    dev:log("adc: args.source must be \"args\" or \"fuzz\", not " .. tostring(args.source)); return nil
+  end
+  if self.period < 1 then self.period = 1 end
+  for k, v in pairs(args.channels or {}) do
+    local ch = num(k)
+    if not ch or ch < 0 or ch > 18 or not num(v) then dev:log("adc: args.channels: \"" .. tostring(k) .. "\" must be a channel 0-18 and a value"); return nil end
+    self.values[ch] = num(v) & 0xfff
+  end
+  adc.reset(self, dev)
+  if self.dma then
+    -- A DMA peer: the first ADC's request, active while a conversion is
+    -- unread and CR2's DMA is set.
+    bus_add(dev, adc, self)
+    REQ[self.dma] = function()
+      local u = self.u[1]
+      return u.full and (u.r[0x08] or 0) & 0x100 ~= 0
+    end
+  end
+  return self
+end
+function adc.reset(self, dev, kind)
+  self.u, self.ccr = {}, 0
+  for i = 1, self.lay.units do
+    self.u[i] = { r = { [0x24] = 0xfff }, sr = 0, dr = 0, jdr = { 0, 0, 0, 0 }, full = false }
+    dev:cancel(i - 1)
+  end
+end
+function adc.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v = 0
+  if self.f4 and w >= 0x300 then
+    if w == 0x300 then for i, u in ipairs(self.u) do v = v | ((u.sr & 0x3f) << (8 * (i - 1))) end
+    elseif w == 0x304 then v = self.ccr end
+    return extract(v, offset, size)
+  end
+  local u = self.u[(w >> 8) + 1]
+  if not u then return 0 end
+  local r = w & 0xff
+  if r == 0x00 then v = u.sr
+  elseif r == 0x4c then
+    v = u.dr
+    u.full = false
+    if u.sr & 0x2 ~= 0 then u.sr = u.sr & ~0x2; adc_irq(self, dev) end
+  elseif r >= 0x3c and r <= 0x48 then v = u.jdr[(r - 0x3c) // 4 + 1]
+  elseif r <= 0x38 then v = u.r[r] or 0 end
+  return extract(v, offset, size)
+end
+function adc.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  if self.f4 and w >= 0x300 then
+    if w == 0x304 then self.ccr = merge(self.ccr, offset, size, value) & 0x00c3ef1f end
+    return
+  end
+  local idx = (w >> 8) + 1
+  local u = self.u[idx]
+  if not u then return end
+  local r = w & 0xff
+  if r == 0x00 then
+    u.sr = u.sr & merge(0xffffffff, offset, size, value)
+  elseif r == 0x08 then
+    local lay = self.lay
+    local old = u.r[0x08] or 0
+    local nv = merge(old, offset, size, value)
+    local cmd = (1 << lay.sw) | (1 << lay.jsw) | (self.f4 and 0 or 0xc)
+    local kept = nv & ~cmd
+    local on = old & 1 ~= 0
+    local reg = nv & (1 << lay.sw) ~= 0
+    local inj = nv & (1 << lay.jsw) ~= 0
+    if not self.f4 then
+      reg = reg and nv & 0x100000 ~= 0 and (nv >> 17) & 7 == 7
+      inj = inj and nv & 0x8000 ~= 0 and (nv >> 12) & 7 == 7
+      -- 1 written to an ADON that is 1, nothing else changed: a conversion.
+      if on and kept == old and merge(0, offset, size, value) & 1 ~= 0 and offset & 3 == 0 and nv & cmd == 0 then reg = true end
+    end
+    u.r[0x08] = kept
+    if on and kept & 1 ~= 0 then
+      if reg then adc_regular(self, dev, u, idx) end
+      if inj then adc_injected(self, dev, u) end
+    end
+    -- ADON off stops everything; CONT off the repeats, not a scan under way.
+    if kept & 0x1 == 0 then u.seq = nil; dev:cancel(idx - 1)
+    elseif kept & 0x2 == 0 and not u.seq then dev:cancel(idx - 1) end
+  elseif r >= 0x3c then
+    return
+  else
+    u.r[r] = merge(u.r[r] or 0, offset, size, value)
+  end
+  adc_irq(self, dev)
+end
+function adc.tick(self, dev, key, now)
+  local u = self.u[key + 1]
+  local cr2 = u and u.r[0x08] or 0
+  if cr2 & 0x1 == 0 then return end
+  if u.seq then
+    local i = u.seq
+    if adc_one(self, dev, u, i, i == u.n) then
+      if i < u.n then
+        u.seq = i + 1
+        dev:schedule(key, now + self.period)
+      else
+        u.seq = nil
+        if cr2 & 0x2 ~= 0 then dev:schedule(key, now + self.period) end
+      end
+    end
+  elseif cr2 & 0x2 ~= 0 then
+    adc_regular(self, dev, u, key + 1)
+  end
+  adc_irq(self, dev)
+end
+
+-- ---------------- icache ----------------
+-- The instruction cache's registers (U5/H5/L5; RM0456 ch. 8): CR 0x00 (EN 0
+-- and WAYSEL 2 as written, the monitors' bits 16-19; CACHEINV 1 is a
+-- command and reads 0), SR 0x04 read-only (BUSYF 0 never set; BSYENDF 1 set
+-- by the reset's invalidation and by each CACHEINV, done at once; ERRF 2
+-- never), IER 0x08, FCR 0x0c (CBSYENDF 1 and CERRF 2 clear SR's flags;
+-- reads 0), the monitors 0x10/0x14 reading 0, the remap regions CRR0-3
+-- 0x20-0x2c as written. Nothing is cached or remapped; no interrupt.
+local icache = {}
+function icache.create(dev, args) local s = {}; icache.reset(s, dev); return s end
+function icache.reset(self, dev, kind)
+  self.cr, self.sr, self.ier = 0x4, 0x2, 0
+  self.regs = { [0x20] = 0x200, [0x24] = 0x200, [0x28] = 0x200, [0x2c] = 0x200 }
+end
+function icache.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v = 0
+  if w == 0x00 then v = self.cr elseif w == 0x04 then v = self.sr elseif w == 0x08 then v = self.ier
+  elseif w >= 0x20 then v = self.regs[w] or 0 end
+  return extract(v, offset, size)
+end
+function icache.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  if w == 0x00 then
+    local v = merge(self.cr, offset, size, value)
+    if v & 0x2 ~= 0 then self.sr = self.sr | 0x2 end
+    self.cr = v & 0x000f0005
+  elseif w == 0x08 then self.ier = merge(self.ier, offset, size, value) & 0x6
+  elseif w == 0x0c then self.sr = self.sr & ~(merge(0, offset, size, value) & 0x6)
+  elseif w >= 0x20 then self.regs[w] = merge(self.regs[w] or 0, offset, size, value) end
+end
+
 -- ---------------- tim ----------------
 -- CR1 0x00 (CEN 0), DIER 0x0c (UIE 0), SR 0x10 (UIF 0, rc_w0), EGR 0x14
 -- (UG 0), CNT 0x24, PSC 0x28, ARR 0x2c; the rest storage.
@@ -1818,4 +2188,4 @@ function tim.write(self, dev, offset, size, value)
 end
 
 return { name = "lib-stm32", models = { rcc = rcc, pwr = pwr, flash = flash, gpio = gpio, usart = usart, tim = tim, regfile = regfile,
-  i2c = i2c, spi = spi, dma = dma, dmamux = dmamux, dma_ch = dmac, exti = exti, can = can } }
+  i2c = i2c, spi = spi, dma = dma, dmamux = dmamux, dma_ch = dmac, exti = exti, can = can, icache = icache, adc = adc } }

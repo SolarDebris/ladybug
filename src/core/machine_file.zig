@@ -125,6 +125,10 @@ pub const cpu_aliases = [_]CpuAlias{
     .{ .name = "samd21", .core = "cortex-m0+" },
     .{ .name = "atsamd51", .core = "cortex-m4" },
     .{ .name = "samd51", .core = "cortex-m4" },
+    .{ .name = "atsam3", .core = "cortex-m3" }, // SAM3X/A/U/S/N (the Due's ATSAM3X8E)
+    .{ .name = "sam3", .core = "cortex-m3" },
+    .{ .name = "mk64f", .core = "cortex-m4" }, // Kinetis K64F (MK64FN1M0)
+    .{ .name = "k64f", .core = "cortex-m4" },
     .{ .name = "lm3s", .core = "cortex-m3" },
     .{ .name = "lpc11", .core = "cortex-m0" },
     .{ .name = "lpc11u6", .core = "cortex-m0+" },
@@ -140,7 +144,7 @@ pub const cpu_aliases = [_]CpuAlias{
 /// The alias names, for a refusal's message.
 pub const cpu_alias_help = "cortex-m4f, cortex-m7f, cortex-m33f, cortex-m55f, an SVD's CM0/CM0+/CM3/CM4/CM7/CM23/CM33/CM55, " ++
     "or a part: STM32F0/F1/F2/F3/F4/F7/G0/G4/H5/H7/L0/L1/L4/L5/U5/WB/WB0/WBA/WL/C0..., nRF51/nRF52/nRF53/nRF91..., RP2040, RP2350, " ++
-    "(AT)SAMD21/SAMD51..., LM3S..., LPC11/LPC11U6/LPC11E6/LPC17/LPC55..., GD32F1/F3/F4..., MIMXRT10...";
+    "(AT)SAMD21/SAMD51..., (AT)SAM3..., (M)K64F..., LM3S..., LPC11/LPC11U6/LPC11E6/LPC17/LPC55..., GD32F1/F3/F4..., MIMXRT10...";
 
 /// The alias `name` is, or null (a core's own name, or one ladybug does
 /// not know: left for the frontend to accept or refuse).
@@ -1367,6 +1371,11 @@ test "a part whose family prefix names another core: STM32WB0x, STM32WBA, LPC11U
         .{ "LPC11U37", "cortex-m0", false },
         .{ "LPC11U68", "cortex-m0+", false },
         .{ "LPC11E68", "cortex-m0+", false },
+        // The model library's sam3x and k64f families, and their parts.
+        .{ "sam3x", "cortex-m3", false },
+        .{ "ATSAM3X8E", "cortex-m3", false },
+        .{ "k64f", "cortex-m4", false },
+        .{ "MK64FN1M0VLL12", "cortex-m4", false },
     }) |c| {
         const al = cpuAlias(c[0]) orelse return error.TestExpectedAlias;
         try testing.expectEqualStrings(c[1], al.core);

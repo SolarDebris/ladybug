@@ -1,0 +1,291 @@
+{
+  "name": "frdm-k64f",
+  "description": "NXP FRDM-K64F (MK64FN1M0VLL12, Cortex-M4F; K64P144M120SF5RM): the model library's k64f family (plugins/lib/kinetis.lua, PLAN.md M33 FT-7) as `ladybug scaffold --svd MK64F12.svd` wires it on its first round -- 1 MiB flash at 0, SRAM_L and SRAM_U either side of 0x20000000; MCG (every clock ready and every switch done at once), SIM, WDOG (never counts), OSC, SMC/RCM/PMC, PORTA-E, GPIOA-E, UART0 (the OpenSDA console) to UART5 (every UART writes the one console), the PIT, and the RTC and the DSPIs as registers only. No QEMU board to compare with: tests/firmware/library_check.py runs the P2IM unit tests' RIOT images on it. Not modelled: the LPTMR, FTM, ADC, I2C, SPI transfers, the flash controller, USB, Ethernet, SDHC, CAN, DMA, pin interrupts.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    {
+      "name": "flash",
+      "kind": "rom",
+      "base": "0x00000000",
+      "size": "1M"
+    },
+    {
+      "name": "sram_l",
+      "kind": "ram",
+      "base": "0x1fff0000",
+      "size": "64K"
+    },
+    {
+      "name": "sram_u",
+      "kind": "ram",
+      "base": "0x20000000",
+      "size": "192K"
+    }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "nvic_prio_bits": 4,
+  "nvic_irqs": 86,
+  "peripherals": [
+    {
+      "name": "mcg",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "mcg",
+      "base": "0x40064000",
+      "size": "0x00001000"
+    },
+    {
+      "name": "sim",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "regfile",
+      "base": "0x40047000",
+      "size": "0x00002000",
+      "args": {
+        "init": {
+          "0x0": "0x80000000",
+          "0x1004": "0x1000",
+          "0x1024": "0x380",
+          "0x1034": "0xf0100030",
+          "0x1038": "0x40182",
+          "0x103c": "0x40000001",
+          "0x1040": "0x6",
+          "0x1044": "0x10000",
+          "0x104c": "0xff0f0f00",
+          "0x1050": "0x7f7f0000"
+        }
+      }
+    },
+    {
+      "name": "wdog",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "regfile",
+      "base": "0x40052000",
+      "size": "0x00001000",
+      "args": {
+        "init": {
+          "0x0": "0x000101d3",
+          "0x4": "0x4b4c004c",
+          "0x8": "0x00100000",
+          "0xc": "0xd928b480",
+          "0x14": "0x04000000"
+        }
+      }
+    },
+    {
+      "name": "osc",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "regfile",
+      "base": "0x40065000",
+      "size": "0x00001000"
+    },
+    {
+      "name": "smc",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "regfile",
+      "base": "0x4007e000",
+      "size": "0x00001000",
+      "args": {
+        "init": {
+          "0x0": "0x01030000"
+        }
+      }
+    },
+    {
+      "name": "rcm",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "regfile",
+      "base": "0x4007f000",
+      "size": "0x00001000",
+      "args": {
+        "init": {
+          "0x0": "0x82"
+        }
+      }
+    },
+    {
+      "name": "pmc",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "regfile",
+      "base": "0x4007d000",
+      "size": "0x00001000",
+      "args": {
+        "init": {
+          "0x0": "0x00040010"
+        }
+      }
+    },
+    {
+      "name": "porta",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "port",
+      "base": "0x40049000",
+      "size": "0x00001000",
+      "args": {
+        "init": {
+          "0x0": "0x742",
+          "0x4": "0x743",
+          "0x8": "0x743",
+          "0xc": "0x743",
+          "0x10": "0x743",
+          "0x14": "0x41"
+        }
+      }
+    },
+    {
+      "name": "portb",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "port",
+      "base": "0x4004a000",
+      "size": "0x00001000"
+    },
+    {
+      "name": "portc",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "port",
+      "base": "0x4004b000",
+      "size": "0x00001000"
+    },
+    {
+      "name": "portd",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "port",
+      "base": "0x4004c000",
+      "size": "0x00001000"
+    },
+    {
+      "name": "porte",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "port",
+      "base": "0x4004d000",
+      "size": "0x00001000"
+    },
+    {
+      "name": "gpio",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "gpio",
+      "base": "0x400ff000",
+      "size": "0x00001000"
+    },
+    {
+      "name": "uart0",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "uart",
+      "base": "0x4006a000",
+      "size": "0x00001000",
+      "irq": 31
+    },
+    {
+      "name": "uart1",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "uart",
+      "base": "0x4006b000",
+      "size": "0x00001000",
+      "irq": 33
+    },
+    {
+      "name": "uart2",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "uart",
+      "base": "0x4006c000",
+      "size": "0x00001000",
+      "irq": 35
+    },
+    {
+      "name": "uart3",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "uart",
+      "base": "0x4006d000",
+      "size": "0x00001000",
+      "irq": 37
+    },
+    {
+      "name": "uart4",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "uart",
+      "base": "0x400ea000",
+      "size": "0x00001000",
+      "irq": 66
+    },
+    {
+      "name": "uart5",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "uart",
+      "base": "0x400eb000",
+      "size": "0x00001000",
+      "irq": 68
+    },
+    {
+      "name": "pit",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "pit",
+      "base": "0x40037000",
+      "size": "0x00001000",
+      "irqs": [
+        48,
+        49,
+        50,
+        51
+      ]
+    },
+    {
+      "name": "rtc",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "regfile",
+      "base": "0x4003d000",
+      "size": "0x00001000",
+      "args": {
+        "init": {
+          "0x14": "0x1",
+          "0x18": "0xff",
+          "0x1c": "0x7"
+        }
+      }
+    },
+    {
+      "name": "spi0",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "regfile",
+      "base": "0x4002c000",
+      "size": "0x00001000",
+      "args": {
+        "init": {
+          "0x0": "0x4001",
+          "0xc": "0x78000000",
+          "0x10": "0x78000000",
+          "0x2c": "0x02000000"
+        }
+      }
+    },
+    {
+      "name": "spi1",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "regfile",
+      "base": "0x4002d000",
+      "size": "0x00001000",
+      "args": {
+        "init": {
+          "0x0": "0x4001",
+          "0xc": "0x78000000",
+          "0x10": "0x78000000",
+          "0x2c": "0x02000000"
+        }
+      }
+    },
+    {
+      "name": "spi2",
+      "plugin": "../plugins/lib/kinetis.lua",
+      "model": "regfile",
+      "base": "0x400ac000",
+      "size": "0x00001000",
+      "args": {
+        "init": {
+          "0x0": "0x4001",
+          "0xc": "0x78000000",
+          "0x10": "0x78000000",
+          "0x2c": "0x02000000"
+        }
+      }
+    }
+  ]
+}

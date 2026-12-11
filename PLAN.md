@@ -9482,6 +9482,453 @@ and are kept, so they have gaps.
   (`stm32wba`, M33) matched `stm32wb` (M4), the LPC11U6x/E6x (`lpc11u6`,
   `lpc11e6`, M0+) `lpc11` (M0); added, with a machine_file.zig test of
   those names beside the WB55/WB15/LPC1114/LPC11U37 that keep theirs.
+
+  *Design, the next families (2026-12-11): the STM32WB and STM32U5
+  first; then Kinetis K64F and SAM3X, GD32, ADC and bxCAN, each with its
+  own design paragraph here before its first commit.* The order is the
+  user's; a family is committed on its own with its check, and one that
+  cannot be checked to the end is left out, not half done. What a family
+  is, as the first three: its entry and models in plugins/lib/
+  manifest.json, the models in plugins/lib (new branches beside the
+  existing families', which keep their code paths), scaffold naming the
+  family from an SVD device and from an image, a pinned firmware image to
+  its console on scaffold's first round with no hand edits, its cases in
+  tests/firmware/library_check.py (the gate's `library` check), a unit
+  test of the shipped manifest (modellib.zig) and of each new model
+  (lua_plugin.zig), docs/model-library.md's table. Register layouts are
+  read from the vendor's CMSIS device header at the pinned commit (the
+  struct offsets and the `_Pos` definitions) and reset values from the
+  vendor's SVD; where a shared STM32 model is reused the header is what
+  says the layout matches, per register, not the family's name. The
+  existing families must not move: the library check's existing cases
+  as before, and for each touched shared model a register-for-register
+  comparison of old and new plugins on the existing examples (--mmio-log
+  windows identical).
+  **STM32WB** (the WB55: Cortex-M4 application core; RM0434). Family
+  `stm32wb`, matched by `stm32wbxx` (the HAL's file names), `stm32wb5`,
+  `stm32wb3` and `stm32wb1` (SVD devices `STM32WB55_CM4`...): not the
+  bare `stm32wb`, which is also a prefix of the STM32WB0x (another chip,
+  Cortex-M0+) and the STM32WBA (Cortex-M33, the U5's register
+  generation). No family map (the segments' flash and SRAM1 and the STM32
+  boot alias are right). Models at the WB55's bases: `rcc` family `wb` --
+  the L4's offsets for CR, CFGR, PLLCFGR, BDCR, CSR and CRRCR (stm32wb55xx.h),
+  but CFGR's HPREF/PPRE1F/PPRE2F (16-18) and EXTCFGR's (0x108) SHDHPREF/
+  C2HPREF (16, 17) prescaler-applied flags always set (HAL_RCC_ClockConfig
+  waits on each), CSR's LSI2RDY (3) following LSI2ON (2), the SVD's reset
+  values (CR 0x61 with MSIRDY, CFGR 0x00070000, PLLCFGR 0x22040100, SMPSCR
+  0x301, HSECR 0x30, EXTCFGR 0x00030000), no PLLSAI2 -- so a branch of its
+  own, not args on `l4`; `pwr` the L4's (CR1, SR2 at the same offsets and
+  bits: VOSF, REGLPF) with the WB's CR5 at 0x1c left as storage; `flash`
+  the L4's layout (KEYR 0x08, SR 0x10, CR 0x14, LOCK 31) with ACR's reset
+  0x600 as args, at 0x58004000; GPIO v2 (A-E, H) at 0x48000000; USART1
+  and LPUART1 (v2: the same CR1-PRESC offsets); TIM1/2/16/17; the channel
+  DMA (`dma_ch`) with a third way to name a channel's request, the WB's
+  DMAMUX1 (`args.mux`: the DMA's first DMAMUX channel, 0 for DMA1, 7 for
+  DMA2; the request id from the `dmamux` model's CxCR, answered by the
+  USARTs' `dma_rx`/`dma_tx` ids as on the H7), seven lines; `dmamux`;
+  I2C v2, SPI v2; EXTI, SYSCFG as storage. The second core (the radio's
+  Cortex-M0+), IPCC and HSEM are not modelled: a BLE or Thread
+  application stalls where it waits for CPU2, and the manifest says so.
+  Reference: STM32CubeWB v1.25.0 (30b9c8a5) P-NUCLEO-WB55.Nucleo examples
+  built unchanged as their STM32CubeIDE projects list them, pinned as the
+  H7's; QEMU has no WB machine and there is no board here, so the
+  reference is each example's own console and verdict: UART_Printf (MSI
+  and the PLL to 64 MHz, USART1, printf to its "Test finished
+  successfully" line), UART_HyperTerminal_DMA (USART1 through DMA1 and
+  DMAMUX1: banner, ten characters echoed, its LEDs from --mmio-log),
+  HAL_TimeBase_TIM (TIM17 as the HAL tick: PSC and ARR from the clock
+  tree read back, the interrupt's period). With ST's own SVD
+  (STM32WB55_CM4.svd from modm-io/cmsis-svd-stm32 at e79021ac, Apache-2.0:
+  cmsis-svd-data has no WB), which names FLASH `Flash`, the ADC `ADC` and
+  SYSCFG `SYSCFG_VREFBUF`.
+  **STM32U5** (the U575/U585: Cortex-M33; RM0456). A new register
+  generation, nothing taken from the L4 by name. Family `stm32u5` with a
+  memory map (2 MiB flash, SRAM1-3 768 KiB at 0x20000000, SRAM4 16 KiB at
+  0x28000000). The examples are built without TrustZone, so everything is
+  at the non-secure aliases (0x4xxxxxxx); the secure aliases (0x5xxxxxxx),
+  GTZC and a TrustZone image are out of scope. `rcc` family `u5` (CR's
+  MSIS/MSIK/HSI16/HSI48/SHSI/HSE/PLL1-3 ready bits following their
+  enables, ICSCR1's reset ranges, CFGR1 at 0x1c with SWS following SW,
+  PLLnCFGR/DIVR as storage, BDCR at 0xf0 with LSERDY, LSESYSRDY and
+  LSIRDY following); `pwr` family `u5` (VOSR: VOSRDY set, BOOSTRDY
+  following BOOSTEN; SVMSR: ACTVOSRDY set, ACTVOS following VOSR.VOS, REGS
+  following CR3.REGSEL -- what HAL_PWREx_ControlVoltageScaling and
+  HAL_PWREx_ConfigSupply wait on); `flash` family `u5` (ACR; NSKEYR 0x08,
+  NSSR 0x20, NSCR 0x28 with LOCK 31 in the existing key code; the secure
+  registers as storage); GPIO v2 (A-I) at 0x42020000; USART1-3, UART4/5,
+  LPUART1 (v2 offsets, checked against stm32u575xx.h); TIM1-8/15-17;
+  ICACHE (CR as written, SR not busy: HAL_ICACHE_Enable/Disable); EXTI
+  (the U5's own layout) and SYSCFG as storage; I2C v2. Not: GPDMA/LPDMA
+  (a new linked-list DMA), the U5's SPI (the H7's generation), ADC, OTG.
+  Reference: STM32CubeU5 v1.9.0 (d88042df) examples as their STM32CubeIDE
+  projects list them: STM32U575I-EV UART_Printf (SMPS supply, range 1 with
+  the booster, MSI and PLL1 to 160 MHz, ICACHE, USART1, printf) and
+  NUCLEO-U575ZI-Q HAL_TimeBase_TIM (TIM7 as the HAL tick); QEMU has no U5
+  machine, so the reference is again the example's console and the HAL's
+  own arithmetic; cmsis-svd-data's STM32U575.svd at the pin.
+  Staging: this design; the WB; the U5; then the next design.
+
+  *Done, the STM32WB (2026-12-11).* As designed. Family `stm32wb` (24
+  instances on scaffold's first round); in stm32.lua `rcc` and `pwr`
+  family `wb`, and `dma_ch`'s `args.mux` (a channel's request from its
+  DMAMUX1 channel, the stream DMA's lookup); FLASH is the `l4` layout
+  with the WB's ACR reset as args; GPIO, USART, TIM, I2C, SPI and DMAMUX
+  are the existing models, each after its struct in stm32wb55xx.h was
+  compared field by field with the header of a family that already uses
+  it (USART, I2C, DMAMUX_Channel: the H7's, equal; GPIO, DMA,
+  DMA_Channel: the F0's, equal; SPI: the F0's less I2S; TIM: the H7's
+  core registers at the same offsets, OR/AF1/AF2 instead of TISEL, left
+  as storage). The WB branch is needed, not a convenience: with the
+  `l4` RCC and PWR in the same machine UART_Printf prints nothing
+  (HAL_RCC_ClockConfig waits on HPREF). The reference: the examples' own
+  consoles and verdicts, QEMU having no WB board -- wb-printf (the two
+  lines, stop at the end marker), wb-uart-dma (banner, ten characters
+  echoed, "Example Finished", LED2 on and LED3 never from --mmio-log;
+  also on machines/nucleo-wb55rg.json), wb-timebase (TIM17: PSC 63, ARR
+  999, an interrupt every 64000 instructions) in library_check.py, on
+  scaffold's first round with ST's SVD; from the image alone scaffold
+  names the family too (`stm32wbxx`, 12 times). build_library.sh pins
+  the Cube's files, three submodule tarballs, the SVD and each ELF; two
+  clean builds in different directories gave the same bytes. The existing
+  families did not move: the H7's, F0's and L0's examples, the G474 and
+  P2IM PLC and CNC on scaffold's first round with the base commit's
+  plugins/lib and with the new one gave byte-identical machine files,
+  consoles, stops and --mmio-log over 0x40000000-0x60000000 (3.2M lines
+  for the H7's DMA example at the gate's budget). Unit tests: the WB RCC,
+  PWR and the DMA through DMAMUX1 (lua_plugin.zig), the shipped
+  manifest's WB (modellib.zig: ST's SVD names; the WB0x and WBA are not
+  this family). Not done: CPU2, IPCC, HSEM (out of scope, as designed);
+  EXTI is storage (the WB's layout is not the `exti` model's), so
+  BSP_PB_Init's interrupt never fires; no ADC model. Findings: (1) ST's STM32WB55_CM4.svd gives AHB1ENR the
+  reset 0x100 (the L4's FLASHEN; stm32wb55xx.h has no such bit: 0 in the
+  model) and TIM16/TIM17 no interrupt (the manifest's are used, as for
+  the L0); (2) stm32.lua's header said the `l4` RCC and PWR covered the
+  WB, which they do not: corrected.
+
+  *Done, the STM32U5 (2026-12-11).* As designed, with one design call
+  wrong again: scaffold did need code. Family `stm32u5` with its memory
+  map (36 instances on the first round); in stm32.lua `rcc`, `pwr` and
+  `flash` family `u5`, each from stm32u575xx.h's struct and `_Pos`
+  definitions (nothing shared with the L4 by name); ICACHE a register
+  file with the SVD's resets and SR reading "invalidation done"; GPIO,
+  USART, TIM and I2C the existing models after the struct comparison
+  with the H7's header (USART and I2C: equal but for a new AUTOCR; GPIO:
+  HSLVR and SECCFGR added; TIM: CR1..ARR at the same offsets, the
+  CCR5/CCR6/CCMR3/DCR/DMAR the model only stores moved; SPI: the H7's
+  struct, which no model here has -- left out). Reset values are the
+  SVD's less the bits the U575's header does not define. The scaffold
+  fix: from the image alone (no SVD, no --cpu) scaffold took the
+  default Cortex-M4, and the machine did not load -- `BadMemoryMap
+  (gpioa)`, the U5's GPIO at 0x42020000 being inside an M4's bit-band
+  alias. Now, with neither --cpu, --arch nor an SVD, an M-profile image
+  of a family whose name cpuAlias knows gets that core (stm32u5: the
+  M33). This changes what scaffold writes for the other families' images
+  without an SVD too, on purpose. Every family whose result changed
+  (each got `cortex-m4`, `armv7m` before; `scaffold IMAGE --family F` on
+  one M-profile ELF, listed from the run): stm32f1 and stm32f2
+  cortex-m3; stm32f7 and stm32h7 cortex-m7; stm32f0 cortex-m0 and
+  stm32l0 cortex-m0+ (armv6m); stm32u5 cortex-m33 (armv8m.main); nrf51
+  cortex-m0 and rp2040 cortex-m0+ (armv6m); and, since the proofreading
+  added its alias, sam3x cortex-m3. Unchanged, M4s either way: stm32f4,
+  stm32l4, stm32g4, stm32wb, nrf52, k64f, and mps2 (no alias: the
+  default). The other families are not Cortex-M. The gate's image-only
+  targets, P2IM PLC and CNC, are F4s and their machine files are
+  byte-identical. A
+  scaffold.zig test (failing first: `cortex-m4` for `--family stm32u5`)
+  covers the rule and that --cpu and --arch still win. The reference:
+  the examples' consoles and the HAL's arithmetic, QEMU having no U5
+  board -- u5-printf (also on machines/nucleo-u575zi-q.json),
+  u5-printf-image (no SVD: the family from the image, the M33 from the
+  family) and u5-timebase (TIM7: PSC 159, ARR 999, an interrupt every
+  160000 instructions) in library_check.py. build_library.sh pins the
+  Cube's files, four submodule tarballs, the SVD and each ELF (two clean
+  builds, the same bytes). The existing families' runs are again
+  byte-identical with the base commit's plugins/lib and the new one (the
+  same eleven cases). Unit tests: the U5 RCC, PWR and FLASH
+  (lua_plugin.zig), the shipped manifest's U5 (modellib.zig). Not done:
+  TrustZone (the secure aliases, GTZC), GPDMA/LPDMA (so no UART over
+  DMA), SPI, the ADCs, OTG; EXTI is storage; OPTKEYR/SECKEYR. Findings:
+  cmsis-svd-data's STM32U575.svd carries reset bits the U575 does not
+  have (CFGR2 0x6000, AHB1ENR bit 21, AHB2ENR2 bit 31: other U5 parts')
+  and writes its interrupt numbers with leading zeros (`009`); the
+  first round uses the manifest's.
+
+  *Design, the Kinetis K64F (2026-12-11).* The first non-ST Cortex-M
+  family with byte-wide registers, so a file of its own,
+  plugins/lib/kinetis.lua, and nothing shared with stm32.lua. The
+  reference is cmsis-svd-data's MK64F12.svd (NXP's, the pinned commit)
+  for offsets, reset values and interrupt numbers, the K64 reference
+  manual (K64P144M120SF5RM) for behaviour, and what the P2IM unit tests'
+  RIOT images (frdm-k64f, already in firmware/images/fuzzware) do with
+  the registers; QEMU has no Kinetis K board. Models: `mcg` (S following
+  C1.CLKS/IREFS, C2.EREFS0/IRCS, C5.PLLCLKEN0 and C6.PLLS at once: what
+  kinetis_mcg_init's mode walk FEI -> FBE -> PBE -> PEE waits on),
+  `uart` (the K-series UART, not the LPUART: C2's enables, S1's
+  TDRE/TC/RDRF, D, console input by console_rx.lua's poll, the RX_TX
+  interrupt), `gpio` (PDOR and its set/clear/toggle, PDIR, PDDR), `port`
+  (the pin control registers as storage, the interrupt flags reading
+  clear), `pit` (four down counters with LDVAL latched at the enable or
+  the reload, TFLG, the chain bit RIOT's timer uses for its prescaler
+  channel, an interrupt per channel; one bus clock is one instruction,
+  the convention of the STM32 timers), and `regfile` for SIM, WDOG (the
+  unlock sequence and the disable are writes nothing answers), OSC,
+  SMC, RCM, PMC. The family `k64f` matches the SVD's `MK64F12` and
+  RIOT's board string `frdm-k64f`, with the part's memory (1 MiB flash
+  at 0, SRAM_L below 0x20000000, SRAM_U above). The peripheral bit-band
+  alias RIOT sets the clock gates through is the engine's already.
+  Gate cases from the P2IM unit tests, each run to what its ground
+  truth (groundtruth.csv) names as the pass, without a fuzzer: the
+  console text of K64F-RIOT-USART, K64F-RIOT-USART-Read with console
+  input reaching `_pop`, K64F-RIOT-GPIO, K64F-RIOT-TIMER's PIT
+  programming (its `timerCB` cannot fire: the test sets channel 1 of a
+  one-channel timer, and timer_set returns -1). Not in this stage: the
+  LPTMR and RTC, I2C, SPI (DSPI), FTM (PWM), the ADC, the flash
+  controller, USB, Ethernet -- the images for those are fuzzing targets
+  that need a device on the bus.
+
+  *Done, the Kinetis K64F (2026-12-11).* As designed, plus two storage
+  blocks the images made necessary (the gate's machines fault on an
+  unmapped access): the RTC (board_init sets CR's oscillator enable) and
+  the DSPIs (RIOT's periph_init initialises SPI0 in every image), both
+  registers only and said so in the manifest. plugins/lib/kinetis.lua:
+  `mcg`, `uart`, `gpio` (one model for the five ports of the one page),
+  `port`, `pit`, `regfile`; family `k64f` (24 instances on the first
+  round); machines/frdm-k64f.json; firmware/build_library.sh k64f
+  fetches the pinned MK64F12.svd (no image is built: the P2IM unit
+  tests' are in firmware/images/fuzzware). The reference is the SVD and
+  the manual, and the firmware: RIOT's UART divisor (SBR 32, BRFA 18) is
+  115200 baud of 60 MHz and its PIT prescaler 59999 is 1 kHz of the 60
+  MHz bus clock, which is the clock tree its MCG walk asks for. Gate
+  cases (library_check.py): k64-usart (the whole console, main's end;
+  also on the shipped machine), k64-usart-image (the raw .bin, no SVD:
+  the family from `frdm-k64f`), k64-usart-read (ten bytes, ten RX_TX
+  interrupts), k64-gpio, k64-timer. Unit tests: the models
+  (lua_plugin.zig, two tests: the PIT's reload latch, chaining, MDIS and
+  late-delivered ticks on its own), the manifest (modellib.zig). The PIT
+  test found two bugs in the model before any firmware ran it: a
+  chained channel's base drifted by its phase at every tick of the
+  channel before, and rescheduling every channel on any write lost a
+  tick due at that very instruction; the model now keeps a channel's
+  base and timer unless the change touches it. Of the nine K64F unit
+  tests four are gate cases; the others cannot pass without what the
+  fuzzer supplies and are not claimed: GPIO_INT (a pin edge), ADC (no
+  model: kinetis_adc_calibrate waits on ADC0), SPI and I2C (a device),
+  PWM (FTM0, no model). Findings: (1) the K64F ELFs carry `mk64f` 95
+  times in their debug strings, so the family is found without an SVD;
+  the raw .bin has only RIOT's board name, which is why `frdm-k64f` is a
+  match string; (2) for a raw image scaffold's memory comes from the
+  base finder and the stack pointer (16 KiB of RAM here), not the
+  family's map -- enough for these images, but a family with a map
+  could give it to raw images too (not changed: outside this item's
+  tests).
+
+  *Design, the SAM3X (2026-12-11).* The Arduino Due's part, the same way
+  as the K64F: plugins/lib/sam3x.lua from Atmel's ATSAM3X8E.svd
+  (cmsis-svd-data, the pinned commit) and the SAM3X/SAM3A datasheet
+  (Atmel-11057), checked by the P2IM unit tests' RIOT (`arduino-due`)
+  and Arduino-core images; QEMU has no SAM3 board. The SAM style is a
+  status register with a write-1 set and a write-1 clear register, so
+  the models are tables of those: `pmc` (SR computed at once from MOR,
+  PLLAR, UCKR and SCSR: what RIOT's cpu_init and CMSIS's SystemInit
+  wait on; MOR behind its key), `uart` (the UART and the USARTs'
+  asynchronous mode share their first registers: TXRDY only while the
+  transmitter is enabled, console input by the poll, SR & IMR), `pio`,
+  `tc` (three channels a block on the divided master clock, the compare
+  flags and interrupts, and the one piece of signal routing RIOT's timer
+  needs: a channel clocked by another's TIOA, toggled at its RC
+  compare, through BMR), `regfile` for the system controller's page
+  (WDT's disable), EFC, CHIPID, the bus matrix and the ADC registers an
+  Arduino init() writes. Family `sam3x` by the SVD's `ATSAM3X` or RIOT's
+  `arduino-due` (an Arduino-core image names nothing: the SVD or
+  --family), flash at 0x00080000 and the two SRAMs as one region. Gate
+  cases at each test's ground truth where no fuzzer is needed: RIOT's
+  USART, USART-Read, GPIO and TIMER (whose callback does fire here: the
+  SAM3 timer has the channel the test sets), the Arduino core's Serial
+  and GPIO. Not in this stage: SPI, TWI, PWM, the ADC and DAC
+  conversions, the PDC, pin interrupts.
+
+  *Done, the SAM3X (2026-12-11).* As designed: plugins/lib/sam3x.lua
+  (`pmc`, `uart`, `pio`, `tc`, `regfile`), family `sam3x` (19 instances
+  on the first round), machines/arduino-due.json,
+  firmware/build_library.sh sam3x for the pinned SVD (no image is
+  built). The reference is the SVD, the datasheet and the firmware's
+  arithmetic: RIOT's BRGR 45 is 115200 baud and the Arduino sketch's 546
+  is 9600 of the 84 MHz the PMC walk sets up; RIOT's RC 21000 on MCK/2,
+  toggling TIOA1, is a rising edge every 84000 instructions, 1 kHz.
+  Gate cases (library_check.py), seven: sam3-usart (also on the shipped
+  machine), sam3-usart-image (raw .bin, the family by `arduino-due`),
+  sam3-usart-read, sam3-gpio, sam3-timer (TC0's interrupt exactly
+  8400000 instructions after the timer's start, SR read 0x10008 in the
+  handler: the test's `timerCB`, its ground truth), sam3-arduino-serial
+  (console "0840"), sam3-arduino-gpio. Unit tests: PMC/UART/PIO and the
+  TC (lua_plugin.zig), the manifest (modellib.zig). Model choices where
+  the datasheet leaves room, each said in the file's header: PMC_SR's
+  MOSCRCS reads set at reset (the RC oscillator is on; the SVD's reset
+  value has it clear), PIO_PSR resets to 0 (the SVD gives none), a TC
+  compare register at 0 matches at every wrap, and a chained channel's
+  first count comes one full period after its start (the half period of
+  TIOA's phase is not kept). Of the seventeen SAM3X unit tests six are
+  gate cases (seven cases with the raw-image one); not claimed: both GPIO_INT (a pin edge), both ADC,
+  both DAC, both PWM, both SPI, the Arduino I2C (no model or a device
+  needed), and ARDUINO-SAM3-Serial's *write* ground truth -- the
+  transmit ring buffer's drain in the interrupt handler -- which an
+  instant transmitter (TXRDY always set while enabled) never takes: the
+  sketch's bytes go out directly. Findings: (1) the manifest has no
+  per-instance size (a `"size"` on an instance is ignored, silently):
+  CHIPID, 0xc0 bytes between the UART and EFC0, had to be a model of
+  its own, and scaffold's note counted it "left out" until then -- a
+  per-instance size, or an error for the unknown key, would be better
+  (not changed here); (2) an Arduino-core image carries no family
+  string at all, so without an SVD the family must be given.
+
+  *Design, the GD32F10x, the ADC and bxCAN (2026-12-11).* The GD32F103
+  is sold as the STM32F103's equal, and gd32f10x_*.h against stm32f1xx.h
+  bears it out register by register for everything the F1's models
+  implement: so no new model, a family (`gd32f1`, matched by "gd32f10")
+  whose manifest entries put GigaDevice's names (RCU, FMC, PMU, TIMERx;
+  instances from 0) on the `f1` models, each entry saying where the part
+  differs. The reference is GigaDevice's header and the firmware library
+  running: QEMU has no GD32F1. No pinned source has GigaDevice's examples
+  (the PlatformIO SPL package has the library only), so the image is
+  ladybug's own main under the vendor's startup, SystemInit and library
+  -- said in the docs. The ADC: none of the STM32 families had one. One
+  model, `adc`, with the F1's layout (also the GD32's) and the F2/F4's
+  (three ADCs and the common registers in a page); the newer ADC (ADRDY,
+  ADSTART: F0, L0, L4, G4, H7, WB, U5) is another model and is not in
+  this item. bxCAN's `can` goes to the families whose parts have bxCAN at
+  0x40006400 with four vectors (F7, L4, GD32F10x); not the F0 (one
+  vector for the four lines).
+
+  *Done (2026-12-11).* **GD32F10x**: family `gd32f1`, ten manifest
+  entries on stm32.lua's models, no model code. Where it differs from the
+  STM32F1, exactly: (1) names only -- every register the models implement
+  is at the STM32F1's offset with the STM32F1's bits (RCU CTL/CFG0/BDCTL/
+  RSTSCK, PMU, FMC WS/KEY0/STAT0/CTL0/ADDR0, GPIO, USART, TIMER, I2C,
+  SPI, CAN, ADC), instances numbered from 0. How far that was compared:
+  the register maps of all of them; the bit definitions of RCU, PMU,
+  USART and ADC; I2C, SPI, CAN, TIMER, GPIO and FMC by their maps and
+  not bit by bit, and the images drive only GPIO and TIMER of those;
+  (2) RCU_CFG0 has PLLMF[4]
+  (bit 27; 29 on a connectivity part), ADCPSC[2] (28) and a two-bit USBD
+  prescaler, and there is RCU_DSV (0x34): storage, read back -- the
+  library's 108 MHz SystemInit (PLL x27) and rcu_clock_freq_get work on
+  it; (3) FMC has WSEN (0xfc) and PID (0x100), not modelled (read 0),
+  and the GD32F10x needs no flash wait states (nothing depends on it);
+  (4) the ADC's OVSAMPCTL (HD parts and later) is not modelled. Images:
+  `firmware/build_library.sh gd32f1` builds gd32f1/usart_timer.elf and
+  adc.elf (pinned hashes; the library's files pinned in
+  firmware/library/gd32f1/SHA256SUMS). Gate: gd32-usart-timer and
+  gd32-adc, both from the image alone, asserting cortex-m3. No
+  machines/ file: the family is not one board. **ADC**: `adc` in
+  stm32.lua, wired for stm32f1 (ADC1, ADC3), gd32f1 (ADC0, ADC2) and
+  stm32f2/f4 (ADC1-3 as one page); a unit test per layout. Under real
+  firmware: the GD32 library (gd32-adc) and P2IM's two STM32F103 tests
+  (f103-arduino-adc, f103-nuttx-adc -- NuttX's driver relies on RM0008's
+  "1 written to a set ADON starts a conversion", which the model has).
+  The F4 layout was unit-tested only (RM0090 and the header) until
+  round 2 of the proofreading, below, added STM32CubeF4's two examples
+  (and a DMA entry for the F1 and the GD32, an eleventh). library_check.py's cases can now name a
+  family and set a model's arguments. **bxCAN**: stm32f7 (28 banks) and
+  stm32l4 (14) added to stm32.bxcan, gd32f1.can; a modellib test for the
+  wiring and for its absence on the FDCAN families. No F7, L4 or GD32
+  CAN image is in the gate: the model's behaviour is FT-12's F407 check.
+
+  *Left in FT-7 (2026-12-11):* the GD32F4xx (its RCU and PMU differ from
+  the STM32F4's in more than names: not started); a DMA for the F2/F4
+  (the stream DMA with CHSEL, no DMAMUX) and with it the ADC's; the
+  newer STM32 ADC
+  for F0/L0/L4/G4/H7/WB/U5, and an ADC for the K64F and the SAM3X
+  (K64F-RIOT-ADC spins in kinetis_adc_calibrate reading ADC0 at
+  0x4003b000; SAM3-RIOT-ADC and ARDUINO-SAM3-ADC are ready-made images);
+  the F1's ADC2 (it shares ADC1's vector, and two instances on one line
+  are not ORed); the F0's CAN. Finding: scaffold's default RAM for an
+  image-only STM32F1 leaves NUTTX-F103-ADC storing just under 0x20005000
+  outside it (logged as unmapped; the test still passes) -- scaffold's
+  sizing, not changed here.
+
+  *Proofreading (2026-12-11).* Six findings, each fixed with its test
+  first. (1) Bug, the Kinetis PIT: a channel's base never moved on an
+  ordinary expiry, so a new LDVAL written after the first period loaded
+  at the wrong instruction (LDVAL 99, then 69 at t=950: expiries at
+  1000, 1010, 1080 for 1000, 1070, 1140). The tick now moves the base to
+  the period under way and loads a new LDVAL at the first expiry after
+  its write, late ticks included; a unit test does it in the tenth
+  period and late. (2) Gap: cpu_aliases had no SAM3 (nor the K64F by
+  name), so the family-to-core rule gave an image-only SAM3X the default
+  M4 against machines/arduino-due.json's M3. `atsam3`/`sam3` and
+  `mk64f`/`k64f` added; sam3-usart-image and k64-usart-image assert the
+  cpu as u5-printf-image did. (3) Gap: the SAM3X TC ignored CMR's
+  CPCSTOP and CPCDIS, so a one-shot was periodic. Implemented: the first
+  RC compare stops (or disables) the clock, by the same arithmetic from
+  a tick or a read; unit test. (4) The U5's Done paragraph understated
+  the scaffold change: it now lists every family (above). (5) BMR's
+  TC2XC2S: the model had the datasheet's block diagram (2, 3 = TIOA0,
+  TIOA1); the datasheet's field table, the SVD and Atmel's header
+  (sam3xa component_tc.h) say TIOA1, TIOA2. The model was turned to the
+  header (round 2, below, turned it back: unresolved). (6) Minor: the
+  PIT's MCR bit 2 reads 1 after a write too (set in the SVD's reset
+  value, no field; the manual was not at hand -- the SVD is the source);
+  the Kinetis UART's S2 flags (RXEDGIF, LBKDIF: w1c; RAF: read-only)
+  read 0 instead of what was written; the U5's ICACHE is a model of its
+  own (`icache`): CACHEINV a command that reads 0, BSYENDF set by an
+  invalidation and cleared through FCR; the WB RCC's sleep-mode enables
+  reset to ST's SVD values, both cores'. Unit tests for each.
+
+  *Proofreading, round 2 (2026-12-11).* Of 3643646..82da3a5; the PIT,
+  the TC's stop, the F1 ADC, the GD32 header comparison, the bxCAN
+  wiring, the WB resets and ICACHE were found sound. (1) Bug: the F4
+  ADC's CCR kept reserved bit 12 and dropped DDS (13); the mask is the
+  SVD's fields now (0x00c3ef1f). Unit test. (2) Bug: a TC channel
+  clocked through BMR by another's TIOA went on counting after that
+  one's CPCSTOP, until the next access, and froze at "now". t_sync now
+  accounts a clock source first and what it clocks only up to the
+  source's stop. Unit test (the proofreader's: 25 at t=1000, now 0).
+  Finding, not changed: the model counts a rising edge of a toggling
+  TIOA per two periods from the start, so the one toggle before a
+  CPCSTOP gives no edge where the part, if TIOA starts low, would give
+  one. (3) TC2XC2S is **unresolved**, and the file's header and the
+  manifest now say so instead of "fixed". The sources: 2, 3 = TIOA1,
+  TIOA2 in the SAM3X's header and SVD and in the sam3n/3s/3u/first
+  sam4s headers (ArduinoCore-sam 790ff2c); TIOA0, TIOA1 in the
+  datasheet's block diagram and in Atmel's later headers for the same
+  block (ASF 68cddb4: sam4e, samg55, same70, samv71). The datasheet's
+  field text was not re-read (no pinned copy). The model follows the
+  diagram and the later headers, because the other reading clocks
+  channel 2 from its own output and breaks the other two fields'
+  pattern; a SAM3X would settle it. Round 1's test turned with it. (4)
+  The ADC has a fuzz source: `"source": "fuzz"` takes each sample from
+  dev:fuzz_input (the default stream; FT-5's named streams are the bus
+  devices', and no MMIO model of the library declares one -- the usart's
+  rx "fuzz" is the precedent followed). f103-arduino-adc-fuzz and
+  f103-nuttx-adc-fuzz run `emu --input` on fixed bytes and assert the
+  readings printed are the input's, in order; `ladybug fuzz` feeds the
+  same stream, and was not run as a campaign here. DMA: implemented for
+  the F1 layout -- the ADC is a DMA peer (args.dma) and stm32f1.dma /
+  gd32f1.dma wire DMA1 as `dma_ch` with channel 1 on it; unit test, no
+  image. Not for the F4: its stream DMA model (`dma`) resolves requests
+  through a DMAMUX only and no F2/F4 DMA is wired; the manifest says so,
+  and a scan with DMA set overruns as an unserved request would. (5)
+  The F4 layout with EOCS gives an EOC per channel (one every
+  args.period instructions) and sets OVR when a conversion is done with
+  the last unread (EOCS or DMA), stopping until OVR is cleared; OVRIE.
+  Unit test. And real firmware: STM32CubeF4 v1.28.1's
+  ADC_RegularConversion_Polling and _Interrupt for the STM324xG-EVAL
+  (`firmware/build_library.sh stm32f4`, pinned), gate cases
+  f4-adc-polling and f4-adc-interrupt on the ADC page's access log.
+  Both examples set EOCSelection DISABLE and no scan, so the EOCS scan
+  and OVR have the unit test only. (6) gd32-stripped: the same program
+  without its banner, stripped, gets no family alone and the right
+  machine with --family gd32f1; the docs say when detection works. The
+  gd32-adc case's comment separates the model's values echoed from what
+  the firmware or the model decides, and adc.c now does the scanned
+  group of two with its interrupt that its header claimed (9). (7) The
+  gd32f1.* entries' Reference each say what was compared -- map only,
+  bits, or the library running -- and the can, fmc, i2c, pmu and spi
+  headers are pinned in firmware/library/gd32f1/SHA256SUMS. (8) TIM5
+  (stm32f1) and TIMER4 (gd32f1) at 0x40000c00, interrupt 50, wired;
+  manifest test. (10) "the F4's overrun flag" gone from the F1 entries.
+  (11) The PIT's CVAL applies a pending LDVAL from the time, not from
+  the tick's delivery (79 for 49 with the tick 30 late). Unit test.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

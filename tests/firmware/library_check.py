@@ -95,6 +95,83 @@ and STM32CubeL0 v1.12.4's examples as their SW4STM32 projects build them
                      MSI range 5 (PSC 1: the HAL's 2097152 / 1000000 - 1),
                      its interrupt every 2000 instructions
 
+And the STM32WB's (PLAN.md M33 FT-7), STM32CubeWB v1.25.0's P-NUCLEO-
+WB55.Nucleo examples as their STM32CubeIDE projects build them, with ST's
+own SVD. QEMU has no WB board:
+
+  wb-printf          UART_Printf: MSI and the PLL to 64 MHz (the prescaler
+                     flags HAL_RCC_ClockConfig waits on), USART1, printf to
+                     its "Test finished successfully" line
+  wb-uart-dma        UART_HyperTerminal_DMA: USART1 through DMA1's channels
+                     as DMAMUX1 selects them, its banner, ten characters
+                     echoed back and "Example Finished"; LED2 (PB0, active
+                     high) on, LED3 (PB1, the error) never; also on
+                     machines/nucleo-wb55rg.json
+  wb-timebase        HAL_TimeBase_TIM: TIM17 as the HAL tick, PSC 63 and ARR
+                     999 from the 64 MHz the HAL reads back, its interrupt
+                     every 64000 instructions
+
+And the STM32U5's (PLAN.md M33 FT-7), STM32CubeU5 v1.9.0's examples as
+their STM32CubeIDE projects build them (no TrustZone: the non-secure
+addresses), on the family's memory map. QEMU has no U5 board:
+
+  u5-printf          STM32U575I-EV UART_Printf: the SMPS supply and voltage
+                     range 1 with the booster (PWR's SVMSR and VOSR), MSI and
+                     PLL1 to 160 MHz, ICACHE, USART1, printf to its "Test
+                     finished successfully" line
+  u5-printf-image    the same from the image alone (no SVD): the family
+                     from its strings and the Cortex-M33 from the family --
+                     the default M4 cannot map the U5's GPIO at 0x42020000,
+                     inside its bit-band alias
+  u5-timebase        NUCLEO-U575ZI-Q HAL_TimeBase_TIM: TIM7 as the HAL tick,
+                     PSC 159 and ARR 999 from the 160 MHz the HAL reads
+                     back, its interrupt every 160000 instructions
+
+And the Kinetis K64F's (PLAN.md M33 FT-7; plugins/lib/kinetis.lua), the
+P2IM unit tests' RIOT images for the FRDM-K64F (firmware/fetch.sh), each
+run to what the tests' ground truth (groundtruth.csv) names as its pass,
+with no fuzzer: only what a faithful model reaches by itself. QEMU has no
+Kinetis K board; the SVD is NXP's MK64F12.svd:
+
+  k64-usart          K64F-RIOT-USART: the watchdog disabled, the MCG walked
+                     from FEI to PEE, UART0 at 115200 baud of the 60 MHz
+                     module clock, RIOT's banner and hello, main's end
+  k64-usart-image    the same from the raw .bin alone: the family from
+                     RIOT's board string
+  k64-usart-read     K64F-RIOT-USART-Read: ten console bytes, each by the
+                     RX_TX interrupt into stdio's buffer (the test's _pop)
+  k64-gpio           K64F-RIOT-GPIO: PTB22 set and cleared in turn through
+                     PSOR and PCOR, PTC6 read through PDIR
+  k64-timer          K64F-RIOT-TIMER: the PIT as RIOT's timer -- channel 0
+                     the prescaler (59999: 1 kHz of the 60 MHz bus clock),
+                     channel 1 chained to it; the test's timer_set names a
+                     channel the timer does not have, so its callback
+                     cannot fire and main ends
+
+And the SAM3X's (PLAN.md M33 FT-7; plugins/lib/sam3x.lua), the P2IM unit
+tests' images for the Arduino Due, RIOT's and the Arduino core's, the same
+way; the SVD is Atmel's ATSAM3X8E.svd:
+
+  sam3-usart         SAM3-RIOT-USART: the crystal, the PLL and the master
+                     clock switch on PMC_SR, the UART at 115200 baud of 84
+                     MHz, RIOT's banner and hello, main's end
+  sam3-usart-image   the same from the raw .bin alone: the family from
+                     RIOT's board string
+  sam3-usart-read    SAM3-RIOT-USART-Read: ten console bytes, each by the
+                     UART's interrupt (the test's _pop)
+  sam3-gpio          SAM3-RIOT-GPIO: PC28 set and cleared in turn, PB25
+                     read every round
+  sam3-timer         SAM3-RIOT-TIMER: TC0's channel 1 the 1 kHz prescaler
+                     (RC 21000 of MCK/2, toggling TIOA1), channel 0 counting
+                     its edges through BMR; timer_set's RB compare 100
+                     counts on, and its interrupt 100 * 84000 instructions
+                     after the timer starts: the test's callback
+  sam3-arduino-serial ARDUINO-SAM3-Serial (the Arduino core, 9600 baud):
+                     "123\n" parsed by Stream::parseInt through the receive
+                     interrupt's ring buffer, 255 - 123 printed in hex
+  sam3-arduino-gpio  ARDUINO-SAM3-GPIO: pin 13 (PB27) driven from pin 2
+                     (PB25) every loop
+
 Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
 images in firmware/images/agent-trial/; firmware/build_library.sh's).
 """
@@ -130,6 +207,14 @@ TARGETS = {
 
 
 LIB = os.path.join(IMG, "library")
+# The P2IM unit tests (fuzzware's copy), and the K64F's SVD.
+P2IM_UNIT = os.path.join(IMG, "fuzzware/01-access-modeling-for-fuzzing/p2im-unittests")
+K64_SVD = os.path.join(LIB, "k64f/MK64F12.svd")
+SAM3_SVD = os.path.join(LIB, "sam3x/ATSAM3X8E.svd")
+SAM3_HELLO = ["main(): This is RIOT! (Version: 2020.01-devel-1516-g3a29d)\nHello World!\n"
+              "You are running RIOT on a(n) arduino-due board.\nThis board features a(n) sam3 MCU.\n"]
+K64_HELLO = ["main(): This is RIOT! (Version: 2020.01-devel-1516-g3a29d)\nHello World!\n"
+             "You are running RIOT on a(n) frdm-k64f board.\nThis board features a(n) kinetis MCU.\n"]
 
 # name: (family's image, svd, boot ROM file or None, budget, lines the
 #        console must hold)
@@ -182,7 +267,262 @@ EXAMPLES = {
                                   "using keyboard :\n\r0123456789"]),
     "l0-timebase": (os.path.join(LIB, "stm32l0/timebase_tim.elf"), os.path.join(LIB, "stm32l0/STM32L0x3.svd"), None,
                     3_000_000, []),
+    "wb-printf": (os.path.join(LIB, "stm32wb/uart_printf.elf"), os.path.join(LIB, "stm32wb/STM32WB55_CM4.svd"), None,
+                  3_000_000, ["\n\r UART Printf Example: retarget the C library printf function to the UART\n\r",
+                              "** Test finished successfully. **"]),
+    # The example idles in a loop the run skips through: a small budget
+    # keeps the LEDs' --mmio-log (SysTick's entries are in it) short.
+    "wb-uart-dma": (os.path.join(LIB, "stm32wb/uart_dma.elf"), os.path.join(LIB, "stm32wb/STM32WB55_CM4.svd"), None,
+                    300_000, ["\n\r ****UART-Hyperterminal communication based on DMA****\n\r Enter 10 characters "
+                              "using keyboard :\n\r0123456789\n\r Example Finished\n\r"]),
+    "wb-timebase": (os.path.join(LIB, "stm32wb/timebase_tim.elf"), os.path.join(LIB, "stm32wb/STM32WB55_CM4.svd"), None,
+                    3_000_000, []),
+    "u5-printf": (os.path.join(LIB, "stm32u5/uart_printf.elf"), os.path.join(LIB, "stm32u5/STM32U575.svd"), None,
+                  3_000_000, ["\n\r UART Printf Example: retarget the C library printf function to the UART\n\r",
+                              "** Test finished successfully. **"]),
+    "u5-printf-image": (os.path.join(LIB, "stm32u5/uart_printf.elf"), None, None,
+                        3_000_000, ["\n\r UART Printf Example: retarget the C library printf function to the UART\n\r",
+                                    "** Test finished successfully. **"]),
+    "u5-timebase": (os.path.join(LIB, "stm32u5/timebase_tim.elf"), os.path.join(LIB, "stm32u5/STM32U575.svd"), None,
+                    3_000_000, []),
+    "k64-usart": (os.path.join(P2IM_UNIT, "K64F/K64F-RIOT-USART/K64F-RIOT-USART.elf"), K64_SVD, None, 300_000, K64_HELLO),
+    "k64-usart-image": (os.path.join(P2IM_UNIT, "K64F/K64F-RIOT-USART/K64F-RIOT-USART.bin"), None, None, 300_000, K64_HELLO),
+    "k64-usart-read": (os.path.join(P2IM_UNIT, "K64F/K64F-RIOT-USART-Read/K64F-RIOT-USART-Read.elf"), K64_SVD, None, 300_000,
+                       ["main(): This is RIOT!"]),
+    "k64-gpio": (os.path.join(P2IM_UNIT, "K64F/K64F-RIOT-GPIO/K64F-RIOT-GPIO.elf"), K64_SVD, None, 300_000,
+                 ["main(): This is RIOT!"]),
+    "k64-timer": (os.path.join(P2IM_UNIT, "K64F/K64F-RIOT-TIMER/K64F-RIOT-TIMER.elf"), K64_SVD, None, 300_000,
+                  ["main(): This is RIOT!"]),
+    # The GD32F10x (PLAN.md M33 FT-7): GigaDevice's firmware library under
+    # ladybug's own two applications (firmware/build_library.sh gd32f1),
+    # from the image alone -- the family by the banner's "GD32F10x". The
+    # console is what the library computes from the registers: 108 MHz
+    # through PLLMF's fifth bit, BAUD 0x3aa (108 MHz / 115200), TIMER1's
+    # 1 kHz updates against SysTick's 100 ms.
+    "gd32-usart-timer": (os.path.join(LIB, "gd32f1/usart_timer.elf"), None, None, 30_000_000,
+                         ["GD32F10x USART0: CK_SYS 108000000 AHB 108000000 APB1 54000000 APB2 108000000\r\n"
+                          "RCU_CFG0 082b040a BAUD 03aa\r\n100 ms of SysTick: TIMER1 99 updates\r\necho: hello\r\ntest finished\r\n"]),
+    # Family detection is by a "gd32f10" in the image: here the banner's
+    # own, and in any unstripped ELF of the library its file names in the
+    # symbol table. This build has neither (-DPLAIN, stripped): alone it
+    # must get no family and no library model; with --family gd32f1 the
+    # same console and core.
+    "gd32-stripped": (os.path.join(LIB, "gd32f1/usart_timer_stripped.elf"), None, None, 30_000_000,
+                      ["USART0: CK_SYS 108000000 AHB 108000000 APB1 54000000 APB2 108000000\r\n"
+                       "RCU_CFG0 082b040a BAUD 03aa\r\n100 ms of SysTick: TIMER1 99 updates\r\necho: hello\r\ntest finished\r\n"]),
+    # The ADC. Two kinds of assertion, kept apart. What the model was
+    # told, echoed (weak: it shows the value reaches the firmware through
+    # DR, no more): PA0 1000, PA1 3000 (the case's args), 1775 and 1489
+    # (the model's defaults for the internal channels). What the firmware
+    # or the model's behaviour decides (independent of those values'
+    # choice): the calibration's two waits end and CTL1 reads back 9e0001
+    # (ADCON, the trigger selection, TSVREN; RSTCLB and CLB gone); STAT 0
+    # before a conversion and 10 after a read (STRT left, EOC cleared);
+    # exactly one interrupt for the left-aligned conversion, whose result
+    # bb80 the firmware shifts back to 3000 and subtracts PA0 from (2000);
+    # exactly one more interrupt for the scanned group of two, whose data
+    # register holds the last rank (PA1, not PA0), with CTL0 120 (SCAN,
+    # EOCIE), RSQ0 100000 (length 2) and RSQ2 20 (rank 1 = channel 1).
+    "gd32-adc": (os.path.join(LIB, "gd32f1/adc.elf"), None, None, 3_000_000,
+                 ["GD32F10x ADC0 calibrated: STAT 0 CTL1 9e0001\r\nPA0 1000 PA1 3000\r\ntemperature 1775 reference 1489\r\n"
+                  "PA0 again 1000, STAT 10\r\ninterrupts 1, PA1 left-aligned bb80\r\nshifted back 3000, less PA0 2000\r\n"
+                  "scan of two: interrupts 2, last 3000, CTL0 120 RSQ0 100000 RSQ2 20 STAT 10\r\nGD32 ADC test finished\r\n"]),
+    # The STM32F1's ADC under real STM32F103 firmware (P2IM's unit tests):
+    # Arduino's analogRead polls EOC after SWSTART, returns ten bits and the
+    # sketch prints volts of 5 ((1000 >> 2) * 5 / 1023 = 1.22); NuttX's driver starts each conversion by writing 1
+    # to a set ADON and takes the sample in the EOC interrupt.
+    "f103-arduino-adc": (os.path.join(P2IM_UNIT, "F103/ARDUINO-F103-ADC/ARDUINO-F103-ADC.elf"), None, None, 3_000_000,
+                         ["1.22\r\n1.22\r\n"]),
+    "f103-nuttx-adc": (os.path.join(P2IM_UNIT, "F103/NUTTX-F103-ADC/NUTTX-F103-ADC.elf"), None, None, 20_000_000,
+                       ["Opening the ADC device: /dev/adc0\r\nSample:\r\n1: channel: 0 value: 1000\r\n"]),
+    # The same two with the ADC's samples from the fuzz input ("source":
+    # "fuzz": two bytes a sample, little-endian, twelve bits): the samples
+    # the firmware prints are the input's, in order, and the run ends when
+    # the input does. Arduino: 1000, 3000, 4095, then 0x2710 & 0xfff = 1808,
+    # as volts of ten bits (750 * 5 / 1023 = 3.67). NuttX, given 100, 200,
+    # ... 1600: its driver's set-up writes ADON three times over (each a
+    # conversion nobody reads, taking 100 to 300), and the samples its
+    # interrupt hands to the test start at 400.
+    "f103-arduino-adc-fuzz": (os.path.join(P2IM_UNIT, "F103/ARDUINO-F103-ADC/ARDUINO-F103-ADC.elf"), None, None, 3_000_000,
+                              ["1.22\r\n3.67\r\n5.00\r\n2.21\r\n"]),
+    "f103-nuttx-adc-fuzz": (os.path.join(P2IM_UNIT, "F103/NUTTX-F103-ADC/NUTTX-F103-ADC.elf"), None, None, 20_000_000,
+                            ["channel: 0 value: 400\r\n", "channel: 0 value: 500\r\n", "channel: 0 value: 600\r\n"]),
+    # The F2/F4's ADC under STM32CubeF4's own examples (build_library.sh
+    # stm32f4), from the image alone.
+    "f4-adc-polling": (os.path.join(LIB, "stm32f4/adc_polling.elf"), None, None, 300_000, []),
+    "f4-adc-interrupt": (os.path.join(LIB, "stm32f4/adc_interrupt.elf"), None, None, 300_000, []),
+    "sam3-usart": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART/SAM3-RIOT-USART.elf"), SAM3_SVD, None, 300_000, SAM3_HELLO),
+    "sam3-usart-image": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART/SAM3-RIOT-USART.bin"), None, None, 300_000, SAM3_HELLO),
+    "sam3-usart-read": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART-Read/SAM3-RIOT-USART-Read.elf"), SAM3_SVD, None, 300_000,
+                        ["main(): This is RIOT!"]),
+    "sam3-gpio": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-GPIO/SAM3-RIOT-GPIO.elf"), SAM3_SVD, None, 300_000,
+                  ["main(): This is RIOT!"]),
+    "sam3-timer": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-TIMER/SAM3-RIOT-TIMER.elf"), SAM3_SVD, None, 30_000_000,
+                   ["main(): This is RIOT!"]),
+    "sam3-arduino-serial": (os.path.join(P2IM_UNIT, "SAM3X/ARDUINO-SAM3-Serial/ARDUINO-SAM3-Serial.elf"), SAM3_SVD, None,
+                            1_000_000, ["0840"]),
+    "sam3-arduino-gpio": (os.path.join(P2IM_UNIT, "SAM3X/ARDUINO-SAM3-GPIO/ARDUINO-SAM3-GPIO.elf"), SAM3_SVD, None, 300_000, []),
 }
+
+
+def sam3_usart(brgr, mr):
+    """The UART as the firmware sets it up: BRGR (the baud rate is MCK /
+    (16 * BRGR): 45 is 116667 baud of 84 MHz, RIOT's 115200; 546 is 9615,
+    the Arduino sketch's 9600), MR, and the transmitter and receiver on."""
+    def check(log, stop):
+        acc, _ = mmio(log, 0x400E0800)
+        w = {}
+        for op, off, v in acc:
+            if op == "w":
+                w[off] = v
+        ok = w.get(0x20) == brgr and w.get(0x04) == mr and w.get(0, 0) & 0x50 == 0x50
+        return ok, f"UART BRGR {w.get(0x20)} MR {w.get(0x04):#x} CR {w.get(0, 0):#x}"
+    return check
+
+
+def f4_adc(interrupt):
+    """STM32CubeF4's ADC_RegularConversion_Polling / _Interrupt on the
+    STM324xG-EVAL: ADC3 (the page's third ADC, at 0x200) converts channel 7
+    (SQR3 = 7), started by HAL_ADC_Start's SWSTART (CR2 bit 30) with ADON.
+    Polling: HAL_ADC_PollForConversion sees EOC and HAL_ADC_GetValue reads
+    DR once. Interrupt: continuous (CONT) with EOCIE, and
+    HAL_ADC_ConvCpltCallback reads DR in the ADC's handler (exception 16 +
+    18) every time. The value read is the model's for channel 7; that it
+    is ADC3's DR, read once per EOC and nowhere else, is the HAL's doing."""
+    def check(log, stop):
+        acc, exc = mmio(log, 0x40012000)
+        dr = [v for op, off, v in acc if op == "r" and off == 0x24C]
+        other = [off for op, off, v in acc if off < 0x200]
+        sq = [v for op, off, v in acc if op == "w" and off == 0x234]
+        cr2 = [v for op, off, v in acc if op == "w" and off == 0x208]
+        start = (0x40000003 if interrupt else 0x40000001) in cr2
+        n = exc.count(34)
+        sym = str(stop.get("symbol"))
+        ok = (bool(dr) and set(dr) == {2345} and not other and sq[-1:] == [7] and start and "Error_Handler" not in sym
+              and ((n - len(dr) in (0, 1) and len(dr) >= 3) if interrupt else (len(dr) == 1 and n == 0 and sym.startswith("main"))))
+        return ok, f"ADC3 DR read {len(dr)} time(s) {sorted(set(dr))}, {n} ADC interrupts, SWSTART {start}, stop at {sym}"
+    return check
+
+
+def sam3_usart_read(text):
+    """Console input through the UART: each byte read from RHR, in order,
+    each in the UART's handler (exception 16 + 8)."""
+    def check(log, stop):
+        acc, exc = mmio(log, 0x400E0800)
+        got = bytes(v for op, off, v in acc if op == "r" and off == 0x18).decode("latin-1")
+        n = exc.count(24)
+        return got == text and n == len(text), f"UART RHR read {got!r} in {n} interrupts"
+    return check
+
+
+def sam3_gpio(log, stop):
+    """RIOT's gpio test: PC28 an output, set (SODR) and cleared (CODR) in
+    turn; PB25 read (PIOB's PDSR) every round."""
+    acc, _ = mmio(log, 0x400E0E00)
+    c28 = [off for op, off, v in acc if op == "w" and off in (0x430, 0x434) and v == 1 << 28]
+    turns = all(a != b for a, b in zip(c28, c28[1:]))
+    reads = sum(1 for op, off, v in acc if op == "r" and off == 0x23C)
+    ok = len(c28) >= 1000 and turns and reads >= 500
+    return ok, f"PC28 switched {len(c28)} times, set and clear in turn: {turns}; PIOB read {reads} times"
+
+
+def sam3_arduino_gpio(log, stop):
+    """The Arduino sketch: pin 13 (PB27) made an output and driven low
+    (pin 2, PB25, reads 0) every loop."""
+    acc, _ = mmio(log, 0x400E1000)
+    oer = sum(1 for op, off, v in acc if op == "w" and off == 0x10 and v == 1 << 27)
+    codr = sum(1 for op, off, v in acc if op == "w" and off == 0x34 and v == 1 << 27)
+    sodr = sum(1 for op, off, v in acc if op == "w" and off == 0x30 and v == 1 << 27)
+    pdsr = [v for op, off, v in acc if op == "r" and off == 0x3C]
+    ok = oer >= 500 and codr >= 500 and sodr == 0 and len(pdsr) >= 500 and not any(v & (1 << 25) for v in pdsr)
+    return ok, f"PB27 output enabled {oer} times, cleared {codr}, set {sodr}; PB25 read {len(pdsr)} times"
+
+
+def sam3_timer(log, stop):
+    """RIOT's timer on TC0: BMR routing TIOA1 to XC0, channel 1 on MCK/2
+    up to RC 21000 toggling TIOA1 (a rising edge every 84000 instructions:
+    1 kHz of 84 MHz), channel 0 counting XC0; RB0 = 100 with its interrupt
+    (exception 16 + 27) once, 100 * 84000 instructions after the last
+    start of channel 1, and SR read with CPBS in the handler."""
+    lines = [json.loads(x) for x in open(log)][1:] if os.path.exists(log) else []
+    w = {}
+    for x in lines:
+        if x.get("op") == "w":
+            w.setdefault(x["addr"] - 0x40080000, []).append((x["value"], x["t"]))
+    ent = [x["t"] for x in lines if x.get("exc") == 43 and x.get("event") != "return"]
+    sr = [x["value"] for x in lines if x.get("op") == "r" and x["addr"] == 0x40080020]
+    start = w.get(0x40, [(None, 0)])[-1]
+    vals = {k: [a for a, _ in v] for k, v in w.items()}
+    ok = (vals.get(0xC4) == [2] and vals.get(0x04) == [0x8405] and vals.get(0x44) == [0xCC000] and vals.get(0x5C) == [21000]
+          and vals.get(0x18) == [100] and start[0] == 5 and len(ent) == 1 and 0 <= ent[0] - (start[1] + 100 * 84000) <= 64
+          and sr == [0x10008] and stop.get("kind") == "halt")
+    return ok, (f"TC0 RC1 {vals.get(0x5C)}, RB0 {vals.get(0x18)}, interrupt at "
+                f"{ent[0] - start[1] if ent else None} instructions after the start, SR {[hex(v) for v in sr]}")
+
+
+def mmio(log, base):
+    """An --mmio-log's accesses of the device at `base` as (op, offset,
+    value) in order, and the exceptions entered, in order."""
+    lines = [json.loads(x) for x in open(log)][1:] if os.path.exists(log) else []
+    acc = [(x["op"], x["addr"] - base, x["value"]) for x in lines if "op" in x]
+    exc = [x["exc"] for x in lines if "exc" in x and x.get("event") != "return"]
+    return acc, exc
+
+
+def k64_usart(log, stop):
+    """RIOT's uart_init on UART0: SBR 32 and BRFA 18, which is 115200 baud
+    of a 60 MHz module clock (60e6 / (16 * (32 + 18/32)) = 115163); TE,
+    RE and RIE; then main returns into its endless loop (the ground
+    truth's "main end", which the engine reports as a halt)."""
+    acc, _ = mmio(log, 0x4006A000)
+    w = {}
+    for op, off, v in acc:
+        if op == "w":
+            w[off] = v
+    ok = (w.get(0) == 0 and w.get(1) == 0x20 and w.get(0xA) == 0x12 and w.get(3) == 0x2C
+          and stop.get("kind") == "halt" and (stop.get("symbol") or "").startswith("main+"))
+    return ok, f"UART0 BDH {w.get(0)} BDL {w.get(1)} C4 {w.get(0xA)} C2 {w.get(3)}, stop {stop.get('kind')}"
+
+
+def k64_usart_read(text):
+    """Console input through UART0: each byte read from D, in order, each
+    in the RX_TX handler (exception 16 + 31)."""
+    def check(log, stop):
+        acc, exc = mmio(log, 0x4006A000)
+        got = bytes(v for op, off, v in acc if op == "r" and off == 7).decode("latin-1")
+        n = exc.count(47)
+        return got == text and n == len(text), f"UART0 D read {got!r} in {n} RX_TX interrupts"
+    return check
+
+
+def k64_gpio(log, stop):
+    """RIOT's gpio test: PTB22 (the red LED, which board_init switches off
+    with a first set) an output, set (PSOR) and cleared (PCOR) in turn by
+    main's loop; PTC6 read (PDIR) every round."""
+    acc, _ = mmio(log, 0x400FF000)
+    b22 = [off for op, off, v in acc if op == "w" and off in (0x44, 0x48) and v == 1 << 22][1:]
+    turns = all(a != b for a, b in zip(b22, b22[1:]))
+    pddr = [v for op, off, v in acc if op == "w" and off == 0x54]
+    reads = sum(1 for op, off, v in acc if op == "r" and off == 0x90)
+    ok = len(b22) >= 1000 and turns and pddr and pddr[-1] & (1 << 22) and reads >= 500
+    return ok, f"PTB22 switched {len(b22)} times, set and clear in turn: {turns}; PTC read {reads} times"
+
+
+def k64_timer(log, stop):
+    """RIOT's timer on the PIT: enabled (MCR's MDIS clear), channel 0 the
+    prescaler at 60 MHz / 1000 - 1, channel 1 loaded with all ones and
+    chained (TEN | CHN), no interrupt taken, main's end."""
+    acc, exc = mmio(log, 0x40037000)
+    w = {}
+    for op, off, v in acc:
+        if op == "w":
+            w.setdefault(off, []).append(v)
+    cval = [v for op, off, v in acc if op == "r" and off == 0x114]
+    ok = (w.get(0, [None])[-1] == 1 and w.get(0x100) == [59999] and w.get(0x110) == [0xFFFFFFFF]
+          and w.get(0x118, [None])[-1] == 5 and cval == [0xFFFFFFFF] and not [e for e in exc if e >= 16]
+          and stop.get("kind") == "halt" and (stop.get("symbol") or "").startswith("main+"))
+    return ok, (f"PIT MCR {w.get(0)}, LDVAL0 {w.get(0x100)}, TCTRL1 {w.get(0x118)}, CVAL1 read "
+                f"{[hex(v) for v in cval]}, stop {stop.get('kind')}")
 
 
 def tim_tick(base, psc, arr, exc, period, handlers):
@@ -211,10 +551,11 @@ def tim_tick(base, psc, arr, exc, period, handlers):
 timebase_tim = tim_tick(0x40001000, 199, 999, 70, 200_000, ("TIM6_DAC_IRQHandler",))
 
 
-def leds(base, on, never):
-    """An EVAL board's verdict LEDs (active low) from --mmio-log of their
-    GPIO port: the pins switched on (a BRR write, or BSRR's reset half)
-    must include `on` and none of `never`."""
+def leds(base, on, never, active_high=False):
+    """A board's verdict LEDs from --mmio-log of their GPIO port: the pins
+    switched on (active low, an EVAL board's: a BRR write, or BSRR's reset
+    half; active high, a Nucleo's: BSRR's set half) must include `on` and
+    none of `never`."""
     def check(log, stop):
         lines = [json.loads(x) for x in open(log)][1:] if os.path.exists(log) else []
         lit = set()
@@ -222,7 +563,10 @@ def leds(base, on, never):
             if x.get("op") != "w":
                 continue
             r, v = x["addr"] - base, x["value"]
-            bits = v if r == 0x28 else (v >> 16) if r == 0x18 else 0
+            if active_high:
+                bits = (v & 0xffff) if r == 0x18 else 0
+            else:
+                bits = v if r == 0x28 else (v >> 16) if r == 0x18 else 0
             lit |= {p for p in range(16) if bits >> p & 1}
         ok = set(on) <= lit and not (set(never) & lit)
         return ok, f"LEDs on: pins {sorted(lit)} (want {sorted(on)}, never {sorted(never)})"
@@ -247,6 +591,46 @@ EXAMPLE_RUNS = {
                       "shipped": os.path.join(ROOT, "machines", "nucleo-l073rz.json")},
     "l0-timebase": {"mmio_log": "0x40001000+0x400",
                     "check": tim_tick(0x40001000, 1, 999, 33, 2_000, ("TIM6_DAC_IRQHandler",))},
+    "wb-printf": {"end": "Test finished successfully. **"},
+    "wb-uart-dma": {"console_in": "0123456789", "mmio_log": "0x48000400+0x400",
+                    "check": leds(0x48000400, (0,), (1,), active_high=True),
+                    "shipped": os.path.join(ROOT, "machines", "nucleo-wb55rg.json")},
+    # TIM17 (exception 16 + 26, TIM1_TRG_COM_TIM17) at 64 MHz.
+    "wb-timebase": {"mmio_log": "0x40014800+0x400",
+                    "check": tim_tick(0x40014800, 63, 999, 42, 64_000, ("TIM1_TRG_COM_TIM17_IRQHandler",))},
+    "u5-printf": {"end": "Test finished successfully. **",
+                  "shipped": os.path.join(ROOT, "machines", "nucleo-u575zi-q.json")},
+    "u5-printf-image": {"end": "Test finished successfully. **", "cpu": "cortex-m33"},
+    # TIM7 (exception 16 + 50) at 160 MHz.
+    "u5-timebase": {"mmio_log": "0x40001400+0x400",
+                    "check": tim_tick(0x40001400, 159, 999, 66, 160_000, ("TIM7_IRQHandler",))},
+    "k64-usart": {"mmio_log": "0x4006a000+0x1000", "check": k64_usart,
+                  "shipped": os.path.join(ROOT, "machines", "frdm-k64f.json"), "shipped_stop": "halt"},
+    # From the image alone the core is the family's too (machine_file's
+    # cpu_aliases: k64f, sam3x).
+    "k64-usart-image": {"cpu": "cortex-m4"},
+    "gd32-usart-timer": {"cpu": "cortex-m3", "console_in": "hello\n", "end": "\ntest finished\r\n"},
+    "gd32-stripped": {"family": "gd32f1", "undetected": True, "cpu": "cortex-m3", "console_in": "hello\n", "end": "\ntest finished\r\n"},
+    "f103-arduino-adc-fuzz": {"family": "stm32f1", "args": {"adc1": {"source": "fuzz"}}, "input": bytes.fromhex("e803b80bff0f1027")},
+    "f103-nuttx-adc-fuzz": {"family": "stm32f1", "args": {"adc1": {"source": "fuzz"}},
+                            "input": b"".join((100 * i).to_bytes(2, "little") for i in range(1, 17))},
+    "f4-adc-polling": {"cpu": "cortex-m4", "args": {"adc1": {"channels": {"7": 2345}}}, "mmio_log": "0x40012000+0x400", "check": f4_adc(False)},
+    "f4-adc-interrupt": {"cpu": "cortex-m4", "args": {"adc1": {"channels": {"7": 2345}}}, "mmio_log": "0x40012000+0x400", "check": f4_adc(True)},
+    "gd32-adc": {"cpu": "cortex-m3", "end": "GD32 ADC test finished\r\n", "args": {"adc0": {"channels": {"0": 1000, "1": 3000}}}},
+    "f103-arduino-adc": {"family": "stm32f1", "args": {"adc1": {"value": 1000}}},
+    "f103-nuttx-adc": {"family": "stm32f1", "args": {"adc1": {"channels": {"0": 1000}}}},
+    "sam3-usart-image": {"cpu": "cortex-m3"},
+    "k64-usart-read": {"console_in": "0123456789", "mmio_log": "0x4006a000+0x1000",
+                       "check": k64_usart_read("0123456789")},
+    "k64-gpio": {"mmio_log": "0x400ff000+0x1000", "check": k64_gpio},
+    "k64-timer": {"mmio_log": "0x40037000+0x1000", "check": k64_timer},
+    "sam3-usart": {"mmio_log": "0x400e0800+0x140", "check": sam3_usart(45, 0x8C0),
+                   "shipped": os.path.join(ROOT, "machines", "arduino-due.json"), "shipped_stop": "halt"},
+    "sam3-usart-read": {"console_in": "0123456789", "mmio_log": "0x400e0800+0x140", "check": sam3_usart_read("0123456789")},
+    "sam3-gpio": {"mmio_log": "0x400e0e00+0x800", "check": sam3_gpio},
+    "sam3-timer": {"mmio_log": "0x40080000+0x100", "check": sam3_timer},
+    "sam3-arduino-serial": {"console_in": "123\n", "mmio_log": "0x400e0800+0x140", "check": sam3_usart(546, 0x800)},
+    "sam3-arduino-gpio": {"mmio_log": "0x400e1000+0x200", "check": sam3_arduino_gpio},
 }
 
 
@@ -412,7 +796,15 @@ def example(lb, name, tmp):
     image, svd, rom, budget, want = EXAMPLES[name]
     t0 = time.time()
     out = os.path.join(tmp, name)
-    rc, sj, err = jrun(lb, ["scaffold", image, "--out", out, "--force", "--svd", svd])
+    fam = EXAMPLE_RUNS.get(name, {}).get("family")
+    if EXAMPLE_RUNS.get(name, {}).get("undetected"):
+        # The image alone names no family: scaffold must say so, not guess.
+        rc, sj, err = jrun(lb, ["scaffold", image, "--out", out + "-alone", "--force"])
+        if rc != 0 or sj.get("family") is not None or sj.get("plugins"):
+            return name, [(False, f"{name}: without --family scaffold found family {sj.get('family')!r}, "
+                                  f"{len(sj.get('plugins', []))} library models (exit {rc}); expected none")], time.time() - t0
+    rc, sj, err = jrun(lb, ["scaffold", image, "--out", out, "--force"] + (["--svd", svd] if svd else [])
+                       + (["--family", fam] if fam else []))
     mpath = os.path.join(out, "machine.json")
     if rc != 0 or not os.path.exists(mpath):
         return name, [(False, f"{name}: scaffold failed: exit {rc} {err.strip()[-300:]}")], time.time() - t0
@@ -423,6 +815,12 @@ def example(lb, name, tmp):
             if reg.get("name") == "bootrom":
                 reg["file"] = rom
     m.pop("unmapped", None)
+    # A model's arguments the case sets (an ADC's channel values).
+    for pname, pargs in EXAMPLE_RUNS.get(name, {}).get("args", {}).items():
+        hit = [p for p in m.get("peripherals", []) if p.get("name") == pname]
+        if not hit:
+            return name, [(False, f"{name}: scaffold wired no peripheral {pname!r}")], time.time() - t0
+        hit[0].setdefault("args", {}).update(pargs)
     sess = USB_SESSIONS.get(name)
     sock = f"@lb-library-{os.getpid()}-{name}"
     if sess:
@@ -438,6 +836,10 @@ def example(lb, name, tmp):
         cin = os.path.join(out, "console-in.txt")
         open(cin, "w").write(extra["console_in"])
         args += ["--console-in", cin]
+    if extra.get("input") is not None:
+        fin = os.path.join(out, "fuzz-input.bin")
+        open(fin, "wb").write(extra["input"])
+        args += ["--input", fin]
     log = os.path.join(out, "mmio.jsonl")
     if extra.get("mmio_log"):
         args += ["--mmio-log", log, "--mmio-log-range", extra["mmio_log"]]
@@ -458,6 +860,16 @@ def example(lb, name, tmp):
         cok, cline = extra["check"](log, st)
         ok = ok and cok
         line += "; " + cline
+    if extra.get("cpu"):
+        # From the image alone: the family's core (PLAN.md M33 FT-7).
+        ok = ok and m.get("cpu") == extra["cpu"]
+        line += f"; cpu {m.get('cpu')}"
+    if sj.get("family") == "stm32u5":
+        # The family's map: no boot alias of flash at 0, SRAM4.
+        mem = {r.get("name"): r for r in m.get("memory", [])}
+        mok = "flash_alias" not in mem and mem.get("sram4", {}).get("base") == "0x28000000"
+        ok = ok and mok
+        line += f"; memory {', '.join(sorted(mem))}"
     if sj.get("family") == "stm32h7":
         # The family's map: ITCM at 0, where scaffold would otherwise put
         # an STM32's boot alias of flash (PLAN.md M33 FT-7).
@@ -476,7 +888,7 @@ def example(lb, name, tmp):
         miss2 = [w for w in want if w not in con2]
         st2 = j2.get("stop", {})
         ok2 = (rc2 == 0 and not miss2 and not st2.get("fault")
-               and st2.get("kind") == ("end_output" if extra.get("end") else "budget"))
+               and st2.get("kind") == ("end_output" if extra.get("end") else extra.get("shipped_stop", "budget")))
         line2 = (f"{name}: on {os.path.relpath(extra['shipped'], ROOT)}: {len(con2)} B of console, stop "
                  f"{st2.get('kind')}" + (f"; missing {miss2!r}" if miss2 else "")
                  + (f"; {err2.strip()[-200:]}" if rc2 != 0 else ""))

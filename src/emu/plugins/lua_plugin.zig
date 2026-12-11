@@ -3622,6 +3622,1060 @@ const CanBench = struct {
     }
 };
 
+test "stm32 WB RCC and PWR: the ready bits, the prescaler-applied flags and VOSF the HAL waits on; the channel DMA through DMAMUX1 (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4",
+        \\  "memory": [ { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "4K" } ],
+        \\  "peripherals": [
+        \\    { "name": "rcc", "plugin": "lib-stm32", "model": "rcc", "base": "0x58000000", "size": "0x400", "args": { "family": "wb" } },
+        \\    { "name": "pwr", "plugin": "lib-stm32", "model": "pwr", "base": "0x58000400", "size": "0x400", "args": { "family": "wb" } },
+        \\    { "name": "usart1", "plugin": "lib-stm32", "model": "usart", "base": "0x40013800", "size": "0x400", "irq": 36,
+        \\      "args": { "layout": "v2", "rx": "none", "dma_rx": 14, "dma_tx": 15 } },
+        \\    { "name": "dma1", "plugin": "lib-stm32", "model": "dma_ch", "base": "0x40020000", "size": "0x400",
+        \\      "irqs": [11, 12, 13, 14, 15, 16, 17], "args": { "mux": 0 } },
+        \\    { "name": "dma2", "plugin": "lib-stm32", "model": "dma_ch", "base": "0x40020400", "size": "0x400",
+        \\      "irqs": [55, 56, 57, 58, 59, 60, 61], "args": { "mux": 7 } },
+        \\    { "name": "dmamux1", "plugin": "lib-stm32", "model": "dmamux", "base": "0x40020800", "size": "0x400" } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    // RCC (stm32wb55xx.h): MSI on and ready at reset, range 6; the
+    // prescaler-applied flags read set whatever is written.
+    try testing.expectEqual(0x63, try ts.load(0x5800_0000));
+    try testing.expectEqual(0x0007_0000, try ts.load(0x5800_0008));
+    try testing.expectEqual(0x0003_0000, try ts.load(0x5800_0108));
+    // The sleep-mode clock enables at ST's reset values (STM32WB55_CM4.svd),
+    // the second core's too.
+    try testing.expectEqual(0x0001_1207, try ts.load(0x5800_0068));
+    try testing.expectEqual(0x0001_209f, try ts.load(0x5800_006c));
+    try testing.expectEqual(0x0307_0100, try ts.load(0x5800_0070));
+    try testing.expectEqual(0x85a0_4e01, try ts.load(0x5800_0078));
+    try testing.expectEqual(0x21, try ts.load(0x5800_007c));
+    try testing.expectEqual(0x0026_5800, try ts.load(0x5800_0080));
+    try testing.expectEqual(0x0307_0000, try ts.load(0x5800_0170));
+    try testing.expectEqual(0x85a0_4601, try ts.load(0x5800_0178));
+    try testing.expectEqual(0x3, try ts.load(0x5800_0184));
+    try ts.store(0x5800_0000, 0x61 | (1 << 8) | (1 << 16) | (1 << 24)); // HSION, HSEON, PLLON
+    try testing.expectEqual(0x63 | (5 << 8) | (3 << 16) | (3 << 24), try ts.load(0x5800_0000));
+    try ts.store(0x5800_0008, 0x3 | (0x8 << 4)); // SW = PLL, HPRE /2: the flags written 0
+    try testing.expectEqual(0x0007_0000 | 0xf | (0x8 << 4), try ts.load(0x5800_0008));
+    try ts.store(0x5800_0108, 0x8); // SHDHPRE
+    try testing.expectEqual(0x0003_0008, try ts.load(0x5800_0108));
+    try ts.store(0x5800_0094, 0x0c00_0005); // LSI1ON, LSI2ON (SET_BIT: the reset flags are storage)
+    try testing.expectEqual(0x0c00_000f, try ts.load(0x5800_0094));
+    try ts.store(0x5800_0090, 1); // LSEON
+    try testing.expectEqual(3, try ts.load(0x5800_0090));
+    try ts.store(0x5800_0098, 1); // HSI48ON
+    try testing.expectEqual(3, try ts.load(0x5800_0098));
+    // Bit 28/29 of CR are nothing on the WB (the L4's PLLSAI2).
+    try ts.store(0x5800_0000, 1 << 28);
+    try testing.expectEqual(1 << 28, try ts.load(0x5800_0000));
+    // PWR: range 1 at reset, CR5's SMPS settings; SR2: VOSF never set,
+    // SMPSF set, REGLPF following CR1.LPR.
+    try testing.expectEqual(0x200, try ts.load(0x5800_0400));
+    try testing.expectEqual(0x4270, try ts.load(0x5800_041c));
+    try testing.expectEqual(0x2, try ts.load(0x5800_0414));
+    try ts.store(0x5800_0400, 0x400 | (1 << 14));
+    try testing.expectEqual(0x202, try ts.load(0x5800_0414));
+    // DMA1 channel 3 (DMAMUX1 channel 2) serves USART1's TX once its
+    // CxCR names request 15; DMA2's channel 3 is DMAMUX1 channel 9.
+    try ts.store(0x2000_0000, 0x0021_6968); // "hi!"
+    try ts.store(0x4001_3800, 1 | 8); // USART1 CR1: UE, TE
+    try ts.store(0x4001_3808, 0x80); // CR3.DMAT
+    try ts.store(0x4002_0000 + 0x08 + 20 * 2 + 0x8, 0x4001_3828); // CPAR: TDR
+    try ts.store(0x4002_0000 + 0x08 + 20 * 2 + 0xc, 0x2000_0000);
+    try ts.store(0x4002_0000 + 0x08 + 20 * 2 + 0x4, 3);
+    try ts.store(0x4002_0000 + 0x08 + 20 * 2, 0x10 | 0x80 | 2 | 1); // DIR, MINC, TCIE, EN
+    try testing.expectEqualStrings("", ts.out.buffered());
+    try ts.store(0x4002_0800 + 4 * 9, 15); // DMA2's channel 3: not this one
+    try testing.expectEqualStrings("", ts.out.buffered());
+    try ts.store(0x4002_0800 + 4 * 2, 15);
+    try testing.expectEqualStrings("hi!", ts.out.buffered());
+    try testing.expectEqual(0x7 << 8, try ts.load(0x4002_0000)); // GIF3, TCIF3, HTIF3
+    try testing.expect(IrqLevels.level[13] and !IrqLevels.level[12] and !IrqLevels.level[57]);
+    try ts.store(0x4002_0004, 1 << 8); // CGIF3
+    try testing.expect(!IrqLevels.level[13]);
+    // DMA2 channel 3 with the same request: the next three bytes.
+    try ts.store(0x4002_0400 + 0x08 + 20 * 2 + 0x8, 0x4001_3828);
+    try ts.store(0x4002_0400 + 0x08 + 20 * 2 + 0xc, 0x2000_0000);
+    try ts.store(0x4002_0400 + 0x08 + 20 * 2 + 0x4, 2);
+    try ts.store(0x4002_0400 + 0x08 + 20 * 2, 0x10 | 0x80 | 2 | 1);
+    try testing.expectEqualStrings("hi!hi", ts.out.buffered());
+    try testing.expect(IrqLevels.level[57]);
+}
+test "stm32 ADC, the F1's (and the GD32F10x's): calibration, software-triggered and ADON-rewritten conversions, scan, the internal channels, alignment, injected, the interrupt, continuous (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m3", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "adc1", "plugin": "lib-stm32", "model": "adc", "base": "0x40012400", "size": "0x400", "irq": 18,
+        \\      "args": { "layout": "f1", "channels": { "0": 1000, "1": 3000, "17": 1500 }, "period": 500 } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    const a = 0x4001_2400;
+    const trig: u32 = 0x001e_0000; // EXTTRIG, EXTSEL 7 (SWSTART)
+    try testing.expectEqual(0xfff, try ts.load(a + 0x24));
+    // SWSTART with ADON clear converts nothing; the bit reads 0.
+    try ts.store(a + 0x08, trig | 0x0040_0000);
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    try testing.expectEqual(trig, try ts.load(a + 0x08));
+    // ADON, then the calibration: RSTCAL and CAL read 0 at once.
+    try ts.store(a + 0x08, trig | 0x1);
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    try ts.store(a + 0x08, trig | 0x9);
+    try ts.store(a + 0x08, trig | 0x5);
+    try testing.expectEqual(trig | 0x1, try ts.load(a + 0x08));
+    // SQ1 = channel 1, by SWSTART: EOC and STRT, DR, EOC cleared by the read.
+    try ts.store(a + 0x34, 1);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expectEqual(3000, try ts.load(a + 0x4c));
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+    try ts.store(a + 0x00, 0); // rc_w0
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    // Without EXTTRIG, or with another EXTSEL, SWSTART starts nothing.
+    try ts.store(a + 0x08, 0x000e_0001 | 0x0040_0000);
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    try ts.store(a + 0x08, 0x0010_0001 | 0x0040_0000);
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    // 1 written to an ADON that is 1, nothing else changed: a conversion
+    // (RM0008's CR2). With another bit changed, none.
+    try ts.store(a + 0x34, 0);
+    try ts.store(a + 0x08, 0x0010_0001);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expectEqual(1000, try ts.load(a + 0x4c));
+    try ts.store(a + 0x00, 0);
+    try ts.store(a + 0x08, trig | 0x1);
+    try testing.expectEqual(0, try ts.load(a + 0x00));
+    // A channel with no value reads args.value's default; VREFINT reads 0
+    // until TSVREFE, then its value; the temperature sensor its default.
+    try ts.store(a + 0x34, 5);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(2048, try ts.load(a + 0x4c));
+    try ts.store(a + 0x34, 17);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(0, try ts.load(a + 0x4c));
+    try ts.store(a + 0x08, trig | 0x0080_0001);
+    try ts.store(a + 0x08, trig | 0x00c0_0001);
+    try testing.expectEqual(1500, try ts.load(a + 0x4c));
+    try ts.store(a + 0x34, 16);
+    try ts.store(a + 0x08, trig | 0x00c0_0001);
+    try testing.expectEqual(1775, try ts.load(a + 0x4c));
+    // Scan: L = 2 (three conversions), SQ1-3 = 0, 1, 0... DR keeps the
+    // last, SQ3 = channel 1. Without SCAN only SQ1 is converted.
+    try ts.store(a + 0x2c, 2 << 20);
+    try ts.store(a + 0x34, 0 | (0 << 5) | (1 << 10));
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(1000, try ts.load(a + 0x4c));
+    try ts.store(a + 0x04, 0x100);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(3000, try ts.load(a + 0x4c));
+    // Left-aligned.
+    try ts.store(a + 0x08, trig | 0x0040_0801);
+    try testing.expectEqual(3000 << 4, try ts.load(a + 0x4c));
+    try ts.store(a + 0x08, trig | 0x1);
+    // Injected: JL = 1, the last two fields of JSQR (JSQ3 = 1, JSQ4 = 0),
+    // JOFR1 = 100: JDR1 = 2900, JDR2 = 1000; JEOC, JSTRT and the F1's EOC.
+    try ts.store(a + 0x00, 0);
+    try ts.store(a + 0x14, 100);
+    try ts.store(a + 0x38, (1 << 20) | (1 << 10) | (0 << 15));
+    try ts.store(a + 0x08, trig | 0xf001 | 0x0020_0000);
+    try testing.expectEqual(0xe, try ts.load(a + 0x00));
+    try testing.expectEqual(2900, try ts.load(a + 0x3c));
+    try testing.expectEqual(1000, try ts.load(a + 0x40));
+    try ts.store(a + 0x00, 0);
+    // The interrupt: EOC and EOCIE, down when DR is read.
+    try ts.store(a + 0x04, 0x20);
+    try testing.expect(!IrqLevels.level[18]);
+    try ts.store(a + 0x34, 0);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expect(IrqLevels.level[18]);
+    try testing.expectEqual(1000, try ts.load(a + 0x4c));
+    try testing.expect(!IrqLevels.level[18]);
+    // Continuous: the next conversion is done args.period instructions
+    // after the last, until CONT is cleared.
+    try ts.store(a + 0x08, trig | 0x0040_0003);
+    try testing.expectEqual(1000, try ts.load(a + 0x4c));
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+    ts.clock += 499;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+    ts.clock += 1;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expect(IrqLevels.level[18]);
+    _ = try ts.load(a + 0x4c);
+    try ts.store(a + 0x08, trig | 0x1);
+    ts.clock += 2000;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+}
+
+test "stm32 ADC, the F2/F4's: three ADCs a page, SWSTART without a trigger enable, the resolution, CSR and CCR's internal-channel enables (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "adc", "plugin": "lib-stm32", "model": "adc", "base": "0x40012000", "size": "0x400", "irq": 18,
+        \\      "args": { "layout": "f4", "channels": { "3": 4095 }, "value": 100 } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    const a = 0x4001_2000;
+    // ADC1: ADON, SQ1 = 3, SWSTART (bit 30; it reads 0).
+    try ts.store(a + 0x08, 0x1);
+    try ts.store(a + 0x34, 3);
+    try ts.store(a + 0x08, 0x4000_0001);
+    try testing.expectEqual(0x1, try ts.load(a + 0x08));
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    // ADC2 (0x100) is its own: nothing converted there yet.
+    try testing.expectEqual(0, try ts.load(a + 0x100));
+    try ts.store(a + 0x108, 0x1);
+    try ts.store(a + 0x108, 0x4000_0001);
+    // CSR: each ADC's flags, a byte each.
+    try testing.expectEqual(0x1212, try ts.load(a + 0x300));
+    try testing.expectEqual(4095, try ts.load(a + 0x4c));
+    try testing.expectEqual(100, try ts.load(a + 0x14c));
+    try testing.expectEqual(0x1010, try ts.load(a + 0x300));
+    // RES = 8 bits: the value's top eight; left-aligned at bit 8.
+    try ts.store(a + 0x04, 2 << 24);
+    try ts.store(a + 0x08, 0x4000_0001);
+    try testing.expectEqual(255, try ts.load(a + 0x4c));
+    try ts.store(a + 0x08, 0x4000_0801);
+    try testing.expectEqual(255 << 8, try ts.load(a + 0x4c));
+    try ts.store(a + 0x04, 0);
+    try ts.store(a + 0x08, 0x1);
+    // VREFINT (17) reads 0 until CCR's TSVREFE; VBAT (18) until VBATE.
+    try ts.store(a + 0x34, 17);
+    try ts.store(a + 0x08, 0x4000_0001);
+    try testing.expectEqual(0, try ts.load(a + 0x4c));
+    try ts.store(a + 0x304, 0x0080_0000);
+    try testing.expectEqual(0x0080_0000, try ts.load(a + 0x304));
+    try ts.store(a + 0x08, 0x4000_0001);
+    try testing.expectEqual(1502, try ts.load(a + 0x4c));
+    // Injected by JSWSTART (bit 22): JEOC and JSTRT, not EOC.
+    try ts.store(a + 0x00, 0);
+    try ts.store(a + 0x38, 3 << 15);
+    try ts.store(a + 0x08, 0x0040_0001);
+    try testing.expectEqual(0xc, try ts.load(a + 0x00));
+    try testing.expectEqual(4095, try ts.load(a + 0x3c));
+    // The one interrupt line: ADC3's EOC with its EOCIE.
+    try testing.expect(!IrqLevels.level[18]);
+    try ts.store(a + 0x204, 0x20);
+    try ts.store(a + 0x208, 0x1);
+    try ts.store(a + 0x208, 0x4000_0001);
+    try testing.expect(IrqLevels.level[18]);
+    try testing.expectEqual(100, try ts.load(a + 0x24c));
+    try testing.expect(!IrqLevels.level[18]);
+}
+
+test "stm32 ADC, the F4's: CCR's fields, an EOC per channel of a scan with EOCS, overrun with EOCS or DMA (M33 FT-7 proofreading 2)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "adc", "plugin": "lib-stm32", "model": "adc", "base": "0x40012000", "size": "0x400", "irq": 18,
+        \\      "args": { "layout": "f4", "channels": { "1": 11, "2": 22, "3": 33 }, "period": 400 } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    const a = 0x4001_2000;
+    // CCR (STM32F407.svd): MULTI 0-4, DELAY 8-11, DDS 13, DMA 14-15,
+    // ADCPRE 16-17, VBATE 22, TSVREFE 23.
+    try ts.store(a + 0x304, 0xffff_ffff);
+    try testing.expectEqual(0x00c3_ef1f, try ts.load(a + 0x304));
+    try ts.store(a + 0x304, 0);
+    // A scan of three (SQ1-3 = 1, 2, 3) without EOCS: one EOC at the end
+    // of the sequence, DR the last; no overrun detection.
+    try ts.store(a + 0x04, 0x100);
+    try ts.store(a + 0x2c, 2 << 20);
+    try ts.store(a + 0x34, 1 | (2 << 5) | (3 << 10));
+    try ts.store(a + 0x08, 0x1);
+    try ts.store(a + 0x08, 0x4000_0001);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expectEqual(33, try ts.load(a + 0x4c));
+    try ts.store(a + 0x08, 0x4000_0001);
+    try ts.store(a + 0x08, 0x4000_0001);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expectEqual(33, try ts.load(a + 0x4c));
+    try ts.store(a + 0x00, 0);
+    // With EOCS (CR2 bit 10, the HAL's default): an EOC per channel, the
+    // next channel args.period instructions after the last.
+    try ts.store(a + 0x08, 0x401);
+    try ts.store(a + 0x08, 0x4000_0401);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expectEqual(11, try ts.load(a + 0x4c));
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+    ts.clock += 399;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+    ts.clock += 1;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expectEqual(22, try ts.load(a + 0x4c));
+    ts.clock += 400;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(33, try ts.load(a + 0x4c));
+    ts.clock += 4000;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x10, try ts.load(a + 0x00)); // the sequence is over
+    try ts.store(a + 0x00, 0);
+    // Overrun: the second channel done with the first unread sets OVR
+    // (RM0090 13.8.1), DR keeps the first, the conversions stop and a new
+    // SWSTART is ignored until OVR is cleared. OVRIE (CR1 bit 26).
+    try ts.store(a + 0x04, 0x100 | (1 << 26));
+    try ts.store(a + 0x08, 0x4000_0401);
+    try testing.expect(!IrqLevels.level[18]);
+    ts.clock += 400;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x32, try ts.load(a + 0x00));
+    try testing.expectEqual(0x32, try ts.load(a + 0x300)); // CSR
+    try testing.expect(IrqLevels.level[18]);
+    ts.clock += 4000;
+    ts.sys.serviceTimers(ts.clock);
+    try ts.store(a + 0x08, 0x4000_0401);
+    try testing.expectEqual(11, try ts.load(a + 0x4c));
+    try testing.expectEqual(0x30, try ts.load(a + 0x00));
+    try ts.store(a + 0x08, 0x4000_0401);
+    try testing.expectEqual(0x30, try ts.load(a + 0x00));
+    try ts.store(a + 0x00, ~@as(u32, 0x20));
+    try testing.expect(!IrqLevels.level[18]);
+    try ts.store(a + 0x08, 0x4000_0401);
+    try testing.expectEqual(0x12, try ts.load(a + 0x00));
+    try testing.expectEqual(11, try ts.load(a + 0x4c));
+    try ts.store(a + 0x08, 0); // ADON off: the scan stops
+    try ts.store(a + 0x08, 0x1);
+    try ts.store(a + 0x00, 0);
+    // Continuous with EOCS, a single channel: the same overrun.
+    try ts.store(a + 0x04, 0);
+    try ts.store(a + 0x08, 0x4000_0403);
+    ts.clock += 400;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x32, try ts.load(a + 0x00));
+    try ts.store(a + 0x08, 0x1);
+    _ = try ts.load(a + 0x4c);
+    try ts.store(a + 0x00, 0);
+    // DMA (CR2 bit 8) with nothing serving the request (no F4 stream DMA
+    // answers the ADC): the scan's second conversion overruns at once.
+    try ts.store(a + 0x04, 0x100);
+    try ts.store(a + 0x08, 0x101);
+    try ts.store(a + 0x08, 0x4000_0101);
+    try testing.expectEqual(0x30, (try ts.load(a + 0x00)) & 0x30);
+    try testing.expectEqual(11, try ts.load(a + 0x4c));
+}
+
+test "stm32 ADC, the F1's, with DMA: each conversion of a scan to memory through DMA1's channel 1 (M33 FT-7 proofreading 2)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m3",
+        \\  "memory": [ { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "4K" } ],
+        \\  "peripherals": [
+        \\    { "name": "adc1", "plugin": "lib-stm32", "model": "adc", "base": "0x40012400", "size": "0x400", "irq": 18,
+        \\      "args": { "layout": "f1", "dma": "adc1", "channels": { "1": 11, "2": 22, "3": 33 } } },
+        \\    { "name": "dma1", "plugin": "lib-stm32", "model": "dma_ch", "base": "0x40020000", "size": "0x400",
+        \\      "irqs": [11, 12, 13, 14, 15, 16, 17], "args": { "map": [["adc1"], [], [], [], [], [], []] } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    const a = 0x4001_2400;
+    const d = 0x4002_0000;
+    const trig: u32 = 0x001e_0000;
+    // Channel 1: DR to memory, 16 bits, MINC, circular, TCIE; three items.
+    try ts.store(d + 0x08 + 0x8, a + 0x4c);
+    try ts.store(d + 0x08 + 0xc, 0x2000_0010);
+    try ts.store(d + 0x08 + 0x4, 3);
+    try ts.store(d + 0x08, (1 << 10) | (1 << 8) | 0x80 | 0x20 | 2 | 1);
+    try ts.store(a + 0x04, 0x100);
+    try ts.store(a + 0x2c, 2 << 20);
+    try ts.store(a + 0x34, 1 | (2 << 5) | (3 << 10));
+    try ts.store(a + 0x08, trig | 0x101);
+    try testing.expectEqual(0, try ts.load(0x2000_0010));
+    try ts.store(a + 0x08, trig | 0x0040_0101);
+    try testing.expectEqual(11 | (22 << 16), try ts.load(0x2000_0010));
+    try testing.expectEqual(33, (try ts.load(0x2000_0014)) & 0xffff);
+    try testing.expect(IrqLevels.level[11]);
+    // The DMA's reads of DR cleared EOC; STRT stays.
+    try testing.expectEqual(0x10, try ts.load(a + 0x00));
+    // Without CR2's DMA bit the channel gets nothing.
+    try ts.store(0x2000_0010, 0);
+    try ts.store(a + 0x08, trig | 0x1);
+    try ts.store(a + 0x08, trig | 0x0040_0001);
+    try testing.expectEqual(0, try ts.load(0x2000_0010));
+    try testing.expectEqual(33, try ts.load(a + 0x4c));
+}
+
+test "kinetis K64F PIT: CVAL from the time, not from when the tick is delivered (M33 FT-7 proofreading 2)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "pit", "plugin": "lib-kinetis", "model": "pit", "base": "0x40037000", "size": "0x1000",
+        \\      "irqs": [48, 49, 50, 51] } ] }
+    , &.{shippedPlugin("lib/kinetis.lua")});
+    defer ts.deinit();
+    const pit = 0x4003_7000;
+    try ts.store(pit, 0);
+    try ts.store(pit + 0x100, 99);
+    try ts.store(pit + 0x108, 1);
+    ts.clock += 950;
+    ts.sys.serviceTimers(ts.clock);
+    try ts.store(pit + 0x100, 69);
+    // The expiry at 1000 loads 69; no tick is delivered before the read
+    // at 1020, twenty into the new period of 70.
+    ts.clock += 70;
+    try testing.expectEqual(49, try ts.load(pit + 0x104));
+    // The late tick changes nothing: 1070 and 1140 are the next expiries.
+    ts.clock += 10;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(39, try ts.load(pit + 0x104));
+    ts.clock += 60;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(49, try ts.load(pit + 0x104));
+}
+
+test "sam3x TC: a channel clocked by another's TIOA stops counting when that one's CPCSTOP stops it (M33 FT-7 proofreading 2)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m3", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "tc0", "plugin": "lib-sam3x", "model": "tc", "base": "0x40080000", "size": "0x100",
+        \\      "irqs": [27, 28, 29] } ] }
+    , &.{shippedPlugin("lib/sam3x.lua")});
+    defer ts.deinit();
+    const tc = 0x4008_0000;
+    // Channel 1 on XC1 = TIOA0 (BMR TC1XC1S = 2), counting up.
+    try ts.store(tc + 0xc4, 2 << 2);
+    try ts.store(tc + 0x44, 0x8000 | 6);
+    try ts.store(tc + 0x40, 5);
+    // Channel 0: MCK/2, WAVE, up to RC, TIOA toggled on RC, CPCSTOP; RC 10.
+    try ts.store(tc + 0x1c, 10);
+    try ts.store(tc + 0x04, 0x8000 | (2 << 13) | (3 << 18) | 0x40);
+    try ts.store(tc + 0x00, 5);
+    // Long after channel 0's one RC compare (at 20 instructions): TIOA0
+    // toggled once, and the model counts a rising edge per two periods
+    // from the start, so none -- not an edge every 40 instructions up to
+    // now (25 at 1000).
+    ts.clock += 1000;
+    try testing.expectEqual(0, try ts.load(tc + 0x50));
+    ts.clock += 2000;
+    try testing.expectEqual(0, try ts.load(tc + 0x50));
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(tc + 0x50));
+    // Channel 0 stopped at its compare: CV 0 (up to RC), CPCS; CPCSTOP
+    // stops the clock without disabling it, so CLKSTA stays.
+    try testing.expectEqual(0, try ts.load(tc + 0x10));
+    try testing.expectEqual(0x10010, (try ts.load(tc + 0x20)) & 0x10010);
+}
+
+test "stm32 ICACHE: CACHEINV is a command, BSYENDF is set by an invalidation and cleared through FCR (M33 FT-7 proofreading)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv8m.main", "cpu": "cortex-m33", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "icache", "plugin": "lib-stm32", "model": "icache", "base": "0x40030400", "size": "0x400" } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    const ic = 0x4003_0400;
+    // Reset: one way selected, the power-on invalidation done.
+    try testing.expectEqual(0x4, try ts.load(ic));
+    try testing.expectEqual(0x2, try ts.load(ic + 0x04));
+    try testing.expectEqual(0x200, try ts.load(ic + 0x20));
+    // FCR's CBSYENDF clears the flag; FCR reads 0.
+    try ts.store(ic + 0x0c, 0x2);
+    try testing.expectEqual(0, try ts.load(ic + 0x04));
+    try testing.expectEqual(0, try ts.load(ic + 0x0c));
+    // EN and WAYSEL as written. CACHEINV is write-only: it reads 0, and
+    // the invalidation it starts is done at once (BSYENDF, never BUSYF).
+    try ts.store(ic, 0x1);
+    try testing.expectEqual(0x1, try ts.load(ic));
+    try testing.expectEqual(0, try ts.load(ic + 0x04));
+    try ts.store(ic, 0x3);
+    try testing.expectEqual(0x1, try ts.load(ic));
+    try testing.expectEqual(0x2, try ts.load(ic + 0x04));
+    try ts.store(ic + 0x0c, 0x4); // CERRF: not BSYENDF's bit
+    try testing.expectEqual(0x2, try ts.load(ic + 0x04));
+    try ts.store(ic + 0x0c, 0x2);
+    try testing.expectEqual(0, try ts.load(ic + 0x04));
+    // SR is read-only; IER and a remap region are storage.
+    try ts.store(ic + 0x04, 0x7);
+    try testing.expectEqual(0, try ts.load(ic + 0x04));
+    try ts.store(ic + 0x08, 0x6);
+    try testing.expectEqual(0x6, try ts.load(ic + 0x08));
+    try ts.store(ic + 0x20, 0x8200);
+    try testing.expectEqual(0x8200, try ts.load(ic + 0x20));
+}
+
+test "stm32 U5 RCC, PWR and FLASH: the ready bits, the booster, the active range and regulator, NSCR's key the HAL waits on (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv8m.main", "cpu": "cortex-m33", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "rcc", "plugin": "lib-stm32", "model": "rcc", "base": "0x46020c00", "size": "0x400", "args": { "family": "u5" } },
+        \\    { "name": "pwr", "plugin": "lib-stm32", "model": "pwr", "base": "0x46020800", "size": "0x400", "args": { "family": "u5" } },
+        \\    { "name": "flash", "plugin": "lib-stm32", "model": "flash", "base": "0x40022000", "size": "0x400", "args": { "family": "u5" } } ] }
+    , &.{shippedPlugin("lib/stm32.lua")});
+    defer ts.deinit();
+    const rcc = 0x4602_0c00;
+    // RCC (stm32u575xx.h): MSIS and MSIK on and ready at reset, both at
+    // range 4 in ICSCR1 and in CSR's standby ranges.
+    try testing.expectEqual(0x35, try ts.load(rcc));
+    try testing.expectEqual(0x4400_0000, try ts.load(rcc + 0x08));
+    try testing.expectEqual(0x0c00_4400, try ts.load(rcc + 0xf4));
+    // Every oscillator and PLL ready once enabled, not ready once disabled.
+    try ts.store(rcc, (1 << 8) | (1 << 12) | (1 << 14) | (1 << 16) | (1 << 24) | (1 << 26) | (1 << 28));
+    try testing.expectEqual((5 << 8) | (3 << 12) | (3 << 14) | (3 << 16) | (3 << 24) | (3 << 26) | (3 << 28), try ts.load(rcc));
+    try ts.store(rcc, 0x11); // MSISON, MSIKON
+    try testing.expectEqual(0x35, try ts.load(rcc));
+    // CFGR1 at 0x1c: SWS follows SW; CFGR2's prescalers are storage.
+    try ts.store(rcc + 0x1c, 0x3);
+    try testing.expectEqual(0xf, try ts.load(rcc + 0x1c));
+    try ts.store(rcc + 0x20, 0x8);
+    try testing.expectEqual(0x8, try ts.load(rcc + 0x20));
+    // PLL1DIVR's reset; PLL1CFGR as written.
+    try testing.expectEqual(0x0101_0280, try ts.load(rcc + 0x34));
+    try ts.store(rcc + 0x28, 0x0007_0001);
+    try testing.expectEqual(0x0007_0001, try ts.load(rcc + 0x28));
+    // BDCR at 0xf0: LSE, LSESYS and LSI ready bits.
+    try ts.store(rcc + 0xf0, 1 | (1 << 7) | (1 << 26));
+    try testing.expectEqual(3 | (1 << 7) | (1 << 11) | (3 << 26), try ts.load(rcc + 0xf0));
+    // PWR: VOSR's VOSRDY always, BOOSTRDY with BOOSTEN; SVMSR's ACTVOS
+    // follows VOSR.VOS with ACTVOSRDY set, REGS follows CR3.REGSEL.
+    const pwr = 0x4602_0800;
+    try testing.expectEqual(0x8000, try ts.load(pwr + 0x0c));
+    try testing.expectEqual(0x8000, try ts.load(pwr + 0x3c));
+    try ts.store(pwr + 0x0c, 3 << 16); // range 1
+    try testing.expectEqual(0x8000 | (3 << 16), try ts.load(pwr + 0x0c));
+    try testing.expectEqual(0x8000 | (3 << 16), try ts.load(pwr + 0x3c));
+    try ts.store(pwr + 0x0c, (3 << 16) | (1 << 18)); // BOOSTEN
+    try testing.expectEqual(0xc000 | (7 << 16), try ts.load(pwr + 0x0c));
+    try ts.store(pwr + 0x08, 0x2); // CR3.REGSEL: the SMPS
+    try testing.expectEqual(0x8002 | (3 << 16), try ts.load(pwr + 0x3c));
+    try ts.store(pwr + 0x08, 0);
+    try testing.expectEqual(0x8000 | (3 << 16), try ts.load(pwr + 0x3c));
+    try ts.store(pwr + 0x28, 1); // DBPR.DBP: storage
+    try testing.expectEqual(1, try ts.load(pwr + 0x28));
+    // FLASH: ACR's latency kept, NSSR never busy, NSCR's LOCK cleared by
+    // NSKEYR's pair (and only by it); SECCR stays at its reset.
+    const fl = 0x4002_2000;
+    try ts.store(fl, 0x4);
+    try testing.expectEqual(0x4, try ts.load(fl));
+    try testing.expectEqual(0, try ts.load(fl + 0x20));
+    try testing.expectEqual(0xc000_0000, try ts.load(fl + 0x28));
+    try ts.store(fl + 0x08, 0x4567_0123);
+    try ts.store(fl + 0x08, 0x1234_5678);
+    try testing.expectEqual(0xc000_0000, try ts.load(fl + 0x28));
+    try ts.store(fl + 0x08, 0x4567_0123);
+    try ts.store(fl + 0x08, 0xcdef_89ab);
+    try testing.expectEqual(0x4000_0000, try ts.load(fl + 0x28));
+    try testing.expectEqual(0x8000_0000, try ts.load(fl + 0x2c));
+}
+test "kinetis K64F: MCG's status follows the mode, the UART's bytes, GPIO's set/clear/toggle, the port's masked writes (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [], "nvic_irqs": 86,
+        \\  "peripherals": [
+        \\    { "name": "mcg", "plugin": "lib-kinetis", "model": "mcg", "base": "0x40064000", "size": "0x1000" },
+        \\    { "name": "wdog", "plugin": "lib-kinetis", "model": "regfile", "base": "0x40052000", "size": "0x1000",
+        \\      "args": { "init": { "0x0": "0x000101d3", "0xc": "0xd928b480" } } },
+        \\    { "name": "porta", "plugin": "lib-kinetis", "model": "port", "base": "0x40049000", "size": "0x1000", "args": { "init": { "0x0": "0x742" } } },
+        \\    { "name": "gpio", "plugin": "lib-kinetis", "model": "gpio", "base": "0x400ff000", "size": "0x1000", "args": { "input": "0x40" } },
+        \\    { "name": "uart0", "plugin": "lib-kinetis", "model": "uart", "base": "0x4006a000", "size": "0x1000", "irq": 31, "args": { "rx": "none" } } ] }
+    , &.{shippedPlugin("lib/kinetis.lua")});
+    defer ts.deinit();
+    const sp = &ts.sys.space;
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    IrqLevels.level[31] = false;
+    // MCG (MK64F12.svd): C1 0x04, C2 0x80, S 0x10 (IREFST, the FLL), C8 0x80.
+    const mcg = 0x4006_4000;
+    try testing.expectEqual(0x04, try sp.load(mcg + 0, 1, .little));
+    try testing.expectEqual(0x80, try sp.load(mcg + 1, 1, .little));
+    try testing.expectEqual(0x10, try sp.load(mcg + 6, 1, .little));
+    try testing.expectEqual(0x80, try sp.load(mcg + 0xd, 1, .little));
+    // FBE: the external reference (IREFS clear, CLKS 2), the crystal (EREFS0).
+    try sp.store(mcg + 1, 1, .little, 0x24);
+    try sp.store(mcg + 0, 1, .little, 0x98);
+    try testing.expectEqual(0x0a, try sp.load(mcg + 6, 1, .little)); // CLKST 2, OSCINIT0
+    // PBE: PLLS: PLLST and LOCK0, CLKST still external.
+    try sp.store(mcg + 5, 1, .little, 0x40);
+    try testing.expectEqual(0x6a, try sp.load(mcg + 6, 1, .little));
+    // PEE: CLKS 0 with PLLS: CLKST 3.
+    try sp.store(mcg + 0, 1, .little, 0x18);
+    try testing.expectEqual(0x6e, try sp.load(mcg + 6, 1, .little));
+    // The whole word reads the same bytes; S is not writable.
+    try sp.store(mcg + 6, 1, .little, 0xff);
+    try testing.expectEqual(0x006e_4000, try sp.load(mcg + 4, 4, .little));
+    // Back to FEI: the internal reference, the FLL.
+    try sp.store(mcg + 5, 1, .little, 0);
+    try sp.store(mcg + 0, 1, .little, 0x04);
+    try testing.expectEqual(0x12, try sp.load(mcg + 6, 1, .little));
+    // BLPI's clock: CLKS 1, the fast internal reference (IRCS).
+    try sp.store(mcg + 1, 1, .little, 0x01);
+    try sp.store(mcg + 0, 1, .little, 0x44);
+    try testing.expectEqual(0x15, try sp.load(mcg + 6, 1, .little));
+
+    // WDOG: 16-bit registers at their resets, the disable stored.
+    const wd = 0x4005_2000;
+    try testing.expectEqual(0x01d3, try sp.load(wd, 2, .little));
+    try testing.expectEqual(0xd928, try sp.load(wd + 0xe, 2, .little));
+    try sp.store(wd + 0xe, 2, .little, 0xc520);
+    try sp.store(wd + 0xe, 2, .little, 0xd928);
+    try sp.store(wd, 2, .little, 0x01d2);
+    try testing.expectEqual(0x01d2, try sp.load(wd, 2, .little));
+    try testing.expectEqual(0x0001, try sp.load(wd + 2, 2, .little)); // STCTRLL untouched
+
+    // PORT: a PCR as written but ISF; GPCLR writes the low half of the
+    // PCRs its mask names; ISFR reads 0.
+    const pa = 0x4004_9000;
+    try testing.expectEqual(0x742, try ts.load(pa));
+    try ts.store(pa + 4 * 5, 0x0100_0103);
+    try testing.expectEqual(0x103, try ts.load(pa + 4 * 5));
+    try ts.store(pa + 0x80, 0x0006_0300); // pins 1 and 2: MUX 3
+    try testing.expectEqual(0x300, try ts.load(pa + 4));
+    try testing.expectEqual(0x300, try ts.load(pa + 8));
+    try testing.expectEqual(0x742, try ts.load(pa));
+    try ts.store(pa + 0xa0, 0xffff_ffff);
+    try testing.expectEqual(0, try ts.load(pa + 0xa0));
+
+    // GPIO port B (0x40): PSOR, PCOR, PTOR on PDOR; PDIR reads an output
+    // pin's PDOR bit and args.input on the input pins.
+    const pb = 0x400f_f040;
+    try ts.store(pb + 0x14, 0x0060_0000); // PDDR: PTB21, PTB22
+    try ts.store(pb + 0x04, 0x0040_0000);
+    try testing.expectEqual(0x0040_0000, try ts.load(pb));
+    try ts.store(pb + 0x0c, 0x0060_0000);
+    try testing.expectEqual(0x0020_0000, try ts.load(pb));
+    try testing.expectEqual(0x0020_0040, try ts.load(pb + 0x10));
+    try ts.store(pb + 0x08, 0x0020_0000);
+    try testing.expectEqual(0, try ts.load(pb));
+    try testing.expectEqual(0, try ts.load(pb + 0x04)); // PSOR reads 0
+    // Port A is its own.
+    try testing.expectEqual(0, try ts.load(0x400f_f014));
+
+    // UART0: S1 TDRE | TC, SFIFO both empty; D prints with TE; C2's TIE
+    // raises the RX_TX interrupt (TDRE is always set), and clearing it
+    // lowers it.
+    const u = 0x4006_a000;
+    try testing.expectEqual(0x04, try sp.load(u + 1, 1, .little));
+    try testing.expectEqual(0xc0, try sp.load(u + 4, 1, .little));
+    try testing.expectEqual(0xc0, try sp.load(u + 0x12, 1, .little));
+    try testing.expectEqual(0x01, try sp.load(u + 0x15, 1, .little));
+    try sp.store(u + 7, 1, .little, 'x'); // TE clear: nothing
+    try sp.store(u + 3, 1, .little, 0x0c);
+    try sp.store(u + 7, 1, .little, 'K');
+    try testing.expectEqualStrings("K", ts.out.buffered());
+    try testing.expect(!IrqLevels.level[31]);
+    try sp.store(u + 3, 1, .little, 0x8c);
+    try testing.expect(IrqLevels.level[31]);
+    try sp.store(u + 0x13, 1, .little, 0x05); // TWFIFO: storage
+    try testing.expectEqual(0x05, try sp.load(u + 0x13, 1, .little));
+    // S2: the configuration bits (1-5) as written; RXEDGIF (6) and LBKDIF
+    // (7) are write-1-to-clear flags nothing sets, RAF (0) read-only.
+    try sp.store(u + 5, 1, .little, 0xff);
+    try testing.expectEqual(0x3e, try sp.load(u + 5, 1, .little));
+    try sp.store(u + 5, 1, .little, 0xc0);
+    try testing.expectEqual(0x00, try sp.load(u + 5, 1, .little));
+}
+
+test "kinetis K64F PIT: an LDVAL written in a later period loads at the next expiry, a full new period after it (M33 FT-7 proofreading)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [], "nvic_irqs": 86,
+        \\  "peripherals": [
+        \\    { "name": "pit", "plugin": "lib-kinetis", "model": "pit", "base": "0x40037000", "size": "0x1000", "irqs": [48, 49, 50, 51] } ] }
+    , &.{shippedPlugin("lib/kinetis.lua")});
+    defer ts.deinit();
+    const pit = 0x4003_7000;
+    // MCR: MDIS and FRZ as written; bit 2 has no field in NXP's SVD and
+    // is set in its reset value 0x6: it reads 1.
+    try ts.store(pit, 0x0);
+    try testing.expectEqual(0x4, try ts.load(pit));
+    try ts.store(pit + 0x100, 99);
+    try ts.store(pit + 0x108, 0x1);
+    // Expiries at 100, 200, ... 900, each delivered and cleared.
+    var t: u64 = 100;
+    while (t <= 900) : (t += 100) {
+        ts.clock = t - 1;
+        ts.sys.serviceTimers(ts.clock);
+        try testing.expectEqual(0, try ts.load(pit + 0x10c));
+        ts.clock = t;
+        ts.sys.serviceTimers(ts.clock);
+        try testing.expectEqual(1, try ts.load(pit + 0x10c));
+        try ts.store(pit + 0x10c, 1);
+    }
+    // LDVAL 69 written at 950: the period under way ends at 1000 as it
+    // was; then 70 clocks a period: 1070, 1140, and not before.
+    ts.clock = 950;
+    try ts.store(pit + 0x100, 69);
+    try testing.expectEqual(49, try ts.load(pit + 0x104));
+    for ([_]u64{ 1000, 1070, 1140 }) |due| {
+        ts.clock = due - 1;
+        ts.sys.serviceTimers(ts.clock);
+        try testing.expectEqual(0, try ts.load(pit + 0x10c));
+        ts.clock = due;
+        ts.sys.serviceTimers(ts.clock);
+        try testing.expectEqual(1, try ts.load(pit + 0x10c));
+        try ts.store(pit + 0x10c, 1);
+    }
+    // 1300 is 20 clocks into the period that began at 1280.
+    ts.clock = 1300;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(49, try ts.load(pit + 0x104));
+    // The same with the ticks delivered late: LDVAL 9 written at 1310
+    // loads at 1350; at 1395 four periods of 10 have passed since.
+    try ts.store(pit + 0x10c, 1);
+    ts.clock = 1310;
+    try ts.store(pit + 0x100, 9);
+    ts.clock = 1395;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(pit + 0x10c));
+    try testing.expectEqual(4, try ts.load(pit + 0x104));
+    try ts.store(pit + 0x10c, 1);
+    ts.clock = 1399;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(pit + 0x10c));
+    ts.clock = 1400;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(pit + 0x10c));
+}
+
+test "kinetis K64F PIT: LDVAL loads at the enable and the reload, TIF and the interrupt, a chained channel, MDIS (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [], "nvic_irqs": 86,
+        \\  "peripherals": [
+        \\    { "name": "pit", "plugin": "lib-kinetis", "model": "pit", "base": "0x40037000", "size": "0x1000", "irqs": [48, 49, 50, 51] } ] }
+    , &.{shippedPlugin("lib/kinetis.lua")});
+    defer ts.deinit();
+    const pit = 0x4003_7000;
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    IrqLevels.level[48] = false;
+    IrqLevels.level[49] = false;
+    try testing.expectEqual(0x06, try ts.load(pit));
+    // Channel 0: 100 clocks a period. With MDIS set nothing counts.
+    try ts.store(pit + 0x100, 99);
+    try ts.store(pit + 0x108, 0x3); // TEN | TIE
+    ts.clock += 250;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(pit + 0x10c));
+    try testing.expect(!IrqLevels.level[48]);
+    // MDIS clear: LDVAL is loaded and it counts down one a clock.
+    try ts.store(pit, 0x1);
+    ts.clock += 30;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(69, try ts.load(pit + 0x104));
+    // A new LDVAL waits for the reload.
+    try ts.store(pit + 0x100, 49);
+    ts.clock += 69;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(pit + 0x104));
+    try testing.expect(!IrqLevels.level[48]);
+    ts.clock += 1;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(pit + 0x10c));
+    try testing.expect(IrqLevels.level[48]);
+    try testing.expectEqual(49, try ts.load(pit + 0x104));
+    // TIF is write-1-to-clear; the next expiry is 50 clocks after the last.
+    try ts.store(pit + 0x10c, 1);
+    try testing.expectEqual(0, try ts.load(pit + 0x10c));
+    ts.clock += 49;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(pit + 0x10c));
+    ts.clock += 1;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(pit + 0x10c));
+    try ts.store(pit + 0x10c, 1);
+    // Channel 1 chained to channel 0: one count per 50 clocks, its own
+    // interrupt after LDVAL + 1 of them; without TIE no interrupt.
+    try ts.store(pit + 0x110, 3);
+    try ts.store(pit + 0x118, 0x5); // TEN | CHN
+    try testing.expectEqual(3, try ts.load(pit + 0x114));
+    ts.clock += 50;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(2, try ts.load(pit + 0x114));
+    ts.clock += 149;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(pit + 0x11c));
+    ts.clock += 1;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(pit + 0x11c));
+    try testing.expect(!IrqLevels.level[49]);
+    try testing.expectEqual(3, try ts.load(pit + 0x114));
+    // Channel 0 stopped: the chained channel stops with it.
+    try ts.store(pit + 0x108, 0);
+    ts.clock += 500;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(3, try ts.load(pit + 0x114));
+}
+test "sam3x PMC, UART and PIO: the status the clock setup waits on, MOR's key, the transmitter's TXRDY, the set/clear/status registers (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m3", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "pmc", "plugin": "lib-sam3x", "model": "pmc", "base": "0x400e0600", "size": "0x200", "irq": 5 },
+        \\    { "name": "uart", "plugin": "lib-sam3x", "model": "uart", "base": "0x400e0800", "size": "0x140", "irq": 8, "args": { "poll": 100 } },
+        \\    { "name": "piob", "plugin": "lib-sam3x", "model": "pio", "base": "0x400e1000", "size": "0x200", "args": { "input": "0x02000000" } } ] }
+    , &.{shippedPlugin("lib/sam3x.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    IrqLevels.level[5] = false;
+    IrqLevels.level[8] = false;
+    // PMC (ATSAM3X8E.svd): the RC oscillator on, the slow clock selected.
+    const pmc = 0x400e_0600;
+    try testing.expectEqual(0x8, try ts.load(pmc + 0x20));
+    try testing.expectEqual(0x1, try ts.load(pmc + 0x30));
+    try testing.expectEqual(0x0003_0008, try ts.load(pmc + 0x68)); // MOSCRCS, MOSCSELS, MCKRDY
+    // CKGR_MOR without its key is not written; with it MOSCXTEN gives MOSCXTS.
+    try ts.store(pmc + 0x20, 0x0000_ff09);
+    try testing.expectEqual(0x8, try ts.load(pmc + 0x20));
+    try ts.store(pmc + 0x20, 0x0037_ff09);
+    try testing.expectEqual(0x0000_ff09, try ts.load(pmc + 0x20));
+    try testing.expectEqual(0x0003_0009, try ts.load(pmc + 0x68));
+    // PLLA: MULA not 0 locks it; the UTMI PLL the same with UPLLEN.
+    try ts.store(pmc + 0x28, 0x200d_3f01);
+    try testing.expectEqual(0x0003_000b, try ts.load(pmc + 0x68));
+    try ts.store(pmc + 0x1c, 0x0001_0000);
+    try testing.expectEqual(0x0003_004b, try ts.load(pmc + 0x68));
+    try ts.store(pmc + 0x30, 0x12);
+    try testing.expectEqual(0x12, try ts.load(pmc + 0x30));
+    // The peripheral clocks: PCER0 sets, PCDR0 clears, PCSR0 reads; PCER1
+    // its own register.
+    try ts.store(pmc + 0x10, (1 << 8) | (1 << 12));
+    try ts.store(pmc + 0x14, 1 << 12);
+    try testing.expectEqual(1 << 8, try ts.load(pmc + 0x18));
+    try ts.store(pmc + 0x100, 1 << 5);
+    try testing.expectEqual(1 << 5, try ts.load(pmc + 0x108));
+    try testing.expectEqual(0, try ts.load(pmc + 0x10));
+    // MCFR: a finished measurement. The interrupt: SR & IMR.
+    try testing.expect(try ts.load(pmc + 0x24) & (1 << 16) != 0);
+    try ts.store(pmc + 0x60, 1 << 3);
+    try testing.expect(IrqLevels.level[5]);
+    try ts.store(pmc + 0x64, 1 << 3);
+    try testing.expect(!IrqLevels.level[5]);
+
+    // UART: nothing ready until the transmitter is enabled; THR prints
+    // only then; TXRDY's interrupt follows IER/IDR.
+    const u = 0x400e_0800;
+    try testing.expectEqual(0x1818, try ts.load(u + 0x14));
+    try ts.store(u + 0x1c, 'x');
+    try testing.expectEqualStrings("", ts.out.buffered());
+    try ts.store(u + 0x00, 0x150); // RSTSTA, TXEN, RXEN
+    try testing.expectEqual(0x1a1a, try ts.load(u + 0x14));
+    try ts.store(u + 0x1c, 'S');
+    try testing.expectEqualStrings("S", ts.out.buffered());
+    try ts.store(u + 0x20, 45);
+    try testing.expectEqual(45, try ts.load(u + 0x20));
+    try ts.store(u + 0x08, 0x2);
+    try testing.expectEqual(0x2, try ts.load(u + 0x10));
+    try testing.expect(IrqLevels.level[8]);
+    try ts.store(u + 0x0c, 0x2);
+    try testing.expect(!IrqLevels.level[8]);
+    // A console byte by the poll: RXRDY and its interrupt, RHR takes it.
+    ts.sys.space.console_in.reset("d");
+    try ts.store(u + 0x08, 0x1);
+    try testing.expect(!IrqLevels.level[8]);
+    ts.clock = 50;
+    try testing.expect(ts.sys.wakeSoonestTimer());
+    try testing.expect(IrqLevels.level[8]);
+    try testing.expectEqual(0x1a1b, try ts.load(u + 0x14));
+    try testing.expectEqual('d', try ts.load(u + 0x18));
+    try testing.expectEqual(0x1a1a, try ts.load(u + 0x14));
+    try testing.expect(!IrqLevels.level[8]);
+    // TXDIS: TXRDY and TXEMPTY drop.
+    try ts.store(u + 0x00, 0x80);
+    try testing.expectEqual(0x1818, try ts.load(u + 0x14));
+
+    // PIO: OER/ODR/OSR, SODR/CODR/ODSR, PDSR reading outputs back and
+    // args.input on the inputs, ODSR written directly only under OWSR,
+    // PUDR/PUER/PUSR, ABSR as written, ISR 0.
+    const pb = 0x400e_1000;
+    try ts.store(pb + 0x00, 0x0a00_0000);
+    try testing.expectEqual(0x0a00_0000, try ts.load(pb + 0x08));
+    try ts.store(pb + 0x10, 0x0800_0000);
+    try ts.store(pb + 0x14, 0x0200_0000);
+    try testing.expectEqual(0x0800_0000, try ts.load(pb + 0x18));
+    try testing.expectEqual(0x0200_0000, try ts.load(pb + 0x3c)); // PB25 in: 1; PB27 out: 0
+    try ts.store(pb + 0x30, 0x0800_0000);
+    try testing.expectEqual(0x0800_0000, try ts.load(pb + 0x38));
+    try testing.expectEqual(0x0a00_0000, try ts.load(pb + 0x3c));
+    try ts.store(pb + 0x34, 0x0800_0000);
+    try testing.expectEqual(0, try ts.load(pb + 0x38));
+    try ts.store(pb + 0x38, 0xffff_ffff); // no OWSR bit: nothing
+    try testing.expectEqual(0, try ts.load(pb + 0x38));
+    try ts.store(pb + 0xa0, 0x0800_0000);
+    try ts.store(pb + 0x38, 0xffff_ffff);
+    try testing.expectEqual(0x0800_0000, try ts.load(pb + 0x38));
+    try ts.store(pb + 0x60, 0x3);
+    try ts.store(pb + 0x64, 0x1);
+    try testing.expectEqual(0x2, try ts.load(pb + 0x68));
+    try ts.store(pb + 0x70, 0x1234);
+    try testing.expectEqual(0x1234, try ts.load(pb + 0x70));
+    try testing.expectEqual(0, try ts.load(pb + 0x4c));
+}
+
+test "sam3x TC: the divided clock, RC's period, the compare flags and interrupts, a channel counting another's TIOA through BMR (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m3", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "tc0", "plugin": "lib-sam3x", "model": "tc", "base": "0x40080000", "size": "0x100", "irqs": [27, 28, 29] } ] }
+    , &.{shippedPlugin("lib/sam3x.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    IrqLevels.level[27] = false;
+    IrqLevels.level[28] = false;
+    const tc = 0x4008_0000;
+    // Channel 2, waveform mode on MCK/8, free running: enabled but not
+    // triggered it stands; SWTRG starts it at 0.
+    try ts.store(tc + 0x84, 0x8001);
+    try ts.store(tc + 0x80, 0x1);
+    ts.clock += 800;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(tc + 0x90));
+    try testing.expectEqual(0x10000, try ts.load(tc + 0xa0)); // CLKSTA alone
+    try ts.store(tc + 0x80, 0x4);
+    ts.clock += 80;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(10, try ts.load(tc + 0x90));
+    // RA = 15: CPAS when the counter gets there, cleared by the read.
+    try ts.store(tc + 0x94, 15);
+    ts.clock += 39;
+    try testing.expectEqual(0x10000, try ts.load(tc + 0xa0));
+    ts.clock += 1;
+    try testing.expectEqual(0x10004, try ts.load(tc + 0xa0));
+    try testing.expectEqual(0x10000, try ts.load(tc + 0xa0));
+    // CLKDIS stops it where it is.
+    try ts.store(tc + 0x80, 0x2);
+    ts.clock += 1000;
+    try testing.expectEqual(15, try ts.load(tc + 0x90));
+    try testing.expectEqual(0, try ts.load(tc + 0xa0));
+
+    // RIOT's pair. Channel 1: MCK/2 up to RC = 25, toggling TIOA1: a
+    // period of 50 instructions, a rising edge every 100. Its own RC
+    // compare with CPCS's interrupt, every 50, late delivery or not.
+    try ts.store(tc + 0xc4, 0x2); // XC0 = TIOA1
+    try ts.store(tc + 0x44, 0xcc000);
+    try ts.store(tc + 0x5c, 25);
+    try ts.store(tc + 0x64, 0x10);
+    try ts.store(tc + 0x40, 0x5);
+    const t0 = ts.clock;
+    ts.clock = t0 + 49;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(!IrqLevels.level[28]);
+    try testing.expectEqual(24, try ts.load(tc + 0x50));
+    ts.clock = t0 + 50;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(IrqLevels.level[28]);
+    try testing.expectEqual(0, try ts.load(tc + 0x50));
+    // CPCS; and CPAS and CPBS, RA and RB being 0, which the counter is again.
+    try testing.expectEqual(0x1001c, try ts.load(tc + 0x60));
+    try testing.expect(!IrqLevels.level[28]);
+    try ts.store(tc + 0x68, 0x10);
+    // Channel 0 on XC0, counting up: one count per 100 instructions from
+    // its start; RB = 3 with its interrupt.
+    try ts.store(tc + 0x04, 0x8405);
+    try ts.store(tc + 0x00, 0x5);
+    try ts.store(tc + 0x18, 3);
+    try ts.store(tc + 0x24, 0x8);
+    const t1 = ts.clock;
+    ts.clock = t1 + 250;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(2, try ts.load(tc + 0x10));
+    try testing.expect(!IrqLevels.level[27]);
+    ts.clock = t1 + 299;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(!IrqLevels.level[27]);
+    ts.clock = t1 + 300;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(IrqLevels.level[27]);
+    try testing.expectEqual(0x10008, try ts.load(tc + 0x20));
+    try testing.expect(!IrqLevels.level[27]);
+    // The prescaler stopped (RIOT's timer_stop): channel 0 stands; started
+    // again it goes on from its count.
+    try ts.store(tc + 0x40, 0x2);
+    ts.clock += 1000;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(3, try ts.load(tc + 0x10));
+    try ts.store(tc + 0x40, 0x5);
+    ts.clock += 200;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(5, try ts.load(tc + 0x10));
+    // BCR's SYNC restarts every enabled channel at 0.
+    try ts.store(tc + 0xc0, 0x1);
+    try testing.expectEqual(0, try ts.load(tc + 0x10));
+}
+
+test "sam3x TC: CPCSTOP and CPCDIS make a one-shot of the RC compare; TC2XC2S (M33 FT-7 proofreading)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m3", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "tc0", "plugin": "lib-sam3x", "model": "tc", "base": "0x40080000", "size": "0x100", "irqs": [27, 28, 29] } ] }
+    , &.{shippedPlugin("lib/sam3x.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    IrqLevels.level[27] = false;
+    const tc = 0x4008_0000;
+    // Channel 0: a waveform on MCK/2 up to RC = 100 with CPCSTOP: one RC
+    // compare, 200 instructions after the trigger, and the clock stops
+    // (CLKSTA stays: stopped, not disabled). RA and RB out of the way.
+    try ts.store(tc + 0x14, 0xffff);
+    try ts.store(tc + 0x18, 0xffff);
+    try ts.store(tc + 0x04, 0xc040);
+    try ts.store(tc + 0x1c, 100);
+    try ts.store(tc + 0x24, 0x10);
+    try ts.store(tc + 0x00, 0x5);
+    const t0 = ts.clock;
+    ts.clock = t0 + 199;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(!IrqLevels.level[27]);
+    try testing.expectEqual(99, try ts.load(tc + 0x10));
+    ts.clock = t0 + 200;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(IrqLevels.level[27]);
+    try testing.expectEqual(0x10010, try ts.load(tc + 0x20));
+    for ([_]u64{ 400, 600, 5000 }) |d| {
+        ts.clock = t0 + d;
+        ts.sys.serviceTimers(ts.clock);
+        try testing.expect(!IrqLevels.level[27]);
+        try testing.expectEqual(0x10000, try ts.load(tc + 0x20));
+        try testing.expectEqual(0, try ts.load(tc + 0x10));
+    }
+    // A trigger starts one more period, seen here without any tick
+    // delivered between: the flag and the stop are the same either way.
+    try ts.store(tc + 0x00, 0x4);
+    ts.clock += 150;
+    try testing.expectEqual(75, try ts.load(tc + 0x10));
+    ts.clock += 1000;
+    try testing.expectEqual(0, try ts.load(tc + 0x10));
+    try testing.expectEqual(0x10010, try ts.load(tc + 0x20));
+    // CPCDIS: the compare disables the clock (CLKSTA clear); a trigger
+    // alone does not start it again, CLKEN with one does.
+    try ts.store(tc + 0x04, 0xc080);
+    try ts.store(tc + 0x00, 0x4);
+    ts.clock += 200;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0x10, try ts.load(tc + 0x20));
+    try ts.store(tc + 0x00, 0x4);
+    ts.clock += 100;
+    try testing.expectEqual(0, try ts.load(tc + 0x10));
+    try ts.store(tc + 0x00, 0x5);
+    ts.clock += 100;
+    try testing.expectEqual(50, try ts.load(tc + 0x10));
+    // Counting up without the reset at RC (WAVSEL 0): it stops at RC.
+    try ts.store(tc + 0x00, 0x2);
+    try ts.store(tc + 0x04, 0x8040);
+    try ts.store(tc + 0x00, 0x5);
+    _ = try ts.load(tc + 0x20);
+    ts.clock += 3000;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(100, try ts.load(tc + 0x10));
+    try testing.expectEqual(0x10010, try ts.load(tc + 0x20));
+
+    // BMR's TC2XC2S, as the datasheet's block diagram and Atmel's later
+    // headers have it (the SAM3X's own header says otherwise: unresolved,
+    // sam3x.lua's note): 2 is TIOA0, 3 is TIOA1. Channel 1 toggles TIOA1
+    // every 50 instructions; channel 2 on XC2 = 3 counts one per 100. On
+    // XC2 = 2 it is TIOA0, and channel 0 is stopped: the counter stands.
+    try ts.store(tc + 0x44, 0xcc000);
+    try ts.store(tc + 0x5c, 25);
+    try ts.store(tc + 0x40, 0x5);
+    try ts.store(tc + 0xc4, 0x30);
+    try ts.store(tc + 0x84, 0x8007);
+    try ts.store(tc + 0x80, 0x5);
+    ts.clock += 350;
+    try testing.expectEqual(3, try ts.load(tc + 0x90));
+    try ts.store(tc + 0xc4, 0x20);
+    ts.clock += 1000;
+    try testing.expectEqual(3, try ts.load(tc + 0x90));
+}
+
 test "stm32 bxCAN: only normal mode, not silent, transmits; leaving the bus or an abort takes a frame back; reset drops it (M33 FT-12)" {
     var b: CanBench = undefined;
     try b.init();

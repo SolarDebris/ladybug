@@ -928,6 +928,25 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         plan.fpu_none = al.fpu_none;
         try plan.note("cpu {s}: the SVD's device {s} (it has no <cpu>)", .{ al.core, dv.name });
     };
+    // Neither --cpu nor an SVD, but a family (--family, or the image names
+    // it): the family's core, when cpuAlias knows the name. The default
+    // (a Cortex-M4 for any M-profile image) is not a superset of every
+    // part: an STM32U5's GPIO at 0x42020000 is inside the M4's bit-band
+    // alias, so that machine does not even load (PLAN.md M33 FT-7). Only
+    // for an image that is an M-profile one by the test below.
+    if (plan.cpu.len == 0 and plan.arch.len == 0 and o.arch.len == 0) if (family) |f| if (machine_file.cpuAlias(f)) |al| {
+        const m_image = if (elf_arch) |ea| blk: {
+            if (ea != .arm) break :blk false;
+            const im = image.?;
+            const first = if (im.segments.len > 0) im.segments[0].data else &.{};
+            break :blk im.entry & 1 != 0 and vectorTable(first) != null;
+        } else vectorTable(bytes) != null;
+        if (m_image and mArchOf(al.core) != null) {
+            plan.cpu = al.core;
+            plan.fpu_none = al.fpu_none;
+            try plan.note("cpu {s}: the {s} family's core; give --cpu or --svd if the part's differs", .{ al.core, f });
+        }
+    };
     if (o.arch.len > 0) plan.arch = o.arch;
     if (plan.arch.len == 0) {
         if (mArchOf(plan.cpu)) |m| {
@@ -1818,6 +1837,54 @@ test "an SVD with no <cpu> names the core by its device (cmsis-svd-data's STM32F
     try testing.expectEqualStrings("armv6m", p.value.object.get("arch").?.string);
 }
 
+test "with no SVD and no --cpu the family names the core (an STM32U5 is a Cortex-M33, not the default M4; M33 FT-7)" {
+    const build_options = @import("build_options");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const a = testing.allocator;
+    const base = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(base);
+    const lib_dir = try std.fs.path.join(a, &.{ build_options.src_root, "plugins", "lib" });
+    defer a.free(lib_dir);
+    var out: Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var err: Io.Writer.Allocating = .init(a);
+    defer err.deinit();
+    const Case = struct { args: []const []const u8, cpu: []const u8, arch: []const u8 };
+    const cases = [_]Case{
+        // The family alone: its core, and the arch that follows.
+        .{ .args = &.{ "--family", "stm32u5" }, .cpu = "cortex-m33", .arch = "armv8m.main" },
+        .{ .args = &.{ "--family", "stm32l0" }, .cpu = "cortex-m0+", .arch = "armv6m" },
+        // --cpu and --arch are still the user's.
+        .{ .args = &.{ "--family", "stm32u5", "--cpu", "cortex-m4" }, .cpu = "cortex-m4", .arch = "armv7m" },
+        .{ .args = &.{ "--family", "stm32l0", "--arch", "armv7m" }, .cpu = "cortex-m4", .arch = "armv7m" },
+        // A family cpuAlias has no core for: the default.
+        // The non-ST families: the SAM3X is a Cortex-M3, the K64F an M4
+        // by its own alias, not by the default.
+        .{ .args = &.{ "--family", "sam3x" }, .cpu = "cortex-m3", .arch = "armv7m" },
+        .{ .args = &.{ "--family", "k64f" }, .cpu = "cortex-m4", .arch = "armv7m" },
+        .{ .args = &.{ "--family", "mps2" }, .cpu = "cortex-m4", .arch = "armv7m" },
+    };
+    for (cases, 0..) |c, i| {
+        out.clearRetainingCapacity();
+        const d = try std.fmt.allocPrint(a, "{s}/m{d}", .{ base, i });
+        defer a.free(d);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(a);
+        try argv.appendSlice(a, &.{ build_options.hello_elf, "--out", d, "--library", lib_dir, "--reached-only", "--json" });
+        try argv.appendSlice(a, c.args);
+        try testing.expectEqual(0, try run(a, io, argv.items, &out.writer, &err.writer));
+        const mpath = try std.fs.path.join(a, &.{ d, "machine.json" });
+        defer a.free(mpath);
+        const mtext = try Io.Dir.cwd().readFileAlloc(io, mpath, a, .limited(1 << 20));
+        defer a.free(mtext);
+        var p = try std.json.parseFromSlice(Value, a, mtext, .{});
+        defer p.deinit();
+        try testing.expectEqualStrings(c.cpu, p.value.object.get("cpu").?.string);
+        try testing.expectEqualStrings(c.arch, p.value.object.get("arch").?.string);
+    }
+}
 test "a vector table's stack pointer has its low bits cleared, as the core does" {
     // The P2IM CNC's: 0x2001ffff.
     const vt = vectorTable(&[_]u8{ 0xff, 0xff, 0x01, 0x20, 0x61, 0x92, 0x00, 0x08 }).?;

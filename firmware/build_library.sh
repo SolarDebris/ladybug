@@ -68,6 +68,60 @@
 #                                tick from TIM6's interrupt
 #   stm32l0/STM32L0x3.svd        cmsis-svd-data's
 #
+# And the STM32WB's (PLAN.md M33 FT-7): STM32CubeWB v1.25.0's
+# P-NUCLEO-WB55.Nucleo examples built unchanged as their STM32CubeIDE
+# projects list them (the Release configuration), from the Cube's commit
+# file by file and its submodules' tarballs, as the others:
+#
+#   stm32wb/uart_printf.elf      UART/UART_Printf: printf on USART1 after
+#                                the 64 MHz clock tree
+#   stm32wb/uart_dma.elf         UART/UART_HyperTerminal_DMA: USART1 through
+#                                DMA1 and DMAMUX1, ten characters received
+#                                and sent back
+#   stm32wb/timebase_tim.elf     HAL/HAL_TimeBase_TIM: the HAL tick from
+#                                TIM17's interrupt
+#   stm32wb/STM32WB55_CM4.svd    ST's own (modm-io/cmsis-svd-stm32's copy,
+#                                Apache-2.0): cmsis-svd-data has no WB
+#
+# And the STM32U5's (PLAN.md M33 FT-7): STM32CubeU5 v1.9.0's examples the
+# same way (no TrustZone: the projects' non-secure configuration):
+#
+#   stm32u5/uart_printf.elf      STM32U575I-EV UART/UART_Printf: printf on
+#                                USART1 after the SMPS supply, range 1 and
+#                                the 160 MHz clock tree, ICACHE on
+#   stm32u5/timebase_tim.elf     NUCLEO-U575ZI-Q HAL/HAL_TimeBase_TIM: the
+#                                HAL tick from TIM7's interrupt
+#   stm32u5/STM32U575.svd        cmsis-svd-data's
+#
+# And the Kinetis K64F's (PLAN.md M33 FT-7), whose images are the P2IM
+# unit tests' already in firmware/images/fuzzware (fetch.sh): only the SVD.
+#
+#   k64f/MK64F12.svd             cmsis-svd-data's (NXP's)
+#   sam3x/ATSAM3X8E.svd          cmsis-svd-data's (Atmel's), for the SAM3X
+#   stm32f4/adc_polling.elf      STM32CubeF4 v1.28.1 (BSD-3-Clause), STM324xG_EVAL
+#                                ADC/ADC_RegularConversion_Polling: ADC3's
+#                                channel 7 once, HAL_ADC_PollForConversion
+#   stm32f4/adc_interrupt.elf    ADC/ADC_RegularConversion_Interrupt: the
+#                                same continuously, HAL_ADC_ConvCpltCallback
+#   gd32f1/usart_timer.elf       GigaDevice's GD32F10x standard peripheral
+#                                library (BSD-3-Clause; the files of
+#                                CommunityGD32Cores/gd32-pio-spl-package in
+#                                library/gd32f1/SHA256SUMS), its startup
+#                                file and SystemInit at 108 MHz, under
+#                                ladybug's own library/gd32f1/usart_timer.c
+#                                (the package has no examples): USART0,
+#                                TIMER1 against SysTick, a pin
+#   gd32f1/adc.elf               the same under library/gd32f1/adc.c: ADC0's
+#                                calibration and software-triggered
+#                                conversions, a scanned group of two
+#   gd32f1/usart_timer_stripped.elf  usart_timer.c built -DPLAIN (no part
+#                                name in its text) and stripped: an image
+#                                scaffold cannot recognise by family
+#                                (SHA256SUMS also pins the library's can,
+#                                fmc, i2c, pmu and spi headers, which no
+#                                image compiles: the manifest's register
+#                                comparisons with ST's are against them)
+#
 #   firmware/build_library.sh           build them
 #   firmware/build_library.sh --verify  only check what is present
 #
@@ -161,6 +215,54 @@ STM32L0_EXAMPLES=(
     "timebase_tim 4d7e38ec1004c24c9a1159aeef699c61c9c53c365887a364aa2bde53be1f90e3"
 )
 
+CUBEWB_COMMIT=30b9c8a589b231ea648c81d80fd0cf1ab92472b9   # STM32CubeWB v1.25.0
+CUBEWB_SUBS=(
+    "Drivers/STM32WBxx_HAL_Driver stm32wbxx_hal_driver 6d4bac1990af2325c2158cb87d3a639d3b7c4c07 fff64ce1e25ad5f6069dc714189f34d8cbcdc257f84ca27151a034e3b9e016ce"
+    "Drivers/CMSIS/Device/ST/STM32WBxx cmsis_device_wb 05abd6a79e6529765bd10a08cc74553dae7f5da6 79895d54147a4a44d691fb9bb6cbbae61fd686dfc5ba70f5611e60a2d13b9c80"
+    "Drivers/BSP/P-NUCLEO-WB55.Nucleo p-nucleo-wb55-nucleo-bsp ab57f80fa23df7c551953c43f30c3e48b0c606b4 2631673228cb24e271f10968a461cac2dca5c6fb779891b582b8807e2181a665"
+)
+# ST's own SVD (cmsis-svd-data has none for the WB): modm-io/cmsis-svd-stm32.
+CUBEF4_COMMIT=83778d5c95cb01695c7facbf095db3ab445532ea   # STM32CubeF4 v1.28.1
+CUBEF4_SUBS=(
+    "Drivers/STM32F4xx_HAL_Driver stm32f4xx_hal_driver c2e1406d7ea4b73aa42b98ddeb75a8670b1a5a16 a78844548d362a8548935f877201b3deafad9aac93fc4815bc3c2fa20f99dc02"
+    "Drivers/CMSIS/Device/ST/STM32F4xx cmsis_device_f4 5f41fb29d22773896c780052bf61e47fc924d524 7b70f5e3613eac5472426b206765620aa4192d96df1f21a3a5d84ea999f70c41"
+    "Drivers/BSP/STM324xG_EVAL stm324xg-eval-bsp 12af24189f7dc85fd0338a797cb3c4b6c18d44b0 e6c8d09c4091733028a83d2d394355395993f8508c834e7530a2c036370e3526"
+    "Drivers/BSP/Components/Common stm32-bsp-common 1e18c5afdf1f5971a35c8e2f88b6a21e5568ed92 2e28df69d846bdd9382740cb5fc3a85419375d5c50a95b3f4f0921cf4cb97ad5"
+    "Drivers/BSP/Components/stmpe811 stm32-stmpe811 9ef6302330ad54468210bbb8e2e9b502c9558bb8 cd97bd7224ce6c93c1909b1238723f5f41b36853d5f8ad8bf64681ab6ff886f8"
+)
+STM32F4_EXAMPLES=(
+    "adc_polling 76222b243e739f2592400351d4ef91d827a62f84da96b58ac980b7a94c54c790"
+    "adc_interrupt bf54794dc2ccb2de9b7fb450fbc84a90d73cb27d8dc4ce91711bb53b92f3485c"
+)
+GD32SPL_COMMIT=431ebdea002f24af68b61d18c2111d451b4d4dc7  # CommunityGD32Cores/gd32-pio-spl-package
+GD32F1_EXAMPLES=(
+    "usart_timer 009f633f7e2978768ced2b57887923a209076661273fc04446d99756b36e5a5d"
+    "adc d90be7e0d8ec563ff858610db587e47c5965a2ccd920d0ce2662950a3f6f2586"
+    "usart_timer_stripped c74f87734576dd2026184e9a39d1991ef8a940b10338d3902a3be2308ef69e1a"
+)
+STSVD_COMMIT=e79021accd49bf19bd0b16065f5471fb073ff3ac
+WB55_SVD_SHA=cc5d40a8f9fa55398078609561b92b51d405d219a67ff951c8f2c6b6803d7b5a
+STM32WB_EXAMPLES=(
+    "uart_printf 14a7ce6bdbf5519e9793f7843d79eeddb0e1cac2a1a527a473999cba332a2582"
+    "uart_dma f41b7d1a6e9bcdec79a939649053bb7c29e3e693f730097fe7bbf9817a47f1d3"
+    "timebase_tim 367ab7f662d405fb13d8fdbea41719fb7ac6422f44a87dfec6a7f12de47fabbd"
+)
+
+CUBEU5_COMMIT=d88042df24f16799957c24f00c2b234c9e306188   # STM32CubeU5 v1.9.0
+CUBEU5_SUBS=(
+    "Drivers/STM32U5xx_HAL_Driver stm32u5xx_hal_driver 2552682ee5a0d6f826a6435750fc9267be65868b bfec36e28f032d0c1742a94b1f1a3567b98f5a28750b2d37c19c749471322d21"
+    "Drivers/CMSIS/Device/ST/STM32U5xx cmsis_device_u5 624374fa1e21ca195d6f2102ac0caaa50d0ea4c8 2acf79a2ae6a6773a2213ca61117febda7054c19682bf26b0b98ba5bd87b6354"
+    "Drivers/BSP/STM32U575I-EV stm32u575i-ev-bsp 83d8fb77a80a4c6d458f37f6ec10471ba95ddc96 42b80e8deefbaab4dbbfb663b670a2804df3575d9c3a8f572d129ffcfc06c4a8"
+    "Drivers/BSP/STM32U5xx_Nucleo stm32u5xx-nucleo-bsp ed50f1d2d4940e4efe23104027b8008ce79037f5 bc69b0ec838df2347f912363e086ecf293a99a551fab0cb894dbdedb1abb4997"
+)
+U575_SVD_SHA=2e45c70a3387a46a07092b145301e7bee3e95480377e67e252db6bf4ecfd701a
+MK64F12_SVD_SHA=d5d9b9a41078bad4f3ccb60c01f2e97e86e29f7b4a8ba55336792eee00e63ca8
+SAM3X8E_SVD_SHA=2728aba33ba97df5c250a4aaf31b77a478f8ad499bb0a36c0e74679168ad6db4
+STM32U5_EXAMPLES=(
+    "uart_printf 9aa4cf04faee364b8b6bcf2d0f369baa625d438fecf26bb6e1e3dcd64b52b8a3"
+    "timebase_tim c843c629c995f0949d9cf7dffd7fb3f91a03f38302a44237c268d0cfd35927f0"
+)
+
 say() { printf '==> %s\n' "$*" >&2; }
 
 fetch() {
@@ -218,6 +320,26 @@ verify() {
         check "${2:-}" "$DEST/stm32l0/$1.elf"
     done
     check "$L0X3_SVD_SHA" "$DEST/stm32l0/STM32L0x3.svd"
+    for e in "${STM32WB_EXAMPLES[@]}"; do
+        set -- $e
+        check "${2:-}" "$DEST/stm32wb/$1.elf"
+    done
+    check "$WB55_SVD_SHA" "$DEST/stm32wb/STM32WB55_CM4.svd"
+    for e in "${STM32U5_EXAMPLES[@]}"; do
+        set -- $e
+        check "${2:-}" "$DEST/stm32u5/$1.elf"
+    done
+    check "$U575_SVD_SHA" "$DEST/stm32u5/STM32U575.svd"
+    check "$MK64F12_SVD_SHA" "$DEST/k64f/MK64F12.svd"
+    check "$SAM3X8E_SVD_SHA" "$DEST/sam3x/ATSAM3X8E.svd"
+    for e in "${STM32F4_EXAMPLES[@]}"; do
+        set -- $e
+        check "${2:-}" "$DEST/stm32f4/$1.elf"
+    done
+    for e in "${GD32F1_EXAMPLES[@]}"; do
+        set -- $e
+        check "${2:-}" "$DEST/gd32f1/$1.elf"
+    done
 }
 
 arm_toolchain() {
@@ -459,12 +581,185 @@ build_stm32l0() {
     "$tc/bin/arm-none-eabi-size" "$DEST"/stm32l0/*.elf >&2
 }
 
+# One example as its STM32CubeIDE project's Release configuration builds
+# it, for the Cubes whose projects keep their files in STM32CubeIDE/
+# Application/ (the WB's and the U5's; PLAN.md M33 FT-7): the toolchain,
+# the tree, the family's directory, the example's name, its project
+# directory, the CPU's flags, the defines, the BSP directories (under
+# Drivers/BSP), the linker script (in STM32CubeIDE/), the startup file,
+# then its sources (Src/ ones in the project, the rest in the tree; the
+# project's syscalls.c and sysmem.c are added). -Os, as the projects'.
+build_cubeide_example() {
+    local tc="$1" t="$2" fam="$3" name="$4" dir="$5" cpu="$6" defs="$7" bsps="$8" ld="$9" start="${10}"; shift 10
+    local pj="$t/Projects/$dir" b="$WORK/build/$fam/$name"
+    rm -rf "$b"; mkdir -p "$b"
+    local mcu=($cpu -mthumb)
+    local up; up="$(echo "${fam:5:2}" | tr a-z A-Z)"
+    local cflags=("${mcu[@]}" -std=gnu11 -Os -ffunction-sections -fdata-sections -Wall --specs=nano.specs
+        -DUSE_HAL_DRIVER $defs
+        -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=.
+        -I"$pj/Inc" -I"$t/Drivers/CMSIS/Device/ST/STM32${up}xx/Include" -I"$t/Drivers/CMSIS/Include"
+        -I"$t/Drivers/STM32${up}xx_HAL_Driver/Inc" -I"$t/Drivers/STM32${up}xx_HAL_Driver/Inc/Legacy")
+    local objs=() f src o
+    for f in $bsps; do cflags+=(-I"$t/Drivers/BSP/$f"); done
+    for f in "$@" STM32CubeIDE/${CUBEIDE_APP:-Application}/User/syscalls.c STM32CubeIDE/${CUBEIDE_APP:-Application}/User/sysmem.c; do
+        case "$f" in
+            Src/*|STM32CubeIDE/*) src="$pj/$f" ;;
+            *) src="$t/$f" ;;
+        esac
+        o="$b/$(basename "${f%.*}").o"
+        "$tc/bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$src" -o "$o"
+        objs+=("$o")
+    done
+    "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -x assembler-with-cpp -c \
+        "$pj/STM32CubeIDE/${CUBEIDE_APP:-Application}/Startup/$start" -o "$b/startup.o"
+    "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -T "$pj/STM32CubeIDE/$ld" \
+        --specs=nosys.specs --specs=nano.specs -static -Wl,--gc-sections -Wl,--build-id=none \
+        -Wl,--no-warn-rwx-segments -Wl,-Map="$b/$name.map" "$b/startup.o" "${objs[@]}" \
+        -Wl,--start-group -lc -lm -Wl,--end-group -o "$b/$name.elf"
+    mkdir -p "$DEST/$fam"
+    cp "$b/$name.elf" "$DEST/$fam/$name.elf"
+}
+
+build_stm32wb() {
+    local tc; tc="$(arm_toolchain)" || exit 1
+    local t; t="$(cube_tree STM32CubeWB "$CUBEWB_COMMIT" stm32wb "${CUBEWB_SUBS[@]}")" || exit 1
+    local hal=Drivers/STM32WBxx_HAL_Driver/Src/stm32wbxx_hal
+    local cpu="-mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard"
+    local core=(Drivers/BSP/P-NUCLEO-WB55.Nucleo/stm32wbxx_nucleo.c "$hal.c" "${hal}_cortex.c" "${hal}_dma.c" "${hal}_dma_ex.c"
+        "${hal}_exti.c" "${hal}_flash.c" "${hal}_flash_ex.c" "${hal}_gpio.c" "${hal}_hsem.c" "${hal}_pwr.c" "${hal}_pwr_ex.c"
+        "${hal}_rcc.c" "${hal}_rcc_ex.c" "${hal}_tim.c" "${hal}_tim_ex.c")
+    local app=(Src/main.c Src/stm32wbxx_hal_msp.c Src/stm32wbxx_it.c Src/system_stm32wbxx.c)
+    local d=P-NUCLEO-WB55.Nucleo/Examples
+    build_cubeide_example "$tc" "$t" stm32wb uart_printf "$d/UART/UART_Printf" "$cpu" -DSTM32WB55xx P-NUCLEO-WB55.Nucleo \
+        STM32WB55RGVX_FLASH.ld startup_stm32wb55rgvx.s "${core[@]}" "${hal}_uart.c" "${hal}_uart_ex.c" "${app[@]}"
+    build_cubeide_example "$tc" "$t" stm32wb uart_dma "$d/UART/UART_HyperTerminal_DMA" "$cpu" -DSTM32WB55xx P-NUCLEO-WB55.Nucleo \
+        STM32WB55RGVX_FLASH.ld startup_stm32wb55rgvx.s "${core[@]}" "${hal}_uart.c" "${hal}_uart_ex.c" "${app[@]}"
+    build_cubeide_example "$tc" "$t" stm32wb timebase_tim "$d/HAL/HAL_TimeBase_TIM" "$cpu" -DSTM32WB55xx P-NUCLEO-WB55.Nucleo \
+        STM32WB55RGVX_FLASH.ld startup_stm32wb55rgvx.s "${core[@]}" "${app[@]}" Src/stm32wbxx_hal_timebase_tim.c
+    fetch "https://raw.githubusercontent.com/modm-io/cmsis-svd-stm32/$STSVD_COMMIT/stm32wb/STM32WB55_CM4.svd" "$WB55_SVD_SHA" "$DL/stm32wb/STM32WB55_CM4.svd"
+    cp "$DL/stm32wb/STM32WB55_CM4.svd" "$DEST/stm32wb/STM32WB55_CM4.svd"
+    "$tc/bin/arm-none-eabi-size" "$DEST"/stm32wb/*.elf >&2
+}
+
+build_stm32u5() {
+    local tc; tc="$(arm_toolchain)" || exit 1
+    local t; t="$(cube_tree STM32CubeU5 "$CUBEU5_COMMIT" stm32u5 "${CUBEU5_SUBS[@]}")" || exit 1
+    local hal=Drivers/STM32U5xx_HAL_Driver/Src/stm32u5xx_hal
+    local cpu="-mcpu=cortex-m33 -mfpu=fpv5-sp-d16 -mfloat-abi=hard"
+    local core=("$hal.c" "${hal}_cortex.c" "${hal}_dma.c" "${hal}_dma_ex.c" "${hal}_exti.c" "${hal}_flash.c" "${hal}_flash_ex.c"
+        "${hal}_gpio.c" "${hal}_gtzc.c" "${hal}_i2c.c" "${hal}_i2c_ex.c" "${hal}_icache.c" "${hal}_pwr.c" "${hal}_pwr_ex.c"
+        "${hal}_rcc.c" "${hal}_rcc_ex.c" "${hal}_tim.c" "${hal}_tim_ex.c")
+    local app=(Src/main.c Src/stm32u5xx_hal_msp.c Src/stm32u5xx_it.c Src/system_stm32u5xx.c)
+    build_cubeide_example "$tc" "$t" stm32u5 uart_printf STM32U575I-EV/Examples/UART/UART_Printf "$cpu" -DSTM32U575xx STM32U575I-EV \
+        STM32U575AIIXQ_FLASH.ld startup_stm32u575aiixq.s Drivers/BSP/STM32U575I-EV/stm32u575i_eval.c "${core[@]}" \
+        "${hal}_uart.c" "${hal}_uart_ex.c" "${app[@]}"
+    build_cubeide_example "$tc" "$t" stm32u5 timebase_tim NUCLEO-U575ZI-Q/Examples/HAL/HAL_TimeBase_TIM "$cpu" -DSTM32U575xx STM32U5xx_Nucleo \
+        STM32U575ZITXQ_FLASH.ld startup_stm32u575zitxq.s Drivers/BSP/STM32U5xx_Nucleo/stm32u5xx_nucleo.c "${core[@]}" \
+        "${app[@]}" Src/stm32u5xx_hal_timebase_tim.c
+    fetch "https://raw.githubusercontent.com/cmsis-svd/cmsis-svd-data/$SVD_COMMIT/data/STMicro/STM32U575.svd" "$U575_SVD_SHA" "$DL/stm32u5/STM32U575.svd"
+    cp "$DL/stm32u5/STM32U575.svd" "$DEST/stm32u5/STM32U575.svd"
+    "$tc/bin/arm-none-eabi-size" "$DEST"/stm32u5/*.elf >&2
+}
+
+build_k64f() {
+    fetch "https://raw.githubusercontent.com/cmsis-svd/cmsis-svd-data/$SVD_COMMIT/data/Freescale/MK64F12.svd" "$MK64F12_SVD_SHA" "$DL/k64f/MK64F12.svd"
+    mkdir -p "$DEST/k64f"
+    cp "$DL/k64f/MK64F12.svd" "$DEST/k64f/MK64F12.svd"
+}
+
+build_sam3x() {
+    fetch "https://raw.githubusercontent.com/cmsis-svd/cmsis-svd-data/$SVD_COMMIT/data/Atmel/ATSAM3X8E.svd" "$SAM3X8E_SVD_SHA" "$DL/sam3x/ATSAM3X8E.svd"
+    mkdir -p "$DEST/sam3x"
+    cp "$DL/sam3x/ATSAM3X8E.svd" "$DEST/sam3x/ATSAM3X8E.svd"
+}
+
+# STM32CubeF4's two ADC examples for the STM324xG-EVAL (an STM32F407IG),
+# as their STM32CubeIDE projects (whose sources are under Example/, not
+# Application/).
+build_stm32f4() {
+    local tc; tc="$(arm_toolchain)" || exit 1
+    local t; t="$(cube_tree STM32CubeF4 "$CUBEF4_COMMIT" stm32f4 "${CUBEF4_SUBS[@]}")" || exit 1
+    local hal=Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal
+    local cpu="-mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard"
+    local core=(Drivers/BSP/STM324xG_EVAL/stm324xg_eval.c "$hal.c" "${hal}_adc.c" "${hal}_adc_ex.c" "${hal}_cortex.c" "${hal}_dma.c"
+        "${hal}_dma_ex.c" "${hal}_flash.c" "${hal}_flash_ex.c" "${hal}_gpio.c" "${hal}_i2c.c" "${hal}_i2c_ex.c" "${hal}_pwr.c"
+        "${hal}_pwr_ex.c" "${hal}_rcc.c" "${hal}_rcc_ex.c" "${hal}_sram.c" "${hal}_uart.c" "${hal}_usart.c" "${hal}_spi.c"
+        Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_ll_fsmc.c)
+    local app=(Src/main.c Src/stm32f4xx_hal_msp.c Src/stm32f4xx_it.c Src/system_stm32f4xx.c)
+    local d=STM324xG_EVAL/Examples/ADC
+    CUBEIDE_APP=Example build_cubeide_example "$tc" "$t" stm32f4 adc_polling "$d/ADC_RegularConversion_Polling" "$cpu" -DSTM32F407xx \
+        STM324xG_EVAL STM32F407IGHX_FLASH.ld startup_stm32f407ighx.s "${core[@]}" "${app[@]}"
+    CUBEIDE_APP=Example build_cubeide_example "$tc" "$t" stm32f4 adc_interrupt "$d/ADC_RegularConversion_Interrupt" "$cpu" -DSTM32F407xx \
+        STM324xG_EVAL STM32F407IGHX_FLASH.ld startup_stm32f407ighx.s "${core[@]}" "${app[@]}"
+    "$tc/bin/arm-none-eabi-size" "$DEST"/stm32f4/*.elf >&2
+}
+
+# GigaDevice's standard peripheral library for the GD32F10x as the
+# PlatformIO package carries it (pinned files, firmware/library/gd32f1/
+# SHA256SUMS), with ladybug's own applications from $SRCDIR/gd32f1: the
+# package has no examples. A GD32F103xB (GD32F10X_MD).
+gd32_tree() {
+    local t="$WORK/src/gd32f1" sum p
+    rm -rf "$t"; mkdir -p "$t"
+    while read -r sum p; do
+        fetch "https://raw.githubusercontent.com/CommunityGD32Cores/gd32-pio-spl-package/$GD32SPL_COMMIT/$p" "$sum" "$DL/gd32f1/spl/$p"
+        cp "$DL/gd32f1/spl/$p" "$t/$(basename "$p")"
+    done < "$SRCDIR/gd32f1/SHA256SUMS"
+    echo "$t"
+}
+
+build_gd32f1() {
+    local tc; tc="$(arm_toolchain)" || exit 1
+    local t; t="$(gd32_tree)" || exit 1
+    local mcu=(-mcpu=cortex-m3 -mthumb -mfloat-abi=soft) name f o
+    local cflags=("${mcu[@]}" -std=gnu11 -Os -ffunction-sections -fdata-sections -Wall --specs=nano.specs
+        -DGD32F10X_MD -DUSE_STDPERIPH_DRIVER -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=. -I"$SRCDIR/gd32f1" -I"$t")
+    for name in usart_timer adc; do
+        local b="$WORK/build/gd32f1/$name" objs=()
+        rm -rf "$b"; mkdir -p "$b"
+        for f in "$SRCDIR/gd32f1/$name.c" "$t"/system_gd32f10x.c "$t"/gd32f10x_*.c; do
+            o="$b/$(basename "${f%.*}").o"
+            "$tc/bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$f" -o "$o"
+            objs+=("$o")
+        done
+        "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -x assembler-with-cpp -c "$t/startup_gd32f10x_md.S" -o "$b/startup.o"
+        "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -T "$SRCDIR/gd32f1/gd32f103xb.ld" \
+            --specs=nosys.specs --specs=nano.specs -static -Wl,--gc-sections -Wl,--build-id=none \
+            -Wl,--no-warn-rwx-segments -Wl,-Map="$b/$name.map" "$b/startup.o" "${objs[@]}" \
+            -Wl,--start-group -lc -lm -Wl,--end-group -o "$b/$name.elf"
+        mkdir -p "$DEST/gd32f1"
+        cp "$b/$name.elf" "$DEST/gd32f1/$name.elf"
+    done
+    # The same without the part's name in its text or a symbol table: what
+    # scaffold cannot recognise by family.
+    local b="$WORK/build/gd32f1/plain" objs=()
+    rm -rf "$b"; mkdir -p "$b"
+    for f in "$SRCDIR/gd32f1/usart_timer.c" "$t"/system_gd32f10x.c "$t"/gd32f10x_*.c; do
+        o="$b/$(basename "${f%.*}").o"
+        "$tc/bin/arm-none-eabi-gcc" "${cflags[@]}" -DPLAIN -c "$f" -o "$o"
+        objs+=("$o")
+    done
+    "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -x assembler-with-cpp -c "$t/startup_gd32f10x_md.S" -o "$b/startup.o"
+    "$tc/bin/arm-none-eabi-gcc" "${mcu[@]}" -T "$SRCDIR/gd32f1/gd32f103xb.ld" \
+        --specs=nosys.specs --specs=nano.specs -static -Wl,--gc-sections -Wl,--build-id=none \
+        -Wl,--no-warn-rwx-segments "$b/startup.o" "${objs[@]}" -Wl,--start-group -lc -lm -Wl,--end-group -o "$b/plain.elf"
+    "$tc/bin/arm-none-eabi-strip" -o "$DEST/gd32f1/usart_timer_stripped.elf" "$b/plain.elf"
+    "$tc/bin/arm-none-eabi-size" "$DEST"/gd32f1/*.elf >&2
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; build_stm32wb; build_stm32u5; build_k64f; build_sam3x; build_gd32f1; build_stm32f4; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     rp2040) build_rp2040 ;;
     stm32h7) build_stm32h7 ;;
     stm32f0) build_stm32f0 ;;
     stm32l0) build_stm32l0 ;;
-    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0]" >&2; exit 2 ;;
+    stm32wb) build_stm32wb ;;
+    stm32u5) build_stm32u5 ;;
+    k64f) build_k64f ;;
+    sam3x) build_sam3x ;;
+    gd32f1) build_gd32f1 ;;
+    stm32f4) build_stm32f4 ;;
+    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0|stm32wb|stm32u5|k64f|sam3x|gd32f1|stm32f4]" >&2; exit 2 ;;
 esac
