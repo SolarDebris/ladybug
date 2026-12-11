@@ -75,7 +75,7 @@ local OP_RSTART, OP_WRITE, OP_STOP, OP_READ, OP_END = 6, 1, 2, 3, 4
 function i2c.create(dev, args)
   local s = { devices = {}, log = args.log and true or false, transactions = 0, nacks = 0,
               date = busdev.num(args.date) or 0x20070201 }
-  s.devices = busdev.devices(args.devices, dev)
+  s.devices = busdev.devices(args.devices, dev, { ticks = true })
   if args.peer then
     local p = { addr = busdev.num(args.peer.addr) or 0, delay = busdev.num(args.peer.delay) or 2000, steps = {} }
     for i, st in ipairs(args.peer.steps or {}) do
@@ -94,10 +94,12 @@ function i2c.create(dev, args)
     s.peer = p
   end
   i2c.reset(s, dev)
+  busdev.start(s.devices, dev)
   return s
 end
 
 function i2c.reset(self, dev, kind)
+  if kind then busdev.start(self.devices, dev) end -- a machine reset cleared the timers
   self.r = {}
   self.cmd = {}
   for i = 0, 7 do self.cmd[i] = 0 end
@@ -140,6 +142,8 @@ local function i_peer_poll(self, dev)
 end
 
 function i2c.tick(self, dev, key, now)
+  -- Key 0 is the peer's; 8 up a device's interrupt pin (busdev's "int").
+  if key >= 8 then return busdev.tick(self.devices, dev, key, now) end
   local p = self.peer
   self.step_due = false
   local st = p and p.steps[self.step]
@@ -332,13 +336,19 @@ local TRANS_DONE = 1 << 12
 function spi.create(dev, args)
   local s = { devices = {}, log = args.log and true or false, transactions = 0,
               date = busdev.num(args.date) or 0x2007220, dma_periph = busdev.num(args.dma_periph) or 0 }
-  s.devices = busdev.devices(args.devices, dev)
+  s.devices = busdev.devices(args.devices, dev, { ticks = true })
   for i, spec in ipairs(args.devices or {}) do s.devices[i].csn = busdev.num(spec.cs) or 0 end
   spi.reset(s, dev)
+  busdev.start(s.devices, dev)
   return s
 end
 
+-- A device's interrupt pin (busdev's "int"): the controller has no timers
+-- of its own.
+function spi.tick(self, dev, key, now) busdev.tick(self.devices, dev, key, now) end
+
 function spi.reset(self, dev, kind)
+  if kind then busdev.start(self.devices, dev) end -- a machine reset cleared the timers
   self.r = {}
   self.w = {}
   for i = 0, 15 do self.w[i] = 0 end

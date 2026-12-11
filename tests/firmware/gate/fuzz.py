@@ -37,8 +37,12 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  from a typed seed of its device's stream at the recorded
                  exec, twice, the crash replaying alone to the same stop
                  and instruction count; beside it plain "unmapped": "fuzz"
-                 on the same budget, as measured (skipped without
-                 firmware/build_io.sh g474busfuzz's image)
+                 on the same budget, as measured; and the data-ready pin
+                 on nrf.lua's TWIM and esp_bus.lua's I2C (fuzz/arch/busint.c
+                 on a Cortex-M4 and the ESP32-C3) found from its typed
+                 gaps, replayed, and not without them (skipped without
+                 firmware/build_io.sh g474busfuzz's image, fuzz/arch's, or
+                 the ESP32-C3's ROM)
   sym            sym_check.py: concolic execution (PLAN.md M33 FT-13 S2)
                  -- fuzz/arch/sym.c's three checks cmplog cannot pass on a
                  Cortex-M3, RV32 and MIPS, from a snapshot at main: the
@@ -105,7 +109,7 @@ CHECKS = [
     C("fuzz", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}"], cpu=6, est=60),
     C("fuzz-boot", [f"{HERE}/fuzz_boot_check.py", "--ladybug", "{lb}"], mem=1, est=100),
     C("fuzz-bugs", [f"{HERE}/fuzz_check.py", "--ladybug", "{lb}", "--m28"], cpu=6, est=60),
-    C("fuzz-bus", [f"{HERE}/fuzz_bus_check.py", "--ladybug", "{lb}"], est=30),
+    C("fuzz-bus", [f"{HERE}/fuzz_bus_check.py", "--ladybug", "{lb}"], est=60),
     C("sym", [f"{HERE}/sym_check.py", "--ladybug", "{lb}"], est=20),
     C("sym-z3", [f"{HERE}/sym_check.py", "--ladybug", "{lb}", "--z3"], est=20),
     # Measured on ReleaseFast: ~1180 s and ~1153 s at S4, ~770 s and ~745 s

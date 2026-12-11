@@ -9416,6 +9416,38 @@ and are kept, so they have gaps.
   controller on the same stream (two unnamed sensors), asking for a
   `"name"`. lua_plugin.zig test; docs/devices.md says both, and the
   console replay and what the mutator keeps.
+
+  *Done, the leftovers (2026-12-11): `"int"` on the nRF and ESP
+  controllers.* nrf.lua's `twim` and `spim` and esp_bus.lua's `i2c` and
+  `spi` (and esp32c3.lua's `spi2`, its wrapper) now make their devices
+  with `{ticks = true}`, call `busdev.start` from create and from a
+  machine reset, and forward their timer ticks: the nRF bus models had
+  no tick of their own (common.tick is the other models'), the ESP SPI
+  none either, and the ESP I2C keeps key 0 for its peer and hands 8 up
+  to busdev. Still refused: the STM32 SPI. **A level, for the ESP.** The
+  ESP32-C3's interrupt matrix (as the fork's) latches no edge, so the
+  pulse the NVIC takes would never reach the hart: `"int"` gains
+  `"hold": H`, the line high for H instructions, the next rise where its
+  gap put it and no sooner than the instruction after the fall; a reset
+  lowers a held line. Tests: lua_plugin.zig -- each of the five models
+  pulses at `every`, takes the stream's gaps, and starts again after a
+  warm reset (before: "int" refused, the test fails at setup); `hold`'s
+  rises and falls to the instruction. Gate `fuzz-bus` (9 more cases):
+  tests/firmware/fuzz/arch/busint.c (the STM32 sample task: a handler
+  appending to an 8-entry array with no bound, masked by the handler
+  and re-armed 16 times a round) as fz-busint-nrf.elf on
+  tests/firmware/io/nrf52-busint.json (the TWIM's second irq line,
+  interrupt 6) and as fz-busint-esp32c3.bin on machines/esp32c3.json
+  with esp_bus.lua's I2C0 added (the pin on matrix source 16, held 40
+  instructions, routed by the image to CPU line 5 under its own trap
+  vector): from a seed of eight gaps at the model's rate the fuzzer
+  finds the bug at exec 5 on both (22 gaps, 14 under 1000
+  instructions), twice the same input, which replays alone to the same
+  stop and count (17149 and 15025 instructions); with the sensor's
+  `"fuzz"` taken out, 300 execs find nothing. *Not done:* the pin
+  through a modelled GPIO (GPIOTE's events, the ESP GPIO's latched
+  status: esp32c3.lua's gpio is the strap register only) -- the line
+  is the controller's, as on the STM32; `"int"` on the STM32 SPI.
 - **FT-7. The model library wider** (M a family). 69 models over
   STM32F1/F2/F4/F7/L4/G4, nRF51/52, the RP2040, ESP32-C3/S3 and the
   FE310. Next by what devices in the field carry: STM32H7 (the I2C and

@@ -109,7 +109,7 @@ default stream, as it always was. `src/fuzz/streams.zig` has the format.
 |---|---|---|
 | `sensor` | replies (1): entries `u8 register, u8 n, n bytes` | a read starting at register R takes R's next unused entry, its n bytes first, then the model |
 | `at24c`, `spinor` | patches (3): entries `u32le offset, u16le n, n bytes` | laid over the contents at the exec's first access (a run-local overlay: never written to the host file); a write or erase there replaces them |
-| a sensor's `"int": {"line": L, "every": N}` | deltas (2), the stream `<name>.int`: `u32le` gaps | its data-ready pin: a pulse on the controller's irq line L (an index into its `irqs`) every N instructions, each next gap from the stream while it lasts (STM32 I2C only: the controller forwards its timer; on any other controller -- a sensor on SPI, the nRF and ESP controllers -- `"int"` is refused) |
+| a sensor's `"int": {"line": L, "every": N}` | deltas (2), the stream `<name>.int`: `u32le` gaps | its data-ready pin: a pulse on the controller's irq line L (an index into its `irqs`) every N instructions, each next gap from the stream while it lasts; `"hold": H` keeps the line high for H instructions instead (a level, for the ESP32-C3's matrix, which latches no edge; the next rise no sooner than the fall) (the controller forwards its timer: the STM32 I2C, the nRF TWIM and SPIM, the ESP I2C and SPI; on any other -- the STM32 SPI -- `"int"` is refused) |
 
 With no record for it, or once its stream is used up, a device answers as
 its model does, so a typed seed with empty records is the modelled run.

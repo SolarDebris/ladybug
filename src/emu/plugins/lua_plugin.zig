@@ -3403,6 +3403,99 @@ test "busdev: \"int\" where the controller never pulses it, and two devices on o
     ts.deinit();
 }
 
+test "busdev \"int\" on the nRF TWIM and SPIM and the ESP I2C and SPI: the pin pulses, takes the stream's gaps, restarts after a reset (PLAN.md M33 FT-5)" {
+    const Rises = struct {
+        var n: u32 = 0;
+        fn f(ctx: ?*anyopaque, source: usize, i: u32, l: bool) void {
+            _ = ctx;
+            _ = source;
+            if (i == 6 and l) n += 1;
+        }
+    };
+    const cases = [_]struct { plugin: []const u8, lib: []const u8, model: []const u8 }{
+        .{ .plugin = "lib-nrf", .lib = "lib/nrf.lua", .model = "twim" },
+        .{ .plugin = "lib-nrf", .lib = "lib/nrf.lua", .model = "spim" },
+        .{ .plugin = "lib-esp-bus", .lib = "lib/esp_bus.lua", .model = "i2c" },
+        .{ .plugin = "lib-esp-bus", .lib = "lib/esp_bus.lua", .model = "spi" },
+        // esp32c3.lua's spi2 is esp_bus.lua's spi behind a wrapper.
+        .{ .plugin = "esp32c3", .lib = "esp32c3.lua", .model = "spi2" },
+    };
+    inline for (cases) |cs| {
+        var jbuf: [512]u8 = undefined;
+        const json = try std.fmt.bufPrint(&jbuf,
+            \\{{ "arch": "armv7m", "memory": [],
+            \\  "peripherals": [ {{ "name": "bus", "plugin": "{s}", "model": "{s}", "base": "0x40003000", "size": "0x1000",
+            \\    "irqs": [3, 6], "args": {{ "devices": [
+            \\      {{ "type": "sensor", "addr": "0x48", "fuzz": true, "int": {{ "line": 1, "every": 100 }} }} ] }} }} ] }}
+        , .{ cs.plugin, cs.model });
+        const ts = try TestSys.init(json, &.{shippedPlugin(cs.lib)});
+        defer ts.deinit();
+        Rises.n = 0;
+        ts.sys.setIrqSink(.{ .func = Rises.f });
+        // Gaps of 10 for the pin, twice; then the model's 100 again.
+        ts.sys.space.input.setFuzz("LBS1" ++ "\x0ebus.sensor.int\x02\x08\x00\x0a\x00\x00\x00\x0a\x00\x00\x00");
+        for ([_]u64{ 100, 110, 120 }, 1..) |t, k| {
+            try testing.expectEqual(t, ts.sys.nextDeadline().?);
+            ts.clock = t;
+            ts.sys.serviceTimers(t);
+            try testing.expectEqual(@as(u32, @intCast(k)), Rises.n);
+        }
+        try testing.expectEqual(220, ts.sys.nextDeadline().?);
+        // A reset clears the machine's timers: the pin's starts again.
+        ts.clock = 150;
+        ts.sys.reset(.warm);
+        try testing.expectEqual(250, ts.sys.nextDeadline().?);
+        ts.clock = 250;
+        ts.sys.serviceTimers(250);
+        try testing.expectEqual(4, Rises.n);
+    }
+}
+
+test "busdev \"int\" with \"hold\": a level for that long, the next rise where its gap put it or after the fall (PLAN.md M33 FT-5)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "memory": [],
+        \\  "peripherals": [ { "name": "bus", "plugin": "lib-esp-bus", "model": "i2c", "base": "0x40003000", "size": "0x1000",
+        \\    "irqs": [3, 6], "args": { "devices": [
+        \\      { "type": "sensor", "addr": "0x48", "fuzz": true, "int": { "line": 1, "every": 100, "hold": 30 } } ] } } ] }
+    , &.{shippedPlugin("lib/esp_bus.lua")});
+    defer ts.deinit();
+    const Line = struct {
+        var high: bool = false;
+        var rises: u32 = 0;
+        fn f(ctx: ?*anyopaque, source: usize, i: u32, l: bool) void {
+            _ = ctx;
+            _ = source;
+            if (i != 6) return;
+            if (l and !high) rises += 1;
+            high = l;
+        }
+    };
+    Line.high = false;
+    Line.rises = 0;
+    ts.sys.setIrqSink(.{ .func = Line.f });
+    // A gap of 60 (past the fall at 130), then one of 5 (inside the hold:
+    // the rise comes an instruction after the fall).
+    ts.sys.space.input.setFuzz("LBS1" ++ "\x0ebus.sensor.int\x02\x08\x00\x3c\x00\x00\x00\x05\x00\x00\x00");
+    const steps = [_]struct { at: u64, high: bool, rises: u32 }{
+        .{ .at = 100, .high = true, .rises = 1 }, .{ .at = 130, .high = false, .rises = 1 },
+        .{ .at = 160, .high = true, .rises = 2 }, .{ .at = 190, .high = false, .rises = 2 },
+        .{ .at = 191, .high = true, .rises = 3 }, .{ .at = 221, .high = false, .rises = 3 },
+        .{ .at = 291, .high = true, .rises = 4 },
+    };
+    for (steps) |st| {
+        try testing.expectEqual(st.at, ts.sys.nextDeadline().?);
+        ts.clock = st.at;
+        ts.sys.serviceTimers(st.at);
+        try testing.expectEqual(st.high, Line.high);
+        try testing.expectEqual(st.rises, Line.rises);
+    }
+    // A reset while the line is high lowers it and starts the pin again.
+    ts.clock = 300;
+    ts.sys.reset(.warm);
+    try testing.expect(!Line.high);
+    try testing.expectEqual(400, ts.sys.nextDeadline().?);
+}
+
 test "stm32 F0/L0 RCC, PWR and FLASH: the ready bits, MSI range, VOSF and PECR's keys the HAL waits on (M33 FT-7)" {
     const ts = try TestSys.init(
         \\{ "arch": "armv6m", "cpu": "cortex-m0", "memory": [],
