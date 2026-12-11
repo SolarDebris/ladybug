@@ -9990,6 +9990,18 @@ and are kept, so they have gaps.
   NUTTX-SPI, 59 queries, 1.59-1.60 s against 2.10-2.14 s (about 8 ms a
   query saved). Not done: `fuzz:STREAM` and `mmio:` sources (with
   FT-5's streams), S4 (`--sym-mmio`), S5 (`fuzz --solve-stalled`).
+  *S3's merge gate and proofreading (2026-12-10):* the gate on c13f880
+  (unit, fmt, corpus, the traces, snapshot, jit, fuzz, sym 82, sym-z3 88,
+  sym-p2im 39, sym-p2im-z3 40, mcp, python, agent; against a63ec03's
+  ReleaseFast): 0 failed, 0 skipped. Proofreading held: push/pop leaks
+  nothing (122 queries re-asked of a fresh z3 each, 0 mismatches), the
+  restart after a timeout, a target inside a block stopped exactly, the
+  order of a sequence enforced, the search deterministic, the new P2IM
+  reaches real. Found, a fix in hand: --sym-target exits 0 on a reached
+  target with a failed or sat+missed query; a search begun on the target
+  runs past it; a mem: source's reaching input never reported (no parent
+  link either); lb_solve/MCP argument checks; fuzz solved on a machine not
+  fuzzing reports "nothing left to flip".
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
