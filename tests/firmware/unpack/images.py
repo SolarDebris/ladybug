@@ -429,6 +429,278 @@ def ubi(volumes: list, peb: int = 8192, vid_off: int = 64, data_off: int = 128, 
     return b"".join(pebs)
 
 
+# --- UBIFS (the kernel's ubifs-media.h; no mkfs.ubifs here) --------------------
+
+UBIFS_MAGIC = 0x06101831
+UBIFS_COMPR = {"none": 0, "lzo": 1, "zlib": 2, "zstd": 3}
+
+
+def ubifs_r5(name: bytes) -> int:
+    """key_r5_hash: a directory entry's key."""
+    a = 0
+    for c in name:
+        c = c - 256 if c > 127 else c
+        a = (a + (c << 4)) & 0xFFFFFFFF
+        a = (a + (c >> 4)) & 0xFFFFFFFF
+        a = (a * 11) & 0xFFFFFFFF
+    a &= 0x1FFFFFFF
+    return a + 3 if a <= 2 else a
+
+
+class Ubifs:
+    """What a reader of a UBIFS volume follows -- the superblock, the two
+    master LEBs, a log with its commit-start node, and a main area of
+    leaves under an index tree `fanout` wide -- as mkfs.ubifs lays it out
+    (ubifs-media.h). The LEB properties tree and the orphan area are
+    erased: this is for ubireader and `ladybug unpack`, not for mounting."""
+
+    SB_LEBS, MST_LEBS, LOG_LEBS, LPT_LEBS, ORPH_LEBS = 1, 2, 2, 2, 1
+
+    def __init__(self, leb_size: int = 0x1F000, compr: str = "lzo", fanout: int = 8, min_io: int = 8):
+        self.leb_size, self.compr, self.fanout, self.min_io = leb_size, compr, fanout, min_io
+        self.sqnum = 0
+        self.main_first = self.SB_LEBS + self.MST_LEBS + self.LOG_LEBS + self.LPT_LEBS + self.ORPH_LEBS
+        self.lebs = {}                      # lnum: bytearray
+        self.lnum, self.offs = self.main_first, 0
+        self.leaves = []                    # (key tuple, lnum, offs, len)
+        self.next_ino = 64
+        self.highest = 1
+
+    def node(self, ntype: int, body: bytes) -> bytes:
+        self.sqnum += 1
+        ln = 24 + len(body)
+        rest = struct.pack("<QIBB2x", self.sqnum, ln, ntype, 0) + body
+        return struct.pack("<II", UBIFS_MAGIC, crc_no_invert(rest)) + rest
+
+    @staticmethod
+    def key(inum: int, ktype: int, x: int) -> bytes:
+        return struct.pack("<II", inum, ktype << 29 | x & 0x1FFFFFFF)
+
+    def place(self, n: bytes) -> tuple:
+        """A node into the main area, 8-aligned, never across a LEB."""
+        if self.offs + len(n) > self.leb_size:
+            self.lnum, self.offs = self.lnum + 1, 0
+        leb = self.lebs.setdefault(self.lnum, bytearray(b"\xff" * self.leb_size))
+        at = (self.lnum, self.offs, len(n))
+        leb[self.offs:self.offs + len(n)] = n
+        self.offs = (self.offs + len(n) + 7) & ~7
+        # The gap to the alignment is zeros in a padding's place.
+        leb[at[1] + len(n):min(self.offs, self.leb_size)] = b"\0" * (min(self.offs, self.leb_size) - at[1] - len(n))
+        return at
+
+    def leaf(self, key: tuple, ntype: int, body: bytes) -> None:
+        self.leaves.append((key,) + self.place(self.node(ntype, body)))
+
+    def inode(self, inum: int, mode: int, size: int, data: bytes = b"", nlink: int = 1, flags: int = 0) -> None:
+        self.highest = max(self.highest, inum)
+        body = self.key(inum, 0, 0) + bytes(8) + struct.pack(
+            "<QQQQQIIIIIIIIIIIIIH26x", self.sqnum + 1, size, 0, 0, 0, 0, 0, 0, nlink, 0, 0, mode, flags, len(data),
+            0, 0, 0, 0, UBIFS_COMPR[self.compr])
+        assert len(body) == 160 - 24, len(body)
+        self.leaf((inum, 0, 0), 0, body + data)
+
+    def dent(self, parent: int, name: bytes, inum: int, dtype: int) -> None:
+        h = ubifs_r5(name)
+        body = self.key(parent, 2, h) + bytes(8) + struct.pack("<QBBHI", inum, 0, dtype, len(name), 0) + name + b"\0"
+        self.leaf((parent, 2, h), 2, body)
+
+    def _compress(self, raw: bytes) -> tuple:
+        c = None
+        if self.compr == "lzo":
+            import lzo
+            c = lzo.compress(raw, 1, False)
+        elif self.compr == "zlib":
+            import zlib
+            z = zlib.compressobj(6, zlib.DEFLATED, -11)
+            c = z.compress(raw) + z.flush()
+        elif self.compr == "zstd":
+            import zstandard
+            c = zstandard.ZstdCompressor(level=3).compress(raw)
+        if c is not None and len(c) < len(raw):
+            return UBIFS_COMPR[self.compr], c
+        return 0, raw
+
+    def data(self, inum: int, block: int, raw: bytes) -> None:
+        ctype, c = self._compress(raw)
+        body = self.key(inum, 1, block) + bytes(8) + struct.pack("<IHH", len(raw), ctype, 0) + c
+        self.leaf((inum, 1, block), 1, body)
+
+    def file(self, inum: int, mode: int, content: bytes, nlink: int = 1) -> None:
+        self.inode(inum, mode, len(content), nlink=nlink)
+        for b in range(0, len(content), 4096):
+            blk = content[b:b + 4096]
+            if blk.strip(b"\0") or len(blk) < 4096 and b + 4096 >= len(content) and blk:
+                # A block of zeros is a hole: no node.
+                if blk.strip(b"\0"):
+                    self.data(inum, b // 4096, blk)
+
+    def add_tree(self, src: str, extra: list = ()) -> None:
+        """The tree under `src` from inode 1, a hard link pair as one inode;
+        `extra`: (name, mode with its type bits, major, minor) in the root."""
+        import os
+        import stat as st
+        seen = {}
+
+        def walk(d: str, inum: int, top: bool) -> None:
+            names = sorted(os.listdir(d))
+            subdirs = 0
+            for name in names:
+                p = os.path.join(d, name)
+                s = os.lstat(p)
+                if st.S_ISREG(s.st_mode) and s.st_nlink > 1 and (s.st_dev, s.st_ino) in seen:
+                    self.dent(inum, name.encode(), seen[s.st_dev, s.st_ino], 0)
+                    continue
+                self.next_ino += 1
+                ino = self.next_ino
+                if st.S_ISLNK(s.st_mode):
+                    t = os.readlink(p).encode()
+                    self.inode(ino, 0o120777, len(t), t)
+                    self.dent(inum, name.encode(), ino, 2)
+                elif st.S_ISDIR(s.st_mode):
+                    subdirs += 1
+                    self.dent(inum, name.encode(), ino, 1)
+                    walk(p, ino, False)
+                elif st.S_ISREG(s.st_mode):
+                    seen[s.st_dev, s.st_ino] = ino
+                    with open(p, "rb") as f:
+                        self.file(ino, 0o100000 | s.st_mode & 0o7777, f.read(), s.st_nlink)
+                    self.dent(inum, name.encode(), ino, 0)
+            if top:
+                for name, mode, major, minor in extra:
+                    self.next_ino += 1
+                    dev = minor & 0xFF | major << 8 | (minor & ~0xFF) << 12
+                    dtype = {0o020000: 4, 0o060000: 3, 0o010000: 5, 0o140000: 6}[mode & 0o170000]
+                    self.inode(self.next_ino, mode, 0, struct.pack("<I", dev) if dtype in (3, 4) else b"")
+                    self.dent(inum, name.encode(), self.next_ino, dtype)
+            self.inode(inum, 0o040755, 160, nlink=2 + subdirs)
+
+        walk(src, 1, True)
+
+    def idx(self, level: int, branches: list) -> bytes:
+        body = struct.pack("<HH", len(branches), level)
+        for key, lnum, offs, ln in branches:
+            body += struct.pack("<III", lnum, offs, ln) + self.key(*key)
+        return self.node(9, body)
+
+    def image(self, masters: int = 1, stale_root: bool = False) -> bytes:
+        """The volume: LEBs in order. `masters`: how many master nodes each
+        master LEB holds, the last one current (an older one names an
+        older root when `stale_root`)."""
+        level, nodes = 0, sorted(self.leaves)
+        old_root = None
+        while True:
+            up = []
+            for i in range(0, len(nodes), self.fanout):
+                run = nodes[i:i + self.fanout]
+                up.append((run[0][0],) + self.place(self.idx(level, run)))
+            if stale_root and old_root is None:
+                old_root = up[0]
+            if len(up) == 1:
+                break
+            nodes, level = up, level + 1
+        root = up[0]
+        leb_cnt = max(self.lebs) + 2
+
+        def mst(r: tuple, cmt: int) -> bytes:
+            body = struct.pack("<QQIIIIIIIIQQQQQQIIIIIIIIIII", self.highest, cmt, 0x2, 3, r[1], r[2], r[3],
+                               leb_cnt - 1, self.lnum, self.offs, 0, 0, 0, 0, 0, 0, 5, 0, 5, 0, 5, 0, 0, 0, 0, 0, 0)
+            body += struct.pack("<I", leb_cnt)
+            return self.node(7, body + bytes(512 - 24 - len(body)))
+
+        step = max(512, (512 + self.min_io - 1) // self.min_io * self.min_io)
+        m = bytearray(b"\xff" * self.leb_size)
+        for i in range(masters):
+            current = i == masters - 1
+            n = mst(root if current or old_root is None else old_root, i)
+            m[i * step:i * step + 512] = n
+        sb = struct.pack("<2xBBIIIIIQIIIIIIIH2xIIQI16sI", 0, 0, 0, self.min_io, self.leb_size, leb_cnt, leb_cnt + 64,
+                         self.leb_size * 4, self.LOG_LEBS, self.LPT_LEBS, self.ORPH_LEBS, 1, self.fanout, 0, 4,
+                         UBIFS_COMPR[self.compr], 0, 0, 0, 1000000000, bytes(range(16)), 0)
+        sbn = self.node(6, sb + bytes(4096 - 24 - len(sb)))
+        cs = self.node(10, struct.pack("<Q", masters - 1))
+        out = bytearray()
+        for lnum in range(leb_cnt):
+            leb = bytearray(b"\xff" * self.leb_size)
+            if lnum == 0:
+                leb[:4096] = sbn
+            elif lnum in (1, 2):
+                leb = m
+            elif lnum == 3:
+                leb[:len(cs)] = cs
+            elif lnum in self.lebs:
+                leb = self.lebs[lnum]
+            out += leb
+        return bytes(out)
+
+
+def ubifs_small(compr: str = "lzo", **kw) -> bytes:
+    """A few inodes of each kind under a two-level index (the unit tests'
+    fixture)."""
+    u = Ubifs(leb_size=8064, compr=compr, fanout=4)
+    u.dent(1, b"bin", 65, 1)
+    u.dent(65, b"busybox", 66, 0)
+    u.file(66, 0o100755, payload(9000, 1))
+    u.dent(65, b"sh", 67, 2)
+    u.inode(67, 0o120777, 7, b"busybox")
+    u.inode(65, 0o040755, 160, nlink=2)
+    u.dent(1, b"etc", 68, 1)
+    u.dent(68, b"rcS", 69, 0)
+    u.file(69, 0o100755, b"#!/bin/sh\necho hi\n")
+    u.dent(68, b"empty", 70, 0)
+    u.file(70, 0o100644, b"")
+    u.dent(68, b"holes", 71, 0)
+    u.file(71, 0o100644, b"\0" * 8192 + b"end")
+    u.dent(68, b"hard", 66, 0)
+    u.inode(68, 0o040755, 160, nlink=2)
+    u.dent(1, b"console", 72, 4)
+    u.inode(72, 0o020600, 0, struct.pack("<I", 5 << 8 | 1))
+    u.dent(1, b"sda", 73, 3)
+    u.inode(73, 0o060660, 0, struct.pack("<I", 8 << 8))
+    u.dent(1, b"pipe", 74, 5)
+    u.inode(74, 0o010644, 0)
+    u.inode(1, 0o040755, 160, nlink=4)
+    u.highest = 74
+    return u.image(**kw)
+
+
+def hostile_ubifs() -> bytes:
+    """Entries whose names would leave the output directory, a name
+    twice, a link then a name through it, a device."""
+    u = Ubifs(leb_size=15872)
+    for i, (name, mode, data) in enumerate([
+            (b"../ubiescape", 0o100644, b"out!"), (b"a/../../ubiescape2", 0o100644, b"out!"),
+            (b"/abs/ubi", 0o100644, b"abs"), (b"ok", 0o100644, b"ok"), (b"link", 0o120777, b"/tmp"),
+            (b"link/file", 0o100644, b"through the link"), (b"sda", 0o060660, struct.pack("<I", 8 << 8))]):
+        ino = 100 + i
+        u.dent(1, name, ino, {0o100000: 0, 0o120000: 2, 0o060000: 3}[mode & 0o170000])
+        if mode & 0o170000 == 0o100000:
+            u.file(ino, mode, data)
+        else:
+            u.inode(ino, mode, len(data), data)
+    # Two entries of one name, under one key as colliding names are.
+    u.dent(1, b"ok", 200, 0)
+    u.file(200, 0o100644, b"again")
+    u.inode(1, 0o040755, 160, nlink=2)
+    return u.image()
+
+
+def adv_ubifs(n: int) -> bytes:
+    """An index whose every branch names the same data node: without a
+    charge for each read, n / 20 nodes of 4 KiB are checked for a file
+    of n / 20 blocks -- and an inode of 2^40 bytes."""
+    leb = 0x1F000
+    u = Ubifs(leb_size=leb, compr="none", fanout=(leb - 28) // 20)
+    u.dent(1, b"big", 100, 0)
+    u.inode(100, 0o100644, 1 << 40)
+    u.data(100, 0, payload(4096, 3))
+    key, lnum, offs, ln = u.leaves[-1]
+    u.inode(1, 0o040755, 160, nlink=2)
+    lebs = max(4, n // leb - 12)
+    for b in range(1, lebs * u.fanout):
+        u.leaves.append(((100, 1, b), lnum, offs, ln))
+    return u.image()
+
+
 # --- SquashFS 3.x (squashfs-tools 3.x squashfs_fs.h; no 3.x mksquashfs here) ---
 
 class Squashfs3:
@@ -676,6 +948,11 @@ def fixtures() -> dict:
         "fs-le.jffs2": jffs2_small("<"),
         "fs-be.jffs2": jffs2_small(">"),
         "fs.ubi": ubi([("rootfs", p(12000, 30), False), ("cfg", p(3000, 31), True)], stale=True),
+        "fs-lzo.ubifs": ubifs_small("lzo"),
+        "fs-zlib.ubifs": ubifs_small("zlib"),
+        "fs-zstd.ubifs": ubifs_small("zstd"),
+        "fs-none.ubifs": ubifs_small("none"),
+        "fs-masters.ubifs": ubifs_small("lzo", masters=3, stale_root=True),
         "fs3-be.sqfs": squashfs3_small(">"),
         "fs3-le.sqfs": squashfs3_small("<", long=True, minor=1),
         "fs3-be-lzma.sqfs": squashfs3_small(">", comp="lzma", check=True),
@@ -817,6 +1094,7 @@ def adv_xz(n: int, each: int = 64 << 20) -> bytes:
 
 
 ADVERSARIAL = {
+    "ubifs": adv_ubifs,
     "zip": adv_zip, "cpio": adv_cpio, "uf2": adv_uf2, "jffs2": adv_jffs2, "ubi": adv_ubi, "trx": adv_trx,
     "squashfs": adv_squashfs, "mcuboot": adv_mcuboot, "esp-partitions": adv_esp, "gzip": adv_gzip, "xz": adv_xz,
 }

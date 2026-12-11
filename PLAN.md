@@ -8473,6 +8473,55 @@ and are kept, so they have gaps.
   pass their check; `xz -t` refuses such a stream, unpack accepts it
   with the right contents. The unit test and the gate case allow for
   exactly that (same bytes, a bounded count) and nothing else.
+  *Done, stage 3 (2026-12-11): UBIFS.* unpack/ubifs.zig as designed,
+  format `ubifs` (a strong magic: every node starts with it, only a
+  4096-byte superblock node starts a volume): found at a UBI volume's
+  start (ubi.zig's layout is the LEB mapping: lnum x leb_size, an
+  unmapped LEB erased) or as a bare mkfs.ubifs image. Facts: `leb_size`,
+  `leb_cnt`, `fmt_version`, the default `compression`, the `commit`
+  number, `uncommitted_buds` when the log holds reference nodes. The
+  master is the newest valid node of LEBs 1 and 2, as the kernel takes
+  it. Hardening: every node read is bounds-checked against its LEB and
+  the volume, CRC-checked, its type and key compared with the index's,
+  and its length charged to --max-bytes (an index of n/20 branches all
+  naming one 4 KiB node would otherwise be 200 x the image in CRC
+  work); an index node is visited once and its level must fall by one;
+  a directory is entered once; a file's size is charged before its
+  buffer is made (an inode of 2^40 bytes is TooLarge, not an
+  allocation); names go through the writer's path check like every
+  format's. A data node that fails is its file's `bad`, the rest read.
+  Tests (ubifs.zig): four committed fixtures from images.py's `Ubifs`
+  writer (LZO, deflate, zstd, stored; a two-level index, holes, a hard
+  link, both device encodings' 4-byte form, a fifo) read to the same
+  tree and the SquashFS fixture's bytes; the mutation test (1200
+  rounds); a sweep of every byte, word and long of every node's first
+  64 bytes and every index branch with all CRCs made good again (about
+  30 000 images); an index node naming itself, a branch repeated, a
+  level that lies; a directory holding its parent or the root; an entry
+  without an inode; a failed data node; three master nodes a LEB with
+  the older ones naming an older root; the 2^40 inode; an encrypted
+  volume Unsupported. Gate `unpack` (330 cases): `ubifs` -- the writer's
+  volumes of the check's tree with each compressor, a fanout-3 index in
+  15 KiB LEBs, and one inside a UBI, and OpenWrt 23.05.5's at91
+  ubifs-root.ubi (mkfs.ubifs' zlib volume in ubinize's image: 888
+  files, 197 links, 1192 names; the first kernel-tool-made UBI and
+  UBIFS in the check) -- every file's sha256 and link's target against
+  ubireader_extract_files; `hostile` gains a UBIFS volume with `../`
+  and absolute names, a name twice, a name through a link and a device
+  (nothing outside DIR, three refusals); `adversarial` gains the
+  one-node index with a 2^40 inode (0.25 s, 37 MiB under --max-bytes
+  16 MiB). Fuzzing through the command: 1320 runs over the five
+  fixtures, a volume in a UBI and the OpenWrt image, every exit 0 or 1,
+  the slowest 1.0 s. **Not done / differences.** The journal is not
+  replayed (a dump of a mounted device is read as of its last commit;
+  no such image was tested). Device numbers are not compared with
+  ubireader (it needs root to make a node, and wants the 8-byte
+  encoding); it extracts a fifo as a directory, so the gate's images
+  have none (the fixtures do). ubireader reads the *first* master node
+  of a LEB where the kernel and unpack take the newest: the
+  three-master fixture is unit-tested only. The writer's volumes are for
+  readers, not for mounting: their LEB properties tree and orphan area
+  are erased.
 - **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
   No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
   region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's

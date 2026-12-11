@@ -287,8 +287,8 @@ and what was written into DIR.
 
 `found` is a list of nodes, each a format found in a blob: `format`
 (`trx`, `tplink`, `seama`, `bcmtag`, `uf2`, `cpio`, `esp-image`,
-`esp-partitions`, `mcuboot`, `zip`, `squashfs`, `jffs2`, `ubi`, `gzip`,
-`xz`, `zstd`, `lzma`),
+`esp-partitions`, `mcuboot`, `zip`, `squashfs`, `jffs2`, `ubi`, `ubifs`,
+`gzip`, `xz`, `zstd`, `lzma`),
 `offset` and `size` in bytes within that blob (integers), the sha256 of
 those bytes, `dir` (where its files went, relative to DIR), `facts` (its
 header's fields: strings, integers, booleans, words as `"0x..."`; a key

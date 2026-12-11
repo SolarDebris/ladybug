@@ -8,9 +8,10 @@ compares what it wrote -- every regular file's sha256, every link's target,
 the directories -- with what a reference tool extracts from the same image:
 
   cpio-*       GNU cpio -o (newc, crc, odc) / cpio -idm
-  hostile-*    archives naming ../, absolute paths, a duplicate, a file
-               through a symlink, a device: nothing outside DIR, nothing
-               linked or made a device, the refusals listed
+  hostile-*    archives (cpio, zip) and a UBIFS volume naming ../, absolute
+               paths, a duplicate, a file through a symlink, a device:
+               nothing outside DIR, nothing linked or made a device, the
+               refusals listed
   dfu-*        InfiniTime's nRF DFU zip (firmware/fetch.sh --products):
                Python's zipfile; its MCUboot image: imgtool dumpinfo/verify
   mcuboot      imgtool sign (an unsigned image, hash TLV): payload, version
@@ -43,6 +44,11 @@ the directories -- with what a reference tool extracts from the same image:
   ubi-*        UBI images (NOR- and NAND-like, a LEB written twice; images.py's
                writer: no ubinize here) of a squashfs, a static and a
                dynamic volume: ubireader_extract_images, unsquashfs
+  ubifs-*      UBIFS: OpenWrt 23.05.5's at91 ubifs-root.ubi (mkfs.ubifs and
+               ubinize made it; fetch.sh --unpack) and volumes of the same
+               tree from unpack/images.py's writer (each compressor, a deep
+               index, bare and inside a UBI; no mkfs.ubifs here):
+               ubireader_extract_files
   bcmtag      a crafted BCM63xx tag: no reference tool exists here, so a
                round trip of the writer in unpack/images.py only
   adversarial  a 4 MiB blob per format (unpack/images.py's adv_*) made to
@@ -82,6 +88,7 @@ DFU = os.path.join(IMG, "dl", "products", "pinetime-mcuboot-app-dfu-1.16.1.zip")
 UF2 = os.path.join(IMG, "dl", "unpack", "RPI_PICO-20241129-v1.24.1.uf2")
 UF2CONV = os.path.join(IMG, "dl", "unpack", "uf2conv.py")
 KAMIKAZE = os.path.join(IMG, "dl", "unpack", "openwrt-kamikaze-8.09-ar71xx-root.squashfs")
+UBIFS_ROOT = os.path.join(IMG, "dl", "unpack", "openwrt-23.05.5-at91-sam9x-atmel_at91sam9263ek-ubifs-root.ubi")
 ESP32C3 = os.path.join(IMG, "esp32c3")
 GEN_PART = os.path.join(IMG, "_tools", "esp-idf-v5.5.6", "components", "partition_table", "gen_esp32part.py")
 OTATOOL = os.path.join(IMG, "_tools", "esp-idf-v5.5.6", "components", "app_update", "otatool.py")
@@ -270,7 +277,8 @@ def case_hostile(c: Check) -> None:
     d = c.dir("hostile")
     for kind, data in [("cpio", images.hostile_cpio()),
                        ("zip", images.zip_named([("../zipescape", b"x"), ("/abs/zip", b"abs"), ("ok/file", b"ok"),
-                                                 ("ok/../../zipescape2", b"y"), ("ok/file", b"again")]))]:
+                                                 ("ok/../../zipescape2", b"y"), ("ok/file", b"again")])),
+                       ("ubifs", images.hostile_ubifs())]:
         arc = os.path.join(d, f"h.{kind}")
         with open(arc, "wb") as f:
             f.write(data)
@@ -855,10 +863,64 @@ def case_ubi(c: Check) -> None:
         compare_squash(c, f"ubi-{tag} rootfs", first(j, "squashfs"), out, sq, sub)
 
 
+def ubireader_tree(c: Check, img: str, ref: str) -> dict:
+    """ubireader_extract_files' tree: a bare volume's files go into the
+    directory, a UBI image's under <image sequence>/<volume>/. (It cannot
+    make a device node as a user, and warns; unpack never makes one.)"""
+    subprocess.run(["timeout", "-s", "KILL", "300", c.tool("ubireader_extract_files"), "-o", ref, img],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return ref_tree(ref)
+
+
+def case_ubifs(c: Check) -> None:
+    d = c.dir("ubifs")
+    src = os.path.join(d, "src")
+    os.makedirs(src)
+    source_tree(src)
+    with open(os.path.join(src, "usr", "lib", "sparse"), "wb") as f:
+        f.write(b"\0" * 400000 + b"tail")
+    devs = [("console", 0o020600, 5, 1), ("sda", 0o060660, 8, 0), ("ttyS300", 0o020660, 4, 364)]
+    variants = [(compr, dict(compr=compr), False) for compr in ("none", "lzo", "zlib", "zstd")]
+    variants += [("deep", dict(compr="lzo", fanout=3, leb_size=15872), False),
+                 ("in-ubi", dict(compr="zstd"), True)]
+    imgs = []
+    for tag, kw, in_ubi in variants:
+        u = images.Ubifs(**kw)
+        u.add_tree(src, devs)
+        vol = u.image()
+        p = os.path.join(d, f"{tag}.ubi" if in_ubi else f"{tag}.ubifs")
+        with open(p, "wb") as f:
+            f.write(images.ubi([("rootfs", vol, False)], peb=0x20000, vid_off=2048, data_off=4096,
+                               image_seq=77) if in_ubi else vol)
+        imgs.append((tag, p, "77/rootfs" if in_ubi else "", kw["compr"]))
+    if c.ok("ubifs-openwrt present", os.path.exists(UBIFS_ROOT), f"{UBIFS_ROOT} missing (firmware/fetch.sh --unpack)"):
+        imgs.append(("openwrt", UBIFS_ROOT, "1727094886/rootfs", "zlib"))
+    for tag, p, under, compr in imgs:
+        ref = os.path.join(d, f"ref-{tag}")
+        tree = ubireader_tree(c, p, ref)
+        if under:
+            tree = {k[len(under) + 1:]: v for k, v in tree.items() if k.startswith(under + "/")}
+        out = os.path.join(d, f"out-{tag}")
+        j = c.unpack(p, out)
+        node = first(j, "ubifs")
+        compare_tree(c, f"ubifs-{tag}", node, out, tree, nodes_ok=False)
+        if node is None:
+            continue
+        c.ok(f"ubifs-{tag} facts", node["facts"].get("compression") == compr and "uncommitted_buds" not in node["facts"],
+             f"{node['facts']}")
+        if tag != "openwrt":
+            got = {norm(f["path"]): (f["kind"], f.get("major"), f.get("minor")) for f in node["files"]
+                   if f["kind"] in ("chardev", "blockdev")}
+            c.ok(f"ubifs-{tag} devices", got == {"console": ("chardev", 5, 1), "sda": ("blockdev", 8, 0),
+                                                  "ttyS300": ("chardev", 4, 364)}, f"{got}")
+        else:
+            c.ok("ubifs-openwrt in its UBI volume", first(j, "ubi") is not None and len(tree) > 1000, f"{len(tree)} names")
+
+
 CASES = {
     "cpio": case_cpio, "hostile": case_hostile, "dfu": case_dfu, "mcuboot": case_mcuboot, "esp": case_esp,
     "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams, "xz-check": case_xz_check,
-    "bcmtag": case_bcmtag, "squashfs": case_squashfs, "squashfs3": case_squashfs3, "jffs2": case_jffs2, "ubi": case_ubi,
+    "bcmtag": case_bcmtag, "squashfs": case_squashfs, "squashfs3": case_squashfs3, "jffs2": case_jffs2, "ubi": case_ubi, "ubifs": case_ubifs,
     "otadata": case_otadata, "adversarial": case_adversarial,
 }
 
@@ -884,7 +946,7 @@ def main() -> int:
     if os.path.realpath(sys.prefix) != os.path.realpath(venv):
         os.execv(vpy, [vpy, os.path.abspath(__file__), *sys.argv[1:]])
     for need, what in [(OPENWRT, "firmware/fetch.sh --linux"), (DFU, "firmware/fetch.sh --products"),
-                       (UF2, "firmware/fetch.sh --unpack"), (KAMIKAZE, "firmware/fetch.sh --unpack"), (GEN_PART, "firmware/build_esp32c3.sh"),
+                       (UF2, "firmware/fetch.sh --unpack"), (KAMIKAZE, "firmware/fetch.sh --unpack"), (UBIFS_ROOT, "firmware/fetch.sh --unpack"), (GEN_PART, "firmware/build_esp32c3.sh"),
                        (OTATOOL, "firmware/build_esp32c3.sh"),
                        (os.path.join(ESP32C3, "hello_world", "flash.bin"), "firmware/build_esp32c3.sh")]:
         if not os.path.exists(need):
