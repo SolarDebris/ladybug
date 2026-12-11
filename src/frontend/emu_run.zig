@@ -528,7 +528,7 @@ pub const Run = struct {
             self.feedInput(s);
             s.apply(snap, opts.force) catch |e| {
                 switch (e) {
-                    error.Refused => try err.print("ladybug: cannot restore '{s}': {s}{s}\n", .{ restore_path, s.snap_diag.message(), if (opts.force) "" else " (--force to restore anyway)" }),
+                    error.Refused => try err.print("ladybug: cannot restore '{s}': {s}{s}\n", .{ restore_path, s.snap_diag.message(), forceHint(s.snap_forcible) }),
                     else => try err.print("ladybug: cannot restore '{s}': {t}\n", .{ restore_path, e }),
                 }
                 return EXIT_SETUP;
@@ -1293,6 +1293,19 @@ pub fn loadSvd(gpa: Allocator, io: Io, path: []const u8, why: *Io.Writer) SvdErr
         why.print("'{s}' is not a CMSIS-SVD file ladybug can read: {t}", .{ path, e }) catch {};
         return error.SvdInvalid;
     };
+}
+
+/// What follows a refused restore's reason: the way round it, only where
+/// there is one. `Session.apply` refuses a layout, memory map or
+/// peripheral mismatch whether forced or not, so `--force` is offered
+/// only for the refusals it overrides (PLAN.md M33 FT-2's finding).
+pub fn forceHint(forcible: bool) []const u8 {
+    return if (forcible) " (--force to restore anyway)" else "";
+}
+
+test "the --force hint follows only a refusal --force overrides" {
+    try std.testing.expectEqualStrings(" (--force to restore anyway)", forceHint(true));
+    try std.testing.expectEqualStrings("", forceHint(false));
 }
 
 /// `--snapshot-out`: the machine now, to `path`.

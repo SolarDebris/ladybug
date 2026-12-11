@@ -314,6 +314,12 @@ pub const Session = struct {
     image_path: []const u8 = "",
     /// Why the last `apply` refused a snapshot.
     snap_diag: Diagnostic = .{},
+    /// The last `apply` refused only what `force` overrides (the machine
+    /// file, the image or a plugin differs): a layout, memory map or
+    /// peripheral mismatch is refused forced or not, and so is a state
+    /// the machine cannot take (PLAN.md M33 FT-2's finding: the CLI's
+    /// "--force to restore anyway" was offered for every refusal).
+    snap_forcible: bool = false,
     /// Block hooks beyond the plugins': instrumentation, coverage, a
     /// profile. Few enough to fan out with no allocation.
     block_hooks: [max_block_hooks]?emu.engine.BlockHook = @splat(null),
@@ -1316,6 +1322,7 @@ pub const Session = struct {
     /// snapshot of another machine (`checkSnapshot`). The memory map,
     /// peripherals and CPU layout must match even when forced.
     pub fn apply(self: *Session, snap: *const Snapshot, force: bool) ApplyError!void {
+        self.snap_forcible = false;
         if (self.threads != null) {
             self.snap_diag.set("restoring a snapshot{s}", .{threads_refused});
             return error.Refused;
@@ -1324,7 +1331,10 @@ pub const Session = struct {
             const d = self.snap_diag.message();
             const structural = std.mem.indexOf(u8, d, "layout") != null or std.mem.indexOf(u8, d, "memory map") != null or
                 std.mem.indexOf(u8, d, "peripherals") != null or std.mem.indexOf(u8, d, "core,") != null;
-            if (!force or structural) return error.Refused;
+            if (!force or structural) {
+                self.snap_forcible = !structural;
+                return error.Refused;
+            }
         }
         const sp = &self.sys.space;
         // Console input under a timeline (a replay, a recording) must be

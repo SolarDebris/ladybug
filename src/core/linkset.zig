@@ -2249,7 +2249,7 @@ fn sleeperImage() [0x200]u8 {
     return flash;
 }
 
-fn sleeperSession(gpa: Allocator, tmp: *testing.TmpDir) !*Session {
+pub fn sleeperSession(gpa: Allocator, tmp: *testing.TmpDir) !*Session {
     const flash = sleeperImage();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "fw.bin", .data = &flash });
     const img_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/fw.bin", .{tmp.sub_path});
@@ -2323,4 +2323,36 @@ test "a run bounded by time ends at its limit before what is due there: a deadli
     var a: [4]u8 = undefined;
     try s.sys.space.readBytes(0x2000_0000, &a);
     try testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, &a, .little));
+}
+
+test "a refused restore says whether --force would override it: another image yes, another CPU layout no" {
+    // PLAN.md M33 FT-2's finding: emu offered "--force to restore anyway"
+    // after a layout mismatch, which --force does not override.
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const s = try sleeperSession(gpa, &tmp);
+    defer s.destroy();
+    _ = try s.runUntil(1_500);
+    var snap = try s.capture();
+    defer snap.deinit();
+    // Its own snapshot goes back.
+    try s.apply(&snap, false);
+    try testing.expect(!s.snap_forcible);
+    // Another image: refused, and --force would restore it.
+    const image = snap.prov.image;
+    snap.prov.image[0] ^= 0xff;
+    try testing.expectError(error.Refused, s.apply(&snap, false));
+    try testing.expect(s.snap_forcible);
+    try testing.expect(std.mem.indexOf(u8, s.snap_diag.message(), "image") != null);
+    try s.apply(&snap, true);
+    try testing.expect(!s.snap_forcible);
+    snap.prov.image = image;
+    // Another build's core: refused forced or not, so no hint.
+    snap.core_layout ^= 1;
+    try testing.expectError(error.Refused, s.apply(&snap, false));
+    try testing.expect(!s.snap_forcible);
+    try testing.expect(std.mem.indexOf(u8, s.snap_diag.message(), "layout") != null);
+    try testing.expectError(error.Refused, s.apply(&snap, true));
+    try testing.expect(!s.snap_forcible);
 }
