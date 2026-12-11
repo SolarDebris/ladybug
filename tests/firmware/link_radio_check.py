@@ -63,7 +63,9 @@ subscription and notifications.
   replay    each member alone from its link log: console, clock, state
   snapshot  cut with an advertising PDU in flight and with a connection's
             packet in flight (the receiver mid-frame), restored: link
-            logs, pcap, consoles, clocks, states as the uncut run's
+            logs, pcap, consoles, clocks, states as the uncut run's; and
+            restored twice, the snapshot of the end the same bytes (it is
+            not the uncut run's, byte for byte: part_hr says why)
 
 tifs: the heart rate pair built with CONFIG_BT_CTLR_RADIO_ENABLE_FAST=n,
 which gives CONFIG_BT_CTLR_TIFS_HW=y (firmware/build_radio.sh's
@@ -71,12 +73,13 @@ peripheral_hr_tifs and central_hr_tifs), 3 s: the controller turns the
 radio round with the RADIO's own TIFS register and its DISABLED_TXEN and
 DISABLED_RXEN shortcuts, where the default build uses a TIMER and the PPI.
 
-  pair      connected, subscribed, a notification
+  pair      the images are build_radio.sh's pinned ones (SHA-256);
+            connected, subscribed, a notification
   air       every CRC; every packet that answers one -- SCAN_REQ, SCAN_RSP,
             CONNECT_IND, the peripheral's in each connection event --
             starts T_IFS after the last bit of the one it answers, 150 us
-            to 1 us: the RADIO counts TIFS from the air's end, not from
-            its END event a receive chain later
+            exactly (9600 ticks): the RADIO counts TIFS from the air's
+            end, not from its END event a receive chain later
   reference BabbleSim's run of the same build: its answers 150 us after,
             every one; its ADV_IND and CONNECT_IND ours; the connection
             event by event, every PDU
@@ -89,6 +92,14 @@ jam: the beacon, the observer and a third radio, a scripted peer
             jammer's frame (not its address), loses every one of the
             beacon's and finds nothing; one MHz away, the same frames at
             the same times, it finds the beacon. The same at another slice
+  first     the jammer on air before the beacon: for each frame on
+            channel 37 a long one on 38 and on 39, still there when the
+            beacon has come to the channel and gone. The observer hears
+            the jammer's frame begin and takes nothing of it; the
+            beacon's, on top of it, is corrupted all the same, and it
+            finds nothing. With short frames, over in time, it finds the
+            beacon (a model that corrupts only a reception under way
+            passes `collision` and fails this)
   counters  the link's `late` and `early`: 0 while the jammer's header
             says the truth; every one of its frames counted when it says
             a millisecond before, or after
@@ -129,6 +140,7 @@ Exits 77 (skip) only without the images (firmware/build_radio.sh).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import struct
@@ -658,13 +670,17 @@ def part_hr(lb, work):
     # the ADV_IND (its chain delays rounded) and starts the event from an
     # RTC tick, 30.5 us: where the scan fell on the tick grid moves the
     # first packet by up to a tick (the reference's own is 24 us before
-    # the window). A tick and the rounding, 33 us; and say how far it is.
+    # the window). The bound here, 33 us, is fitted, not derived: a tick
+    # and the rounding, the largest the argument above allows and enough
+    # for what this run and the reference do (31.8 and 24 us); it is not
+    # a margin Zephyr's ticker or the specification states. The message
+    # says how far the packet is.
     unit = 1250 * US
     lo = ci.end + unit + win_offset * unit
     anchor = data[0].start
     check(lo - 33 * US <= anchor <= lo + win_size * unit,
           f"its first packet in the transmit window: {(anchor - lo) / US:+.3f} us from the window's start (1.25 ms after the "
-          f"CONNECT_IND's end), within the RTC tick (and rounding: 33 us) the controller's event start gives it")
+          f"CONNECT_IND's end), within a bound fitted to the RTC tick the controller's event start gives it (33 us; not derived)")
     # Events: connInterval apart; in each the central first, then
     # alternately, T_IFS apart.
     ivl = interval * unit
@@ -771,9 +787,11 @@ def part_hr(lb, work):
     check(not bad, f"this file's Channel Selection Algorithm #2 and CRC-24 are the reference's on its own access address and "
           f"CRCInit, every packet {bad[:3]}")
     r_lo = radv[-1].end + 1250
+    # Fitted like the bound above: the two runs' scans fall on the RTC's
+    # tick grid differently, so their anchors differ by up to a tick.
     check(abs((rdata[0].start - r_lo) - (anchor - lo) / US) <= 32,
           f"(the reference's first packet is {rdata[0].start - r_lo:+d} us from its window's start, ours {(anchor - lo) / US:+.3f}: "
-          f"Zephyr's arithmetic on each radio's chain delays)")
+          f"Zephyr's arithmetic on each radio's chain delays; within a tick of each other, a fitted bound)")
     first = (js, d)
     part_slices(lb, work, lambda order=("a", "b"): pair("hr", "peripheral_hr", "central_hr", HR_END, order=order), first, False,
                 (QUANTUM // 2, 4999))
@@ -792,18 +810,39 @@ def part_hr(lb, work):
         if not check(r1.returncode in (0, 1) and js1 is not None and js1.get("snapshot", {}).get("time_ns") == t,
                      f"cut {i}: saved at {t} ns (exit {r1.returncode}) {r1.stderr.decode()[-200:]}"):
             continue
-        r2, js2, d2 = run_light(p, lb, work, f"rest{i}", "--restore", snap)
-        if not check(r2.returncode in (0, 1) and js2 is not None and js2.get("restored_ns") == t,
-                     f"cut {i}: restored (exit {r2.returncode}) {r2.stderr.decode()[-300:]}"):
+        # The restored run saves its end too. Against the uncut run's that
+        # file is not the same bytes, for two reasons that are not this
+        # check's to hide (PLAN.md M33 FT-12, the second proofreading, 5):
+        # a Lua model's table restored and saved again has its fields in
+        # another order, and `dev:icount()` in a guest's write can be one
+        # tick less in a run whose translated code is warm than in one
+        # that began cold at the cut (rtc_exact's `done` shows it). So
+        # the end is compared with a second restore's, byte for byte, and
+        # with the uncut run's by everything else.
+        ends = []
+        for tag in (f"rest{i}", f"rest{i}b"):
+            r2, js2, d2 = run_light(p, lb, work, tag, "--restore", snap, *end_snapshot(os.path.join(work, f"{p.name}-{tag}")))
+            if not check(r2.returncode in (0, 1) and js2 is not None and js2.get("restored_ns") == t,
+                         f"cut {i}: restored (exit {r2.returncode}) {r2.stderr.decode()[-300:]}"):
+                break
+            ends.append(outputs(p, js2, d2, False))
+        if len(ends) != 2:
             continue
-        diff = differ(want, outputs(p, js2, d2, False))
+        diff = differ({k: v for k, v in want.items() if k != "snapshot"}, ends[0])
         check(not diff, f"cut at {t}: link logs, the pcap, consoles, clocks, states and counts as the uncut run's"
               f"{(' -- differ: ' + ', '.join(diff)) if diff else ''}")
+        diff = differ(ends[0], ends[1])
+        check(not diff and "snapshot" in ends[0] and "snapshot" in ends[1] and len(ends[0]["snapshot"]) == len(want["snapshot"]),
+              f"restored twice: the snapshot of the end (RAM, the models, the link) byte for byte the same, and as long as the "
+              f"uncut run's ({len(ends[0].get('snapshot', b''))} bytes){(' -- differ: ' + ', '.join(diff)) if diff else ''}")
 
 
 # -- the hardware's T_IFS -----------------------------------------------------------
 
 TIFS_END = 3_000_000_000
+# firmware/build_radio.sh's ELF_SHA for the two.
+TIFS_SHA = {"peripheral_hr_tifs": "d53ee0656791453fc56dbda5f28e1c016d23a9a5bce6665bb09b0f159f000282",
+            "central_hr_tifs": "3a633532aa87a23066c8fc163e5b93382c51662a1956bd01afe6a96d6511d5d3"}
 
 
 def answers(seq, tick: int) -> list[tuple[str, float]]:
@@ -815,6 +854,14 @@ def answers(seq, tick: int) -> list[tuple[str, float]]:
 
 def part_tifs(lb, work):
     print("tifs: pair")
+    # The pair is the build with CONFIG_BT_CTLR_TIFS_HW=y (build_radio.sh
+    # refuses to make it otherwise, and pins what it made): with the
+    # software-switched pair under these names the part would pass too,
+    # and check nothing of the RADIO's own TIFS.
+    sums = {n: hashlib.sha256(read(IMAGES[n])).hexdigest() for n in TIFS_SHA}
+    if not check(sums == TIFS_SHA, f"the images are build_radio.sh's pinned hardware-TIFS builds "
+                 f"{[n for n in sums if sums[n] != TIFS_SHA[n]]}"):
+        return
     p = pair("hrtifs", "peripheral_hr_tifs", "central_hr_tifs", TIFS_END)
     r, js, d = run_light(p, lb, work, "first")
     if not check(r.returncode in (0, 1) and js is not None, f"the pair runs (exit {r.returncode}): {r.stderr.decode()[-300:]}"):
@@ -840,11 +887,11 @@ def part_tifs(lb, work):
     check(len(data) > 40 and not bad, f"every CRC, {len(adv)} advertising packets and {len(data)} of the connection {bad[:2]}")
     got = answers(frames, US)
     by = {m: [g for s, g in got if s == m] for m in "ab"}
-    bad = [f"{s} {g:.3f}" for s, g in got if abs(g - 150) > 1]
+    bad = [f"{s} {g:.3f}" for s, g in got if g != 150.0]
     check(len(by["a"]) >= 40 and len(by["b"]) >= 1 and not bad,
           f"T_IFS by the RADIO's TIFS: {len(by['a'])} answers of a's and {len(by['b'])} of b's (each after a reception), "
           f"{min(g for _, g in got):.3f} to {max(g for _, g in got):.3f} us after the last bit of the packet answered: 150 "
-          f"to 1 us {bad[:3]}")
+          f"exactly (9600 ticks), every one {bad[:3]}")
     print("tifs: reference")
     ref = reference("hrtifs")
     if not check(len(ref) > 40, "the reference (link/radio-bsim/hrtifs.d*.Tx.csv; firmware/build_radio_bsim.sh)"):
@@ -875,6 +922,9 @@ def part_tifs(lb, work):
 # -- three radios -------------------------------------------------------------------
 
 JAM = os.path.join(LINK, "peer_radio_jam.lua")
+# A jamming frame begun at a frame's ADDRESS on channel 37 and still on
+# air when the advertiser has finished on 39 (1 Mb/s: 8 us a byte).
+AHEAD_LEN = 250
 
 
 def trio(name: str, **args) -> ls.Pair:
@@ -888,8 +938,10 @@ def trio(name: str, **args) -> ls.Pair:
 def part_jam(lb, work):
     print("jam: collision")
     got = {}
+    ahead = {"on": 2402, "ahead": [2426, 2480]}
     for tag, args, extra in (("on", {"shift": 0}, ()), ("off", {"shift": 1}, ()), ("onq", {"shift": 0}, ("--quantum", "4999")),
-                             ("late", {"shift": 1, "stamp": -1_000_000}, ()), ("early", {"shift": 1, "stamp": 1_000_000}, ())):
+                             ("late", {"shift": 1, "stamp": -1_000_000}, ()), ("early", {"shift": 1, "stamp": 1_000_000}, ()),
+                             ("ahead", dict(ahead, ahead_len=AHEAD_LEN), ()), ("short", dict(ahead, ahead_len=20), ())):
         r, js, d = run_light(trio(f"jam-{tag}", **args), lb, work, "run", *extra)
         if not check(r.returncode in (0, 1) and js is not None, f"{tag}: the three run (exit {r.returncode}): {r.stderr.decode()[-300:]}"):
             return
@@ -914,6 +966,41 @@ def part_jam(lb, work):
           f"the jammer one MHz away, as many frames at the same times: the observer finds the beacon: {con2[-120:]!r}")
     check(got["onq"][1] == con and got["onq"][3] == heard and got["onq"][0] == ln,
           "at another slice (4999 ns): the same frames at the observer, the same console, the same counts")
+    # The jammer that is there first. Above, every jamming frame begins
+    # inside a reception the observer has under way; here, on channels 38
+    # and 39, the jammer's frame is on air before the beacon's begins and
+    # until after it ends -- a frame the observer takes nothing of
+    # corrupts the one that comes on top of it. (Channel 37's are jammed
+    # as above.) With the jammer's frames too short to reach the beacon's
+    # the observer finds the beacon on 38 or 39: it is the overlap.
+    print("jam: the jammer first")
+
+    def air(raw):
+        mhz, _mode, _flags, ns = struct.unpack_from("<HBBQ", raw)
+        start = ns * HZ // 1_000_000_000
+        return mhz, start, start + (1 + len(raw) - 12) * 8 * US
+
+    for tag in ("ahead", "short"):
+        ln3, con3, _, heard3 = got[tag]
+        mine3 = [Frame("a", raw) for raw in heard3 if raw[12:16] == struct.pack("<I", ADV_AA)]
+        jams3 = [air(raw) for raw in heard3 if raw[12:16] != struct.pack("<I", ADV_AA)]
+        later = [f for f in mine3 if f.mhz != 2402]
+        under = [f for f in later if any(m == f.mhz and s0 < f.start and f.end < e for m, s0, e in jams3)]
+        clear = [f for f in later if not any(m == f.mhz and s0 < f.end and f.start < e for m, s0, e in jams3)]
+        ok = ln3["frames"] == [n, 0, n] and len(mine3) == n and len(later) == 2 * n // 3 and ln3["late"] == 0 and ln3["early"] == 0
+        if tag == "ahead":
+            gap = min((f.start - s0) / US for f in later for m, s0, e in jams3 if m == f.mhz and s0 < f.start < e) if under else 0
+            check(ok and len(under) == len(later),
+                  f"for each frame on 37 one on 38 and one on 39, {AHEAD_LEN} bytes: each of the beacon's {len(later)} frames there "
+                  f"begins and ends under one that began before it ({gap:.0f} us before, at the least): {ln3}")
+            check(all(f.crc_ok(0x555555) and f.pdu == BEACON_PDU for f in mine3) and "Started scanning...\n" in con3
+                  and "Device found" not in con3,
+                  f"and the observer finds nothing, on any channel: a frame it did not take corrupts the one after it: {con3[-120:]!r}")
+        else:
+            check(ok and len(clear) == len(later),
+                  f"the same with frames of 20 bytes, over before the beacon comes to the channel: its {len(later)} frames on 38 "
+                  f"and 39 are clear of them")
+            check(con3.count(found) == 1, f"and the observer finds the beacon there: {con3[-120:]!r}")
     print("jam: counters")
     check(ln["late"] == 0 and ln["early"] == 0 and ln2["late"] == 0 and ln2["early"] == 0,
           f"a header that says the truth is believed: late 0, early 0 ({ln})")

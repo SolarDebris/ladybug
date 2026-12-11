@@ -262,6 +262,11 @@ preamble and the address as the header gives them (40 us for BLE at 1
 Mb/s, 24 at 2), and never sooner than 24 us after its start: the first
 moment a receiver can tell it is there. The link's latency for the slice
 is 16 us -- those 24 less the 8 us -- so `"quantum": "auto"` is 16 us.
+That floor is BLE's shortest: a frame whose preamble and address are
+shorter still -- a Nordic 2 Mb/s frame with one preamble byte and a
+three-byte address, 16 us -- arrives at 24 all the same, 8 us after its
+ADDRESS, and its receiver's events are that much late (not fixed: the
+slice's bound would have to follow the shortest frame a set can send).
 
 **Arrivals** are queued as an Ethernet end's, in the receiver's ticks,
 and the link arms the receiving device's timer 15 at the first queued
@@ -274,13 +279,20 @@ in the future), or nil.
 state at the frame's time; the link gives every frame to every other
 end. nrf.lua's RADIO takes a frame if it has been in RX on the frame's
 frequency and mode since before the address began and one of its enabled
-addresses is the frame's. Two frames that overlap in time on a
-receiver's frequency corrupt each other there (the one it takes ends
-with CRCERROR), whichever began first and whether or not the other was
-one it would have taken -- a third radio's frame for somebody else jams
-as well as any. (One exception: a frame is given at its ADDRESS, so one
-whose address ends after another's END event is not seen to have
-overlapped it by its preamble.) There is no distance and no power: every
+addresses is the frame's; the frequency is FREQUENCY as the START that
+began the reception read it, so a write while receiving retunes the next
+one. Two frames that overlap in time on one frequency corrupt each other
+for a receiver there (the one it takes ends with CRCERROR), whichever
+began first and whether or not the other was one it would have taken --
+a third radio's frame for somebody else jams as well as any, and one
+that was on air before the receiver's own frame began as well as one
+that begins inside it. Every frame is remembered with its frequency
+while it is on air, whatever the radio was tuned to when it arrived: a
+radio that retunes meets the frames already on the frequency it comes
+to, and leaves behind those on the one it left. (One exception: a frame
+is given at its ADDRESS, so one whose address ends after another's END
+event is not seen to have overlapped it by its preamble.) There is no
+distance and no power: every
 radio hears every other at `args.rssi`, and no frame captures a
 receiver over another. `loss` is the probability (0 to 1; default 0)
 that one receiver loses one frame, decided by a hash of `seed`, the
@@ -291,6 +303,9 @@ end -- the same frames in every run and for every slice.
 set time, as LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR (256; nanosecond pcap):
 the RF channel from the frequency, the access address, then the address,
 the PDU and the CRC, and the PHY in the flags. Wireshark reads it. The
+access address is the first four bytes on air after the preamble,
+whatever address length the header gives (a BLE frame's is four; a frame
+in a BLE mode with a shorter or longer address is written wrong). The
 PDU and CRC are written dewhitened (flag 0x0001) when the header says
 the sender did not whiten them, or whitened them on a BLE channel's
 frequency -- the link then takes that channel's sequence off, as a BLE
@@ -301,13 +316,19 @@ no record.
 A scripted peer ("A scripted peer" below) can be an end: it gets every
 frame and sends its own, header and all (a peer's ticks are ns).
 tests/firmware/link/peer_radio_jam.lua is a jammer the gate runs beside
-a beacon and an observer.
+a beacon and an observer: one that transmits over each frame it hears,
+and one that is on the advertiser's next channels before the advertiser
+is.
 
 Not modelled: propagation delay, fading and capture (who wins a
 collision is the rule above, not power), a transmission cut short by its
 sender (it is on the link whole from its START), the Coded PHY, IEEE
 802.15.4 and Nrf_250Kbit (nrf.lua's RADIO stops the machine with a
-plugin error naming the mode at TXEN or RXEN in one).
+plugin error naming the mode at TXEN or RXEN in one -- but in a run that
+has a fuzz input, where the mode may be the input's doing and an error
+would end the campaign: there the enable is ignored, logged once, and
+the radio stays DISABLED, so a guest that waits for READY runs to its
+budget).
 
 ## Logs and replay
 

@@ -415,9 +415,7 @@ local FIXED_EEP = { [20] = 0x40008140, [21] = 0x40008140, [22] = 0x40008144, [23
 local FIXED_TEP = { [20] = 0x40001000, [21] = 0x40001004, [22] = 0x40001010, [23] = 0x4000f000,
                     [24] = 0x4000f000, [25] = 0x4000f004, [26] = 0x40008044, [27] = 0x40008048,
                     [28] = 0x40001000, [29] = 0x40001004, [30] = 0x4000800c, [31] = 0x40008000 }
-ppi_event = function(addr)
-  if ppi_depth >= 8 then return end
-  ppi_depth = ppi_depth + 1
+local function ppi_run(addr)
   for _, p in ipairs(PPIS) do
     local en = p.chen
     if en ~= 0 then
@@ -429,7 +427,16 @@ ppi_event = function(addr)
       end
     end
   end
+end
+-- The depth is the script's, not a run's: a task that fails (a model's
+-- error()) must leave it as it found it, or eight failures later no
+-- channel would run again.
+ppi_event = function(addr)
+  if ppi_depth >= 8 then return end
+  ppi_depth = ppi_depth + 1
+  local ok, err = pcall(ppi_run, addr)
   ppi_depth = ppi_depth - 1
+  if not ok then error(err, 0) end
 end
 
 local function model(kind)
@@ -920,7 +927,7 @@ local function x_arm(e)
 end
 local function x_drain(now)
   for _, e in ipairs(XS) do if e.m.pull then e.m.pull(e.s, e.dev, now) end end
-  local guard = 0
+  local guard, failed = 0, nil
   while guard < 100000 do
     guard = guard + 1
     local best, bt
@@ -929,11 +936,15 @@ local function x_drain(now)
       if t and t <= now and (not bt or t < bt) then best, bt = e, t end
     end
     if not best then break end
+    -- EVT is the script's too: an event that fails must not leave the
+    -- next access at its time, nor the timers unarmed.
     EVT = bt
-    best.m.run(best.s, best.dev, bt)
+    local ok, err = pcall(best.m.run, best.s, best.dev, bt)
     EVT = nil
+    if not ok then failed = err; break end
   end
   for _, e in ipairs(XS) do x_arm(e) end
+  if failed then error(failed, 0) end
 end
 -- An event register set, its PPI channels run.
 local function x_event(self, dev, off)
@@ -1014,6 +1025,10 @@ end
 -- START, STOP, CLEAR, SHUTDOWN, CAPTURE[0-5]; COMPARE[0-5] when the counter
 -- comes to CC (not when CC is written to what it is, nor at START);
 -- SHORTS' COMPAREn_CLEAR and COMPAREn_STOP; BITMODE, PRESCALER, INTEN.
+-- A compare is at the first tick where the counter has come to CC or gone
+-- past it: with hz << PRESCALER under 16000000 (a machine clock slower
+-- than the timer's) a tick is more than a count, and the counter is
+-- never seen at some values.
 -- Counter mode (COUNT) is not modelled. Counts and times are worked out
 -- by quotient and remainder (mulfloor, mulceil): 32 bits at PRESCALER 9 is
 -- 2^41 counts of 2^9 * hz / 16000000 ticks, and a free-running timer's
@@ -1052,12 +1067,16 @@ end
 function xt.next(self) return self.nx end
 function xt.run(self, dev, t)
   local span = XT_MASK[self.bitmode] + 1
+  local n0 = xt_count(self, self.done)
   local n = xt_count(self, t)
   self.done = t
   local v = n & (span - 1)
   local clear, stop = false, false
   for i = 0, 5 do
-    if (self.cc[i] & (span - 1)) == v then
+    -- The first count after `done`'s that is CC: reached, or passed, by t.
+    local ni = n0 - n0 % span + (self.cc[i] & (span - 1))
+    if ni <= n0 then ni = ni + span end
+    if ni <= n then
       x_event(self, dev, 0x140 + 4 * i)
       if (self.shorts >> i & 1) ~= 0 then clear = true end
       if (self.shorts >> (8 + i) & 1) ~= 0 then stop = true end
@@ -1119,6 +1138,10 @@ function xr.new(dev, args) return { ev = {} } end
 -- (NHW_RTC.c acts at once on that grid too; hardware, it says, takes
 -- half a tick to a tick and a half), the prescaler restarting there: the counter is
 -- `held` at grid tick g0 and one more every PRESCALER + 1 ticks.
+-- PRESCALER is taken only while the RTC is stopped; a write while it runs
+-- is dropped and reads back the old value (NHW_RTC.c keeps the written
+-- value in the register and takes it up at the next START, CLEAR or
+-- TRIGOVRFLW: not modelled).
 local function xr_grid(self, t) return mulfloor(t, 32768, self.hz) end
 local function xr_count(self, t) return self.held + (xr_grid(self, t) - self.g0) // (self.presc + 1) end  -- unmasked
 local function xr_time(self, n) return mulceil(self.g0 + (n - self.held) * (self.presc + 1), self.hz, 32768) end
@@ -1249,17 +1272,31 @@ end
 -- of the first preamble bit (u64); then the bits from the address on, as
 -- sent, in bytes (the last padded). A receiver takes it when it has been
 -- in RX on that frequency and mode since before the address began and one
--- of its enabled addresses is the frame's. Two frames that overlap on a
--- receiver's frequency corrupt each other there, whichever came first and
--- whether or not the other was one it would take (CRCERROR) -- but for a
--- frame whose address ends after the other's END event: the link gives a
--- frame at its address, and the reception is over by then.
+-- of its enabled addresses is the frame's. The frequency is FREQUENCY as
+-- START read it (NHW_RADIO_utils.c fills the request to the medium in
+-- from the register when the reception, or the transmission, starts): a
+-- write while receiving retunes the next START's. Two frames that overlap
+-- on one frequency corrupt each other for a receiver on it, whichever came
+-- first and whether or not the other was one it would take (CRCERROR):
+-- every frame is remembered with its frequency while it is on air,
+-- whatever the radio was tuned to when it came -- but for a frame whose
+-- address ends after the other's END event: the link gives a frame at its
+-- address, and the reception is over by then.
 -- Leaves out: the Coded PHY, IEEE 802.15.4 and Nrf_250Kbit (TXEN or RXEN
 -- in one of them is a plugin error naming the mode: the machine stops
--- there instead of waiting for an END that would never come), CTE,
--- EDSTART and CCA, RSSI other than args.rssi (RSSISAMPLE, default 50: -50
--- dBm), a transmission cut short by DISABLE (it is on the link whole from
--- START), a LENGTH field wider than 8 bits (one byte of it in RAM).
+-- there instead of waiting for an END that would never come -- but under
+-- a fuzz input, where the enable is ignored and logged once, see
+-- rd_enable), CTE, EDSTART and CCA, RSSI other than args.rssi (RSSISAMPLE,
+-- default 50: -50 dBm), a transmission cut short by DISABLE (it is on the
+-- link whole from START), a LENGTH field wider than 8 bits (one byte of it
+-- in RAM).
+-- Where this is not nrf_hw_models (M33 FT-12, the second proofreading):
+-- the ramp-up at 2 Mb/s while the hardware's TIFS is in use is Zephyr's
+-- measured 144.9 and 144.8 us (radio_nrf52840.h), NHW_RADIO_timings.c
+-- has 140; PCNF1.ENDIAN Big has no reference run behind it (NHW_RADIO
+-- supports only Little; the test's packet is packed by the test);
+-- TASKS_TXEN in TXDISABLE or RXDISABLE is ignored there as here, but
+-- there with a warning.
 local xd = {}
 local RD = { DISABLED = 0, RXRU = 1, RXIDLE = 2, RX = 3, RXDISABLE = 4,
              TXRU = 9, TXIDLE = 10, TX = 11, TXDISABLE = 12 }
@@ -1297,8 +1334,11 @@ function xd.reset(self, dev)
   self.ptr = 0                              -- PACKETPTR as START read it
   self.q = {}                               -- {t, kind, frame?} by time
   self.rxp = nil                            -- the frame being received
-  self.heard = {}                           -- {first tick, last tick} of frames on this frequency
+  self.heard = {}                           -- {first tick, last tick, MHz} of the frames on air lately
   self.rx_since = 0
+  self.rxmhz = nil                          -- the frequency listened on, as START read it
+  self.tifs_arm = false                     -- END came under the hardware's TIFS: DISABLED turns the radio
+  self.refused = false
   self.air_end = nil                        -- the last packet's last bit on air (TIFS counts from it)
   self.addr_t = nil                         -- the last ADDRESS (the bit counter's start)
 end
@@ -1451,8 +1491,15 @@ local function rd_rx_flush(self, dev, t, all)
   if not p then return end
   local n = #p.ram
   if not all then
-    local bits = (t - p.t0) * 1000000000 // (self.hz * p.bit)
-    if bits < p.hbits then n = 0 else n = math.min(n, p.hram + (bits - p.hbits) // 8) end
+    -- The bits whose last tick (rd_ticks of their end) is t or before.
+    local bits = cdiv((t - p.t0 + 1) * 1000000000, self.hz * p.bit) - 1
+    if bits >= p.hbits then n = math.min(n, p.hram + (bits - p.hbits) // 8)
+    else
+      -- S0, LENGTH and S1 each when its own bits are in.
+      n = 0
+      if p.s0bits > 0 and bits >= p.s0bits then n = 1 end
+      if p.lflen > 0 and bits >= p.s0bits + p.lflen then n = n + 1 end
+    end
   end
   if n > p.wrote then
     dev:mem_write(p.ptr + p.wrote, p.ram:sub(p.wrote + 1, n))
@@ -1463,13 +1510,14 @@ end
 -- A frame's ADDRESS at this receiver, at t (the air's plus the chain).
 local function rd_air(self, dev, t, frame)
   local mhz, fmode, flags = string.unpack("<I2BB", frame)
-  if mhz ~= rd_mhz(self) then return end
   local rate = RD_RATE[fmode] or 0
   local bit = RD_BIT[rate]
   local alen, pre = (flags >> 1) & 7, flags >> 4
   if alen == 0 then alen = 4 end
   if pre == 0 then pre = rate + 1 end
-  -- On this frequency from a0 to a1, whoever it is for.
+  -- On its frequency from a0 to a1, whoever it is for. Every frame is
+  -- kept with its frequency, whatever this radio is tuned to now: it may
+  -- be on that one, receiving, before the frame is over.
   local at = t - rd_ticks(self, RD_RXCHAIN[rate])
   local a0 = at - rd_ticks(self, 8 * (pre + alen) * bit)
   local a1 = at + rd_ticks(self, 8 * (#frame - 12 - alen) * bit)
@@ -1477,15 +1525,15 @@ local function rd_air(self, dev, t, frame)
   local floor = self.rxp and math.min(self.rxp.a0, a0) or a0
   for _, h in ipairs(heard) do
     if h[2] > floor then keep[#keep + 1] = h end
-    if h[2] > a0 and h[1] < a1 then hit = true end
+    if h[3] == mhz and h[2] > a0 and h[1] < a1 then hit = true end
   end
-  keep[#keep + 1] = { a0, a1 }
+  keep[#keep + 1] = { a0, a1, mhz }
   self.heard = keep
   if self.rxp then
-    if self.rxp.a1 > a0 then self.rxp.bad = true end
+    if self.rxp.mhz == mhz and self.rxp.a1 > a0 then self.rxp.bad = true end
     return
   end
-  if self.st ~= RD.RX or fmode ~= self.mode then return end
+  if self.st ~= RD.RX or fmode ~= self.mode or mhz ~= self.rxmhz then return end
   -- In RX before the address began (the preamble may be half heard).
   if self.rx_since > at - rd_ticks(self, 8 * alen * bit) then return end
   local c = rd_cfg(self)
@@ -1523,7 +1571,8 @@ local function rd_air(self, dev, t, frame)
   ram = ram .. payload
   self.rxp = { ram = ram, ok = whole and got == crc, crc = got, match = match, bad = hit,
                s0 = s0, payload = payload, ptr = self.ptr, wrote = 0, t0 = t, bit = bit,
-               hbits = c.hbits, hram = c.hram, a0 = a0, a1 = a1 }
+               hbits = c.hbits, hram = c.hram, a0 = a0, a1 = a1, mhz = mhz,
+               s0bits = 8 * c.s0len, lflen = c.lflen }
   self.regs[0x408] = match
   self.addr_t = t
   if rd_reg(self, 0x640) & 0xff ~= 0 and plen >= 6 then rd_push(self, t + rd_ticks(self, (c.hbits + 48) * bit), "rxdev") end
@@ -1552,17 +1601,32 @@ local function rd_devmatch(self, dev, p)
   rd_event(self, dev, 0x118)
 end
 
+-- The hardware's TIFS is in use: no fast ramp-up, END_DISABLE and a
+-- DISABLED shortcut (nhwra_is_HW_TIFS_enabled).
+local function rd_hwtifs(self)
+  local sh = rd_reg(self, 0x200)
+  return rd_reg(self, 0x650) & 1 == 0 and sh & 2 ~= 0 and sh & 0xc ~= 0
+end
 local function rd_enable(self, dev, t, tx, short)
   local m = rd_mode(self)
   if not m then
     local n = rd_reg(self, 0x510) & 0xf
-    error(string.format("radio: MODE %d (%s) is not modelled: BLE and Nordic 1 Mb/s and 2 Mb/s are", n, RD_MODENAME[n] or "reserved"), 0)
+    local msg = string.format("radio: MODE %d (%s) is not modelled: BLE and Nordic 1 Mb/s and 2 Mb/s are", n, RD_MODENAME[n] or "reserved")
+    -- Under a fuzz input the write may be the input's doing, and an
+    -- error would end the campaign (a plugin error is the model's
+    -- fault, not a finding): the enable is refused, said once, and the
+    -- radio stays DISABLED -- a guest that waits for READY runs to its
+    -- budget, a hang like any other.
+    if dev:fuzz_active() then
+      if not self.refused then self.refused = true; dev:log(msg .. ": the enable is ignored (a fuzz input is given)\n") end
+      return
+    end
+    error(msg, 0)
   end
   self.mode = m
   local rate = RD_RATE[m]
   local fast = rd_reg(self, 0x650) & 1 ~= 0
-  local sh = rd_reg(self, 0x200)
-  local tifs = not fast and sh & 2 ~= 0 and sh & 0xc ~= 0
+  local tifs = rd_hwtifs(self)
   -- The turn itself takes the bare ramp-up at least; any other enable
   -- while TIFS is in use takes the longer one.
   local k = fast and 1 or (tifs and not short) and 2 or 3
@@ -1581,21 +1645,30 @@ end
 rd_task = function(self, dev, off, t)
   local st = self.st
   if off == 0x000 or off == 0x004 then                           -- TXEN, RXEN
-    if st == RD.DISABLED then rd_enable(self, dev, t, off == 0x000, false) end
+    -- From DISABLED, and from TXIDLE and RXIDLE (NHW_RADIO.c takes the
+    -- three; in any other state the task is ignored).
+    if st == RD.DISABLED or st == RD.TXIDLE or st == RD.RXIDLE then
+      if off == 0x004 then self.tifs_arm = false end
+      rd_enable(self, dev, t, off == 0x000, false)
+    end
   elseif off == 0x008 then                                       -- START
     if st == RD.TXIDLE then
       self.ptr = rd_reg(self, 0x504)
       rd_start_tx(self, dev, t)
     elseif st == RD.RXIDLE then
       self.ptr = rd_reg(self, 0x504)
+      self.rxmhz = rd_mhz(self)
       self.st = RD.RX; self.rx_since = t; self.rxp = nil
     end
   elseif off == 0x00c then                                       -- STOP
     if st == RD.TX then self.st = RD.TXIDLE; rd_drop(self, { txaddr = true, txpayload = true, txend = true })
     elseif st == RD.RX then self.st = RD.RXIDLE; self.rxp = nil; rd_drop(self, RD_RXEV) end
   elseif off == 0x010 then                                       -- DISABLE
+    -- Already on its way down: the ramp-down under way goes on.
+    if st == RD.TXDISABLE or st == RD.RXDISABLE then return end
     rd_drop(self, RD_OWN)
     self.rxp = nil
+    self.tifs_arm = false
     if st == RD.DISABLED then
       rd_event(self, dev, 0x110)
     elseif st >= RD.TXRU then
@@ -1686,14 +1759,23 @@ function xd.run(self, dev, t)
     rd_event(self, dev, 0x16c)                                   -- PHYEND
     if sh & 2 ~= 0 or sh & (1 << 20) ~= 0 then rd_task(self, dev, 0x010, t)
     elseif sh & 0x20 ~= 0 or sh & (1 << 21) ~= 0 then rd_task(self, dev, 0x008, t) end
+    self.tifs_arm = rd_hwtifs(self)
   elseif kind == "bcmatch" then
     rd_rx_flush(self, dev, t)
     rd_event(self, dev, 0x128)
   elseif kind == "disabled" then
     self.st = RD.DISABLED
     rd_event(self, dev, 0x110)
-    if sh & 4 ~= 0 then rd_enable(self, dev, t, true, true)
-    elseif sh & 8 ~= 0 then rd_enable(self, dev, t, false, true) end
+    -- With the hardware's TIFS the DISABLED shortcuts are the turn, and
+    -- there is one only after an END (NHW_RADIO.c's TIFS_state: armed by
+    -- maybe_prepare_TIFS at END, undone by a DISABLE task after it): a
+    -- radio disabled from an idle state stays disabled.
+    local armed = self.tifs_arm
+    self.tifs_arm = false
+    if not rd_hwtifs(self) or armed then
+      if sh & 4 ~= 0 then rd_enable(self, dev, t, true, true)
+      elseif sh & 8 ~= 0 then rd_enable(self, dev, t, false, true) end
+    end
   end
 end
 function xd.reg_read(self, dev, w)
@@ -1786,7 +1868,7 @@ function ecb.write(self, dev, offset, size, value)
       x_event(self, dev, 0x104)                                  -- ERRORECB
     end
   elseif w == 0x004 and v & 1 ~= 0 then                          -- STOPECB: nothing runs
-  elseif w >= 0x100 and w < 0x200 then if v == 0 then self.ev[w] = 0 end
+  elseif w >= 0x100 and w < 0x200 then self.ev[w] = (v ~= 0) and 1 or 0   -- a register: no PPI channel runs
   elseif w == 0x304 then self.inten = self.inten | v
   elseif w == 0x308 then self.inten = self.inten & ~v
   elseif w == 0x504 then self.ptr = v end

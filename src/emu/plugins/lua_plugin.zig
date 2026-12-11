@@ -5538,12 +5538,14 @@ test "nrf radio: a receiver takes a frame it was listening for from before the a
     // On another frequency, or another address: nothing.
     try ts.store(r + 0x10c, 0);
     try ts.store(r + 0x104, 0);
+    try ts.store(r + 0x508, 26); // FREQUENCY is read at START
     try ts.store(r + 0x008, 1);
-    try ts.store(r + 0x508, 26);
     try b.arrive(1, 40000, &frame);
     b.at(40000 + 601 + 8 * 512);
+    try ts.store(r + 0x00c, 1); // STOP
     try ts.store(r + 0x508, 2);
     try ts.store(r + 0x524, 0x8f);
+    try ts.store(r + 0x008, 1);
     try b.arrive(1, 60000, &frame);
     b.at(60000 + 601 + 8 * 512);
     try testing.expectEqual(0, try ts.load(r + 0x104));
@@ -5981,6 +5983,163 @@ test "nrf radio: an Enhanced ShockBurst packet between two radios -- 6 + 3 heade
     b.at(start + 20000);
     try ts.store(RadioBench.radio[0] + 0x510, 15);
     try testing.expectError(error.PluginError, ts.store(RadioBench.radio[0] + 0x000, 1));
+}
+
+test "nrf radio: frames are remembered with their frequency -- a receiver that retunes sees the collisions of the frequency it is on, and FREQUENCY is START's (M33 FT-12 proofreading 2.2)" {
+    var body = [_]u8{ 0x42, 3, 'a', 'b', 'c', 0, 0, 0 };
+    body[5..8].* = RadioBench.crc24(body[0..5]);
+    RadioBench.whiten(37, &body);
+    // Three radios: this receiver and two that send, one frame each, a
+    // frame the receiver takes (its address) and a stranger's.
+    const mine = [_]u8{ 0x62, 0x09, 0, 0 } ++ [_]u8{0} ** 8 ++ [_]u8{ 0xd6, 0xbe, 0x89, 0x8e } ++ body;
+    var other = mine;
+    other[15] = 0x8f;
+    var mine26 = mine;
+    mine26[0] = 0x7a; // 2426 MHz
+    for (0..3) |case| {
+        var b: RadioBench = undefined;
+        try b.init();
+        defer b.ts.deinit();
+        const ts = b.ts;
+        const r = RadioBench.radio[1];
+        try ts.store(r + 0x200, 1);
+        if (case == 1) try ts.store(r + 0x508, 26);
+        try ts.store(r + 0x004, 1);
+        b.at(2579);
+        switch (case) {
+            0 => {
+                // On 2402 while the stranger's frame begins there (its
+                // address at 10000, its end at 14096); then to 2426, where
+                // a frame for it overlaps the stranger's in time only.
+                try b.arrive(1, 10000, &other);
+                b.at(10700);
+                try ts.store(r + 0x00c, 1); // STOP
+                try ts.store(r + 0x508, 26);
+                try ts.store(r + 0x008, 1); // START
+                try b.arrive(1, 14000, &mine26);
+            },
+            1 => {
+                // On 2426 while the stranger's frame begins on 2402; then
+                // to 2402, where its own frame runs into the stranger's.
+                try b.arrive(1, 10000, &other);
+                b.at(10700);
+                try ts.store(r + 0x00c, 1);
+                try ts.store(r + 0x508, 2);
+                try ts.store(r + 0x008, 1);
+                try b.arrive(1, 14000, &mine);
+            },
+            else => {
+                // Receiving on 2402; FREQUENCY written in the middle of
+                // the packet is the next START's: the stranger's frame on
+                // 2402 still corrupts this one.
+                try b.arrive(1, 10000, &mine);
+                b.at(10700);
+                try testing.expectEqual(1, try ts.load(r + 0x104));
+                try ts.store(r + 0x508, 26);
+                try b.arrive(1, 12000, &other);
+            },
+        }
+        b.at(30000);
+        try testing.expectEqual(1, try ts.load(r + 0x10c));
+        try testing.expectEqual(@as(u64, if (case == 0) 1 else 0), try ts.load(r + 0x400));
+        try testing.expectEqual(@as(u64, if (case == 0) 0 else 1), try ts.load(r + 0x134));
+    }
+}
+
+test "nrf: a model's error in a PPI chain or at an event's own time leaves the script as it was; an unmodelled MODE under a fuzz input is refused, not an error (M33 FT-12 proofreading 2.6)" {
+    var b: RadioBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = RadioBench.radio[0];
+    // Channel 0: the RADIO's DISABLED to its TXEN. In an unmodelled mode
+    // the enable is an error, every time -- the ninth as the first (the
+    // chain's depth is given back).
+    try ts.store(RadioBench.ppi + 0x510, r + 0x110);
+    try ts.store(RadioBench.ppi + 0x514, r + 0x000);
+    try ts.store(RadioBench.ppi + 0x504, 1);
+    try ts.store(r + 0x510, 15);
+    for (0..12) |_| try testing.expectError(error.PluginError, ts.store(r + 0x010, 1));
+    try ts.store(r + 0x510, 3);
+    try ts.store(r + 0x010, 1);
+    try testing.expectEqual(9, try ts.load(r + 0x550)); // TXRU: the channel still runs
+    try ts.store(RadioBench.ppi + 0x508, 1);
+    b.at(5000);
+    try ts.store(r + 0x010, 1);
+    b.at(6000);
+    try testing.expectEqual(0, try ts.load(r + 0x550));
+    // The same from TIMER0's compare (channel 20), at the compare's own
+    // time, 100 us: the access after it is at the clock's time, not the
+    // failed event's.
+    try ts.store(r + 0x510, 15);
+    try ts.store(RadioBench.timer0 + 0x510, 4);
+    try ts.store(RadioBench.timer0 + 0x508, 2);
+    try ts.store(RadioBench.timer0 + 0x00c, 1);
+    try ts.store(RadioBench.timer0 + 0x540, 100);
+    try ts.store(RadioBench.ppi + 0x504, 1 << 20);
+    try ts.store(RadioBench.timer0 + 0x000, 1); // START at 6000: the compare at 12400
+    b.at(12450);
+    try ts.store(RadioBench.ppi + 0x508, 1 << 20);
+    try ts.store(RadioBench.timer0 + 0x004, 1);
+    try ts.store(r + 0x510, 3);
+    b.at(50000);
+    try ts.store(r + 0x000, 1);
+    try testing.expectEqual(9, try ts.load(r + 0x550));
+    try testing.expectEqual(50000 + 2579, ts.sys.nextDeadline().?);
+    try ts.store(r + 0x010, 1);
+    b.at(60000);
+    try testing.expectEqual(0, try ts.load(r + 0x550));
+    // Under a fuzz input the mode may be the input's: TXEN and RXEN are
+    // refused (the radio stays DISABLED; a guest waiting for READY runs
+    // to its budget), and nothing is thrown that would end a campaign.
+    ts.sys.space.input.setFuzz("x");
+    try ts.store(r + 0x510, 15);
+    try ts.store(r + 0x000, 1);
+    try ts.store(r + 0x004, 1);
+    try testing.expectEqual(0, try ts.load(r + 0x550));
+    try testing.expect(ts.sys.nextDeadline() == null or ts.sys.nextDeadline().? > 60000 + 100000);
+    try ts.store(r + 0x510, 3);
+    try ts.store(r + 0x000, 1);
+    try testing.expectEqual(9, try ts.load(r + 0x550));
+}
+
+test "nrf timer_exact: a machine clock slower than the timer's -- a compare the counter steps over still fires (M33 FT-12 proofreading 2.7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "timer0", "plugin": "lib-nrf", "model": "timer_exact", "base": "0x40008000", "size": "0x1000", "irq": 8,
+        \\      "args": { "hz": 8000000 } } ] }
+    , &.{shippedPlugin("lib/nrf.lua")});
+    defer ts.deinit();
+    // PRESCALER 0 at 8 MHz: two counts a tick, the counter 0, 2, 4, 6...
+    // CC[0] 5 is passed at tick 3 (the counter 6); CC[1] 6 is met there.
+    try ts.store(0x4000_8510, 0);
+    try ts.store(0x4000_8540, 5);
+    try ts.store(0x4000_8544, 6);
+    try ts.store(0x4000_8548, 9);
+    try ts.store(0x4000_8000, 1);
+    try testing.expectEqual(3, ts.sys.nextDeadline().?);
+    ts.clock = 3;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(0x4000_8140));
+    try testing.expectEqual(1, try ts.load(0x4000_8144));
+    try testing.expectEqual(0, try ts.load(0x4000_8148));
+    try testing.expectEqual(5, ts.sys.nextDeadline().?);
+    ts.clock = 5;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(0x4000_8148));
+    // Once a turn of the counter each, not at every tick after: the next
+    // is CC[3..5]'s 0 at 65536 counts, then CC[0] again at 65541.
+    try ts.store(0x4000_8140, 0);
+    try testing.expectEqual(32768, ts.sys.nextDeadline().?);
+    ts.clock = 32768;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(0x4000_8140));
+    try testing.expectEqual(1, try ts.load(0x4000_814c));
+    try testing.expectEqual(32771, ts.sys.nextDeadline().?);
+    ts.clock = 32771;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(0x4000_8140));
 }
 
 test "Lua: static and shadowed registers are answered by the host, and snapshotted" {

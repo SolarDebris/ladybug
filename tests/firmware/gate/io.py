@@ -107,8 +107,9 @@ M31 ST-6).
                  other slices, the end's snapshot byte for byte; each
                  member replayed alone; cut and restored; loss by seed;
                  the HR pair built for the RADIO's own TIFS; a third
-                 radio jamming (a scripted peer) and the link's late and
-                 early counts; the beacon on the machine `scaffold`
+                 radio jamming (a scripted peer; over a frame, and on
+                 air before it) and the link's late and early counts;
+                 the beacon on the machine `scaffold`
                  writes, unedited; refusals -- with BabbleSim's runs of
                  the same builds as the reference (skipped without
                  firmware/build_radio.sh's images; ~7 min)

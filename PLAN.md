@@ -11140,6 +11140,141 @@ and are kept, so they have gaps.
   killed runs: a gate that is killed does not remove its scratch); the
   one that passed had `--scratch` on a tmpfs.
 
+  *Proofreading, stage 4, the second round (2026-12-11).* Of 5c67b6b..
+  04187eb: no must-fix; seven to fix before the merge, five to record.
+  Each fix's unit test failed on 04187eb's nrf.lua and manifest (run so:
+  the four new tests failed, nothing else).
+  **2.1 By SVD name an nRF52's ECB was still the stub.** `nrf.event_only`
+  (both families) named "ECB" and came before `nrf52.ecb`, and a match by
+  SVD name is the first model of the family whose globs do: `scaffold
+  --svd nrf52840.svd` gave the event-only model, by address the AES one.
+  The nRF51's stub is its own entry now (`nrf51.ecb`), `nrf.event_only`
+  has no ECB. Test in modellib.zig: ECB, RADIO, TIMER0, RTC0 and RNG of an
+  nRF52 by name and by address are the same model; the nRF51's ECB the
+  stub.
+  **2.2 Collisions knew no frequency.** A frame off the radio's
+  frequency was dropped before it was remembered, and what was
+  remembered had no frequency: a receiver that retuned missed the frame
+  already on air where it came to, and was corrupted by the one it had
+  left behind. Every frame is kept with its MHz while it is on air, and
+  compared with the frequency of the frame taken. And FREQUENCY was read
+  live during a reception: it is START's now (NHW_RADIO_utils.c fills
+  the request to the medium from the register when the reception
+  starts). Test: three radios' frames at one receiver -- retuned away
+  from a stranger's frame (CRCOK), retuned onto one (CRCERROR), and
+  FREQUENCY written mid-packet (the stranger still corrupts it).
+  **2.3 The gate's jammer could not tell the two-sided rule from the
+  one-sided.** It transmitted on hearing the beacon's ADDRESS, so always
+  into a reception under way, which the model before finding 5 corrupted
+  too. peer_radio_jam.lua has a second way (`ahead`): for each frame on
+  channel 37, a 250-byte frame on 38 and on 39, on air 570 us and more
+  before the beacon's frame there and until after it. `jam`'s new part:
+  each of the beacon's 30 frames on 38 and 39 begins and ends under one
+  of the jammer's, and the observer finds nothing; with 20-byte frames,
+  over in time, it finds the beacon. Run against nrf.lua with the
+  reception's `bad = hit` taken out (the one-sided rule): the old part
+  passes, the new one fails ("Device found").
+  **2.4 "150.000 us, every one" was checked to 1 us.** `tifs` asserts 150
+  exactly (9600 ticks; 58 answers of a's, 7 of b's), and that the two
+  images are build_radio.sh's pinned SHA-256: the part passes on the
+  software-switched pair too, and would then check nothing.
+  **2.5 The restored runs' end was not compared.** They save it now. It
+  is *not* the uncut run's file byte for byte, and the check does not
+  say it is, for two reasons found by doing it (both below, under
+  *Found*): it compares the end of two restores of one cut, byte for
+  byte, and the uncut run's by logs, pcap, consoles, clocks, states and
+  counts as before.
+  **2.6 An error left the script's own state behind.** `ppi_depth` and
+  `EVT` are upvalues of the script, not of a run: error() from
+  rd_enable inside a PPI chain left the depth one up (eight of them and
+  no channel ran again), inside x_drain left the event's time for the
+  next access. Both are given back (pcall, and the error raised again;
+  the timers are armed first). And the error itself: fuzz.zig ends a
+  campaign on a plugin error, so a guest that writes MODE 15 and TXEN
+  from its input aborted `ladybug fuzz`. Decided: in a run that has a
+  fuzz input (`dev:fuzz_active()`: a fuzzer's exec, `emu --input`) the
+  enable is refused -- logged once, the radio stays DISABLED, the guest
+  waiting for READY runs to its budget, a hang like any other, and the
+  replay of that input does the same; in any other run it is the plugin
+  error it was (the machine stops, naming the mode). Test: twelve
+  errors through a channel and the thirteenth event still runs it; an
+  error at a compare's own time, and the next TXEN is at the clock's;
+  MODE 15 under an input refused without an error.
+  **2.7 timer_exact fired only where the counter was seen at CC.** With
+  hz << PRESCALER under 16000000 a tick is more than a count, and an odd
+  CC at hz 8000000 never came. A compare is at the first tick where the
+  counter has reached or passed CC, once a turn of the counter. Test at
+  8 MHz: CC 5 and 6 at tick 3, 9 at tick 5, and again a turn later.
+  **Recorded; the cheap ones fixed.**
+  8: a reception's S0 and LENGTH reach RAM each when its own bits are
+  in (they waited for the whole header: BCMATCH at BCC 8 found no S0);
+  the bit count at an event's tick is no longer floored twice (at a
+  clock that is not a whole number of MHz a byte could be an event
+  late). Both fixed, no test of their own.
+  9, against nrf_hw_models -- fixed: a DISABLED with no END before it
+  turns nothing under the hardware's TIFS (NHW_RADIO.c arms the turn at
+  END, and a DISABLE task undoes it); TXEN and RXEN are taken in TXIDLE
+  and RXIDLE too; DISABLE while disabling lets the ramp-down under way
+  go on (it restarted the 6 us); the ECB's event registers take a 1.
+  Left, and said in nrf.lua: the 2 Mb/s ramp-up under TIFS is Zephyr's
+  measured 144.9 and 144.8 us, NHW_RADIO_timings.c has 140 (the turn
+  itself does not use it); the RTC's PRESCALER written while it runs is
+  dropped (NHW_RTC.c latches it at the next START, CLEAR or TRIGOVRFLW);
+  PCNF1.ENDIAN Big has no reference run behind it (the reference models
+  Little only; the test packs the packet itself).
+  10, in docs/link.md: the link gives a frame at leave + max(sync, 24
+  us), so a Nordic 2 Mb/s frame with a three-byte address (16 us of
+  preamble and address) arrives 8 us after its ADDRESS; the pcap takes
+  the first four bytes on air as the access address whatever the
+  header's address length. Neither fixed: the first is the slice's
+  bound, which would have to follow the shortest frame a set can send.
+  11: the 33 us on the connection's first packet (and the 32 between
+  ours and the reference's) is fitted -- a tick and the rounding, enough
+  for the 31.8 and 24 us seen -- not derived from Zephyr's ticker or the
+  specification. The check says so where it asserts it.
+  12: the rng's change is the nRF51's too: `nrf.rng` is the same model
+  at its default period (insns_per_tick: a byte and VALRDY every 30.5 us
+  while started, none at START or on a read), so a machine scaffolded
+  for an nRF51 from now on has it. No committed machine moved: the test
+  boards' nRF51 RNG is the C plugin's, the three nRF52840 io machines'
+  images do not start it (trace: 127 identical).
+  **Found, not fixed (outside FT-12).**
+  (a) *A Lua model's snapshot is not canonical.* The serializer writes a
+  table's fields in lua_next's order, which is the table's history: a
+  model restored and saved again has the same fields and values in
+  another order (seen: the RADIO's `q`, `rx_since`, `air_end`,
+  `has_port`; the TIMER's `run` and `done`). Two snapshots of one state
+  can differ byte for byte. Sorting the keys in Serializer.value would
+  make them one; it changes every Lua model's snapshot bytes (not their
+  reading), so it is a change for a gate of its own.
+  (b) *`dev:icount()` in a guest's write is not the same tick in every
+  run of the same instructions.* The HR pair, uncut to 3679206084 ns,
+  against the same restored from the cut at 217209641 ns: member a's
+  rtc_exact `done` (the tick of the guest's last write to it) is
+  235469146 uncut and 235469147 restored -- and 235469147 uncut too when
+  the run writes traces (`--trace-dir`). At every end tried before that
+  (a bisection from 400 ms; 3679204367 ns the last) the two agree in
+  every model's `done`; at 4 s they differ again by one, in both
+  members. So one guest write, in a run whose translated code is
+  warm and untraced, sees the clock one instruction early; cold (after
+  a restore) or traced it does not. Not root-caused: the engine's
+  mid-block clock (`syncClockCb`: `env.retired + sleep_offset`) under
+  whatever tier or joined trace the warm run has reached by then is the
+  place to look. What it costs today: nothing any check sees -- an RTC
+  count is 1953 ticks and a TIMER's 64, logs, pcap, consoles and clocks
+  are the same -- but it is a difference between a restored run and an
+  uncut one that QEMU's icount would not have, and a CAPTURE or a CC
+  written on a count's edge would show it. To reproduce: the `hr` part's
+  link file and cut (`--only hr --work W`; W/hr-first/link.json,
+  W/hr-cut0.lblink), `ladybug link link.json --max-time 3679206084
+  --snapshot-out X` with and without `--restore W/hr-cut0.lblink`, and
+  the `done` fields in the two files.
+  **Gate.** The six checks the disk allowed, Debug and ReleaseFast of
+  this code against the g34 reference, scratch on a tmpfs, no other
+  gate running: unit, fmt, trace (127 identical, 0 differ: no reference
+  to record again), snapshot (127 restore exactly), library (71),
+  link-radio: 0 failed, 0 skipped. The full gate is the merge's.
+
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
