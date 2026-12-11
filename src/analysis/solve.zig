@@ -686,6 +686,9 @@ pub const Concolic = struct {
         /// The bits of the value the conditions demand.
         mask: u64,
         model: mmio_model.Model,
+        /// The distinct constants the conditions compare the value with
+        /// (each kept in a `set`; past `mmio_set_max` values, no set).
+        constants: u32 = 0,
         /// A wait: a condition the reads repeat with one outcome. `exit`
         /// is the value that leaves it, `stay` the one the run read.
         wait: bool = false,
@@ -703,6 +706,10 @@ pub const Concolic = struct {
     pub const mmio_window: u64 = 256;
     /// The most rounds `--sym-mmio` runs.
     pub const mmio_max_rounds: u32 = 64;
+    /// The most values a `set` has: what its index, one input byte,
+    /// reaches. A site compared with more constants keeps the bits its
+    /// conditions demand instead (its `constants` in the report say so).
+    pub const mmio_set_max: usize = 256;
 
     /// `--sym-mmio`: the run in the tracker (the first) is analysed; while
     /// that gives a site a model, the input is run again from the start
@@ -759,7 +766,9 @@ pub const Concolic = struct {
                 // set's values leaves adds the value that does -- first
                 // joined with the set's first (a zero byte passes each
                 // wait when each waits for its bits set), then alone.
-                if (m.set.len >= 6) continue;
+                // (Past one index byte's reach the set is not widened: the
+                // report's `widened` says which were.)
+                if (m.set.len + 3 > mmio_set_max) continue;
                 const ex = try self.stuckExit(list.items) orelse continue;
                 const al = self.arena.allocator();
                 var vals: std.ArrayList(u64) = .empty;
@@ -874,6 +883,21 @@ pub const Concolic = struct {
         }
     }
 
+    /// What a site's reads' windows say of its value (`inferMmio`): the
+    /// bits the conditions demand, the constants they compare it with,
+    /// and whether the reads are a wait.
+    ///
+    /// A model never removes a value a branch on the read tests. A `set`
+    /// is made only of the constants (every one, at most `mmio_set_max`),
+    /// when every condition compares with one -- or, a wait, the exit and
+    /// the stay with them, when every other condition does. A wait is a
+    /// poll: the site read again inside the window with exactly one
+    /// symbolic branch between the two reads, that branch this read's,
+    /// and the same branch with the same outcome over three reads in a
+    /// row. One branch: a loop that tests the value more than once
+    /// between its reads (a line reader's `'\n'` exit and its digit test)
+    /// is no wait, whatever repeats -- its exit is not known, so the site
+    /// keeps the bits its branches demand (`bitextract`, `masked`).
     fn analyseSite(self: *Concolic, reads: []const usize) !?MmioModel {
         const path = self.tk.path.items;
         const x = &self.x;
@@ -882,15 +906,16 @@ pub const Concolic = struct {
         var mask: u64 = 0;
         var consts: std.ArrayList(u64) = .empty;
         defer consts.deinit(self.gpa);
-        var all_eq = true;
+        // The pcs of the conditions that compare with no constant.
+        var others: std.ArrayList(u64) = .empty;
+        defer others.deinit(self.gpa);
         var conds: u32 = 0;
-        // A wait: an outcome (pc and direction) one read's window and the
-        // next's both have; its item in the later one.
-        var stay: ?struct { read: usize, item: usize } = null;
-        var prev: std.ArrayList(u64) = .empty;
-        defer prev.deinit(self.gpa);
-        var prev_poll = false;
-        var streak_key: ?u64 = null;
+        // A wait: its branch (pc and direction) the one branch of two poll
+        // steps in a row; its read and item in the later one.
+        var stay: ?struct { read: usize, item: usize, pc: u64 } = null;
+        var waits: std.ArrayList(u64) = .empty;
+        defer waits.deinit(self.gpa);
+        var prev_key: ?u64 = null;
         var here: std.ArrayList(struct { key: u64, item: usize }) = .empty;
         defer here.deinit(self.gpa);
         for (reads, 0..) |ri, j| {
@@ -922,54 +947,57 @@ pub const Concolic = struct {
                     if (byte < n) mask |= @as(u64, @truncate(dem[at] & 0xff)) << @intCast(byte * 8);
                 }
                 if (eqConst(x, it.cond, r.e)) |kv| {
-                    for (consts.items) |cv| {
-                        if (cv == kv) break;
-                    } else try consts.append(self.gpa, kv);
-                } else all_eq = false;
+                    if (std.mem.indexOfScalar(u64, consts.items, kv) == null) try consts.append(self.gpa, kv);
+                } else if (std.mem.indexOfScalar(u64, others.items, it.pc) == null) try others.append(self.gpa, it.pc);
                 try here.append(self.gpa, .{ .key = it.pc << 1 | @intFromBool(it.taken), .item = k });
+            }
+            // A poll step: the site read again within the window, and the
+            // one symbolic branch between the two reads this read's (a
+            // loop that only waits on it, its counters concrete). A loop
+            // that does more between its reads (a command's retry, a
+            // second test of the value) is no wait.
+            var key: ?u64 = null;
+            if (j + 1 < reads.len) {
+                const nx = self.mmio_reads.items[reads[j + 1]];
+                if (nx.at - r.at <= mmio_window and here.items.len == 1) {
+                    var all: usize = 0;
+                    for (path[r.path..@min(nx.path, path.len)]) |it2| {
+                        if (it2.kind == .branch) all += 1;
+                    }
+                    if (all == 1) key = here.items[0].key;
+                }
             }
             // Two poll steps in a row with one outcome (three reads): a
             // wait, that outcome its staying. One step is not enough: two
             // loops' reads of one site can follow each other with nothing
             // between (main's wait, then a handshake's).
-            var step_key: ?u64 = null;
-            if (prev_poll) for (here.items) |h| if (std.mem.indexOfScalar(u64, prev.items, h.key) != null) {
-                step_key = h.key;
-                if (streak_key == h.key) stay = .{ .read = ri, .item = h.item };
+            if (key) |kk| if (prev_key == kk) {
+                stay = .{ .read = ri, .item = here.items[0].item, .pc = kk >> 1 };
+                if (std.mem.indexOfScalar(u64, waits.items, kk >> 1) == null) try waits.append(self.gpa, kk >> 1);
             };
-            streak_key = step_key;
-            // A poll's step: the site read again within the window, and
-            // every symbolic branch between the two this read's (a loop
-            // that only waits on it, its counters concrete). A loop that
-            // does more between its reads (a command's retry) is no wait.
-            prev_poll = false;
-            if (j + 1 < reads.len) {
-                const nx = self.mmio_reads.items[reads[j + 1]];
-                if (nx.at - r.at <= mmio_window) {
-                    var all: usize = 0;
-                    var mine: usize = 0;
-                    for (path[r.path..@min(nx.path, path.len)], r.path..) |it2, kk| if (it2.kind == .branch) {
-                        all += 1;
-                        for (here.items) |h| {
-                            if (h.item == kk) mine += 1;
-                        }
-                    };
-                    prev_poll = all > 0 and all == mine;
-                }
-            }
-            prev.clearRetainingCapacity();
-            for (here.items) |h| try prev.append(self.gpa, h.key);
+            prev_key = key;
         }
         if (conds == 0) return null;
-        var out: MmioModel = .{ .round = 0, .pc = 0, .addr = 0, .reads = @intCast(reads.len), .conditions = conds, .mask = mask & full, .model = .passthrough };
+        var out: MmioModel = .{ .round = 0, .pc = 0, .addr = 0, .reads = @intCast(reads.len), .conditions = conds, .mask = mask & full, .model = .passthrough, .constants = @intCast(consts.items.len) };
         if (stay) |st| out.poll = .{ st.read, st.item };
         // A set's reads: their index is no value to model.
         if (self.mmio_reads.items[reads[0]].set) return out;
-        if (stay) |st| if (try self.exitOf(st.read, st.item, consts.items)) |ex| {
+        // A wait's set: every condition that compares with no constant a
+        // wait's branch (the exit and the stay take it both ways), and
+        // the values within one index byte's reach.
+        const wait_set = ws: {
+            if (stay == null or consts.items.len + 2 > mmio_set_max) break :ws false;
+            for (others.items) |pc| {
+                if (std.mem.indexOfScalar(u64, waits.items, pc) == null) break :ws false;
+            }
+            break :ws true;
+        };
+        if (wait_set) if (try self.exitOf(stay.?.read, stay.?.item, consts.items)) |ex| {
+            const st = stay.?;
             const sv: u64 = @truncate(x.cur(self.mmio_reads.items[st.read].e) & full);
             var vals: std.ArrayList(u64) = .empty;
             try vals.append(self.arena.allocator(), ex);
-            for (consts.items) |cv| if (std.mem.indexOfScalar(u64, vals.items, cv) == null and vals.items.len < 7) try vals.append(self.arena.allocator(), cv);
+            for (consts.items) |cv| if (std.mem.indexOfScalar(u64, vals.items, cv) == null) try vals.append(self.arena.allocator(), cv);
             if (std.mem.indexOfScalar(u64, vals.items, sv) == null) try vals.append(self.arena.allocator(), sv);
             out.model = .{ .set = vals.items };
             out.wait = true;
@@ -977,7 +1005,7 @@ pub const Concolic = struct {
             out.stay = sv;
             return out;
         };
-        if (all_eq and consts.items.len > 0 and consts.items.len <= 8) {
+        if (others.items.len == 0 and consts.items.len > 0 and consts.items.len <= mmio_set_max) {
             out.model = .{ .set = try self.arena.allocator().dupe(u64, consts.items) };
             return out;
         }
@@ -1104,28 +1132,64 @@ pub const Concolic = struct {
         return null;
     }
 
-    /// `other == k` as a value of `e` (`other` is `e`, maybe widened), or
-    /// null.
-    fn valueOf(x: *const sym.Exprs, other_in: Id, k: u128, e: Id) ?u64 {
+    /// `other == k` as a value of `e`, or null: `other` is `e` or a slice
+    /// of it (a byte of a word: `uxtb`, `(uint8_t)DR`, `andi 0xff` -- the
+    /// tracker keeps a slice of a read's bytes as those bytes' own
+    /// variables), maybe widened or masked. The bits of `e` outside the
+    /// slice are left 0.
+    fn valueOf(x: *const sym.Exprs, other_in: Id, k_in: u128, e: Id) ?u64 {
         var other = other_in;
-        const wo = x.width(other);
-        const we = x.width(e);
-        var signed = false;
-        while (other != e) {
+        var k = k_in;
+        if (k & ~sym.mask(x.width(other)) != 0) return null;
+        var shift: u32 = 0;
+        var guard: u8 = 0;
+        while (guard < 32) : (guard += 1) {
+            if (sliceIn(x, e, other, 0)) |s| {
+                shift += s;
+                break;
+            }
             const on = x.node(other);
+            const wo = x.width(other);
             switch (on.kind) {
-                .zext => {},
-                .sext => signed = true,
+                // The constant must be one the narrower value can equal
+                // at the compare's width.
+                .zext => if (k >> @intCast(x.width(on.a)) != 0) return null,
+                .sext => {
+                    const wi = x.width(on.a);
+                    const low = k & sym.mask(wi);
+                    const back: u128 = if ((low >> @intCast(wi - 1)) & 1 != 0) low | (~sym.mask(wi) & sym.mask(wo)) else low;
+                    if (back != k) return null;
+                    k = low;
+                },
+                // Whole bytes only: a narrower field's test (`SR & 0x9`, a
+                // flag) is no compare of the value with a constant.
+                .extract => if (on.lo % 8 == 0 and on.w % 8 == 0) {
+                    shift += on.lo;
+                } else return null,
+                .band => {
+                    const m: u128, const rest: Id = if (x.konstOf(on.b)) |m| .{ m, on.a } else if (x.konstOf(on.a)) |m| .{ m, on.b } else return null;
+                    if (m & (m +% 1) != 0 or @popCount(m) % 8 != 0 or k & ~m != 0) return null;
+                    other = rest;
+                    continue;
+                },
                 else => return null,
             }
             other = on.a;
-        }
-        const v = k & sym.mask(we);
-        // The constant must be one the read's value can equal at the
-        // compare's width.
-        const back: u128 = if (signed and (v >> @intCast(we - 1)) & 1 != 0) v | (~sym.mask(we) & sym.mask(wo)) else v;
-        if (back != k) return null;
-        return @truncate(v);
+        } else return null;
+        const we = x.width(e);
+        if (shift >= we or (k << @intCast(shift)) & ~sym.mask(we) != 0) return null;
+        return @truncate(k << @intCast(shift));
+    }
+
+    /// Where `t` lies in `e`, a read's bytes put together (`concat`, the
+    /// high part first): its lowest bit, or null.
+    fn sliceIn(x: *const sym.Exprs, e: Id, t: Id, depth: u8) ?u32 {
+        if (e == t) return 0;
+        const n = x.node(e);
+        if (n.kind != .concat or depth > 16) return null;
+        if (sliceIn(x, n.b, t, depth + 1)) |s| return s;
+        if (sliceIn(x, n.a, t, depth + 1)) |s| return @as(u32, x.width(n.b)) + s;
+        return null;
     }
 
     /// The model for fuzzing exactly `m`'s bits: a contiguous run is a
@@ -1901,6 +1965,8 @@ pub const Concolic = struct {
             try jw.beginObject();
             try jw.objectField("window");
             try jw.write(mmio_window);
+            try jw.objectField("set_max");
+            try jw.write(mmio_set_max);
             try jw.objectField("rounds");
             try jw.write(self.mmio_rounds);
             try jw.objectField("models");
@@ -1942,6 +2008,8 @@ pub const Concolic = struct {
                     },
                     else => {},
                 }
+                try jw.objectField("constants");
+                try jw.write(m.constants);
                 try jw.objectField("wait");
                 try jw.write(m.wait);
                 try jw.objectField("exit");
@@ -2640,6 +2708,127 @@ test "--sym-mmio: a helper's read that two waits share gets each wait's exit" {
     try testing.expectEqual(@as(?u64, 1), w.exit);
     try testing.expectEqualSlices(u64, &.{ 0x3, 0x2, 0x1, 0 }, w.model.set);
     try testing.expectEqual(@as(u64, 0x110), s.programCounter());
+}
+
+const zero64 = [_]u8{0} ** 64;
+
+/// `--sym-mmio`'s rounds over `code` from the all-zero seed.
+fn mmioRun(tmp: *std.testing.TmpDir, code: []const u8, budget: u64) !struct { s: *Session, c: *Concolic } {
+    const s = try testSessionWith(tmp, code, &zero64, true);
+    errdefer s.destroy();
+    const c = try testing.allocator.create(Concolic);
+    errdefer testing.allocator.destroy(c);
+    c.* = try Concolic.init(testing.allocator, s);
+    errdefer c.deinit();
+    c.mmio = true;
+    c.input = &zero64;
+    try c.prepare();
+    try c.attach();
+    _ = try s.run(budget);
+    try c.ranFirst();
+    try c.mmioRounds(budget);
+    return .{ .s = s, .c = c };
+}
+
+test "--sym-mmio: a line reader's range test is no wait, and its read keeps every value a branch tests" {
+    // sym_line.c's loop (PLAN.md M33 FT-13 S4's proofreading):
+    // 0x100 ldr r3, =0x40000000
+    // 0x102 ldr r0, [r3]          ; DR
+    // 0x104 uxtb r0, r0
+    // 0x106 cmp r0, #0x0a
+    // 0x108 beq 0x114             ; a line
+    // 0x10a subs r0, #0x30
+    // 0x10c cmp r0, #9
+    // 0x10e bhi 0x102             ; not a digit: read again
+    // 0x110 nop                   ; a digit
+    // 0x112 b 0x102
+    // 0x114 b .
+    // 0x116 nop
+    // 0x118 .word 0x40000000
+    const code = thumb(&.{ 0x4B05, 0x6818, 0xB2C0, 0x280A, 0xD004, 0x3830, 0x2809, 0xD8F8, 0xBF00, 0xE7F6, 0xE7FE, 0xBF00, 0x0000, 0x4000 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r = try mmioRun(&tmp, &code, 400);
+    defer {
+        r.c.deinit();
+        testing.allocator.destroy(r.c);
+        r.s.destroy();
+    }
+    const c = r.c;
+    // The range test's outcome repeats across the reads, but two branches
+    // test each read: no wait (S4 made it one, `set [0x30, 0]`, 0x0a gone).
+    // The byte the branches demand is fuzzed whole.
+    try testing.expectEqual(@as(usize, 1), c.mmio_models.items.len);
+    const dr = c.mmio_models.items[0];
+    try testing.expectEqual(@as(u64, 0x102), dr.pc);
+    try testing.expect(!dr.wait);
+    try testing.expectEqual(@as(u64, 0xff), dr.mask);
+    try testing.expect(dr.model == .bitextract and dr.model.bitextract.bits == 8 and dr.model.bitextract.shift == 0);
+    // The line's constant is recognised through the `uxtb`.
+    try testing.expectEqual(@as(u32, 1), dr.constants);
+    // A byte at a time under the model: not a digit, a digit, a line.
+    try c.runInput(.{ .input = &.{ 0x05, 0x31, 0x0a }, .console = "" }, 400);
+    try testing.expectEqual(@as(u64, 0x114), r.s.programCounter());
+}
+
+test "--sym-mmio: a compare of the read's low byte is a set of its constant" {
+    // 0x100 ldr r3, =0x40000000
+    // 0x102 ldr r0, [r3]
+    // 0x104 uxtb r0, r0           ; (uint8_t)DR == 0x41
+    // 0x106 cmp r0, #0x41
+    // 0x108 beq 0x10e
+    // 0x10a b .
+    // 0x10c nop
+    // 0x10e b .
+    // 0x110 .word 0x40000000
+    const code = thumb(&.{ 0x4B03, 0x6818, 0xB2C0, 0x2841, 0xD001, 0xE7FE, 0xBF00, 0xE7FE, 0x0000, 0x4000 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r = try mmioRun(&tmp, &code, 200);
+    defer {
+        r.c.deinit();
+        testing.allocator.destroy(r.c);
+        r.s.destroy();
+    }
+    try testing.expectEqual(@as(usize, 1), r.c.mmio_models.items.len);
+    try testing.expectEqualSlices(u64, &.{0x41}, r.c.mmio_models.items[0].model.set);
+    try testing.expectEqual(@as(u64, 0x10e), r.s.programCounter());
+}
+
+test "--sym-mmio: a wait's set keeps every constant its site is compared with" {
+    // 0x100 ldr r3, =0x40000000
+    // 0x102 ldr r4, =0x139        ; the helper
+    // 0x104 blx r4                ; a dispatch: 1 to 7
+    // 0x106 cmp r0, #1; beq 0x12a ... 0x11e cmp r0, #7; beq 0x12a
+    // 0x122 blx r4                ; then a wait for bit 5
+    // 0x124 lsls r1, r0, #26
+    // 0x126 bpl 0x122
+    // 0x128 b .                   ; past the wait
+    // 0x12a b .                   ; a command
+    // 0x12c .word 0x40000000, 0x139
+    // 0x134 nop; nop
+    // 0x138 ldr r0, [r3]          ; the one read site
+    // 0x13a bx lr
+    const code = thumb(&.{
+        0x4B0A, 0x4C0B, 0x47A0, 0x2801, 0xD00F, 0x2802, 0xD00D, 0x2803, 0xD00B, 0x2804, 0xD009,
+        0x2805, 0xD007, 0x2806, 0xD005, 0x2807, 0xD003, 0x47A0, 0x0681, 0xD5FC, 0xE7FE, 0xE7FE,
+        0x0000, 0x4000, 0x0139, 0x0000, 0xBF00, 0xBF00, 0x6818, 0x4770,
+    });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r = try mmioRun(&tmp, &code, 400);
+    defer {
+        r.c.deinit();
+        testing.allocator.destroy(r.c);
+        r.s.destroy();
+    }
+    try testing.expectEqual(@as(usize, 1), r.c.mmio_models.items.len);
+    const w = r.c.mmio_models.items[0];
+    try testing.expect(w.wait);
+    // The exit first, the seven constants (S4 kept six), the stay last.
+    try testing.expectEqualSlices(u64, &.{ 0x20, 1, 2, 3, 4, 5, 6, 7, 0 }, w.model.set);
+    try testing.expectEqual(@as(u32, 7), w.constants);
+    try testing.expectEqual(@as(u64, 0x128), r.s.programCounter());
 }
 
 test "a bit-band store's read of its unmapped target is not the next load's input" {
