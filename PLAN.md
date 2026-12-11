@@ -9645,6 +9645,39 @@ and are kept, so they have gaps.
   have (CFGR2 0x6000, AHB1ENR bit 21, AHB2ENR2 bit 31: other U5 parts')
   and writes its interrupt numbers with leading zeros (`009`); the
   first round uses the manifest's.
+
+  *Design, the Kinetis K64F (2026-12-11).* The first non-ST Cortex-M
+  family with byte-wide registers, so a file of its own,
+  plugins/lib/kinetis.lua, and nothing shared with stm32.lua. The
+  reference is cmsis-svd-data's MK64F12.svd (NXP's, the pinned commit)
+  for offsets, reset values and interrupt numbers, the K64 reference
+  manual (K64P144M120SF5RM) for behaviour, and what the P2IM unit tests'
+  RIOT images (frdm-k64f, already in firmware/images/fuzzware) do with
+  the registers; QEMU has no Kinetis K board. Models: `mcg` (S following
+  C1.CLKS/IREFS, C2.EREFS0/IRCS, C5.PLLCLKEN0 and C6.PLLS at once: what
+  kinetis_mcg_init's mode walk FEI -> FBE -> PBE -> PEE waits on),
+  `uart` (the K-series UART, not the LPUART: C2's enables, S1's
+  TDRE/TC/RDRF, D, console input by console_rx.lua's poll, the RX_TX
+  interrupt), `gpio` (PDOR and its set/clear/toggle, PDIR, PDDR), `port`
+  (the pin control registers as storage, the interrupt flags reading
+  clear), `pit` (four down counters with LDVAL latched at the enable or
+  the reload, TFLG, the chain bit RIOT's timer uses for its prescaler
+  channel, an interrupt per channel; one bus clock is one instruction,
+  the convention of the STM32 timers), and `regfile` for SIM, WDOG (the
+  unlock sequence and the disable are writes nothing answers), OSC,
+  SMC, RCM, PMC. The family `k64f` matches the SVD's `MK64F12` and
+  RIOT's board string `frdm-k64f`, with the part's memory (1 MiB flash
+  at 0, SRAM_L below 0x20000000, SRAM_U above). The peripheral bit-band
+  alias RIOT sets the clock gates through is the engine's already.
+  Gate cases from the P2IM unit tests, each run to what its ground
+  truth (groundtruth.csv) names as the pass, without a fuzzer: the
+  console text of K64F-RIOT-USART, K64F-RIOT-USART-Read with console
+  input reaching `_pop`, K64F-RIOT-GPIO, K64F-RIOT-TIMER's PIT
+  programming (its `timerCB` cannot fire: the test sets channel 1 of a
+  one-channel timer, and timer_set returns -1). Not in this stage: the
+  LPTMR and RTC, I2C, SPI (DSPI), FTM (PWM), the ADC, the flash
+  controller, USB, Ethernet -- the images for those are fuzzing targets
+  that need a device on the bus.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several
