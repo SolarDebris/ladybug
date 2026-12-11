@@ -796,6 +796,10 @@ fn writeJson(out: *Io.Writer, set: *linkset.Set, lf: *const linkset.LinkFile, pa
             try jw.write(l.spec.seed);
             try jw.objectField("malformed");
             try jw.write(l.malformed);
+            try jw.objectField("late");
+            try jw.write(l.late);
+            try jw.objectField("early");
+            try jw.write(l.early);
         } else {
             try jw.objectField("rate");
             try jw.write(l.spec.rate);
