@@ -10671,6 +10671,11 @@ and are kept, so they have gaps.
   without failing (the 126 of S4's own gate: t_tail uncompared); the
   gate's sym-p2im description and estimate stale; PLAN.md's note on model
   files wrong; passthrough's byte lane on MIPS big-endian.
+  *The full gate on 7c4b38b (2026-12-11; FT-12 CAN and its fixes, FT-2
+  stage C and its fixes, FT-13 S4; against 5f31e3f's ReleaseFast, z3 on
+  PATH):* 0 failed, 0 skipped. arch every set (a64 30/30, r52 13/13),
+  every kernel check agreeing with its fingerprint (a64-smp-gicv3's
+  re-recorded for QEMU's IIDR).
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
