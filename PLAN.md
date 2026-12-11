@@ -9714,6 +9714,31 @@ and are kept, so they have gaps.
   family's map -- enough for these images, but a family with a map
   could give it to raw images too (not changed: outside this item's
   tests).
+
+  *Design, the SAM3X (2026-12-11).* The Arduino Due's part, the same way
+  as the K64F: plugins/lib/sam3x.lua from Atmel's ATSAM3X8E.svd
+  (cmsis-svd-data, the pinned commit) and the SAM3X/SAM3A datasheet
+  (Atmel-11057), checked by the P2IM unit tests' RIOT (`arduino-due`)
+  and Arduino-core images; QEMU has no SAM3 board. The SAM style is a
+  status register with a write-1 set and a write-1 clear register, so
+  the models are tables of those: `pmc` (SR computed at once from MOR,
+  PLLAR, UCKR and SCSR: what RIOT's cpu_init and CMSIS's SystemInit
+  wait on; MOR behind its key), `uart` (the UART and the USARTs'
+  asynchronous mode share their first registers: TXRDY only while the
+  transmitter is enabled, console input by the poll, SR & IMR), `pio`,
+  `tc` (three channels a block on the divided master clock, the compare
+  flags and interrupts, and the one piece of signal routing RIOT's timer
+  needs: a channel clocked by another's TIOA, toggled at its RC
+  compare, through BMR), `regfile` for the system controller's page
+  (WDT's disable), EFC, CHIPID, the bus matrix and the ADC registers an
+  Arduino init() writes. Family `sam3x` by the SVD's `ATSAM3X` or RIOT's
+  `arduino-due` (an Arduino-core image names nothing: the SVD or
+  --family), flash at 0x00080000 and the two SRAMs as one region. Gate
+  cases at each test's ground truth where no fuzzer is needed: RIOT's
+  USART, USART-Read, GPIO and TIMER (whose callback does fire here: the
+  SAM3 timer has the channel the test sets), the Arduino core's Serial
+  and GPIO. Not in this stage: SPI, TWI, PWM, the ADC and DAC
+  conversions, the PDC, pin interrupts.
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several
