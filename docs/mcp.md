@@ -326,6 +326,15 @@ built from).
 `--console-in FILE` gives both sides' UART the file's bytes from the
 start (`emu --console-in`; a `qemu-m:` board's serial input), for a
 program that waits for input. The MCP `diff` tool does not take it yet.
+QEMU would read that input on its main loop, beside the CPU, so how far
+the guest had run when a byte arrived depended on the host's load; the
+diff starts QEMU stopped, waits until it holds the input -- the first
+byte in the UART, the next 32 in a mux chardev that hands the UART the
+next byte inside the guest's read of the data register -- and only then
+lets it run. Both sides then see the input in guest time, as ladybug's
+UART has it: every byte waiting from reset. Input longer than 33 bytes
+is exact only that far (QEMU refills the mux from the file on its main
+loop); `reference.console_held` says how many bytes were held.
 
 The MCP `diff` tool runs the open machine's files from reset; it is the
 same function.

@@ -10770,6 +10770,32 @@ and are kept, so they have gaps.
   skipped -- traces 127 identical each, sym 143, sym-z3 158, sym-p2im 47,
   sym-p2im-z3 48, python 166 (its console-input flake did not show; a fix
   is in hand).
+- **SP. `ladybug diff --console-in` against a `qemu-m:` board depended
+  on host timing** (S; the finding above, and two full gates since).
+  QEMU read the file chardev's input-path on its main loop, while the
+  vCPU ran beside it: a vCPU that got ahead read FR.RXFE (0x90) at the
+  first FR read (instruction 57) or after a DR read whose next byte had
+  not come (217, 274, 476), where ladybug's UART has every byte from
+  reset and the next ready the instant DR is read. Reproduced: 8
+  parallel runs beside 24 CPU hogs and a dd, 7 of 16 failed.
+  *Done (2026-12-11).* diff.py's qemu_m_trace now, with console input,
+  starts QEMU at -S with the chardev mux=on and a QMP socket, waits
+  (/proc's fdinfo) until QEMU has read min(size, 33) bytes of the file
+  -- the PL011's one-deep FIFO takes the first, the mux buffers 32 --
+  and only then `cont`s. A DR read's qemu_chr_fe_accept_input then
+  hands the PL011 the next byte from the mux inside the read
+  (mux_chr_accept_input), on the vCPU: QEMU's input is in guest time,
+  as ladybug's, whatever the host. `-echr 256` turns the mux's Ctrl-A
+  escape off so every byte is input. `reference.console_held` (json.md)
+  says how many bytes were held; past 33 the mux refills from the file
+  on the main loop again, so input longer than that is exact only that
+  far (docs/mcp.md says so; not fixed: no QEMU chardev holds more for
+  a frontend). Tests: test_diff.py's test_console_input_agrees_with_qemu
+  now also asserts all 8 bytes held and the whole program compared to
+  its halt; test_console_input_with_ctrl_a_agrees_with_qemu (fails at
+  460 without -echr). Under the same load: 0 of 48 failed. A
+  deliberate model fault (uart.lua without FR.RXFF) still fails it, at
+  57 (0x80 against QEMU's 0xc0).
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
