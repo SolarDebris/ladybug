@@ -1053,8 +1053,10 @@ class Machine:
         "mem:ADDR+LEN"; none: fuzz) symbolic; the queries and answers go
         to `dir`. `mmio` (`emu --sym-mmio`): the unmodelled peripheral
         reads are modelled first from what the code after each tests (the
-        report's `mmio`), the models kept by the machine for its later
-        runs. The machine is left where the last run stopped."""
+        report's `mmio`); the models are the query's and go with it,
+        so the machine's later runs read as before. The machine is left
+        where the last run stopped, its fuzz input that run's (`goto` a
+        snapshot brings back the input it was taken with)."""
         import json
 
         spec = {"dir": dir, "sources": list(sources), "max_insns": max_insns}

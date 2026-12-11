@@ -283,6 +283,11 @@ pub const Concolic = struct {
     mmio_models: std.ArrayList(MmioModel) = .empty,
     mmio_rounds: u32 = 0,
     arena: std.heap.ArenaAllocator,
+    /// The model registry's inference switches as `prepare` found them
+    /// (`--sym-mmio` turns them off for the query).
+    registry_was: ?struct { infer: bool, infer_values: bool } = null,
+    /// Queries of the hand-offs before this one (their files' numbers).
+    query_base: usize = 0,
 
     pub const Unexplained = struct {
         /// Takes, and their bytes.
@@ -311,6 +316,10 @@ pub const Concolic = struct {
 
     pub fn deinit(self: *Concolic) void {
         self.detach();
+        if (self.registry_was) |w| if (self.s.sys.space.models) |m| {
+            m.infer = w.infer;
+            m.infer_values = w.infer_values;
+        };
         if (self.inc) |p| p.stop(self.io.?);
         self.cov.deinit(self.gpa);
         self.asked.deinit(self.gpa);
@@ -359,6 +368,9 @@ pub const Concolic = struct {
         // `--sym-mmio` makes the value models; the registry's in-block
         // inference keeps its read-modify-writes (`passthrough`).
         if (self.mmio) if (sp.models) |m| {
+            // Given back by `deinit`: the machine's later runs infer
+            // as they did before the query.
+            if (self.registry_was == null) self.registry_was = .{ .infer = m.infer, .infer_values = m.infer_values };
             m.infer_values = false;
         };
         for (self.specs.items) |spec| switch (spec) {
@@ -1456,7 +1468,7 @@ pub const Concolic = struct {
             // A fuzzer's hand-off keeps no files unless its solver reads
             // them (no directory: the enumeration).
             if (dir.len > 0) {
-                q.script = try std.fmt.allocPrint(a, "{s}/query-{d}.smt2", .{ dir, nq });
+                q.script = try std.fmt.allocPrint(a, "{s}/query-{d}.smt2", .{ dir, self.query_base + nq });
                 try Io.Dir.cwd().writeFile(io, .{ .sub_path = q.script, .data = buf.written() });
             }
         }
@@ -1854,6 +1866,8 @@ pub const Concolic = struct {
     /// The hand-off is over: its queries (count them first: `tally`),
     /// answers and children go.
     pub fn expandEnd(self: *Concolic) void {
+        // A campaign's query files are numbered through its hand-offs.
+        self.query_base += self.queries.items.len;
         self.queries.clearRetainingCapacity();
         self.expand_prefix = &.{};
         _ = self.qarena.reset(.retain_capacity);
@@ -2926,6 +2940,34 @@ test "--sym-mmio: a status-bit wait is solved to its exit, the data register to 
     try testing.expect(reg.bySym(.{ .pc = 0x102, .addr = 0x4000_0000 }) and reg.bySym(.{ .pc = 0x108, .addr = 0x4000_0004 }));
     // The last run, the models frozen, is the zero seed's: past both.
     try testing.expectEqual(@as(u64, 0x112), s.programCounter());
+}
+
+test "--sym-mmio: the registry's inference is the query's to switch off, and is given back" {
+    // The wait and compare of the test above. A machine whose registry
+    // was there before the query (`--mmio-models`, a C API machine's
+    // own) infers afterwards as it did before.
+    const code = thumb(&.{ 0x4B04, 0x6818, 0x0681, 0xD5FC, 0x6858, 0x2841, 0xD001, 0xE7FE, 0xBF00, 0xE7FE, 0x0000, 0x4000 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = [_]u8{0} ** 64;
+    const s = try testSessionWith(&tmp, &code, &input, true);
+    defer s.destroy();
+    const reg = s.sys.space.models.?;
+    try testing.expect(reg.infer and reg.infer_values);
+    {
+        var c = try Concolic.init(testing.allocator, s);
+        defer c.deinit();
+        c.mmio = true;
+        c.input = &input;
+        try c.prepare();
+        try testing.expect(!reg.infer_values);
+        try c.attach();
+        _ = try s.run(200);
+        try c.ranFirst();
+        try c.mmioRounds(200);
+        try testing.expect(!reg.infer);
+    }
+    try testing.expect(reg.infer and reg.infer_values);
 }
 
 test "--sym-mmio: a helper's read that two waits share gets each wait's exit" {

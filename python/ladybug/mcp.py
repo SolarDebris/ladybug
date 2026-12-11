@@ -463,7 +463,7 @@ TOOLS = [
           "when reached, with the reaching input as its fuzz input. Snapshot first to ask again from the same "
           "place. With `mmio` the unmodelled peripheral reads (status polls, replies compared with constants) "
           "are modelled first from what the code after each read tests (`solve.mmio`: the models, which are "
-          "waits); the machine keeps the models for its later runs. Runs in the exact interpreter, several "
+          "waits); the models are the query's and are gone after it. Runs in the exact interpreter, several "
           "times slower than `run`.",
           {"sources": {"type": "array", "items": {"type": "string"}},
            "mmio": {"type": "boolean", "description": "Model the unmodelled peripheral reads first (needs "

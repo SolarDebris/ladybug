@@ -853,6 +853,48 @@ def test_solve_mmio_models_the_waits(lb, tmp_path):
             m.solve(str(tmp_path / "q"), target=0x100, sources=["mem:0x20000000+4"], mmio=True)
 
 
+def test_solve_leaves_the_machine_as_it_found_it(lb, tmp_path):
+    """M33 FT-13's proofreading: a solve's models are the query's, and a
+    snapshot brings back the input it was taken with. After
+    `solve(mmio=True)` and `goto`, a plain run and a plain solve are a
+    fresh machine's: the same instructions, the same queries."""
+    if lb.api_version() < 4:
+        pytest.skip("the library is older than C API version 4")
+    if not os.path.exists(MMIO_IMAGE):
+        pytest.skip("no fz-symmmio-cm.elf: make in tests/firmware/fuzz/arch")
+
+    def summary(rep):
+        s = rep["search"]
+        return (s["reached"], s["runs"], len(rep["queries"]), s["flips"], [q["changed"] for q in rep["queries"]])
+
+    def at_main():
+        m = lb.Machine(SYM_MACHINE, MMIO_IMAGE, input=b"\0" * 64)
+        m.run_to(_sym_symbol(m, "main"), 1_000_000)
+        return m
+
+    with at_main() as m:
+        win = _sym_symbol(m, "win_wait")
+        start = m.retired
+        m.run(100_000)
+        fresh_run = (m.retired - start, m.pc)
+    with at_main() as m:
+        fresh_solve = summary(m.solve(str(tmp_path / "fresh"), target=win, solver="none", max_insns=200_000))
+    with at_main() as m:
+        m.snapshot("main")
+        rep = m.solve(str(tmp_path / "mmio"), target=win, solver="none", max_insns=200_000, mmio=True)
+        assert rep["search"]["reached"] and len(rep["mmio"]["models"]) == 3
+        m.goto("main")
+        m.run(100_000)
+        assert (m.retired - start, m.pc) == fresh_run
+        m.goto("main")
+        again = summary(m.solve(str(tmp_path / "again"), target=win, solver="none", max_insns=200_000))
+        assert again == fresh_solve
+        # A plain solve's answer is not the next run's input either.
+        m.goto("main")
+        m.run(100_000)
+        assert (m.retired - start, m.pc) == fresh_run
+
+
 def test_solve_a_typed_input(lb, tmp_path):
     """M33 FT-13 S5: a typed input (FT-5's container) is solved whole: the
     answer is the container with bytes of its default record changed, the

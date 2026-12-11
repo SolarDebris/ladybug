@@ -455,9 +455,11 @@ lb_status lb_dataflow_end(lb_machine *m);
  * PATH. `sources` also takes "fuzz:STREAM" (a typed input's named
  * stream; "fuzz:*" every one). `"mmio": true` (`emu --sym-mmio`): the
  * unmodelled peripheral reads are modelled first, from what the code
- * after each read tests (the report's `mmio`); the models stay with the
- * machine, whose later runs read through them. It needs a machine whose
- * "unmapped" is "fuzz". The runs are quiet. The machine is left where the last run
+ * after each read tests (the report's `mmio`). The models are the
+ * query's: they go when it returns, and the machine's later runs read as
+ * they did before (an answer reaches its target under those models). It
+ * needs a machine whose "unmapped" is "fuzz". lb_snapshot_goto brings
+ * back the fuzz input its snapshot was taken with. The runs are quiet. The machine is left where the last run
  * stopped -- at the target, if reached, with the reaching input as its
  * fuzz input. Refused while a data-flow query or a timeline is on. */
 lb_status lb_solve(lb_machine *m, const char *spec_json, const char **json);

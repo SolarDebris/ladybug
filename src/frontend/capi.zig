@@ -289,6 +289,11 @@ pub const Machine = struct {
     sym_buf: [256]u8 = undefined,
     /// Console input given with `lb_console_input`, not yet read.
     console_in_buf: []u8 = &.{},
+    /// The fuzz input as it was at each named snapshot (the snapshot
+    /// holds the position, not the bytes): `lb_solve` leaves its last
+    /// run's input in the machine, and going back to a snapshot brings
+    /// back the input it was taken with. The slices are the arena's.
+    snap_inputs: std.ArrayList(SnapInput) = .empty,
     run_start: u64 = 0,
     /// API version 3 (M28 AN-2): reverse execution, and what a replay put
     /// aside while it was quiet.
@@ -704,6 +709,7 @@ export fn lb_close(m_in: ?*Machine) void {
     m.unmodelled_seen.deinit(m.gpa);
     if (m.json_out) |j| m.gpa.free(j);
     if (m.console_in_buf.len > 0) m.gpa.free(m.console_in_buf);
+    m.snap_inputs.deinit(m.gpa);
     m.s.destroy();
     cleanup(m);
 }
@@ -1234,6 +1240,8 @@ export fn lb_snapshot_load(m_in: ?*Machine, path: ?[*:0]const u8, force: c_int) 
     return .ok;
 }
 
+const SnapInput = struct { index: usize, data: []const u8, typed: []const u8 };
+
 export fn lb_snapshot_take(m_in: ?*Machine, name: ?[*:0]const u8) Status {
     const m = m_in orelse return .arg;
     if (refuseThreads(m, "a snapshot")) return .unsupported;
@@ -1242,7 +1250,7 @@ export fn lb_snapshot_take(m_in: ?*Machine, name: ?[*:0]const u8) Status {
         return .reentrant;
     }
     if (name == null) return .arg;
-    _ = m.tree.take(span(name)) catch |e| {
+    const taken = m.tree.take(span(name)) catch |e| {
         switch (e) {
             error.NameTaken => m.setError("there is already a snapshot named '{s}'", .{span(name)}),
             error.Unsavable => m.setError("cannot snapshot: {s}", .{m.s.sys.failure.message() orelse "a peripheral cannot save its state"}),
@@ -1250,6 +1258,8 @@ export fn lb_snapshot_take(m_in: ?*Machine, name: ?[*:0]const u8) Status {
         }
         return if (e == error.OutOfMemory) .nomem else .setup;
     };
+    const in = &m.s.sys.space.input;
+    m.snap_inputs.append(m.gpa, .{ .index = taken, .data = in.data, .typed = in.typed }) catch {};
     return .ok;
 }
 
@@ -1262,7 +1272,17 @@ export fn lb_snapshot_goto(m_in: ?*Machine, name: ?[*:0]const u8) Status {
         m.setError("no snapshot named '{s}'", .{span(name)});
         return .arg;
     };
+    // The input the snapshot was taken with, before the restore sets
+    // its position in it.
+    const in = &m.s.sys.space.input;
+    const in_was = .{ in.data, in.typed };
+    for (m.snap_inputs.items) |si| if (si.index == i) {
+        in.data = si.data;
+        in.typed = si.typed;
+    };
     m.tree.restore(i) catch |e| {
+        in.data = in_was[0];
+        in.typed = in_was[1];
         m.setError("cannot restore '{s}': {t}", .{ span(name), e });
         return .refused;
     };
@@ -2272,6 +2292,11 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
     c.input = a.dupe(u8, if (sp.input.typed.len > 0) sp.input.typed else sp.input.data) catch return .nomem;
     // `mmio` (`emu --sym-mmio`): the peripheral reads' models are made
     // first, in the machine's registry -- made now if it has none.
+    // A registry made for this query goes with it (the report has the
+    // models): the machine runs afterwards as it did before. One the
+    // machine already had keeps them.
+    const made_registry = mmio and m.s.models == null;
+    defer if (made_registry) m.s.dropModels();
     if (mmio) {
         _ = m.s.ensureModels();
         c.mmio = true;
