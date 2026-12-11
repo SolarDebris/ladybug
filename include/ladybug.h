@@ -452,7 +452,12 @@ lb_status lb_dataflow_end(lb_machine *m);
  * `dir` (required) gets the queries, the answers and solve.json; `solver`
  * a command (z3 answers in one process) or "none" (the in-tree
  * enumeration), by default $LADYBUG_SMT, else z3, bitwuzla or cvc5 on the
- * PATH. The runs are quiet. The machine is left where the last run
+ * PATH. `sources` also takes "fuzz:STREAM" (a typed input's named
+ * stream; "fuzz:*" every one). `"mmio": true` (`emu --sym-mmio`): the
+ * unmodelled peripheral reads are modelled first, from what the code
+ * after each read tests (the report's `mmio`); the models stay with the
+ * machine, whose later runs read through them. It needs a machine whose
+ * "unmapped" is "fuzz". The runs are quiet. The machine is left where the last run
  * stopped -- at the target, if reached, with the reaching input as its
  * fuzz input. Refused while a data-flow query or a timeline is on. */
 lb_status lb_solve(lb_machine *m, const char *spec_json, const char **json);

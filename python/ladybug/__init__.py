@@ -1044,16 +1044,22 @@ class Machine:
 
     def solve(self, dir: str, *, flip: str | None = None, target: int | None = None, sources=(),
               max_insns: int = 1_000_000, timeout_ms: int | None = None, max_queries: int | None = None,
-              loop_bound: int | None = None, solver: str | None = None) -> dict:
+              loop_bound: int | None = None, solver: str | None = None, mmio: bool = False) -> dict:
         """A concolic query from here (`ladybug.solve/1`): `flip`
         ("ADDR[#N]": the N-th run of the branch at ADDR taken the other
         way) or `target` (an address: the generational search for an input
-        that reaches it), the `sources` ("fuzz", "console", "mem:ADDR+LEN";
-        none: fuzz) symbolic; the queries and answers go to `dir`. The
-        machine is left where the last run stopped."""
+        that reaches it), the `sources` ("fuzz", "fuzz:STREAM" -- a typed
+        input's named stream, "fuzz:*" every one --, "console",
+        "mem:ADDR+LEN"; none: fuzz) symbolic; the queries and answers go
+        to `dir`. `mmio` (`emu --sym-mmio`): the unmodelled peripheral
+        reads are modelled first from what the code after each tests (the
+        report's `mmio`), the models kept by the machine for its later
+        runs. The machine is left where the last run stopped."""
         import json
 
         spec = {"dir": dir, "sources": list(sources), "max_insns": max_insns}
+        if mmio:
+            spec["mmio"] = True
         if flip is not None:
             spec["flip"] = flip
         if target is not None:

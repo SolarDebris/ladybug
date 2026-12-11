@@ -2174,6 +2174,14 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
         m.setError("lb_solve: max_queries and loop_bound: 1 to {d}", .{std.math.maxInt(u32)});
         return .arg;
     }
+    const mmio = if (o.get("mmio")) |v| switch (v) {
+        .bool => |b| b,
+        .null => false,
+        else => {
+            m.setError("lb_solve: mmio is true or false", .{});
+            return .arg;
+        },
+    } else false;
     const flip_text = str(o.get("flip"));
     if (flip_text == null) if (o.get("flip")) |f| if (f != .null) {
         m.setError("lb_solve: flip is a string, \"ADDR[#N]\"", .{});
@@ -2186,6 +2194,10 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
     if ((flip_text == null) == (target == null)) {
         m.setError("lb_solve: one of \"flip\" (\"ADDR[#N]\") and \"target\" (an address)", .{});
         return .arg;
+    }
+    if (mmio and m.s.sys.space.policy != .fuzz) {
+        m.setError("lb_solve: mmio: the machine's unmapped reads do not take the fuzz input (its \"unmapped\" is not \"fuzz\"), so there is no peripheral read to model", .{});
+        return .setup;
     }
     const choice: solve_mod.SolverChoice = if (str(o.get("solver"))) |sv|
         (if (std.mem.eql(u8, sv, "none")) .none else .{ .cmd = sv })
@@ -2200,9 +2212,24 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
     // machine is copied to the machine's own before they go.
     const sp0 = &m.s.sys.space;
     const fuzz_was = sp0.input.data.ptr;
+    const typed_was = sp0.input.typed.ptr;
     const console_was = sp0.console_in.data.ptr;
     defer {
-        if (sp0.input.data.ptr != fuzz_was) {
+        if (sp0.input.typed.len > 0) {
+            // A typed input: the container kept whole, its default
+            // record's bytes (`data`) a slice of the copy.
+            if (sp0.input.typed.ptr != typed_was) {
+                const off = @intFromPtr(sp0.input.data.ptr) -% @intFromPtr(sp0.input.typed.ptr);
+                const inside = off <= sp0.input.typed.len and sp0.input.data.len <= sp0.input.typed.len - off;
+                if (m.arena.allocator().dupe(u8, sp0.input.typed)) |d| {
+                    sp0.input.typed = d;
+                    sp0.input.data = if (inside) d[off..][0..sp0.input.data.len] else &.{};
+                } else |_| {
+                    sp0.input.typed = &.{};
+                    sp0.input.data = &.{};
+                }
+            }
+        } else if (sp0.input.data.ptr != fuzz_was) {
             if (m.arena.allocator().dupe(u8, sp0.input.data)) |d| {
                 sp0.input.data = d;
             } else |_| sp0.input.data = &.{};
@@ -2216,13 +2243,13 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
         }
     }
     if (o.get("sources")) |src| if (src != .array and src != .null) {
-        m.setError("lb_solve: sources is an array of strings: [\"fuzz\", \"console\", \"mem:ADDR+LEN\"]", .{});
+        m.setError("lb_solve: sources is an array of strings: [\"fuzz\", \"fuzz:STREAM\", \"console\", \"mem:ADDR+LEN\"]", .{});
         return .arg;
     };
     if (o.get("sources")) |src| if (src == .array) for (src.array.items) |x| {
         const t = if (x == .string) x.string else "";
         const spec = solve_mod.Spec.parse(t) catch {
-            m.setError("lb_solve: source '{s}': expected fuzz, console or mem:ADDR+LEN", .{t});
+            m.setError("lb_solve: source '{s}': expected fuzz, fuzz:STREAM, console or mem:ADDR+LEN", .{t});
             return .arg;
         };
         c.addSource(spec) catch return .nomem;
@@ -2241,11 +2268,14 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
     c.max_queries = @intCast(max_queries);
     c.loop_bound = @intCast(loop_bound);
     const sp = &m.s.sys.space;
-    if (sp.input.typed.len > 0) {
-        m.setError("lb_solve: a typed input's named streams are not symbolic yet (PLAN.md M33 FT-13 S5)", .{});
-        return .unsupported;
+    // A typed input whole: its records are where the answers go.
+    c.input = a.dupe(u8, if (sp.input.typed.len > 0) sp.input.typed else sp.input.data) catch return .nomem;
+    // `mmio` (`emu --sym-mmio`): the peripheral reads' models are made
+    // first, in the machine's registry -- made now if it has none.
+    if (mmio) {
+        _ = m.s.ensureModels();
+        c.mmio = true;
     }
-    c.input = a.dupe(u8, sp.input.data) catch return .nomem;
     c.console = a.dupe(u8, sp.console_in.data) catch return .nomem;
     Io.Dir.cwd().createDirPath(m.io, dir) catch |e| {
         m.setError("lb_solve: {s}: {t}", .{ dir, e });
@@ -2272,6 +2302,7 @@ export fn lb_solve(m_in: ?*Machine, spec_json: ?[*:0]const u8, out: ?*?[*:0]cons
     const failed: ?anyerror = blk: {
         _ = m.s.run(max_insns) catch |e| break :blk e;
         c.ranFirst() catch |e| break :blk e;
+        if (c.mmio) c.mmioRounds(max_insns) catch |e| break :blk e;
         if (c.target != null) {
             _ = c.searchTarget(m.io, dir, choice, timeout_ms, max_insns, &ew) catch |e| break :blk e;
         } else {
