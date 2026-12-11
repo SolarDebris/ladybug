@@ -534,8 +534,9 @@ byte or halfword of it stored into memory is data, fuzzed in full; a compare
 against constants). The model kinds are:
 
 - `constant` — always returns `value`; consumes nothing.
-- `passthrough` — returns the last value written to that address; consumes
-  nothing.
+- `passthrough` — returns the bytes last written at that address, as
+  memory would hold them (a read narrower than the write, or at an offset
+  into it, gets its own bytes in its byte order); consumes nothing.
 - `set` — one input byte picks from `values` (the byte modulo their count).
 - `bitextract` — `bits` contiguous bits at `shift` are fuzzed (ceil(bits/8)
   input bytes).

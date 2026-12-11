@@ -75,6 +75,7 @@ import argparse
 import dataclasses
 import glob
 import hashlib
+import json
 import os
 import queue
 import re
@@ -136,15 +137,25 @@ def reference_record(ref) -> str | None:
     key = hashlib.sha256(f"{os.path.realpath(ref)}\0{REPO}".encode()).hexdigest()[:12]
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(ref))), f"tracecheck-{key}.json")
     newest = os.path.getmtime(ref)
+    built = set()
     try:   # ... and once per rebuild of the programs it runs
         sys.path.insert(0, HERE)
         import tracecheck
-        newest = max([newest] + [os.path.getmtime(w["image"]) for w in tracecheck.runs()
-                                 if os.path.exists(w["image"])])
+        ws = [w for w in tracecheck.runs() if os.path.exists(w["image"])]
+        built = {w["name"] for w in ws}
+        newest = max([newest] + [os.path.getmtime(w["image"]) for w in ws])
     except Exception:
         pass
+    # ... and again when a run built now is not in it (a run added since,
+    # or built after it was recorded): tracecheck.py fails a run the
+    # record lacks rather than compare it with nothing.
     if os.path.exists(path) and os.path.getmtime(path) >= newest:
-        return path
+        try:
+            have = set(json.load(open(path))["runs"])
+        except (OSError, ValueError, KeyError):
+            have = set()
+        if built <= have:
+            return path
     r = subprocess.run([sys.executable, os.path.join(HERE, "tracecheck.py"),
                         "--ladybug", ref, "--record", path], capture_output=True, text=True)
     if not os.path.exists(path):
@@ -311,7 +322,7 @@ def main(argv=None) -> int:
     avail = mem_available_gb()
     slots = max(1, a.jobs if a.jobs else default_jobs(avail))
     mem = a.mem if a.mem else max(4.0, 0.75 * avail) if avail else 1e9
-    ref = a.ref_ladybug or reference(lb)
+    ref = os.path.abspath(a.ref_ladybug) if a.ref_ladybug else reference(lb)
     print(f"percommit: {lb}" + (f"\n  reference: {ref}" if ref else "\n  reference: none (trace checks skipped)"))
 
     # Report lines in order: a check is one line, a group (arch) one line for

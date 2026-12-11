@@ -961,24 +961,31 @@ below).
   `passthrough`) and fed whole by the input is a source; its window is
   the path's branches from the read to `window` (256) instructions on or
   the site's next read, those whose condition depends on the read.
-  `mask`: the bits they demand. All compares against constants: a `set`
-  of the constants (Fuzzware's rule); else `bitextract` (contiguous) or
-  `masked`; none when every bit is demanded and no compare says more, or
-  no branch tests it. A `wait`: the site read again inside the window, a
-  poll whose branches are its own, the same outcome twice in a row; its
-  `exit` (the value that leaves it, solved by the enumeration) is the
-  set's first value, then the constants, then `stay`, so a zero input
-  byte passes it. The seed is run again with each round's models
+  `mask`: the bits they demand. `constants`: the distinct constants they
+  compare the value with (through a zero- or sign-extension, or a whole
+  byte of it: `uxtb`, `(uint8_t)DR`). All compares against constants: a
+  `set` of every one of them (Fuzzware's rule) when there are at most
+  `set_max` (256, what the index byte reaches); else `bitextract`
+  (contiguous) or `masked`; none when every bit is demanded and no
+  compare says more, or no branch tests it. A `wait`: the site read
+  again inside the window with exactly one symbolic branch between the
+  two reads, that branch the read's own, the same outcome over three
+  reads in a row -- a loop that tests the value twice between its reads
+  (a line reader's `'\n'` and its digit test) is none. A wait whose
+  site's other conditions all compare with constants is a set: its
+  `exit` (the value that leaves it, solved by the enumeration) first,
+  then the constants, then `stay`, so a zero input byte passes it;
+  otherwise the bits, as above. The seed is run again with each round's models
   (`rounds`, at most 64) until none is new; then the models are frozen
   and the flip or search starts from the seed's run under them. `round`:
   the round that made it; `reads`, `conditions`: what it was made of. The
   model file (`--mmio-models-out`) has them, `"by": "sym"`.
 
 ```json
-"mmio": { "window": 256, "rounds": 2, "models": [
+"mmio": { "window": 256, "set_max": 256, "rounds": 2, "models": [
   { "round": 0, "pc": "0x000000ec", "symbol": "sr_poll+0x8", "addr": "0x40004010", "reads": 16,
     "conditions": 16, "mask": "0x00000020", "model": "set", "values": ["0x00000020", "0x00000000"],
-    "wait": true, "exit": "0x00000020", "stay": "0x00000000" } ] }
+    "constants": 0, "wait": true, "exit": "0x00000020", "stay": "0x00000000", "widened": false } ] }
 ```
 
 ## `ladybug.timeline/1`, `ladybug.last-write/1`, `ladybug.last-change/1`

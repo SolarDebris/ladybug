@@ -10561,8 +10561,12 @@ and are kept, so they have gaps.
 
   (3) S2's finding: an MMIO model's value is cut to its access width
   (space.zig). A 1-byte load of a 7-bit bitextract shifted by 2 read
-  0x1fc. Guest-visible only under a model file (fuzzing runs), and no
-  trace in the gate has one.
+  0x1fc. Guest-visible only under a model file (fuzzing runs). One
+  trace in the gate has one: fuzz/plc-callback-hijack runs with
+  `--mmio-models fuzz/models/plc.json` (35 passthrough sites, 45 fuzz,
+  3 constant); its trace did not move (the trace checks below, 126
+  identical). (Corrected by S4's proofreading fixes: this said no gate
+  trace had one.)
 
   (4) S2's finding: dataflow.zig's fuzz source pairs input with reads
   through `InputStream.watch` (access and model takes only), as solve.zig
@@ -10676,6 +10680,90 @@ and are kept, so they have gaps.
   PATH):* 0 failed, 0 skipped. arch every set (a64 30/30, r52 13/13),
   every kernel check agreeing with its fingerprint (a64-smp-gicv3's
   re-recorded for QEMU's IIDR).
+
+  *Done (2026-12-11): S4's proofreading fixes.* (1) `--sym-mmio`'s
+  models never drop an outcome of a branch on the read. S4 took any
+  branch whose outcome repeated over three reads for a wait's stay (the
+  last such winning) and solved the exit for it alone; compares were
+  recognised only through zext/sext; and a wait's set kept at most six
+  constants, silently. A line reader (`while ((c = DR & 0xff) != '\n')
+  if (c >= '0' && c <= '9') win_digit();`) had DR `set [0x30, 0]`, the
+  0x0a gone, and `--sym-target win_line` exit 5. Now:
+  - a wait is a poll whose steps (every symbolic branch between two
+    reads the read's own) repeat the same branches and outcomes over
+    three reads; its stay is the step's last branch (the one the loop
+    goes back to the read through);
+  - its set is the exit, every constant, for each other branch that
+    compares with no constant the value that takes it the other way
+    (enumerated, as the exit), then the stay. If one is not found the
+    site keeps its bits (`bitextract`/`masked`): the line reader is
+    `set [0x30, 0x0a, 0]`, Arduino's TWI wait (NACK tested, then RXRDY)
+    `[0x4, 0x100, 0]`;
+  - compares are recognised through a whole-byte slice (`extract` at a
+    byte, `and 0xff..`; narrower fields are bit tests, not values);
+  - a set holds up to 256 values (`mmio_set_max`: what its index byte
+    reaches; S3's 8 for a plain set and S4's 6 for a wait's are gone);
+    past it, the bits. The report has each model's `constants` and the
+    `set_max` (json.md).
+  Whether a wait's exit leaves its loop is not checked: the line
+  reader's digit test is its loop's last branch too, so it is called a
+  wait, the zero seed picking a digit. A first version made a
+  multi-branch step no wait (the bits) and lost ARDUINO-SAM3-I2C's Read
+  (its TWI wait then spun); a check in the next round (the exit polled
+  again) cannot tell the line reader from a transmit loop's one wait
+  per byte. Tests: solve.zig's line reader, low-byte compare, a wait
+  with seven constants (all kept), a wait with an error bit; gate
+  `sym`/`sym-z3`: sym_line.c (new) on cm, rv32 and mips, win_line and
+  win_digit reached with `--sym-mmio`, the answer alone with the models
+  reaching them, DR's set keeping '\n', a digit and neither.
+
+  (2) sym-p2im's `--list` entry (S2's `--sym-flip`, 32 recorded) is
+  S3's and S4's search, 41 recorded (42 with z3); its `est` the time
+  measured below, 770 s and 745 s (was 70; S4 measured 1180 and 1153).
+
+  (3) The gate gap: tracecheck.py `--compare` printed "(not in
+  baseline)" for a run its record lacked and left it out of the count,
+  so a trace compared with nothing passed (50ddf41's gate: corpus 127,
+  traces 126 identical). Such a run now fails, named and counted; and
+  percommit.py records the reference again when a built run is missing
+  from its record, as when a program is rebuilt. New check
+  `tracecheck` (`tracecheck.py --self-test`, quick tier): a record
+  with every run passes, one that differs fails, one with a run removed
+  fails. Also: percommit.py made `--ref-ladybug` absolute (a relative
+  one's record was looked for from the checks' directory).
+
+  (4) The note under S4's (3) said no gate trace has a model file:
+  fuzz/plc-callback-hijack has one. Corrected.
+
+  (5) A passthrough read on big-endian MIPS: the access-width cut kept
+  the low bits, so an `sw` read back by an `lbu` at its address got the
+  word's low byte (at addr+3 there), and a read at an offset into a
+  write got nothing. The registry keeps the last byte written at each
+  address; a passthrough read puts its own address's bytes together in
+  the access's byte order (space.zig passes it). The fuzz snapshot's
+  pairs are (address, byte); an older file's wider value restores as
+  its bytes, little-endian (snapshot-format.md). Guest-visible under a
+  model file only: plc-callback-hijack's trace (35 passthrough sites)
+  did not move. Test: space.zig, both endians, a word read whole, a
+  byte at either end, a halfword at an offset, a byte stored into it.
+
+  P2IM, ReleaseFast: the enumeration 41 of 66 (7 by a solved input),
+  2080 sat+reached, 0 sat+missed, 345 unsat, 34 no-solver, 766 s; z3
+  42 of 66 (8 solved), 2049 sat+reached, 0 sat+missed, 361 unsat, 744
+  s -- S4's 41/42, in two thirds of S4's time (why not looked into;
+  this run had -j 4 beside it, S4's too).
+  - Finding: python's test_console_input_agrees_with_qemu failed once
+    under the gate's load (diverged at instruction 476, r1 0xc0 against
+    0x90: an FR read, QEMU's console byte not yet there) and passed on
+    its own and in the run before; console input against QEMU's
+    timing, nothing these fixes touch. Not fixed.
+  Gate (Debug and ReleaseFast of 923e635 against 5f31e3f's ReleaseFast,
+  z3 on PATH; --only unit, fmt, corpus, tracecheck, trace, trace-opt1,
+  trace-defer, jit, fuzz, sym, sym-z3, sym-p2im, sym-p2im-z3, mcp,
+  python): 0 skipped, 1 failed (python, the finding above; 166 passed
+  rerun). Corpus 127 of 127, the traces 127 identical each (the record
+  now has every run), jit 254, so no trace moved. sym 143, sym-z3 158,
+  sym-p2im 47, sym-p2im-z3 48, mcp 28, fuzz 17, tracecheck 4.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not

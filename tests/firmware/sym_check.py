@@ -17,7 +17,8 @@ flipped with `--sym-flip`, and every answer is replayed: in the run
 finds the input, every query counted (none sat+missed or failed), and
 the reaching input, run alone, reaches the function -- with the
 enumeration check_crc's is not found (its query no-solver, exit 5).
-Then (S4) sym_mmio.c's peripheral waits with `--sym-mmio` (mmio_cases).
+Then (S4) sym_mmio.c's peripheral waits with `--sym-mmio` (mmio_cases),
+and sym_line.c's line reader, no wait (line_cases).
 
   (default)  the in-tree enumeration (`--solver none`), from an all-zero
              seed: check_lin's two bytes and check_rec's checksum byte
@@ -461,6 +462,65 @@ def mmio_cases(lb, tag, machine, image, tmp, z3, solver):
         check(p.returncode == 2 and "--snapshot-at pc=" in p.stderr,
               f"mmio cm: --sym-target with --snapshot-at pc= refused, exit 2 (exit {p.returncode}: "
               f"{p.stderr.strip()[-160:]})")
+
+
+# -- S4's proofreading: a line reader (sym_line.c) ---------------------------
+
+def line_image(image):
+    """sym_line.c's image beside sym.c's."""
+    return image.replace("fz-sym-", "fz-symline-")
+
+
+def line_cases(lb, tag, machine, image, tmp, z3, solver):
+    """FT-13 S4's proofreading (PLAN.md M33): sym_line.c's data register
+    is compared with '\\n' by its loop's exit and range-tested for a digit
+    inside the loop, the loop going back through the range test. S4 took
+    that for a wait, solved its exit alone and modelled DR `set [0x30,
+    0x0]`, 0x0a gone, win_line out of reach. --sym-mmio from the zero seed
+    now keeps each branch both ways: '\\n' (recognised through the
+    zero-extension, the one constant), a digit and neither. Both win_line
+    and win_digit are --sym-target targets reached with --sym-mmio by a
+    solved input, which alone with the models reaches them."""
+    sv = solver if z3 else "none"
+    snap = os.path.join(tmp, f"ln-{tag}.snap")
+    p = emu(lb, machine, image, ["--snapshot-at", "pc=main", "--snapshot-out", snap])
+    if not check(p.returncode == 0 and os.path.exists(snap), f"line {tag}: a snapshot at main ({p.returncode})"):
+        return
+    seed = os.path.join(tmp, f"ln-{tag}-zero.bin")
+    open(seed, "wb").write(bytes(MMIO_SEED))
+    base = ["--restore", snap, "--max-insns", "200000", "--input", seed, "--sym-mmio", "--solver", sv]
+    for target in ("win_line", "win_digit"):
+        d = os.path.join(tmp, f"ln-{tag}-{target}")
+        models = d + "-models.json"
+        p = emu(lb, machine, image, [*base, "--sym-target", target, "--mmio-models-out", models, "--solve", d])
+        try:
+            rep = json.load(open(os.path.join(d, "solve.json")))
+        except (OSError, ValueError):
+            check(False, f"line {tag} {target}: no report ({p.returncode}) {p.stderr[-300:]}")
+            continue
+        dr = [m for m in rep["mmio"]["models"] if (m["symbol"] or "").startswith("dr_read+")]
+        k = model_of(dr[-1]) if dr else None
+        vals = [v & 0xff for v in k[1]] if k and k[0] == "set" else []
+        # Each branch both ways: the line's end, a digit, and neither.
+        check(dr and dr[-1]["constants"] == 1 and 0x0a in vals and any(0x30 <= v <= 0x39 for v in vals)
+              and any(v != 0x0a and not 0x30 <= v <= 0x39 for v in vals),
+              f"line {tag} {target}: dr_read's set keeps '\\n', a digit and neither: {k}, wait "
+              f"{dr and dr[-1]['wait']}, constants {dr and dr[-1]['constants']}")
+        s = rep["search"]
+        fl = s["flips"]
+        summary = (f"{s['stopped']} after {s['runs']} run(s), {len(rep['queries'])} query(ies): "
+                   + ", ".join(f"{v} {k}" for k, v in fl.items() if v) + f" (exit {p.returncode})")
+        # The zero seed picks the set's first value, a digit: win_line is
+        # the search's to reach.
+        ok = check(p.returncode == 0 and rep["sound"] and s["reached"]
+                   and (s["by_query"] is not None or target == "win_digit")
+                   and fl["sat_missed"] == 0 and fl["failed"] == 0,
+                   f"line {tag} target {target} with --sym-mmio: reached "
+                   + (f"by a solved input (generation {s['generation']})" if s["by_query"] is not None else "by the seed")
+                   + f": {summary}")
+        if ok:
+            check(reaches(lb, machine, image, snap, s["input"], target, tmp, ["--mmio-models", models]),
+                  f"line {tag} target {target}: the input alone, with the models, reaches it")
 
 
 # -- the P2IM unit tests ------------------------------------------------------
@@ -970,6 +1030,7 @@ def main():
     else:
         missing = [img for _, _, img in ARCHES if not os.path.exists(img)]
         missing += [mmio_image(img) for _, _, img in ARCHES if not os.path.exists(mmio_image(img))]
+        missing += [line_image(img) for _, _, img in ARCHES if not os.path.exists(line_image(img))]
         if missing:
             return proc.skip(f"{name}: skipped (no {os.path.relpath(missing[0], HERE)}: make in tests/firmware/fuzz/arch)")
     solver = a.solver
@@ -987,6 +1048,7 @@ def main():
             for tag, machine, image in ARCHES:
                 run_arch(lb, tag, machine, image, tmp, a.z3, solver)
                 mmio_cases(lb, tag, machine, mmio_image(image), tmp, a.z3, solver)
+                line_cases(lb, tag, machine, line_image(image), tmp, a.z3, solver)
     finally:
         if not a.keep:
             shutil.rmtree(tmp, ignore_errors=True)
