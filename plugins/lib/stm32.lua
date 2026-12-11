@@ -1384,22 +1384,41 @@ end
 -- RX1, SCE), NART (one-shot frames). Frames arrive on a poll every
 -- args.poll instructions (default 1000) and when a status register is
 -- read. args.banks: filter banks (28 on the F2/F4, 14 on the F1); CAN1's
--- are those below FMR.CAN2SB. Not modelled: time-triggered mode and its
--- time stamps, TXFP (the bus takes a node's frames by identifier), an
--- abort (ABRQ) of a frame already offered to the bus, loopback on the bus
--- (LBKM loops a frame back inside the model, at its next poll, the bus
--- seeing nothing), error frames, TEC/REC and bus-off (ESR is storage),
--- wake-up on bus activity, CAN2.
+-- are those below FMR.CAN2SB. Only normal mode, not silent, transmits
+-- (RM0090 32.5: initialisation and sleep do not, silent mode cannot start
+-- a transmission): a frame offered to the port and not yet on the bus is
+-- taken back when the controller leaves normal mode (the port's mode
+-- changes; the link confirms it withdrawn, and the mailbox, still
+-- requested, is offered again in normal mode), when ABRQ aborts it (the
+-- port is asked, dev:can_abort; withdrawn, the mailbox completes with
+-- RQCP alone; already on the bus, with TXOK) and on MCR.RESET (dropped:
+-- a mailbox's frames carry a generation in their tag beside its number,
+-- so a late confirmation of a dropped frame is not taken for the next).
+-- A frame carries only its DLC's data bytes (a remote frame none). Not
+-- modelled: time-triggered mode and its time stamps, TXFP (the bus takes
+-- a node's frames by identifier), loopback on the bus (LBKM loops a frame
+-- back inside the model, at its next poll, the bus seeing nothing), error
+-- frames, TEC/REC and bus-off (ESR is storage), wake-up on bus activity,
+-- CAN2.
 local can = {}
 local K_CANPOLL = 0
 local function can_regs_reset(s)
+  -- Each mailbox's generation outlives a reset: one whose frame is still
+  -- with the bus starts a new one.
+  s.gen = s.gen or { [0] = 0, [1] = 0, [2] = 0 }
+  if s.mb then
+    for i = 0, 2 do if s.mb[i].offered then s.gen[i] = (s.gen[i] + 1) % 64 end end
+  end
   s.mcr, s.ier, s.esr, s.btr = 0x00010002, 0, 0, 0x01230000
   s.msr_w1c = 0            -- ERRI, WKUI, SLAKI
   s.tsr = 0                -- RQCPx, TXOKx, ALSTx, TERRx
   s.mb = {}
-  for i = 0, 2 do s.mb[i] = { tir = 0, tdtr = 0, tdlr = 0, tdhr = 0, pending = false, offered = false } end
+  for i = 0, 2 do
+    s.mb[i] = { tir = 0, tdtr = 0, tdlr = 0, tdhr = 0, pending = false, offered = false, aborting = false }
+  end
   s.fifo = { [0] = {}, [1] = {} }
   s.fovr = { [0] = false, [1] = false }
+  s.full = { [0] = false, [1] = false }   -- FULLx: latched, rc_w1
   s.lb = {}                -- frames looped back, for the next poll
   s.fmr, s.fm1r, s.fs1r, s.ffa1r, s.fa1r = 0x2A1C0E01, 0, 0, 0, 0
   s.fr = {}
@@ -1423,14 +1442,18 @@ local function can_irq(self, dev)
   dev:irq(0, ier & 1 ~= 0 and t & 0x10101 ~= 0)
   for f = 0, 1 do
     local n, sh = #self.fifo[f], 1 + 3 * f
-    dev:irq(1 + f, (ier >> sh & 1 ~= 0 and n > 0) or (ier >> (sh + 1) & 1 ~= 0 and n == 3)
+    dev:irq(1 + f, (ier >> sh & 1 ~= 0 and n > 0) or (ier >> (sh + 1) & 1 ~= 0 and self.full[f])
                    or (ier >> (sh + 2) & 1 ~= 0 and self.fovr[f]))
   end
   local m = self.msr_w1c
   dev:irq(3, (ier & (1 << 15) ~= 0 and m & 4 ~= 0) or (ier & (1 << 16) ~= 0 and m & 8 ~= 0)
              or (ier & (1 << 17) ~= 0 and m & 16 ~= 0))
 end
--- The frame a mailbox holds, as candev.zig's 16 bytes.
+local function can_silent(s) return s.btr & (1 << 31) ~= 0 end
+-- Mailbox i's tag: its number and its generation.
+local function mb_tag(self, i) return i | (self.gen[i] << 2) end
+-- The frame a mailbox holds, as candev.zig's 16 bytes: only the data
+-- bytes its DLC gives (none for a remote frame), the rest 0.
 local function mb_frame(self, i)
   local m = self.mb[i]
   local ext, rtr = m.tir & 4 ~= 0, m.tir & 2 ~= 0
@@ -1438,12 +1461,19 @@ local function mb_frame(self, i)
   local w = id | (ext and 0x80000000 or 0) | (rtr and 0x40000000 or 0)
   local dlc = m.tdtr & 0xf
   if dlc > 8 then dlc = 8 end
+  local n = rtr and 0 or dlc
+  local lo, hi = m.tdlr & 0xffffffff, m.tdhr & 0xffffffff
+  if n < 4 then lo, hi = lo & ((1 << (8 * n)) - 1), 0
+  elseif n < 8 then hi = hi & ((1 << (8 * (n - 4))) - 1) end
   local flags = (self.mcr & 0x10 ~= 0) and 1 or 0
-  return string.pack("<I4BBBBI4I4", w, dlc, flags, i, 0, m.tdlr & 0xffffffff, m.tdhr & 0xffffffff)
+  return string.pack("<I4BBBBI4I4", w, dlc, flags, mb_tag(self, i), 0, lo, hi)
 end
--- Offer the mailboxes waiting for normal mode (or loop them back).
+-- Offer the mailboxes waiting for normal mode (or loop them back). Silent
+-- mode cannot start a transmission on the bus (RM0090 32.5.1); with LBKM
+-- too, it loops back.
 local function can_offer(self, dev)
   if can_mode(self) ~= "normal" then return end
+  if can_silent(self) and not can_loopback(self) then return end
   for i = 0, 2 do
     local m = self.mb[i]
     if m.pending and not m.offered then
@@ -1512,13 +1542,19 @@ end
 local function can_take(self, dev, frame)
   local w, dlc, flags, tag, _, lo, hi = string.unpack("<I4BBBBI4I4", frame)
   if flags & 0x80 ~= 0 then
-    -- The confirmation of a mailbox's frame.
-    local m = self.mb[tag]
-    if m == nil or not m.pending then return end
-    m.pending, m.offered = false, false
+    -- The confirmation of a mailbox's frame (of this generation's: one
+    -- dropped by a reset is no longer the mailbox's).
+    local i = tag & 3
+    local m = self.mb[i]
+    if m == nil or not m.offered or tag >> 2 ~= self.gen[i] then return end
+    m.offered = false
+    -- Withdrawn as the controller left the bus: still requested, offered
+    -- again in normal mode.
+    if flags & 0x08 ~= 0 and not m.aborting then return end
+    m.pending, m.aborting = false, false
     m.tir = m.tir & ~1
-    local sh = 8 * tag
-    local ok = flags & 0x06 == 0
+    local sh = 8 * i
+    local ok = flags & 0x0e == 0
     self.tsr = self.tsr | (1 << sh) | (ok and (2 << sh) or 0) | ((flags & 4 ~= 0) and (4 << sh) or 0)
                         | ((flags & 2 ~= 0) and (8 << sh) or 0)
     return
@@ -1535,6 +1571,7 @@ local function can_take(self, dev, frame)
     self.fovr[hit.fifo] = true
     if self.mcr & 8 == 0 then q[3] = e end    -- RFLM clear: the last one overwritten
   else q[#q + 1] = e end
+  if #q == 3 then self.full[hit.fifo] = true end
 end
 local function can_poll(self, dev)
   if #self.lb > 0 then
@@ -1547,6 +1584,7 @@ local function can_poll(self, dev)
     end
   end
   while dev:can_pending() do can_take(self, dev, dev:can_recv()) end
+  can_offer(self, dev)                    -- a withdrawn frame, offered again
   can_irq(self, dev)
 end
 function can.reset(self, dev, kind)
@@ -1565,21 +1603,31 @@ function can.tick(self, dev, key, now)
 end
 local function can_tsr(self)
   local v = self.tsr
-  local free, low = nil, nil
+  local free, low, npend = nil, nil, 0
+  -- A mailbox's priority (TXFP clear): its arbitration field, the least
+  -- first -- the base identifier, RTR or SRR, IDE, the extension, RTR --
+  -- and of equal ones the lower mailbox number.
+  local key = function(t)
+    local k = (t >> 21 & 0x7ff) << 21
+    if t & 4 ~= 0 then return k | (3 << 19) | ((t >> 3 & 0x3ffff) << 1) | (t >> 1 & 1) end
+    return k | ((t >> 1 & 1) << 20)
+  end
   for i = 0, 2 do
-    if not self.mb[i].pending then
+    local m = self.mb[i]
+    if not m.pending then
       v = v | (1 << (26 + i))
       if free == nil then free = i end
+    else
+      npend = npend + 1
+      if low == nil or key(m.tir) >= key(self.mb[low].tir) then low = i end
     end
+    if m.aborting then v = v | (1 << (8 * i + 7)) end   -- ABRQx until it empties
   end
-  if free == nil then
-    -- All three pending: CODE is the lowest priority one (the highest
-    -- identifier), and LOW marks it.
-    local key = function(i) local t = self.mb[i].tir; return (t & 4 ~= 0) and (t >> 3) or ((t >> 21) << 18) end
-    low = 0
-    for i = 1, 2 do if key(i) > key(low) then low = i end end
-    v = v | (low << 24) | (1 << (29 + low))
-  else v = v | (free << 24) end
+  -- LOWx: more than one pending, x the lowest priority of them. CODE: the
+  -- next free mailbox, or with none free the lowest priority one (RM0090
+  -- 32.9.2).
+  if npend > 1 then v = v | (1 << (29 + low)) end
+  v = v | ((free or low) << 24)
   return v
 end
 function can.read(self, dev, offset, size)
@@ -1594,8 +1642,7 @@ function can.read(self, dev, offset, size)
   elseif w == 0x008 then v = can_tsr(self)
   elseif w == 0x00c or w == 0x010 then
     local f = (w - 0x00c) >> 2
-    local n = #self.fifo[f]
-    v = n | (n == 3 and 8 or 0) | (self.fovr[f] and 16 or 0)
+    v = #self.fifo[f] | (self.full[f] and 8 or 0) | (self.fovr[f] and 16 or 0)
   elseif w == 0x014 then v = self.ier
   elseif w == 0x018 then v = self.esr
   elseif w == 0x01c then v = self.btr
@@ -1635,19 +1682,37 @@ function can.write(self, dev, offset, size, value)
     local v = merge(0, offset, size, value)
     for i = 0, 2 do
       local sh = 8 * i
-      if v >> sh & 1 ~= 0 then self.tsr = self.tsr & ~(0xf << sh) end
+      -- RQCP, TXOK, ALST and TERR are each rc_w1; clearing RQCP clears
+      -- the other three (RM0090 32.9.2).
+      local c = v >> sh & 0xf
+      if c & 1 ~= 0 then c = 0xf end
+      self.tsr = self.tsr & ~(c << sh)
       local m = self.mb[i]
-      -- ABRQ: only a frame not yet offered to the bus can be taken back.
-      if v >> (sh + 7) & 1 ~= 0 and m.pending and not m.offered then
-        m.pending = false
-        m.tir = m.tir & ~1
-        self.tsr = (self.tsr & ~(0xf << sh)) | (1 << sh)
+      -- ABRQ (no effect on a mailbox not pending): a frame not yet offered
+      -- is taken back at once; one offered, by the port -- its
+      -- confirmation completes the abort (withdrawn) or the transmission
+      -- (on the bus already). No link: at once.
+      if v >> (sh + 7) & 1 ~= 0 and m.pending and not m.aborting then
+        local now = not m.offered
+        if m.offered then
+          m.aborting = true
+          if not dev:can_abort(mb_tag(self, i)) then
+            now = true
+            m.offered, m.aborting = false, false
+            self.gen[i] = (self.gen[i] + 1) % 64
+          end
+        end
+        if now then
+          m.pending = false
+          m.tir = m.tir & ~1
+          self.tsr = (self.tsr & ~(0xf << sh)) | (1 << sh)
+        end
       end
     end
   elseif w == 0x00c or w == 0x010 then
     local f = (w - 0x00c) >> 2
     local v = merge(0, offset, size, value)
-    if v & 8 ~= 0 then end                -- FULL clears itself with the FIFO
+    if v & 8 ~= 0 then self.full[f] = false end
     if v & 16 ~= 0 then self.fovr[f] = false end
     if v & 32 ~= 0 and #self.fifo[f] > 0 then table.remove(self.fifo[f], 1) end
   elseif w == 0x014 then self.ier = merge(self.ier, offset, size, value) & 0x38f7f
@@ -1661,7 +1726,11 @@ function can.write(self, dev, offset, size, value)
     if not m.pending then
       if r == 0 then
         m.tir = merge(m.tir, offset, size, value)
-        if m.tir & 1 ~= 0 then m.pending, m.offered = true, false end
+        if m.tir & 1 ~= 0 then
+          -- TXRQ clears the mailbox's RQCP and with it TXOK, ALST, TERR.
+          m.pending, m.offered = true, false
+          self.tsr = self.tsr & ~(0xf << (8 * i))
+        end
       elseif r == 4 then m.tdtr = merge(m.tdtr, offset, size, value) & 0xffff810f
       elseif r == 8 then m.tdlr = merge(m.tdlr, offset, size, value)
       else m.tdhr = merge(m.tdhr, offset, size, value) end
