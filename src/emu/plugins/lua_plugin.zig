@@ -380,6 +380,59 @@ pub const Script = struct {
         return loadWith(gpa, io, path, log_out, limits, diag, null, true);
     }
 
+    /// Load a scripted peer's script (linkpeer.zig): a plugin, in a state
+    /// where no host address can be seen -- `tostring`, `print` and
+    /// `string.format` give a table, function, userdata or thread as its
+    /// type's name (its `__tostring` or `__name` if it has one), and `%p`
+    /// is an error. A linked set's run must not depend on where the host
+    /// put a table.
+    pub fn loadPeer(gpa: Allocator, io: std.Io, path: []const u8, log_out: ?*std.Io.Writer, limits: Limits, diag: *Diagnostic) LoadError!*Script {
+        var dummy: u8 = 0;
+        return loadWith(gpa, io, path, log_out, limits, diag, .{ .ctx = &dummy, .func = hostBlind }, true);
+    }
+
+    const host_blind_lua =
+        \\local type, rawtostring, getmetatable, rawget, rawprint = type, tostring, getmetatable, rawget, print
+        \\local fmt, find, gsub, error = string.format, string.find, string.gsub, error
+        \\local pack, unpack = table.pack, table.unpack
+        \\local opaque = { table = true, ["function"] = true, userdata = true, thread = true }
+        \\local function str(v)
+        \\  local t = type(v)
+        \\  if not opaque[t] then return rawtostring(v) end
+        \\  local mt = getmetatable(v)
+        \\  if type(mt) == "table" then
+        \\    if rawget(mt, "__tostring") ~= nil then return rawtostring(v) end
+        \\    local n = rawget(mt, "__name")
+        \\    if type(n) == "string" then return n end
+        \\  end
+        \\  return t
+        \\end
+        \\tostring = str
+        \\print = function(...)
+        \\  local a = pack(...)
+        \\  for i = 1, a.n do a[i] = str(a[i]) end
+        \\  rawprint(unpack(a, 1, a.n))
+        \\end
+        \\string.format = function(f, ...)
+        \\  if type(f) == "string" then
+        \\    local plain = gsub(f, "%%%%", "")
+        \\    if find(plain, "%%[-+ #0-9.]*p") then
+        \\      error("string.format: %p is a host address, which a scripted peer may not see", 2)
+        \\    end
+        \\  end
+        \\  local a = pack(...)
+        \\  for i = 1, a.n do
+        \\    if opaque[type(a[i])] then a[i] = str(a[i]) end
+        \\  end
+        \\  return fmt(f, unpack(a, 1, a.n))
+        \\end
+    ;
+
+    fn hostBlind(_: *anyopaque, L: *State) void {
+        if (c.luaL_loadbufferx(L, host_blind_lua.ptr, host_blind_lua.len, "=peer", "t") != c.LUA_OK) _ = c.lua_error(L);
+        c.lua_callk(L, 0, 0, 0, null);
+    }
+
     /// Load an analysis script (`emu --script`): the same sandbox and the
     /// same budgets, but the chunk returns nothing and `install` puts the
     /// host's globals in place first.
@@ -2359,6 +2412,8 @@ fn devSchedule(L0: ?*State) callconv(.c) c_int {
     const key = c.luaL_checkinteger(L, 2);
     const deadline = c.luaL_checkinteger(L, 3);
     if (key < 0 or key >= device.MAX_TIMER_KEYS) return c.luaL_argerror(L, 2, "timer key must be 0 to 15");
+    if (d.inst.host.reserved_timer_key) |r| if (key == r)
+        return c.luaL_argerror(L, 2, "this timer key is the link's (the tick that says something arrived): a scripted peer's timers are 0 to 14");
     d.inst.scheduleKeyed(@intCast(key), @bitCast(deadline));
     return 0;
 }

@@ -42,7 +42,7 @@ pub const rx_key: u32 = device.MAX_TIMER_KEYS - 1;
 /// armed for now or the past, again and again).
 const max_events_at_once = 100_000;
 
-const state_magic = "LBPEER\x00\x01";
+const state_magic = "LBPEER\x00\x02";
 
 pub const Error = error{PeerFailed} || Allocator.Error;
 
@@ -75,6 +75,9 @@ pub const Peer = struct {
     /// SHA-256 of the script's text: what its link logs and snapshots are
     /// checked against.
     hash: [32]u8,
+    /// SHA-256 of the script's hash, the model's name and its arguments:
+    /// what a saved state is this peer's by.
+    made_of: [32]u8,
 
     /// Load `path` (why not in `diag`). The instance is made by `start`,
     /// once the set has joined the peer's ends to their links.
@@ -84,7 +87,7 @@ pub const Peer = struct {
             return error.PeerFailed;
         };
         defer gpa.free(text);
-        const script = lua.Script.load(gpa, io, path, log_out, .{}, diag) catch |e| switch (e) {
+        const script = lua.Script.loadPeer(gpa, io, path, log_out, .{}, diag) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.PeerFailed,
         };
@@ -104,7 +107,14 @@ pub const Peer = struct {
             .script = script,
             .host = undefined,
             .hash = emu.snapfile.sha256(text),
+            .made_of = undefined,
         };
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(&self.hash);
+        h.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, model.len)));
+        h.update(model);
+        h.update(args_json);
+        self.made_of = h.finalResult();
         self.clock_src = &self.now;
         self.host = .{
             .log_out = log_out,
@@ -113,6 +123,7 @@ pub const Peer = struct {
             .clock = &self.clock_src,
             .instance_name = name,
             .failure = &self.failure,
+            .reserved_timer_key = rx_key,
         };
         return self;
     }
@@ -215,6 +226,7 @@ pub const Peer = struct {
         errdefer out.deinit(gpa);
         try out.appendSlice(gpa, state_magic);
         try out.appendSlice(gpa, &self.hash);
+        try out.appendSlice(gpa, &self.made_of);
         try putInt(&out, gpa, self.now);
         try putInt(&out, gpa, self.events);
         try putOpt(&out, gpa, inst.timers.plain);
@@ -227,13 +239,17 @@ pub const Peer = struct {
         return out.toOwnedSlice(gpa);
     }
 
-    const head_len = state_magic.len + 32 + 8 + 8 + 9 * (1 + device.MAX_TIMER_KEYS) + 8;
+    const head_len = state_magic.len + 32 + 32 + 8 + 8 + 9 * (1 + device.MAX_TIMER_KEYS) + 8;
 
     /// Is `state` this peer's (`save`'s, of this script)? Null if so; else
     /// why not.
     pub fn checkState(self: *const Peer, state: []const u8) ?[]const u8 {
         if (state.len < head_len or !std.mem.eql(u8, state[0..state_magic.len], state_magic)) return "its saved state is not a scripted peer's";
         if (!std.mem.eql(u8, state[state_magic.len..][0..32], &self.hash)) return "the peer's script differs from the one the snapshot was taken on";
+        if (!std.mem.eql(u8, state[state_magic.len + 32 ..][0..32], &self.made_of)) return "the peer's \"model\" or \"args\" differ from the ones the snapshot was taken with";
+        // A timer flag or a count no peer writes.
+        var k: usize = state_magic.len + 64 + 16;
+        while (k < head_len - 8) : (k += 9) if (state[k] > 1) return "its saved state is corrupt";
         const n = std.mem.readInt(u64, state[head_len - 8 ..][0..8], .little);
         if (n > (state.len - head_len) / 8) return "its saved state is cut short";
         const at = head_len + @as(usize, @intCast(n)) * 8;
@@ -245,7 +261,7 @@ pub const Peer = struct {
     /// Put `state` (checked by `checkState`) back.
     pub fn restore(self: *Peer, state: []const u8) (device.RestoreError || Allocator.Error)!void {
         const inst = self.inst.?;
-        var at: usize = state_magic.len + 32;
+        var at: usize = state_magic.len + 64;
         const now = takeInt(state, &at);
         const events = takeInt(state, &at);
         var timers: device.Timers = .{};
@@ -306,6 +322,8 @@ const counter_lua =
     \\    self.ticks = self.ticks + 1
     \\    self.log = self.log .. "t" .. now .. " "
     \\    dev:schedule(0, now + 300)
+    \\  elseif key == 2 then
+    \\    dev:schedule(15, now + 1)
     \\  elseif key == 1 then
     \\    dev:schedule(1, now)
     \\  end
@@ -391,8 +409,8 @@ test "a scripted peer: saved between events and restored into a fresh one, it go
     var log_b: Io.Writer.Allocating = .init(gpa);
     defer log_b.deinit();
     var buf2: [256]u8 = undefined;
-    // Another first tick: everything it holds comes from the state.
-    const b = try testPeer(gpa, &tmp, &buf2, &log_b.writer, "{\"first\": 77}");
+    // The same script, model and arguments: what a saved state is checked by.
+    const b = try testPeer(gpa, &tmp, &buf2, &log_b.writer, "{\"first\": 100}");
     defer b.destroy();
     try testing.expectEqual(@as(?[]const u8, null), b.checkState(state));
     try b.restore(state);
@@ -402,6 +420,18 @@ test "a scripted peer: saved between events and restored into a fresh one, it go
     try testing.expectEqualStrings(lastLog(&log_a), lastLog(&log_b));
     try testing.expectEqualStrings("t100 r250 t400 t700 r900 t1000 t1300 t1600 t1900 ", lastLog(&log_b));
     try testing.expectEqual(a.events, b.events);
+
+    // Other arguments, or another model of the same script: not its state.
+    var log_c: Io.Writer.Allocating = .init(gpa);
+    defer log_c.deinit();
+    var buf3: [256]u8 = undefined;
+    const other_args = try testPeer(gpa, &tmp, &buf3, &log_c.writer, "{\"first\": 77}");
+    defer other_args.destroy();
+    try testing.expect(std.mem.indexOf(u8, other_args.checkState(state).?, "\"model\" or \"args\"") != null);
+    var d: lua.Diagnostic = .{};
+    const other_model = try Peer.create(gpa, testing.io, "p", b.path, "other", "{\"first\": 100}", null, &d);
+    defer other_model.destroy();
+    try testing.expect(std.mem.indexOf(u8, other_model.checkState(state).?, "\"model\" or \"args\"") != null);
 
     // Cut short, and of another script.
     try testing.expect(b.checkState(state[0 .. state.len - 1]) != null);
@@ -421,6 +451,10 @@ test "a scripted peer whose timer never advances is stopped, saying so; a model 
     defer log.deinit();
     const p = try testPeer(gpa, &tmp, &buf, &log.writer, "{\"first\": 100}");
     defer p.destroy();
+    // Key 15 is the link's: a script that arms it is told so.
+    p.inst.?.backend.vtable.tick(p.inst.?.backend.ctx, 2, 10);
+    try testing.expect(std.mem.indexOf(u8, p.failure.message().?, "the link's") != null);
+    p.failure = .{};
     // Key 1 arms itself for now.
     p.inst.?.scheduleKeyed(1, 50);
     p.runUntil(1000);

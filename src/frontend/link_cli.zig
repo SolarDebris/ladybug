@@ -337,6 +337,10 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             },
         };
         const img = &image.?;
+        if (o.max_time) |mt| if (mt < img.now_ns) {
+            try err.print("ladybug link: --max-time {d} ns is before the snapshot's time, {d} ns: a set does not run backwards\n", .{ mt, img.now_ns });
+            return EXIT_USAGE;
+        };
         // The logs and pcaps this run writes must go on from the saved
         // run's: checked before anything is restored.
         if (missingLog(set, img, o.link_log.len > 0)) |what| {

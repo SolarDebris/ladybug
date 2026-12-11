@@ -29,7 +29,8 @@ then
   replay    each member alone from its link log (`--replay-member`): the
             machine's trace and state, the peer's log and events, as in
             the set
-  snapshot  the set cut at three times in the traffic (`--max-time T
+  snapshot  the set cut at three times in the traffic and 1 ns before
+            its end (`--max-time T
             --snapshot-out`, then `--restore`): the two traces in a row
             are the uncut trace; logs, pcap, console, the peer's log and
             events, the machine's state, the uncut run's
@@ -42,7 +43,13 @@ then
             peers on an Ethernet link exchange a frame at its wire time. A
             script whose tick raises stops the set at that boundary: exit
             3 with the script's message, the member `stopped` with its
-            `error`
+            `error`. A snapshot restored under other `args` or another
+            `model` of the same script: exit 3; `--restore` with a
+            `--max-time` before the snapshot: exit 2. `dev:schedule(15,
+            t)` (the link's key) and `%p` are errors
+  blind     a script that prints tables, functions and `dev` -- by
+            `tostring`, `print` and `string.format` -- logs their types'
+            names, the same in two runs: no host address reaches a peer
 
 Exits 77 (skip) without clang/ld.lld (the pinger); without
 io/stm32f407-can (firmware/build_io.sh f407can) it runs the rest, then
@@ -180,7 +187,8 @@ def part_case(lb, work, case: Case, want_console: str, want_peer: list[str]):
                                                                        for m in js["members"]]}, d) if t < end - q]
     if not check(len(fl) >= 3, f"traffic to cut in ({len(fl)} bytes or frames in flight)"):
         return js, d
-    cuts = [fl[len(fl) // 4], -(-fl[len(fl) // 2] // q) * q, fl[3 * len(fl) // 4]]
+    # ... and one in the last slice, the machine stopped and not yet seen.
+    cuts = [fl[len(fl) // 4], -(-fl[len(fl) // 2] // q) * q, fl[3 * len(fl) // 4], end - 1]
     snaps = []
     for i, t in enumerate(cuts):
         snap = os.path.join(work, f"{case.name}-cut{i}.lblink")
@@ -285,6 +293,33 @@ end
     check(outs[0] == ("[p] 60 bytes at 14440\n", "[q] 60 bytes at 7720\n", 2, 1) and outs[1] == outs[0],
           f"two peers on an Ethernet link: the frame arrives after its wire time, its echo after two, in either slice ({outs})")
 
+    # No host address reaches a peer: what it prints of a table, a
+    # function or its dev is the type's name (or its own __tostring).
+    blind = script("blind.lua", model + """function peer.create(dev, args)
+  local mine = setmetatable({}, { __tostring = function() return "mine" end })
+  dev:log(tostring({}) .. " " .. tostring(print) .. " " .. string.format("%s %5s %d%%", {}, mine, 7))
+  print({}, 7, mine, peer.create, ("%s"):format(dev) == tostring(dev))
+  return {}
+end
+""" + ret)
+    lf = link_file(os.path.join(w, "blind.json"), {"p": {"script": blind}}, [])
+    outs = []
+    for _ in range(2):
+        r = run([lb, "link", lf, "--max-time", "1ms", "--json"], 60)
+        try:
+            outs.append(members(json.loads(r.stdout))["p"]["console"])
+        except (ValueError, KeyError):
+            outs.append(r.stderr.decode()[-200:])
+    check(outs[0] == "[p] table function table  mine 7%\n[p] table 7 mine function true\n" and outs[1] == outs[0],
+          f"blind: tables and functions print as their types' names, the same twice ({outs})")
+    for what, body, word in (
+        ("%p", "dev:log(string.format('%5p', {}))", "host address"),
+        ("dev:schedule(15, t), the link's key", "dev:schedule(15, 100)", "the link's"),
+    ):
+        bad = script("bad2.lua", model + "function peer.create(dev, args) " + body + " return {} end\n" + ret)
+        r = run([lb, "link", link_file(os.path.join(w, "bad2.json"), {"p": {"script": bad}}, []), "--max-time", "1ms"], 60)
+        check(r.returncode == 3 and word in r.stderr.decode(), f"{what}: an error, exit 3 (exit {r.returncode}: {r.stderr.decode().strip()[-160:]})")
+
     # A tick that raises: the set stops at that boundary, exit 3.
     lf = link_file(os.path.join(w, "later.json"), {"a": a, "p": {"script": later}}, link, stop="a")
     r = run([lb, "link", lf, "--json", "--max-time", "20ms"], 60)
@@ -311,6 +346,16 @@ end
         r = run([lb, "link", lf, "--restore", snaps[0]], 60)
         check(r.returncode == 3 and "script differs" in r.stderr.decode() and not r.stdout,
               f"a snapshot restored with the peer's script changed: exit 3 (exit {r.returncode}: {r.stderr.decode().strip()[-200:]})")
+        for what, peer in (("other args", {"script": PONG, "args": {"think_ns": 60000}}),
+                           ("no args (the default is not what was given)", {"script": PONG})):
+            mem[uart.peer] = peer
+            lf = link_file(os.path.join(w, "args.json"), mem, uart.links, stop=uart.machine)
+            r = run([lb, "link", lf, "--restore", snaps[0]], 60)
+            check(r.returncode == 3 and "\"model\" or \"args\"" in r.stderr.decode() and not r.stdout,
+                  f"a snapshot restored with {what}: exit 3 (exit {r.returncode}: {r.stderr.decode().strip()[-200:]})")
+        r = run([lb, "link", os.path.join(work, "uart-full", "link.json"), "--restore", snaps[0], "--max-time", "1000"], 60)
+        check(r.returncode == 2 and "before the snapshot's time" in r.stderr.decode() and not r.stdout,
+              f"--restore with a --max-time before the snapshot: exit 2 (exit {r.returncode}: {r.stderr.decode().strip()[-160:]})")
         mem[uart.peer] = lc.member(lc.LM3S, imgs["pong"])
         lf = link_file(os.path.join(w, "machine.json"), mem, [{"kind": "uart", "ends": ["a:uart1", "p:uart1"], "baud": 115200}], stop=uart.machine)
         r = run([lb, "link", lf, "--restore", snaps[0]], 60)
