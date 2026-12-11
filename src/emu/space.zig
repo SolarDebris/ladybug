@@ -1147,7 +1147,11 @@ pub const AddressSpace = struct {
                         m.write(pc, addr, value);
                         return 0;
                     }
-                    return m.read(pc, addr, size, &sh.input);
+                    // A model's value is the register's; the access
+                    // sees its own width of it, as a device read does
+                    // (a 7-bit `bitextract` shifted by 2 under an
+                    // `ldrb` gave the register 0x1fc).
+                    return m.read(pc, addr, size, &sh.input) & sizeMask(size);
                 }
                 if (kind == .write) return 0;
                 sh.stats.fuzz_bytes += size;
@@ -2281,6 +2285,20 @@ test "unmapped accesses follow the policy" {
     // Whatever the policy, fetching from nowhere is fatal.
     s.policy = .log;
     try testing.expectError(AccessError.Unmapped, s.fetch(0x5000_0000, 2, .little));
+}
+
+test "an MMIO model's value wider than its access is cut to the access (PLAN.md M33 FT-13)" {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    var m = mmio_model.Registry.init(testing.allocator);
+    defer m.deinit();
+    s.policy = .fuzz;
+    s.models = &m;
+    // 7 bits shifted by 2 reach bit 8: a byte read sees bits 0..7 only.
+    try m.put(.{ .pc = 0, .addr = 0x4000_0000 }, .{ .bitextract = .{ .bits = 7, .shift = 2 } });
+    s.input.reset(&.{ 0xff, 0xff });
+    try testing.expectEqual(0xfc, try s.load(0x4000_0000, 1, .little));
+    try testing.expectEqual(0x1fc, try s.load(0x4000_0000, 2, .little));
 }
 
 test "hooks see each access before and after, and can inject a read" {

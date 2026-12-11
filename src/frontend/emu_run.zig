@@ -708,6 +708,13 @@ pub const Run = struct {
                 try err.writeAll("ladybug: --sym-flip and --sym-target are one at a time\n");
                 return 2;
             }
+            // The engine has one stop-at address: a search's runs stop on
+            // the target with it, and `--snapshot-at pc=` would take it
+            // over (the target at a block start then not stopped on).
+            if (opts.sym_target.len > 0) if (opts.snapshot_at) |at| if (at == .pc) {
+                try err.writeAll("ladybug: --sym-target and --snapshot-at pc= are one at a time: both stop the run at an address\n");
+                return 2;
+            };
             if (opts.sym_loop_bound) |k| if (k == 0 or k > std.math.maxInt(u32)) {
                 try err.print("ladybug: --sym-loop-bound {d}: expected 1 to {d}\n", .{ k, std.math.maxInt(u32) });
                 return 2;

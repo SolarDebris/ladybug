@@ -34,6 +34,7 @@ const session_mod = @import("../core/session.zig");
 const Session = session_mod.Session;
 const taint = @import("../ir/taint.zig");
 const agent_json = @import("../frontend/agent_json.zig");
+const InputStream = @import("../emu/space.zig").InputStream;
 
 pub const schema = "ladybug.dataflow/1";
 pub const Labels = taint.Labels;
@@ -148,7 +149,13 @@ pub const DataFlow = struct {
     /// The last guest read (an address-space hook), for its value.
     last_read: struct { addr: u64 = 0, value: u64 = 0, valid: bool = false } = .{},
     hooked: bool = false,
-    fuzz_seen: usize = 0,
+    /// The fuzz input's takes by an unmapped access or an MMIO model since
+    /// the last guest read (`InputStream.watch`): that read's own bytes.
+    /// A bit-band window's, the interrupt trigger's, an injection's or a
+    /// device's takes are no read's value and label nothing (as
+    /// src/analysis/solve.zig attributes them, PLAN.md M33 FT-13).
+    takes: std.ArrayList(InputStream.Take) = .empty,
+    watching: bool = false,
     /// Console bytes delivered before the query, so a label's offset is
     /// the byte's index in everything the firmware read.
     console_base: u64 = 0,
@@ -170,6 +177,7 @@ pub const DataFlow = struct {
         self.branches.deinit(self.gpa);
         self.labels.deinit(self.gpa);
         self.pending.deinit(self.gpa);
+        self.takes.deinit(self.gpa);
         self.by_reg.deinit(self.gpa);
         self.mem.deinit(self.gpa);
         self.decisions.deinit(self.gpa);
@@ -225,7 +233,11 @@ pub const DataFlow = struct {
         const sp = &self.s.sys.space;
         self.console_seen = sp.console_in.pos;
         self.console_base = 0;
-        self.fuzz_seen = sp.input.pos;
+        self.takes.clearRetainingCapacity();
+        if (self.has_fuzz) {
+            sp.input.watch = .{ .ctx = self, .took = took };
+            self.watching = true;
+        }
         self.started = self.s.retired();
         // Memory sources: labelled now.
         for (self.specs.items) |spec| switch (spec) {
@@ -255,6 +267,10 @@ pub const DataFlow = struct {
     pub fn detach(self: *DataFlow) void {
         if (!self.attached) return;
         self.s.setTaint(null);
+        if (self.watching) {
+            self.s.sys.space.input.watch = null;
+            self.watching = false;
+        }
         if (self.hooked) {
             const hooks = &self.s.sys.space.hooks;
             for (hooks.items, 0..) |h, i| if (h.ctx == @as(?*anyopaque, self) and h.func == &onAccess) {
@@ -265,6 +281,16 @@ pub const DataFlow = struct {
             self.hooked = false;
         }
         self.attached = false;
+    }
+
+    /// The fuzz input was taken: an unmapped access's or a model's bytes
+    /// are the next guest read's.
+    fn took(ctx: *anyopaque, t: InputStream.Take) void {
+        const self: *DataFlow = @ptrCast(@alignCast(ctx));
+        switch (t.by) {
+            .access, .model => self.takes.append(self.gpa, t) catch {},
+            .bitband, .device, .irq, .inject => {},
+        }
     }
 
     /// Every access: has the console input moved (a byte taken), and what
@@ -323,7 +349,6 @@ pub const DataFlow = struct {
 
     fn readLabels(ctx: *anyopaque, addr: u64, n: u8) Labels {
         const self: *DataFlow = @ptrCast(@alignCast(ctx));
-        const sp = &self.s.sys.space;
         var l: Labels = 0;
         const device = self.isDevice(addr);
         const none = !device and self.unmapped(addr);
@@ -345,15 +370,11 @@ pub const DataFlow = struct {
             }
         }
         self.last_read.valid = false;
-        const fpos = sp.input.pos;
-        if (fpos < self.fuzz_seen) self.fuzz_seen = fpos;
-        if (fpos > self.fuzz_seen) {
-            if (self.has_fuzz) {
-                var i = self.fuzz_seen;
-                while (i < fpos) : (i += 1) l |= self.newLabel(.{ .kind = .fuzz, .addr = addr, .offset = i, .pc = self.tracker.pc, .at = self.s.retired() });
-            }
-            self.fuzz_seen = fpos;
+        for (self.takes.items) |t| {
+            var i = t.pos;
+            while (i < t.pos + t.len) : (i += 1) l |= self.newLabel(.{ .kind = .fuzz, .addr = addr, .offset = i, .pc = self.tracker.pc, .at = self.s.retired() });
         }
+        self.takes.clearRetainingCapacity();
         if (device or none) {
             for (self.specs.items) |spec| switch (spec) {
                 .mmio => |m| if (addr < m.addr + m.len and m.addr < addr + n) {
@@ -744,4 +765,46 @@ test "source specs parse and print back" {
     var w = Io.Writer.fixed(&buf);
     try r.format(&w);
     try testing.expectEqualStrings("mem:0x20000000+64:bytes", w.buffered());
+}
+
+test "a bit-band store's read of its unmapped target labels nothing; the next load is labelled with its own byte (PLAN.md M33 FT-13)" {
+    // As solve.zig's test of the same shape: the window's read-modify-write
+    // takes fuzz[0..4], the `ldrb` fuzz[4]; the compare's sources are
+    // fuzz[4] alone (they were fuzz[0..5]).
+    // 0x100 ldr r5, =0x42000000; movs r4, #1; str r4, [r5]
+    // 0x106 ldr r3, =0x40000004; ldrb r0, [r3]; cmp r0, #0x41; beq 0x112
+    const hw = [_]u16{ 0x4D04, 0x2401, 0x602C, 0x4B04, 0x7818, 0x2841, 0xD001, 0xE7FE, 0xBF00, 0xE7FE, 0x0000, 0x4200, 0x0004, 0x4000 };
+    var code: [hw.len * 2]u8 = undefined;
+    for (hw, 0..) |h, i| std.mem.writeInt(u16, code[2 * i ..][0..2], h, .little);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    var flash: [0x200]u8 = @splat(0);
+    @memcpy(flash[0x100..][0..code.len], &code);
+    std.mem.writeInt(u32, flash[0..4], 0x2000_1000, .little);
+    std.mem.writeInt(u32, flash[4..8], 0x101, .little);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fw.bin", .data = &flash });
+    const img_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/fw.bin", .{tmp.sub_path});
+    defer gpa.free(img_path);
+    var d = session_mod.Diagnostic{};
+    const s = try Session.create(gpa, testing.io, .{
+        .machine_path = "df.json",
+        .machine_text = "{\"name\": \"t\", \"arch\": \"armv7m\", \"cpu\": \"cortex-m3\", \"memory\": [{\"name\": \"flash\", \"kind\": \"rom\", \"base\": \"0x0\", \"size\": \"0x10000\"}, {\"name\": \"ram\", \"kind\": \"ram\", \"base\": \"0x20000000\", \"size\": \"0x10000\"}], \"flash\": \"flash\", \"vector_table\": \"0x0\", \"unmapped\": \"fuzz\"}",
+        .image_path = img_path,
+    }, &d);
+    defer s.destroy();
+    const input = [_]u8{0} ** 8;
+    s.sys.space.input.setFuzz(&input);
+    try testing.expect(s.boot() == null);
+    var f = DataFlow.init(gpa, s);
+    defer f.deinit();
+    try f.addSource(.fuzz);
+    try f.attach();
+    _ = try s.run(20);
+    f.detach();
+    const dec = f.decisions.get(0x10c) orelse return error.NoDecision;
+    var offsets: std.ArrayList(u64) = .empty;
+    defer offsets.deinit(gpa);
+    for (f.labels.items, 0..) |l, i| if (dec.labels & (@as(Labels, 1) << @intCast(i)) != 0) try offsets.append(gpa, l.offset);
+    try testing.expectEqualSlices(u64, &.{4}, offsets.items);
 }
