@@ -9819,6 +9819,21 @@ and are kept, so they have gaps.
   linkset.zig's unit tests. Not done: error
   frames and counters, bus-off, CAN FD, CAN2, TXFP, aborting a frame
   already offered, a scripted CAN peer (FT-12's later stage).
+  *CAN's merge gate and proofreading (2026-12-10, Debug of 371dd90 against
+  926b61c's ReleaseFast):* link-uart, link-eth, link-can, library, io and
+  every trace passed; python failed once on
+  test_diff.py::test_console_input_agrees_with_qemu (UART0 FR at pc 0x1d8,
+  r1 0xc0 against QEMU's 0x90) and passed 3 of 3 reruns -- the CAN diff
+  touches no console path: a finding, the test's agreement with QEMU
+  depends on when QEMU's host side takes the input (to be made exact or
+  the input timed in guest time). Proofreading held: the arbitration key
+  (standard over extended, data over remote), stuffing, ACK independent
+  of filters, the loser receiving, no self-reception, the 16-bit list
+  order (firmware and model both right), TXFP's default, no slice
+  dependence in six quanta at three clocks. Found, a fix in hand: the
+  link transmits a sender's frame whatever its mode (off, reset, silent),
+  no withdraw or abort; the slices unit test's events out of time order;
+  TSR LOW/FULL/rc_w1 and unused data bytes carried by short frames.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
