@@ -110,16 +110,46 @@ def test_console_input_reaches_both_sides(tmp_path):
 def test_console_input_agrees_with_qemu(tmp_path):
     """With a byte held and the FIFO off, QEMU's PL011 sets FR.RXFF (its
     FIFO is one deep): the model did not, and the app parted from QEMU at
-    its first FR read (instruction 57, 0xc0 against 0x80; M32 RW-1)."""
+    its first FR read (instruction 57, 0xc0 against 0x80; M32 RW-1).
+
+    It held only while QEMU's main loop delivered the input before the
+    vCPU got there: on a loaded host QEMU's FR read 0x90 (RXFE) at
+    instruction 57, or at 217 after a DR read whose next byte had not come
+    (M33 SP). The diff now starts QEMU only once the input is held, and
+    held where a DR read takes the next byte in guest time, so this is
+    exact on any host: `console_held` says all 8 bytes were."""
     _need_qemu()
     from ladybug import diff
 
     app, machine = _bdiff_app(tmp_path)
     cin = tmp_path / "in.txt"
     cin.write_text("S 3 7\nQ\n")
-    obj = diff.diff(app, "qemu-m:lm3s6965evb", machine=machine, max_insns=20000, timeout=60, ladybug=LB,
-                    console_in=str(cin))
+    _agrees(diff.diff(app, "qemu-m:lm3s6965evb", machine=machine, max_insns=20000, timeout=60, ladybug=LB,
+                      console_in=str(cin)), held=8)
+
+
+def test_console_input_with_ctrl_a_agrees_with_qemu(tmp_path):
+    """QEMU's serial input goes through a mux chardev, whose escape
+    character is Ctrl-A: the diff gives it none (-echr 256), so a Ctrl-A in
+    the input reaches the guest as it does ladybug's (with the escape on,
+    QEMU ate it and the newline after it, M33 SP)."""
+    _need_qemu()
+    from ladybug import diff
+
+    app, machine = _bdiff_app(tmp_path)
+    cin = tmp_path / "in.txt"
+    cin.write_bytes(b"S 3 7\n\x01\nQ\n")
+    _agrees(diff.diff(app, "qemu-m:lm3s6965evb", machine=machine, max_insns=20000, timeout=60, ladybug=LB,
+                      console_in=str(cin)), held=10)
+
+
+def _agrees(obj, held):
     assert obj["error"] is None, obj["error"]
     assert not obj["diverged"], obj["divergence"] and (obj["divergence"]["index"], obj["divergence"]["differing"],
                                                        obj["divergence"]["ladybug"]["line"][:80],
                                                        obj["divergence"]["reference"]["line"][:80])
+    assert obj["reference"]["console_held"] == held
+    # The whole program, to the loop after `Q` (ladybug calls it a halt;
+    # QEMU spins in it to max-insns).
+    assert obj["ended"] == "ladybug" and obj["ladybug"]["stop"].startswith("halt"), obj["ladybug"]["stop"]
+    assert obj["compared"] == obj["ladybug"]["insns"]

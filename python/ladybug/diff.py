@@ -260,13 +260,23 @@ def qemu_m_trace(board: str, image: str, max_insns: int, out: str, timeout: floa
                 return
 
     chardev = f"file,id=uart0,path={serial}"
+    held = None
     if console_in:
-        chardev += f",input-path={os.path.abspath(console_in)}"
+        chardev += f",input-path={os.path.abspath(console_in)},mux=on"
+        # Abstract: a socket's path is short (108 bytes) and a workdir's
+        # need not be.
+        qmp = f"ladybug-diff-{os.getpid()}-{os.urandom(4).hex()}"
     with Q.Stream(wd, serial, timeout, DONE_RE) as s:
         cmd = ["qemu-system-arm", "-M", board, "-display", "none", "-monitor", "none", "-chardev", chardev,
                "-serial", "chardev:uart0", "-kernel", os.path.abspath(image)] + \
             Q.trace_args("cpu,exec,nochain,int", s.fifo)
+        if console_in:
+            # Stopped until the input is in (see _console_ready); 256 is no
+            # byte, so the mux's escape character (Ctrl-A) is input too.
+            cmd += ["-S", "-echr", "256", "-qmp", f"unix:{qmp},abstract=on,server=on,wait=off"]
         s.start(cmd)
+        if console_in:
+            held = _console_ready(s.p, console_in, qmp, time.time() + min(timeout, 60))
         last = time.time()
         buf = ""
         for chunk in s.chunks(lambda: tracer.done or time.time() - last > idle):
@@ -296,7 +306,84 @@ def qemu_m_trace(board: str, image: str, max_insns: int, out: str, timeout: floa
         lines.append(O._line(prev[0], prev[1]))
     with open(out, "w", encoding="latin-1") as f:
         f.write("".join(x + "\n" for x in lines))
-    return {"command": cmd, "stop": stop}
+    r = {"command": cmd, "stop": stop}
+    if held is not None:
+        r["console_held"] = held
+    return r
+
+
+# The bytes QEMU's mux chardev holds for its frontend (char-mux.h's
+# MUX_BUFFER_SIZE), and the one the PL011's one-deep FIFO takes beside them.
+MUX_BUFFER = 32
+CONSOLE_HELD = MUX_BUFFER + 1
+
+
+def _console_ready(p, console_in: str, qmp: str, deadline: float) -> int:
+    """Start a QEMU held at -S once its console input is where the guest
+    reads it in guest time, as ladybug's UART has it (every byte waiting
+    from reset, the next ready the instant DR is read): returns the bytes
+    held, min(file size, CONSOLE_HELD).
+
+    A file chardev's input reaches the PL011 from QEMU's main loop, on host
+    time: a vCPU that ran ahead of it found FR.RXFE still set, at the first
+    FR read or after a DR read whose next byte had not come, and the trace
+    parted from ladybug's by how loaded the host was (M33 SP). Through a mux
+    (mux=on) the PL011 takes the first byte and the mux buffers the next 32;
+    a DR read's qemu_chr_fe_accept_input then hands it the next byte inside
+    the read (mux_chr_accept_input), on the vCPU. Past those 33 bytes the
+    mux refills from the file on the main loop again: input longer than
+    CONSOLE_HELD is exact only as far as that."""
+    import socket
+    import time
+
+    path = os.path.realpath(console_in)
+    want = min(os.path.getsize(path), CONSOLE_HELD)
+
+    def pos():
+        # QEMU's read offset in the input file (Linux's fdinfo).
+        try:
+            for fd in os.listdir(f"/proc/{p.pid}/fd"):
+                try:
+                    if os.readlink(f"/proc/{p.pid}/fd/{fd}") == path:
+                        with open(f"/proc/{p.pid}/fdinfo/{fd}", encoding="ascii") as f:
+                            return int(re.search(r"^pos:\s*(\d+)", f.read(), re.M).group(1))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return None
+
+    while True:
+        if p.poll() is not None:
+            raise DiffError(f"QEMU exited ({p.returncode}) before its console input was read")
+        n = pos()
+        if n is not None and n >= want:
+            break
+        if time.time() > deadline:
+            raise DiffError(f"QEMU took {n or 0} of the {want} console input bytes it holds before the "
+                            "guest starts, and no more")
+        time.sleep(0.01)
+    with socket.socket(socket.AF_UNIX) as c:
+        while True:
+            try:
+                c.connect("\0" + qmp)
+                break
+            except OSError:
+                if p.poll() is not None or time.time() > deadline:
+                    raise DiffError("QEMU's QMP socket did not open") from None
+                time.sleep(0.01)
+        f = c.makefile("rw", encoding="utf-8")
+        f.readline()  # the greeting
+        for command in ("qmp_capabilities", "cont"):
+            f.write(json.dumps({"execute": command}) + "\n")
+            f.flush()
+            while True:
+                reply = json.loads(f.readline() or "{}")
+                if "event" not in reply:
+                    break
+            if "return" not in reply:
+                raise DiffError(f"QEMU's QMP {command}: {reply}")
+    return want
 
 
 def _qemu_m_main(argv: list[str]) -> int:
@@ -358,8 +445,11 @@ def run_reference(ref: str, image: str, max_insns: int, workdir: str, *, lb: str
             m = json.load(f)
         with open(out, encoding="latin-1") as f:
             lines = trace_lines(f.read())
-        return {"kind": "oracle", "oracle": "oracle_qemu.py", "board": arg or "mps2-an385", "lines": lines,
-                "command": m["command"], "stop": m["stop"]}
+        r = {"kind": "oracle", "oracle": "oracle_qemu.py", "board": arg or "mps2-an385", "lines": lines,
+             "command": m["command"], "stop": m["stop"]}
+        if "console_held" in m:
+            r["console_held"] = m["console_held"]
+        return r
     if kind == "oracle" or kind in PRESET_ORACLES:
         if kind == "oracle":
             script, extra = arg, []
