@@ -308,11 +308,13 @@ ARCHES = {
         oflags=["--mem", "3G", "--qemu-args", "-icount shift=4,sleep=off"],
         lmachine="../machines/mps3-an536.json",
         # t_smp has both cores (QEMU enters a bare ELF on every core at
-        # once). Its trace is not compared: which core QEMU's round-robin
-        # runs first is a race at its start-up (PLAN.md M33 FT-2).
+        # once). Its trace is compared core by core (per_core_diff): which
+        # core QEMU's round-robin runs first is a race at its start-up
+        # (PLAN.md M33 FT-2).
         qemu_test_extra={"t_smp": ["-smp", "2"]},
         lmachines={"t_smp": "../machines/mps3-an536-smp2.json"},
-        trace_skip={"t_smp": "two cores: QEMU's first turn is a start-up race"},
+        otest_flags={"t_smp": ["--per-cpu", "--qemu-args", "-icount shift=4,sleep=off -smp 2"]},
+        per_core={"t_smp": 2},
         # Hyp mode's own prefetch aborts leave a line's state as it was
         # (fold_fetch_faults' `hyp_fetch`).
         hyp_fetch_fold=True),
@@ -543,6 +545,84 @@ def fold_self_test() -> list:
     return bad
 
 
+# The longest wait loop collapse_waits looks for, in instructions.
+WAIT_PERIOD = 16
+
+
+def collapse_waits(lines):
+    """A core's lines with each immediate repeat of a run of up to
+    WAIT_PERIOD lines taken out, and how many repeats that was. A run that
+    repeats with every register the same is a wait loop: nothing in it
+    counts, so how often it goes round is the other core's timing and not
+    the program's state."""
+    out, repeats = [], 0
+    for line in lines:
+        out.append(line)
+        for p in range(1, WAIT_PERIOD + 1):
+            if len(out) >= 2 * p and out[-1] == out[-1 - p] and out[-p:] == out[-2 * p:-p]:
+                del out[-p:]
+                repeats += 1
+                break
+    return out, repeats
+
+
+def per_core_diff(ref, got, cores, whole):
+    """Two cores' traces compared core by core (PLAN.md M33 FT-2's
+    proofreading): (note, ok). Lines end in ` cpu=N`. Each core's own
+    sequence of instructions and register states must be QEMU's; the order
+    of the cores' turns is not compared (QEMU's first turn is a start-up
+    race; what the cores do to each other in order is on the UART), nor is
+    how often a wait loop goes round (collapse_waits). With `whole` (QEMU's
+    run ended by itself) each core's QEMU sequence must be covered to its
+    end, less a last wait loop's part."""
+    def of(lines, c):
+        tag = f" cpu={c}"
+        return collapse_waits([l[:-len(tag)] for l in lines if l.endswith(tag)])
+    parts, waits = [], [0, 0]
+    for c in range(cores):
+        (r, rw), (g, gw) = of(ref, c), of(got, c)
+        waits[0] += rw
+        waits[1] += gw
+        n = min(len(r), len(g))
+        if n == 0:
+            return f"  trace: core {c} produced nothing (QEMU {len(r)} lines, ladybug {len(g)})", False
+        fd = first_diff(r[:n], g[:n])
+        if fd:
+            return f"  trace: DIFF vs ladybug on core {c} at its #{fd[0]} pc={fd[1]} {fd[2]}", False
+        if whole and len(r) - n >= WAIT_PERIOD:
+            return f"  trace: ladybug's core {c} ends {len(r) - n} lines before QEMU's", False
+        parts.append(f"core {c} {n}")
+    return (f"  trace: {', '.join(parts)} insns == ladybug, core by core; not compared: the order of"
+            f" the cores' turns, wait loops' repeats (QEMU {waits[0]}, ladybug {waits[1]})"), True
+
+
+def per_core_self_test() -> list:
+    """What per_core_diff must and must not let through. The failures."""
+    def L(pc, r0, c):
+        return f"pc={pc:08x} r0={r0:08x} cpsr=0000001a cpu={c}"
+    bad = []
+    wait = [L(0x10, 0, 1), L(0x14, 0, 1)]
+    ref = [L(0x100, 1, 0), L(0x104, 2, 0)] + wait * 3 + [L(0x18, 5, 1), L(0x108, 3, 0)]
+    # Another interleaving and another count of the wait loop: the same.
+    got = wait * 5 + [L(0x100, 1, 0), L(0x18, 5, 1), L(0x104, 2, 0), L(0x108, 3, 0)]
+    if not per_core_diff(ref, got, 2, True)[1]:
+        bad.append("another interleaving and wait count is the same")
+    # A register that differs on one core: a difference.
+    if per_core_diff(ref, [x.replace("r0=00000005", "r0=00000006") for x in got], 2, True)[1]:
+        bad.append("a register differing on core 1 is a difference")
+    # A loop that counts is not a wait loop: one turn fewer is a difference.
+    count = [L(0x20, i, 0) for i in range(4)]
+    if per_core_diff(count + wait, count[:2] + count[3:] + wait, 2, True)[1]:
+        bad.append("a counting loop one turn short is a difference")
+    # A core that never ran, or stops early: a difference.
+    if per_core_diff(ref, [x for x in got if x.endswith("cpu=0")], 2, True)[1]:
+        bad.append("a core with no lines is a difference")
+    long = [L(0x200 + 4 * i, i, 0) for i in range(40)] + wait
+    if per_core_diff(long, long[:20] + wait, 2, True)[1]:
+        bad.append("a core ending early is a difference")
+    return bad
+
+
 def first_diff(ref, got):
     import re
     for i, (x, y) in enumerate(zip(ref, got)):
@@ -569,7 +649,7 @@ def main(argv=None):
     ap.add_argument("--self-test", action="store_true",
                     help="only check what the trace fold folds and what it must not")
     args = ap.parse_args(argv)
-    bad = fold_self_test()
+    bad = fold_self_test() + per_core_self_test()
     for b in bad:
         print(f"fold self-test FAILED: {b}")
     if bad or args.self_test:
@@ -628,8 +708,18 @@ def main(argv=None):
                              f"{(lgot.strip().splitlines() or ['(no output)'])[-1]!r})"
             if args.trace and t in TIMING_DEPENDENT and not a.get("exact_time"):
                 tnote = "  trace: skipped (timer-driven: QEMU counts real time)"
-            elif args.trace and t in a.get("trace_skip", {}):
-                tnote += f"  trace: skipped ({a['trace_skip'][t]})"
+            elif args.trace and t in a.get("per_core", {}) and args.ladybug:
+                with tempfile.TemporaryDirectory() as d:
+                    ref = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))
+                    # ladybug gets as many instructions again: its wait
+                    # loops need not go round as often as QEMU's.
+                    with open(os.path.join(d, "l"), "w") as f:
+                        subprocess.run([args.ladybug, "emu", "--machine", args.machine or ladybug_machine(a, t),
+                                        "--trace", "--max-insns", str(2 * len(ref) + 1000), elf],
+                                       stdout=subprocess.DEVNULL, stderr=f, timeout=args.lb_timeout)
+                    got = [l for l in open(os.path.join(d, "l")).read().splitlines() if l.startswith("pc=")]
+                    tnote, same = per_core_diff(ref, got, a["per_core"][t], last.startswith("DONE"))
+                    ok = ok and same
             elif args.trace and a.get("oracle"):
                 with tempfile.TemporaryDirectory() as d:
                     ref = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))

@@ -9170,7 +9170,8 @@ and are kept, so they have gaps.
   schedule can reproduce; and oracle_a32.py reads one core's states
   (a line's state after is the next line's, which at a turn's end is the
   other core's). An oracle that splits by `Trace N:` and tolerates the
-  first turn would make the trace comparable: not done.
+  first turn would make the trace comparable: done in the proofreading
+  below (the skip is gone).
   *Done (2026-12-11), (3)+(4) the active priorities and the GICv2's
   choice.* gic.zig: the list of acknowledged interrupts is gone; `apr`
   (two groups, four words: a GICv2's 128 group priorities, a GICv3's 32)
@@ -9222,6 +9223,59 @@ and are kept, so they have gaps.
   SVC mode and in User mode; UART and trace equal QEMU's) and a unit
   test. Not done: BKPT and the debug exceptions under TGE (no test), and
   nothing in Thumb.
+  *Proofreading (2026-12-11).* Nine findings; each divergence got its
+  test program first, seen to differ, then the fix.
+  (1) HCR.VA was not implemented: **fixed**. As QEMU's EXCP_VSERR
+  (`hypInterrupts`, `vaLine`): below Hyp mode with HCR.AMO, not TGE and
+  CPSR.A clear a set VA is taken as EL1's data abort (DFSR 0x211, LR the
+  next instruction + 8) and is cleared by being taken; ISR.A shows it at
+  EL1 under AMO; it wakes WFI. r52 t_vabt, a unit test. Not done: the
+  AArch64 frontend's HCR_EL2.VSE -- a64/cpu.zig is separate code and
+  delivers no virtual SError at all (the bit is stored); a finding for
+  the a64 item, with no a64 test here. VDFSR's bits are not modelled (the
+  R52 in QEMU reports 0x211 whatever it holds).
+  (2) ICC_BPR1 under ICC_CTLR.CBPR: **fixed** (reads BPR0 + 1 capped at
+  7, a write ignored and BPR1's own value kept). r52 t_bpr.
+  (3) A GICv2 with the Security Extensions, Non-secure view: **fixed**
+  -- GICC_RPR idle is 0xff, GICC_BPR under CBPR reads BPR + 1 and ignores
+  a write. a64 t_gic2s (virt,secure=on, from Non-secure EL2).
+  (4) GICC_AIAR/AEOIR/AHPPIR do not exist in QEMU and GICC/GICV offsets
+  are exact (an access off a register's first byte reads zero and writes
+  nothing): **fixed**. v7a t_gic2c. GICH's offsets (`hypRead`/`hypWrite`)
+  are still rounded down: not tested, left.
+  (5) ARM state's PC alignment fault: **fixed**, for every A-profile
+  core since QEMU has it on every one (arm_tr_translate_insn, before any
+  fetch; the Cortex-A15 as the 32-bit max): BX, BLX, MOV pc, LDR pc and
+  POP {pc} keep bit 1 and the instruction there is a prefetch abort -- at
+  EL1 IFSR alignment (0x001 short, 0x221 long) with IFAR and the return
+  address the PC as it was; in Hyp mode or under TGE HSR 0x8a000000 with
+  HIFAR. `bxWritePc` asks for the block boundary and `beforeBlock` takes
+  it (`pcAlignment`); the oracle drops QEMU's state dump of the block
+  that only faults. t_pcalign on r52, v7a and v8a32, a unit test. Not
+  done, findings: AArch32 under the AArch64 frontend (`h32BxWritePc`
+  keeps bit 1 too but nothing raises EC 0x22 there) has no test; an
+  exception return to such a PC is aligned by QEMU and by ladybug and is
+  not in the test.
+  (6) The re-run on the final commit with a ReleaseFast build: below.
+  (7) The "two Cortex-R52s" unit test now sends the SGI from core 0 to
+  core 1 and reads both redistributor frames, as its title says.
+  (8) t_tge.c's comments said stage 1 is off under TGE: corrected.
+  (9) t_smp's trace is compared; `trace_skip` is gone. oracle_a32.py
+  `--per-cpu` splits QEMU's log by `Trace N:` (a block that stopped
+  before running is dropped from its own core) and writes each core's
+  lines; run_arch.py `per_core_diff` compares each core's sequence of
+  instructions and register states with ladybug's ` cpu=N` lines. Not
+  compared, and the result line says so with the counts: the order of
+  the cores' turns (QEMU's first turn is the start-up race; what the
+  cores do to each other in order is on the UART) and how often a wait
+  loop goes round -- an immediate repeat of up to 16 lines with every
+  register the same (`collapse_waits`): t_smp's waits (`while (step !=
+  n) WFE()`, the IAR poll) hold no count, so the program needed no
+  change; QEMU's WFE is a yield, so core 1's first wait goes round once
+  more when QEMU runs it first. Each core's QEMU sequence must be covered
+  to its end (less a last loop's part). `--self-test` checks what it must
+  and must not let through. Result: core 0 13,606 and core 1 568
+  instructions equal, four runs of four with either first turn.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
