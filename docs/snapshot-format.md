@@ -202,3 +202,14 @@ ENGN; CPUS, CORE and ENGN hold core 0. Absent with one core.
 The version is bumped for a change an older reader would misread. New
 sections are not such a change. Version 1 (1013713) had no `clock` in
 ENGN; it is not read.
+
+A change to a frontend's `Core` (or the `State` schema) is not a version
+bump: the CORE section's layout hash and the CPUS schema already tell
+another build's snapshot apart, and a restore refuses one whose either
+differs -- `cannot restore 'FILE': the CPU state layout differs (a
+snapshot from another ladybug build: VERSION)`, exit 3 (`--json`: that
+`error`), nothing run; `--force` does not override it. The A-profile
+frontend's cores share one `Core`, so a change for one moves them all:
+PLAN.md M33 FT-2 stage 3 (the Cortex-R52's Hyp mode, MPUs and PMU) did,
+and snapshots of ARMv4T, ARMv5TE, ARMv7-A and Cortex-R5 machines taken
+before it are refused.

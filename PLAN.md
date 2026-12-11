@@ -8817,6 +8817,67 @@ and are kept, so they have gaps.
   table); ISR from the GIC's lines; `hypInterrupts` (HCR.IMO/FMO routing,
   written and unit-free so far) then gets its test; t_gic and t_timer as
   designed, and t_cp15 drops its CRn 12/14 exclusions.
+
+  *Proofreading of stages A-B, done (2026-12-10).* Six findings, each
+  fixed or settled test-first; the r52 suite's new cases are QEMU's
+  output and trace (`arch-r52`, 7/7). (1) *A fault's level was stale
+  state.* A stage-2 refusal of a fetch while a block was lifted left
+  `s2_fault` set, and an alignment fault (raised before any MPU lookup)
+  then went to Hyp mode: at EL1 with SCTLR.A and HCR.VM an unaligned
+  LDR/LDREX/LDRD/LDM/STR first in a block that runs into a stage-2
+  window is QEMU's EL1 data abort (DFSR 0x221/0xa21), ladybug's was
+  Hyp's. The stage is now the translation fault's own
+  (`mmu_fault.stage2`, set by pmsa8Translate with the status, read only
+  for an `error.Translation`); `pmsa8Lookup` returns which stage refused
+  and changes nothing. Tests: t_s2fault (each of the five unaligned, in
+  a fresh block, then aligned, then unaligned again from the cached
+  block) and a unit test in a/cpu.zig. (2) *The trace fold hid extra
+  lines.* Stage 3's second rule in run_arch.py dropped any extra ladybug
+  line whose state equalled the oracle's next, on every suite (a store
+  retired twice, an extra NOP would pass). It now applies to the r52
+  suite alone (`hyp_fetch_fold`) and to a line ladybug's fault log
+  names (`trace_lines` marks the line a "fault: pabt at pc=X" retired);
+  `fold_self_test` runs before every comparison (and alone with
+  `--self-test`): a logged Hyp fetch fault folds, a twice-retired store,
+  an extra NOP and an extra line at another pc do not, and none folds
+  without the flag. (3) *EC "same EL" is the current level* (QEMU's):
+  Hyp mode's LDRT/STRT refused by stage 2 is EC 0x25 (HSR 0x9600000c /
+  0x9600004c, HPFAR set), ladybug had 0x24 (t_s2fault). (4) *MRRC/MCRR*
+  on the R52 read every op1/CRm as 0 and never UNDEFed; t_cp15 now scans
+  the 64-bit space as it does the 32-bit one (all op1 x CRm in Hyp
+  ("H") and SVC ("S"), MCRR writing back, and in Hyp mode what all ones
+  and zero keep ("M")). QEMU's: TTBR0 {0,2}, TTBR1 {1,2}, PAR {0,7},
+  PMCCNTR {0,9} (all 64 bits kept), CPUACTLR {0,15} (constant 0), and
+  HTTBR {4,2} / VTTBR {6,2} in Hyp mode only; the rest UNDEFINED.
+  `r52Cp64` is that table (HTTBR/VTTBR stored in `Hyp`); CRm 12 (the
+  GIC's SGIs) and 14 (the timer's) are left to stage C, unscanned. (5)
+  *The PMU* (finding (d) above, partly): t_cp15's mask pass now covers
+  CRn 9 CRm 12-14, and User mode scans the PMU with PMUSERENR 0, 0xe and
+  0xf. As QEMU's cpregs-pmu.c with no event counters: PMCR keeps 0xf9
+  (C zeroes the cycle counter) and its N below Hyp mode is HDCR.HPMN;
+  PMCNTENSET/CLR, PMOVSR/PMOVSSET, PMINTENSET/CLR keep bit 31 alone;
+  PMSELR 0x1f; PMUSERENR 0xf; PMCCNTR 64 bits (MCR the low word);
+  PMXEVTYPER with PMSELR.SEL 31 is PMCCFILTR_EL0 whole (M too), else
+  RAZ/WI; PMCCFILTR keeps 0xf8000000. User mode: PMUSERENR always
+  readable (PL0_R), never writable; PMINTENSET/CLR never; the rest with
+  EN, and ER (PMSELR, reading PMXEVCNTR), CR (reading PMCCNTR) and SW
+  (writing PMSWINC) without it (`pmuEl0`). Still not done: the cycle
+  counter does not count (QEMU's counts host time, which no trace can
+  match), and HDCR.TPM/TPMCR do not trap (finding (e)). (6) *Snapshots.*
+  Stage 3's seventh bank and Cp15's `mpu8`/`hyp` (and now `pmu`) changed
+  the `Core` layout hash of every A-profile core (ARMv4T, v5TE, v7-A,
+  the R5 and R52 share the frontend's `Core`), so a snapshot of such a
+  machine from before stage 3 is refused. Checked with g22's build
+  (pre-stage 3) on virt-a15: `emu --restore` exits 3 with "cannot
+  restore 'F': the CPU state layout differs (a snapshot from another
+  ladybug build: ...)" (its `--json` object the same `error`), nothing
+  run. Keeping the old cores' layout would take a `Core` per model, not
+  simple: documented instead (docs/snapshot-format.md, Versioning).
+  *Finding:* that refusal ends "(--force to restore anyway)", but
+  `--force` does not override a layout mismatch (it is refused the same
+  way, rightly): the hint is offered for every refusal (emu_run.zig) and
+  should be only for the ones `--force` overrides (the machine file,
+  image and plugin hashes). Not fixed here (src/frontend, outside FT-2).
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console
