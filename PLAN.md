@@ -10758,6 +10758,109 @@ and are kept, so they have gaps.
   (`Host.reserved_timer_key`). **(11) Minor, fixed:** `--restore` with a
   `--max-time` before the snapshot is exit 2; MCP refuses a negative
   `for_ns`; forceHint's two-string test gave way to (8)'s.
+  *Design, stage 4 (2026-12-11): the nRF52 RADIO, the 2.4 GHz link,
+  beacon/observer, the HR pair.* Settles the design's link (4) against
+  what stages 1-3 built; each step its own commit. **What moved from the
+  design.** A transmission is announced at START, not at TXEN: the bytes
+  are final only then (Zephyr's controller arms TXEN by PPI from a timer
+  and writes PACKETPTR from the interrupt before it; READY's shortcut to
+  START reads the packet), and the first thing a receiver can see is
+  ADDRESS, a preamble and an access address later -- 40 us at 1 Mb/s, 24
+  us at 2 Mb/s. So the link's latency is that sync time, not the ramp-up.
+  **The link** (linkset.zig, as an Ethernet link's flavour: `EthLink`
+  with `kind` radio, so link logs of kind frames, `--replay-member`, the
+  pcap and `LBLINK`'s section are the code stage 2 and 3 checked).
+  `{"kind": "radio", "ends": [two or more], "loss": 0, "seed": 1,
+  "pcap": "air.pcap"}`: one shared medium. An end is a device with a
+  packet port (`"net": {}` on the RADIO peripheral in the machine file).
+  What a model sends is a radio frame: a 12-byte header -- the frequency
+  in MHz (u16), the mode (u8: 0 BLE 1 Mb/s, 1 BLE 2 Mb/s), a reserved
+  byte, and the member-clock tick of its first preamble bit (u64) -- then
+  the bytes on air after the preamble (the address, the PDU and the CRC
+  as whitened). It leaves at that tick's set time, with no line to wait
+  for (two ends may transmit at once), and arrives at every other end at
+  its ADDRESS time -- start plus the mode's preamble and four address
+  bytes -- as that receiver's first tick at or after it; the link then
+  arms the receiving device's timer 15 at the head of its queue (the
+  design's "arrivals as deadlines", waking a sleeping core), and
+  `dev:net_recv()` gives the frame and that tick, `dev:net_next()` the
+  next one's. Air time is the frame's bytes at the mode's rate; the link
+  does not decide who hears what: each receiving RADIO does, at ADDRESS
+  time, from its own state (below). `loss` (a probability, 0 by default)
+  drops a frame for one receiver by a hash of the seed, the sender's end,
+  its sequence number and the receiver's end: deterministic, the same
+  for every slicing. **The slice.** A model's event is handled at the
+  first block boundary at or after its time (a block is at most 64
+  instructions; asleep, at its tick), so a START whose time is t may be
+  handed to the link up to a block later, across a boundary. A radio
+  link's latency for the slice is therefore 16 us: the shortest sync
+  time (24 us) less 8 us for that (64 instructions at 8 MHz or faster),
+  and `"quantum": "auto"` is 16 us. A frame that would still arrive
+  before the boundary it is put in at is counted (`late` in
+  `ladybug.link/1`, 0 in every check) and arrives at the boundary. **The
+  pcap**: LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR (256), each frame at its
+  start in set time: the channel from the frequency, the access address,
+  the PDU and CRC dewhitened by the link with the BLE channel's sequence
+  (its own implementation, not the model's), flags saying so and the
+  PHY. **The model** (plugins/lib/nrf.lua, `radio`; in the manifest for
+  the nRF52s). States DISABLED, RXRU, RXIDLE, RX, RXDISABLE, TXRU,
+  TXIDLE, TX, TXDISABLE with the nRF52840's times (ramp-up 140 us, 40 us
+  with MODECNF0.RU fast; TX disable 6 us at 1 Mb/s and 4 at 2, RX
+  disable 0); tasks TXEN, RXEN, START, STOP, DISABLE, RSSISTART,
+  RSSISTOP, BCSTART, BCSTOP; events READY, ADDRESS, PAYLOAD, END,
+  DISABLED, DEVMATCH, DEVMISS, RSSIEND, BCMATCH, CRCOK, CRCERROR,
+  TXREADY, RXREADY, PHYEND; SHORTS (READY_START, END_DISABLE,
+  DISABLED_TXEN, DISABLED_RXEN, ADDRESS_RSSISTART, END_START,
+  ADDRESS_BCSTART, DISABLED_RSSISTOP, TXREADY_START, RXREADY_START,
+  PHYEND_DISABLE, PHYEND_START); TIFS with the DISABLED shortcuts;
+  PCNF0/PCNF1 (S0, LENGTH, S1 with S1INCL, MAXLEN, STATLEN, BALEN,
+  little endian), BASE0/1, PREFIX0/1, TXADDRESS, RXADDRESSES, RXMATCH;
+  CRCCNF, CRCPOLY, CRCINIT, RXCRC, CRCSTATUS (a bitwise CRC, 1 to 3
+  bytes, the address skipped or not); DATAWHITEIV and PCNF1.WHITEEN (the
+  7-bit LFSR); DACNF, DAB, DAP, DAI (device address match); BCC;
+  RSSISAMPLE (a constant from `args.rssi`); STATE; MODE 3 (BLE 1 Mb/s)
+  and 4 (2 Mb/s) -- another mode transmits nothing and logs once.
+  EasyDMA: the packet is read from RAM at START, a received one written
+  at END. A receiver takes a frame if it has been in RX on the frame's
+  frequency and mode since the frame's start and one of its enabled
+  addresses is the frame's; a frame whose ADDRESS time falls while
+  another is being received on that frequency corrupts it (CRCERROR) and
+  is itself missed. Not modelled: Coded PHY, 802.15.4 (stage 5), Nordic
+  proprietary modes, CTE/DFE, EDSTART/CCA, power and RSSI by distance.
+  **Beside it**: PPI's fixed channels 20-31 and channel groups (CHG,
+  TASKS_CHG EN/DIS), which Zephyr's tIFS switch uses; TIMER and RTC
+  events at their own time -- with a RADIO in the machine an event
+  carries the tick it is due at, and a task it triggers through PPI
+  (TIMER's START, CLEAR and CAPTURE, RADIO's TXEN) runs at that tick,
+  not at the block boundary the model heard of it (without a RADIO
+  nothing changes: no single machine's trace moves); ECB (AES-128, which
+  the controller's ll_addr and privacy code use), CCM and AAR as far as
+  the HR pair needs; RNG and TEMP as Zephyr's drivers use them.
+  **Firmware.** firmware/build_radio.sh: Zephyr 3.7.1
+  (build_agent_bench.sh's pins and toolchain) for nrf52840dk/nrf52840,
+  `samples/bluetooth/beacon` and `observer` unchanged but for the console
+  (and then `peripheral_hr` + `central_hr`), each pinned by SHA-256,
+  paths mapped out of the debug information; machine files in
+  tests/firmware/link/. **The check** `link-radio`
+  (tests/firmware/link_radio_check.py, gate/io.py): the observer's
+  console shows the beacon's advertisements; the pcap's PDUs are the
+  beacon's (ADV_NONCONN_IND / ADV_SCAN_IND on 37, 38, 39 in turn, the
+  advertising data and the address the same in every event); traces,
+  link logs, pcap, consoles, clocks and states identical across two
+  runs, member order and slices; each member replayed alone; a cut and
+  restore (`LBLINK`) equal to the uncut run; refusals. **The reference.**
+  BabbleSim's 2G4 phy with Zephyr's `nrf52_bsim` build of the same
+  samples (a 32-bit native build: possible here, lib32 is installed),
+  its Tx dump compared by content -- the PDU sequence with the device
+  address and advDelay masked -- as a committed expected file with the
+  script that regenerates it (firmware/build_radio.sh `bsim`); the
+  check also computes, independently in Python, the CRC-24 and the
+  whitening of every frame in the link log from the pcap's PDU (the
+  spec's known answers), and bounds the advertising interval and
+  advDelay. If the bsim build does not fit, PLAN.md says exactly why
+  and the spec's known answers stand alone. **Out of scope:** 802.15.4
+  (stage 5), ESP (stage 6), the fuzz peer, CAN FD, a radio end on a
+  scripted peer beyond what the port gives it for free.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
