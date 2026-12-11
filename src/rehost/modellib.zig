@@ -68,6 +68,10 @@ pub const Model = struct {
     /// A flash controller: the machine's flash routes guest stores to it
     /// (the memory region's `"writes"`).
     rom_writes: bool = false,
+    /// The model needs a packet port (`"net": true`): its machine-file
+    /// entry gets `"net": {}`, a port nothing is attached to until a link
+    /// or a host backend is (the nRF52's RADIO asks it for frames).
+    net: bool = false,
     /// Why the model costs time even when nothing touches it (`"idle_cost"`:
     /// a USB or Ethernet controller polling its host port every few
     /// thousand instructions); null for one that costs nothing idle.
@@ -383,6 +387,7 @@ fn parseInto(lib: *Library, a: Allocator, root: Value, diag: *[]const u8) LoadEr
             .covers = str(o.get("covers")) orelse "",
             .leaves_out = str(o.get("leaves_out")) orelse "",
             .rom_writes = if (o.get("rom_writes")) |v| v == .bool and v.bool else false,
+            .net = if (o.get("net")) |v| v == .bool and v.bool else false,
             .idle_cost = str(o.get("idle_cost")),
         });
     }
@@ -539,6 +544,40 @@ test "the shipped manifest knows the STM32H7: its SVD's device, its D3 page, its
     try testing.expectEqual(@as(i64, 41), u[0].args.?.object.get("dma_rx").?.integer);
     const g = try lib.match(aa, "stm32g4", "USART2", 0x4000_4400, 0x400, &amb);
     try testing.expect(g[0].args.?.object.get("dma_rx") == null);
+}
+
+test "the shipped manifest gives an nRF52 the same models by SVD name as by address; an nRF51's ECB the stub (M33 FT-12 proofreading 2.1)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    // What a Bluetooth controller needs (nrf52840.svd's names): an entry
+    // of both families that also names one must not come first.
+    const want = [_]struct { name: []const u8, base: u64, id: []const u8, model: []const u8 }{
+        .{ .name = "ECB", .base = 0x4000_e000, .id = "nrf52.ecb", .model = "ecb" },
+        .{ .name = "RADIO", .base = 0x4000_1000, .id = "nrf52.radio", .model = "radio" },
+        .{ .name = "TIMER0", .base = 0x4000_8000, .id = "nrf52.timer", .model = "timer_exact" },
+        .{ .name = "RTC0", .base = 0x4000_b000, .id = "nrf52.rtc", .model = "rtc_exact" },
+        .{ .name = "RNG", .base = 0x4000_d000, .id = "nrf52.rng", .model = "rng" },
+    };
+    for (want) |w| {
+        const by_name = try lib.match(aa, "nrf52", w.name, w.base, 0x1000, &amb);
+        const by_addr = try lib.match(aa, "nrf52", null, w.base, 0x1000, &amb);
+        try testing.expectEqual(1, by_name.len);
+        try testing.expectEqual(1, by_addr.len);
+        try testing.expectEqualStrings(w.id, by_name[0].model.id);
+        try testing.expectEqualStrings(w.id, by_addr[0].model.id);
+        try testing.expectEqualStrings(w.model, by_name[0].model.model.?);
+        try testing.expectEqualStrings("svd", by_name[0].by);
+    }
+    try testing.expectEqualStrings("nrf51.ecb", (try lib.match(aa, "nrf51", "ECB", 0x4000_e000, 0x1000, &amb))[0].model.id);
+    try testing.expectEqualStrings("nrf51.ecb", (try lib.match(aa, "nrf51", null, 0x4000_e000, 0x1000, &amb))[0].model.id);
+    try testing.expectEqualStrings("nrf.event_only", (try lib.match(aa, "nrf52", "TEMP", 0x4000_c000, 0x1000, &amb))[0].model.id);
 }
 
 test "the shipped manifest knows the STM32F0: its SVD's device, its RCC page, its channel DMA and USARTs (M33 FT-7)" {

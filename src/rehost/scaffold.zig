@@ -641,6 +641,7 @@ const Gen = struct {
         try p.put(a, "size", try hexStr(a, mt.size));
         if (mt.irqs) |v| try p.put(a, "irqs", v) else if (mt.irq orelse svd_irq) |n| try p.put(a, "irq", .{ .integer = n });
         if (mt.args) |args| try p.put(a, "args", args);
+        if (m.net) try p.put(a, "net", .{ .object = .empty });
         try p.put(a, "comment", .{ .string = try std.fmt.allocPrint(a, "model library {s} (matched by {s}): {s}. Leaves out: {s}", .{ m.id, mt.by, m.covers, m.leaves_out }) });
         try p.put(a, "wired", .{ .string = wired });
         try (try self.peripherals()).append(.{ .object = p });
@@ -1771,6 +1772,24 @@ test "a new machine gets every library model of its family, or with --triage the
     defer m.deinit();
     try testing.expectEqual(want, m.peripherals.len);
     try testing.expectEqual(want, std.mem.count(u8, mtext, "\"wired\": \"family\""));
+    // What a Bluetooth image needs, with no hand edit (PLAN.md M33 FT-12
+    // proofreading 8): the RADIO with its packet port, the timers and
+    // RTCs that keep event time, the ECB that encrypts, the RNG at its
+    // rate.
+    var mv = try std.json.parseFromSlice(Value, a, mtext, .{});
+    defer mv.deinit();
+    var found: usize = 0;
+    for (mv.value.object.get("peripherals").?.array.items) |pv| {
+        const name = pv.object.get("name").?.string;
+        const model = pv.object.get("model").?.string;
+        const wants: ?[]const u8 = if (std.mem.eql(u8, name, "radio")) "radio" else if (std.mem.startsWith(u8, name, "timer")) "timer_exact" else if (std.mem.startsWith(u8, name, "rtc")) "rtc_exact" else if (std.mem.eql(u8, name, "ecb")) "ecb" else if (std.mem.eql(u8, name, "rng")) "rng" else null;
+        const w = wants orelse continue;
+        try testing.expectEqualStrings(w, model);
+        found += 1;
+        try testing.expectEqual(std.mem.eql(u8, name, "radio"), pv.object.get("net") != null);
+        if (std.mem.eql(u8, name, "rng")) try testing.expectEqual(1920, pv.object.get("args").?.object.get("period").?.integer);
+    }
+    try testing.expectEqual(9, found); // RADIO, TIMER0-2, RTC0-2, ECB, RNG
 
     // --triage: the static device map sees the PL011's DR and FR, in the
     // window of the nRF52's TEMP: that one model, and none of the rest.
