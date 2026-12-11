@@ -10898,7 +10898,10 @@ and are kept, so they have gaps.
   CRC as well. The enumeration's campaign finds win_crc later than the
   plain one does (after 1,000 execs, not before): the hand-offs' finds
   change which entries havoc draws from.
-  **The measure, P2IM and Zephyr** (ReleaseFast, a 64-byte all-zero
+  **The measure, P2IM and Zephyr** -- *superseded by the Proofreading
+  paragraph below: taken before (4) and with the first pick (the oldest
+  entry, one a stall), and its conclusion's reason was wrong*
+  (ReleaseFast, a 64-byte all-zero
   seed, 10,000 execs, `--solve-stalled 200`, seeds 1 to 5; edges of each
   seed sorted, and what the five campaigns' hand-offs did in all; z3
   gave the enumeration's numbers in every run):
@@ -10915,13 +10918,10 @@ and are kept, so they have gaps.
   without, 816 with; CNC 493 both; at 50,000 on the M10f machines PLC
   402 against 412, Soldering_Iron 279 both, CVE-2020-10064 88 both.
   Heat_Press and Soldering_Iron on the plain machines stop at 21 and 8
-  edges either way (no symbolic branch: 0 queries). **No gain on these
-  apps:** the differences are inside the spread between seeds. Nearly
-  every query is answered and replays (0 sat+missed in all of it, with
-  the round-robin trigger too), but the answers' paths are ones havoc
-  already had: these campaigns stall on peripheral state and time, not
-  on a check of the input. What the hand-offs cost is their execs (1 to
-  4% of the budget here).
+  edges either way (no symbolic branch: 0 queries) -- before (4);
+  after it Heat_Press reaches 199. No gain in edges showed; the reason
+  given here at first (the answers' paths were ones havoc had) was
+  wrong: most of the queue was never handed off (below).
   **A stream:** on stm32g474-busfuzz's sensor task, 40 execs with
   `--solve-stalled 5` from the typed seed: 4 answers through
   `i2c1.sensor`'s count byte, each a find (the gate's case).
@@ -10930,13 +10930,12 @@ and are kept, so they have gaps.
     (the P2IM units and Fuzzware's own are what tests/firmware/fuzz has);
   - the interrupt trigger's soundness is as S4 left it (not needed: a
     `sat+missed` in a campaign is counted, and none showed);
-  - Finding: MCP `solve`, `snapshot restore`, `solve` again does not
-    ask from the same input: on sym_mmio.c the second query's seed run
-    passed the status poll at once where a fresh machine's all-zero
-    input waits in it (seen writing the `mmio` test) -- the machine
-    keeps the fuzz input the last `solve` left, and the restore does
-    not bring the first one back. docs/mcp.md's "snapshot first to ask
-    again from the same place" holds for the machine, not its input.
+  - Finding (corrected and fixed in the proofreading, below): after a
+    `solve` and a snapshot restore the machine was not the one the
+    snapshot was taken from. Two causes: the answer stayed the
+    machine's fuzz input (older than S5: a snapshot holds the input's
+    position, not its bytes), and -- new with (3) -- the registry
+    `mmio` made outlived the query.
   - `--sym-mmio` still switches M24's set inference off
     (`Registry.infer_values`, S4): with the fix it could come back on,
     which would move sym-p2im's recorded models; left for a change of
@@ -10951,9 +10950,125 @@ and are kept, so they have gaps.
   fuzz-solve-z3, agent, library, mcp, python (trace-opt1, trace-defer,
   snapshot and io were not run again). The full gate was not run.
   Corpus 127 of 127, the traces 127 identical each, fuzz 17, fuzz-bugs
-  16, fuzz-bus 15, sym 143, sym-z3 158, sym-p2im 47, sym-p2im-z3 48 (no
-  recorded model or count moved with the `inferSet` fix), fuzz-solve 42
+  16, fuzz-bus 15, sym 143, sym-z3 158, sym-p2im 47, sym-p2im-z3 48 (nothing
+  recorded moved with the `inferSet` fix -- because no fixture recorded
+  an M24 set, not because the fix changes little: below), fuzz-solve 42
   (46 s Debug), fuzz-solve-z3 30, mcp 28, python 170.
+  *Proofreading (2026-12-11): S5 and its leftovers.* No crash,
+  non-determinism or unsound answer was found; what was:
+  1. **The `inferSet` fix is a large change of behaviour, reported as
+     none.** Corrected above. Measured (ReleaseFast, 64-byte zero seed,
+     10,000 execs, seeds 1 to 3, `--mmio-models-out`; the reference
+     build against this one, no `--solve-stalled`): P2IM Heat_Press
+     (p2im-heat_press.json) 21 21 21 -> 199 199 199 edges, its models
+     passthrough 4 + set 2 -> fuzz 15 + passthrough 31; Zephyr
+     CVE-2020-10064 (M10f machine) 88 88 88 -> 564 614 556, set 1 +
+     passthrough 3 + fuzz 1 -> fuzz 14 + passthrough 56; PLC, CNC, the
+     M10f PLC and Soldering_Iron unchanged (no such site). Every site
+     that moved was a `set [0x0]` from a flag test of a shifted value
+     and is `fuzz` now: the firmware gets past a wait it never left.
+     Nothing recorded moved because no fixture held an M24 set: `fuzz`
+     now records CVE-2021-3329's 13 (its stats, kinds and each set's
+     site and values; all compares of the value with 0, the same
+     before and after). Unit tests added and decided: a zero extension
+     no narrower than the load is the value (a set); a narrower one and
+     a mask are not (a mask is `infer`'s bitextract); a sign extension
+     from the load's width is the value, the compare's constant cut to
+     that width when it is such an extension, nothing otherwise (new:
+     it was dropped by the first fix).
+  2. **The pick.** One entry a stall, the oldest first, left most of
+     the queue unasked. Now: at a stall the entries not done are taken
+     newest first, one after another, until `--solve-queries` queries
+     are asked or none is left (a solver's find is expanded at once, as
+     the generational search does; the count of execs, and so
+     determinism, as before). Re-measured (as in 1; edges of seeds 1,
+     2, 3; then the three campaigns' hand-offs: entries done of the
+     queue, execs, queries, sat+missed, finds):
+
+     | app | without | `--solve-stalled 20` | `--solve-stalled 200` |
+     |---|---|---|---|
+     | PLC | 694 565 725 | 660 633 735 (all 256; 1359, 1237, 0, 78) | 809 611 740 (280 of 296; 1539, 1477, 0, 49) |
+     | CNC | 461 391 373 | 471 472 377 (all 280; 1432, 1146, 17, 146) | 433 388 477 (all 324; 1639, 1310, 0, 84) |
+     | Heat_Press | 199 199 199 | 199 199 199 (all 123; 455, 405, 0, 55) | 199 199 199 (all 128; 527, 471, 0, 14) |
+     | PLC, M10f machine | 395 385 377 | 287 379 297 (all 177; 422, 242, 0, 106) | 379 412 379 (all 190; 523, 354, 0, 46) |
+     | Soldering_Iron, M10f | 276 276 277 | 270 276 277 (all 385; 7931, 7441, 0, 128) | 275 275 273 (194 of 383; 5133, 4864, 0, 42) |
+     | CVE-2020-10064, M10f | 564 614 556 | 612 614 548 (all 142; 529, 395, 23, 51) | 559 613 556 (all 139; 594, 453, 30, 9) |
+
+     **What it shows:** every entry is now asked about, and the answers
+     do reach new coverage as the campaign counts it (a "find": up to
+     146 in three CNC campaigns) -- the first paragraph's "paths havoc
+     already had" was wrong. **Edges still show no clear gain:** CNC
+     and PLC are better in some seeds and worse in others, the M10f PLC
+     is worse at N=20 (287 and 297 against 395 and 377: the hand-offs'
+     finds fill the queue with entries havoc then draws from), the
+     rest are level. The finds are new edges early that havoc reaches
+     anyway within the budget. sym.c's table is unchanged by the pick
+     (every cell as above, enumeration and z3). A path has few symbolic
+     branches (PLC: 1237 queries over 259 entries, under 5 each):
+     the 64-byte input is used up early in a run, and an answer never
+     lengthens it. **Not done: an answer that lengthens the input**
+     (the bytes read past its end symbolic, with the value the fuzzer
+     gives an exhausted read): it changes what an exhausted exec is
+     (today the read ends the run), so the tracker, the fuzzer's exec
+     and the replay's comparison all move -- a stage of its own, and
+     the measure above is its case (short paths, no gain).
+  3. **A solve changed the machine** (new with `mmio`): fixed. The
+     registry `Session.ensureModels` makes for the query is dropped
+     with it (`dropModels`); one the machine had keeps its models. The
+     older effect is fixed too: `lb_snapshot_take` keeps the fuzz input
+     and `lb_snapshot_goto` brings it back. test_ladybug.py
+     (`test_solve_leaves_the_machine_as_it_found_it`: after
+     `solve(mmio=True)` and `goto`, a run and a plain solve are a fresh
+     machine's), test_mcp.py's second solve compared with the first.
+  4. **`prepare()` left `infer_values` off** (and the rounds `infer`):
+     `Concolic.deinit` gives both back; unit test in solve.zig.
+  5. **`--console-input`'s mapping had no test:** fuzz-solve runs the
+     ESP32-C3 fuzz app (fuzz-boot's, from its boot snapshot and its
+     well-formed packet) with `--console-input --solve-stalled 5`: 60
+     execs, queries on console bytes, all sat+reached, finds, twice the
+     same. (No unit test: the test sessions have no UART.)
+     - Finding (older than S5, in `emu --sym console` too): from an
+       all-zero console input the same target's first branch
+       (0x42005472#1) is answered `console[2]` 0 -> 0x46 and the replay
+       misses, 6 times in 200 execs. The console pairing matches a
+       device read to a waiting console byte by value, and equal bytes
+       cannot be told apart; the replay catches it (`sat+missed`). To
+       fix in the pairing (by order, not value).
+  6. `inferSet`'s tests and the gate fixture: in 1.
+  7. AGENTS.md lists `build_io.sh g474busfuzz`.
+  8. Minor, all fixed: a `--solver` that is not there is refused at the
+     start (exit 2; the PATH is read for a solver asked for by name,
+     never to choose one); `--solve-queries` without `--solve-stalled`
+     is refused; an expansion that fails before its run counts no exec,
+     its queries are tallied and no earlier exec's result is taken for
+     it; the query files are numbered through the campaign
+     (fuzz-solve-z3 counts them). **Stream bytes** are matched to a
+     device read of equal value among the first 8 waiting
+     (solve.zig, `source`): left as it is. A miscredit names the wrong
+     byte of the same stream in a constraint; its answer then does not
+     take the branch on its replay and is counted `sat+missed` -- no
+     answer is used without that replay, so it costs a query, not
+     soundness (the console finding above is this mechanism's cost).
+  - Finding: with `--mmio-models-out` a campaign's hand-offs can miss
+    while the models are still being inferred: CNC at N=20 has 5 to 7
+    `sat+missed` per campaign, all in one early expansion (execs 85 to
+    143), none at N=200, and none with the same models given up front
+    (`--mmio-models`): a site's model made after the entry's path was
+    recorded changes what the answer's run reads. Counted, not fatal.
+  - Finding: CVE-2020-10064 on its M10f machine has `sat+missed`
+    answers (23 and 30 above, all at 0x40db68) with the models given up
+    front too: not the inference. The machine's interrupt trigger is
+    S4's open finding (exception entry and return in the tracker);
+    not separated further here.
+  Gate (Debug and ReleaseFast of this code against the reference's
+  ReleaseFast, z3 on PATH; --only unit, fmt, corpus, trace, snapshot,
+  fuzz, fuzz-boot, fuzz-bugs, fuzz-bus, sym, sym-z3, sym-p2im,
+  sym-p2im-z3, fuzz-solve, fuzz-solve-z3, mcp, python, library, agent):
+  0 failed, 0 skipped. Corpus 127 of 127, trace 127 identical, snapshot
+  127 restore exactly, fuzz 18, fuzz-boot 3 of 3, fuzz-bugs 16, fuzz-bus
+  15, sym 143, sym-z3 158, sym-p2im 47, sym-p2im-z3 48, fuzz-solve 48
+  (49 s Debug), fuzz-solve-z3 33, agent 17, mcp 28, library 40, python
+  171. The full gate was not run.
 - **SP. `ladybug diff --console-in` against a `qemu-m:` board depended
   on host timing** (S; the finding above, and two full gates since).
   QEMU read the file chardev's input-path on its main loop, while the
