@@ -271,10 +271,10 @@ LOOP_BOUND = 8
 # The cases reached, as measured (PLAN.md M33 FT-13 S2, S3): image,
 # testcase. S2's flip loop: 32 of the 66, 17 of them by a solved input;
 # S3's target search: those and ARDUINO-SAM3-I2C's Read, 22 by a solved
-# input; the same with z3, whose answers these polls do not need (their
-# queries demand a few bits). Not reached: the 13 interrupt cases (these
-# machines raise none), the K64F images, and reads behind a receive
-# interrupt (PLAN.md; S4).
+# input; with z3 also ARDUINO-F103-ADC's Read (34, 23 solved; S2's z3
+# reached S2's 32, its answers not needed by these polls). Not reached:
+# the 13 interrupt cases (these machines raise none), the K64F images,
+# and reads behind a receive interrupt (PLAN.md; S4).
 P2IM_REACHED = {
     ("ARDUINO-F103-GPIO", "Read"),
     ("ARDUINO-F103-GPIO", "Set/Clear"),
@@ -310,9 +310,9 @@ P2IM_REACHED = {
     ("SAM3-RIOT-TIMER", "Read"),
     ("SAM3-RIOT-USART", "Write"),
 }
-P2IM_EXPECT = {"none": P2IM_REACHED, "z3": P2IM_REACHED}
+P2IM_EXPECT = {"none": P2IM_REACHED, "z3": P2IM_REACHED | {("ARDUINO-F103-ADC", "Read")}}
 if P2IM_MODE != "target":
-    P2IM_EXPECT = {k: v - {("ARDUINO-SAM3-I2C", "Read")} for k, v in P2IM_EXPECT.items()}
+    P2IM_EXPECT = {k: v - {("ARDUINO-SAM3-I2C", "Read"), ("ARDUINO-F103-ADC", "Read")} for k, v in P2IM_EXPECT.items()}
 
 
 def sums_bad():
