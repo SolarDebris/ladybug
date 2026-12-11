@@ -495,6 +495,31 @@ TOOLS = [
            "max_back": {"type": "integer", "minimum": 1},
            "goto": {"type": "boolean"}},
           required=["action"]),
+    # M33 FT-12 stage 2: linked sets, `ladybug link` driven through LBLINK snapshots.
+    _tool("link", "Linked machines",
+          "Several machines on one clock, joined by UART, Ethernet and CAN links (docs/link.md) -- and scripted "
+          "peers, Lua in place of a machine. A set is apart from the machine `open` made. action: `open` -- "
+          "`file` (a link file) or `members` ({name: {machine, image, hz} | {script, model, args}}) and `links` "
+          "([{kind: uart|ethernet|can, ends: [\"a:uart1\", \"b:uart1\"], baud|rate|bitrate, pcap}]) with `stop` "
+          "(any, all, a member) and `quantum`; builds the set at power-on, named `set` (default \"set\"). `run` -- "
+          "`for_ns` more set time, or to `until_ns`, or (neither) until the stop rule; returns set time, why it "
+          "ended, and per member its stop, clock and the console since the last run (a peer's log). `log` -- the "
+          "ends and their link logs, or with `end` (\"b:uart1\") that end's arrivals decoded (`from`, `limit`), "
+          "and the links' pcap paths. `snapshot` -- `snapshot`: save (as `name`; `file` copies the LBLINK out), "
+          "restore, list, delete: the whole set, every member and what is in flight. `status`, `list`, `close`. "
+          "Deterministic: the same calls give the same bytes, and a set restored runs on as it would have.",
+          {"action": {"type": "string", "enum": ["open", "run", "log", "snapshot", "status", "list", "close"]},
+           "set": {"type": "string", "description": "Which set (default: the only one open; \"set\" on open)."},
+           "file": {"type": "string"}, "members": {"type": "object"},
+           "links": {"type": "array", "items": {"type": "object"}},
+           "stop": {"type": "string"}, "quantum": {"description": "The slice in ns, or \"auto\" (the least latency of the links)."},
+           "for_ns": {"type": "integer", "minimum": 0}, "until_ns": {"type": "integer", "minimum": 0},
+           "timeout": {"type": "number", "description": "Host seconds a call may take (default 120)."},
+           "end": {"type": "string"}, "from": {"type": "integer", "minimum": 0},
+           "limit": {"type": "integer", "minimum": 1, "maximum": 10000},
+           "snapshot": {"type": "string", "enum": ["save", "restore", "list", "delete"]},
+           "name": {"type": "string"}},
+          required=["action"]),
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
@@ -525,6 +550,7 @@ class Session:
         self.timeline_every: int | None = None
         self.own_dir = workdir is None
         self.dir = workdir or tempfile.mkdtemp(prefix="ladybug-mcp-")
+        self.linksets: LinkSets | None = None
 
     def cleanup(self):
         if self.m is not None:
@@ -533,6 +559,8 @@ class Session:
             except Exception:  # noqa: BLE001
                 pass
             self.m = None
+        if self.linksets is not None:
+            self.linksets.cleanup()
         if self.own_dir:
             shutil.rmtree(self.dir, ignore_errors=True)
 
@@ -1631,8 +1659,290 @@ class Session:
         obj["schema"] = "ladybug.usb-session/1"
         return obj
 
+    def t_link(self, a):
+        """PLAN.md M33 FT-12: linked sets (`LinkSets`); no machine of
+        this session's is touched."""
+        if self.linksets is None:
+            self.linksets = LinkSets(self.dir)
+        return self.linksets.call(a)
+
     def call(self, name: str, args: dict) -> dict:
         return getattr(self, "t_" + name)(args)
+
+
+# -- linked sets ---------------------------------------------------------------
+
+LINK_SET_SCHEMA = "ladybug.link-set/1"
+
+
+class LinkSets:
+    """The `link` tool (PLAN.md M33 FT-12 stage 2, docs/mcp.md): linked
+    sets of machines (docs/link.md), each `ladybug link`'s process driven
+    through snapshots -- a run restores the set's last state (an LBLINK
+    file), runs, and saves where it ends. A run resumed from a snapshot is
+    the uncut run (the `link-snap` gate check), so the pieces are one run."""
+
+    def __init__(self, root: str):
+        self.root = root
+        self.sets: dict[str, dict] = {}
+        self.seq = 0
+
+    def cleanup(self):
+        for s in self.sets.values():
+            shutil.rmtree(s["dir"], ignore_errors=True)
+        self.sets.clear()
+
+    def call(self, a: dict) -> dict:
+        action = a.get("action") or "status"
+        if action == "open":
+            return self.open(a)
+        if action == "list":
+            return {"sets": [self.info(s) for s in self.sets.values()]}
+        name = a.get("set") or (next(iter(self.sets)) if len(self.sets) == 1 else None)
+        if name is None:
+            raise ToolError("no linked set is open: `link` with action open first" if not self.sets else
+                            f"which set? give `set`: {', '.join(self.sets)}")
+        s = self.sets.get(name)
+        if s is None:
+            raise ToolError(f"no linked set {name!r}; have: {', '.join(self.sets) or 'none'}")
+        if action == "close":
+            shutil.rmtree(s["dir"], ignore_errors=True)
+            del self.sets[name]
+            return {"closed": name}
+        return getattr(self, "a_" + action)(s, a)
+
+    # -- the process --
+
+    def link(self, s: dict, extra: list, timeout: float) -> dict:
+        """`ladybug link FILE --json EXTRA`: its object. A member's stop
+        is the process's exit status, so only a run with no object failed."""
+        from .diff import DiffError, ladybug_binary
+
+        try:
+            lb = ladybug_binary()
+        except DiffError as e:
+            raise ToolError(str(e)) from None
+        cmd = [lb, "link", s["file"], "--json", "--link-log", s["logs"], *extra]
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise ToolError(f"the set ran for more than {timeout:g} s of host time without reaching the end asked for; "
+                            "its state is as before the call (give `for_ns`/`until_ns`, or a longer `timeout`)") from None
+        try:
+            obj = json.loads(r.stdout.decode("utf-8", "replace"))
+        except ValueError:
+            obj = None
+        if not isinstance(obj, dict) or obj.get("schema") != "ladybug.link/1":
+            why = r.stderr.decode("utf-8", "replace").strip()[-600:]
+            raise ToolError(f"ladybug link failed (exit {r.returncode}): {why}")
+        return obj
+
+    def info(self, s: dict) -> dict:
+        return {"schema": LINK_SET_SCHEMA, "set": s["name"], "file": s["file"], "time_ns": s["time_ns"],
+                "quantum_ns": s["quantum_ns"], "ended": s["ended"], "members": s["members"], "links": s["links"],
+                "snapshots": [{"name": k, "time_ns": v["time_ns"]} for k, v in s["snaps"].items()]}
+
+    def took(self, s: dict, obj: dict, console_from: dict | None = None) -> dict:
+        """The set's state after a run whose object is `obj`; the result
+        with each member's console since `console_from` (its lengths)."""
+        base = console_from if console_from is not None else s["console"]
+        members, lens = [], {}
+        for m in obj["members"]:
+            emu = m.get("emu")
+            con = emu["console"] if emu else m.get("console", "")
+            lens[m["name"]] = len(con)
+            row = {"name": m["name"], "kind": "machine" if emu else "peer", "stopped": m["stopped"],
+                   "console": con[base.get(m["name"], 0):], "console_total": len(con)}
+            if emu:
+                row.update(stop=emu["stop"] if m["stopped"] else None, clock=m["clock"], member_time_ns=m["member_time_ns"],
+                           retired=emu.get("retired"), pc=(emu.get("stop") or {}).get("pc"))
+            else:
+                row.update(events=m["events"])
+                if m.get("error"):
+                    row["error"] = m["error"]
+            if "stop_ns" in m:
+                row["stop_ns"] = m["stop_ns"]
+            members.append(row)
+        s.update(time_ns=obj["time_ns"], quantum_ns=obj["quantum_ns"], ended=obj["ended"], console=lens,
+                 members=[{k: m[k] for k in ("name", "kind", "stopped")} for m in members], links=obj["links"])
+        return {"schema": LINK_SET_SCHEMA, "set": s["name"], "time_ns": obj["time_ns"], "quantum_ns": obj["quantum_ns"],
+                "ended": obj["ended"], "exit_code": obj["exit_code"], "members": members, "links": obj["links"]}
+
+    # -- the actions --
+
+    def open(self, a: dict) -> dict:
+        name = a.get("set") or "set"
+        if name in self.sets:
+            raise ToolError(f"a linked set {name!r} is open: close it, or give another `set`")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
+            raise ToolError("`set` is a name of letters, digits, '_', '.' and '-'")
+        self.seq += 1
+        d = os.path.join(self.root, f"link-{self.seq}-{name}")
+        os.makedirs(os.path.join(d, "snaps"))
+        try:
+            if a.get("file"):
+                if a.get("members") or a.get("links"):
+                    raise ToolError("give `file` (a link file) or `members` and `links`, not both")
+                path = os.path.abspath(a["file"])
+                if not os.path.exists(path):
+                    raise ToolError(f"no link file {path}")
+            else:
+                if not isinstance(a.get("members"), dict) or not a["members"]:
+                    raise ToolError("give `file` (a link file's path) or `members` ({name: {machine, image, hz} | {script, args}})")
+                spec = {"link": 1, "members": {}, "links": []}
+                for k, m in a["members"].items():
+                    if not isinstance(m, dict):
+                        raise ToolError(f"member {k!r} is not an object")
+                    m = dict(m)
+                    for key in ("machine", "image", "script"):
+                        if isinstance(m.get(key), str):
+                            m[key] = os.path.abspath(m[key])
+                    spec["members"][k] = m
+                for l in a.get("links") or []:
+                    if not isinstance(l, dict):
+                        raise ToolError("a link is an object ({kind, ends, ...})")
+                    l = dict(l)
+                    if isinstance(l.get("pcap"), str):
+                        l["pcap"] = os.path.abspath(l["pcap"])
+                    spec["links"].append(l)
+                for key in ("stop", "quantum"):
+                    if a.get(key) is not None:
+                        spec[key] = a[key]
+                path = os.path.join(d, "link.json")
+                with open(path, "w") as f:
+                    json.dump(spec, f, indent=1)
+            s = {"name": name, "dir": d, "file": path, "logs": os.path.join(d, "logs"), "state": os.path.join(d, "state.lblink"),
+                 "time_ns": 0, "quantum_ns": None, "ended": None, "console": {}, "members": [], "links": [], "snaps": {}}
+            # The set at power-on: built, its ends checked, saved.
+            obj = self.link(s, ["--max-time", "0", "--snapshot-out", s["state"]], float(a.get("timeout", 120)))
+            out = self.took(s, obj)
+        except BaseException:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
+        s["ended"] = None
+        out["ended"] = None
+        out["file"] = path
+        self.sets[name] = s
+        return out
+
+    def a_status(self, s, a):
+        return self.info(s)
+
+    def a_run(self, s, a):
+        if a.get("for_ns") is not None and a.get("until_ns") is not None:
+            raise ToolError("give `for_ns` or `until_ns`, not both")
+        extra = ["--restore", s["state"], "--snapshot-out", s["state"] + ".new"]
+        until = None
+        if a.get("for_ns") is not None:
+            until = s["time_ns"] + parse_int(a["for_ns"], "for_ns")
+        elif a.get("until_ns") is not None:
+            until = parse_int(a["until_ns"], "until_ns")
+            if until < s["time_ns"]:
+                raise ToolError(f"the set is at {s['time_ns']} ns, past until_ns {until}: restore a snapshot to go back")
+        if until is not None:
+            extra += ["--max-time", str(until)]
+        try:
+            obj = self.link(s, extra, float(a.get("timeout", 120)))
+            if not os.path.exists(s["state"] + ".new"):
+                raise ToolError("the run did not save the set")
+        except ToolError:
+            if os.path.exists(s["state"] + ".new"):
+                os.unlink(s["state"] + ".new")
+            raise
+        os.replace(s["state"] + ".new", s["state"])
+        return self.took(s, obj)
+
+    def a_snapshot(self, s, a):
+        op = a.get("snapshot") or "save"
+        if op == "list":
+            return self.info(s)
+        name = a.get("name")
+        if op == "save":
+            if name is None:
+                name = f"snap{len(s['snaps']) + 1}"
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
+                raise ToolError("a snapshot's `name` is letters, digits, '_', '.' and '-'")
+            path = os.path.join(s["dir"], "snaps", name + ".lblink")
+            shutil.copyfile(s["state"], path)
+            s["snaps"][name] = {"path": path, "time_ns": s["time_ns"], "ended": s["ended"], "console": dict(s["console"]),
+                                "members": list(s["members"]), "links": list(s["links"])}
+            if a.get("file"):
+                shutil.copyfile(s["state"], os.path.abspath(a["file"]))
+            return {"saved": name, "snapshot_file": os.path.abspath(a["file"]) if a.get("file") else path, **self.info(s)}
+        snap = s["snaps"].get(name)
+        if snap is None:
+            raise ToolError(f"no snapshot {name!r} of this set; have: {', '.join(s['snaps']) or 'none'}")
+        if op == "delete":
+            os.unlink(snap["path"])
+            del s["snaps"][name]
+            return self.info(s)
+        if op != "restore":
+            raise ToolError("`snapshot` is save, restore, list or delete")
+        shutil.copyfile(snap["path"], s["state"])
+        s.update(time_ns=snap["time_ns"], ended=snap["ended"], console=dict(snap["console"]),
+                 members=list(snap["members"]), links=list(snap["links"]))
+        return {"restored": name, **self.info(s)}
+
+    def a_log(self, s, a):
+        """An end's link log decoded (src/emu/io/input_log.zig's format:
+        an 84-byte header, then records)."""
+        ends = []
+        for l in s["links"]:
+            for e in l["ends"]:
+                ends.append((e, l["kind"]))
+        if a.get("end") is None:
+            rows = []
+            for e, kind in ends:
+                p = os.path.join(s["logs"], e.replace(":", ".", 1) + ".lbinput")
+                rows.append({"end": e, "kind": kind, "file": p if os.path.exists(p) else None,
+                             "arrivals": len(self.records(p)[0]) if os.path.exists(p) else 0})
+            pcaps = []
+            try:
+                with open(s["file"]) as f:
+                    base = os.path.dirname(s["file"])
+                    pcaps = [os.path.join(base, l["pcap"]) for l in json.load(f).get("links", []) if l.get("pcap")]
+            except (OSError, ValueError):
+                pass
+            return {"set": s["name"], "time_ns": s["time_ns"], "ends": rows, "pcaps": pcaps}
+        kind = dict(ends).get(a["end"])
+        if kind is None:
+            raise ToolError(f"no end {a['end']!r}; the set's ends: {', '.join(e for e, _ in ends) or 'none'}")
+        path = os.path.join(s["logs"], a["end"].replace(":", ".", 1) + ".lbinput")
+        if not os.path.exists(path):
+            raise ToolError(f"{a['end']} has no link log yet (a member that is not built has none)")
+        recs, end = self.records(path)
+        start = parse_int(a.get("from", 0), "from")
+        limit = parse_int(a.get("limit", 200), "limit")
+        rows = []
+        for clock, order, data in recs[start:start + limit]:
+            row = {"clock": clock, "ord": order, "hex": data.hex()}
+            if kind == "uart":
+                row["text"] = data.decode("latin-1")
+            rows.append(row)
+        return {"set": s["name"], "end": a["end"], "kind": kind, "file": path, "total": len(recs), "from": start,
+                "arrivals": rows, "set_end": end,
+                "note": "clock is the receiving member's machine clock (a peer's: set time in ns) at the arrival"}
+
+    @staticmethod
+    def records(path: str):
+        with open(path, "rb") as f:
+            b = f.read()
+        if len(b) < 84 or b[:7] != b"LBINPUT":
+            raise ToolError(f"{path} is not a link log")
+        at, out, end = 84, [], None
+        while at + 17 <= len(b):
+            tag = b[at]
+            clock = int.from_bytes(b[at + 1:at + 9], "little")
+            order = int.from_bytes(b[at + 9:at + 13], "little")
+            if tag == ord("S"):
+                end = {"time_ns": clock, "why": "max_time" if order == 1 else "stopped"}
+                break
+            if tag != ord("A"):
+                break
+            n = int.from_bytes(b[at + 13:at + 17], "little")
+            out.append((clock, order, b[at + 17:at + 17 + n]))
+            at += 17 + n + 4
+        return out, end
 
 
 def absolutise_machine(m: dict, base: str):
@@ -1968,12 +2278,20 @@ class Hub:
         self.current = "main"
         self.root = first.dir
         self.forks = 0
+        self.linksets: LinkSets | None = None
 
     # The Server talks to this as it did to one Session.
     def call(self, name, args):
         args = dict(args)
         if name in HUB_TOOL_NAMES:
             return getattr(self, "h_" + name)(args)
+        if name == "link":
+            # The server's sets, whichever machine is current (a fork's
+            # process has none of its own).
+            args.pop("target", None)
+            if self.linksets is None:
+                self.linksets = LinkSets(self.root)
+            return self.linksets.call(args)
         target = args.pop("target", None)
         return self.get(target).call(name, args)
 
@@ -1985,6 +2303,8 @@ class Hub:
         return m
 
     def cleanup(self):
+        if self.linksets is not None:
+            self.linksets.cleanup()
         for k, m in list(self.machines.items()):
             if k != "main" and isinstance(m, Remote):
                 m.cleanup()

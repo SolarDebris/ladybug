@@ -31,8 +31,9 @@ or as a project `.mcp.json`:
 It runs `python3` (or `$LADYBUG_PYTHON`) with the build's own library.
 Besides the rehosting loop it holds several machines and forks them
 (`fork`, `compare`, `keep`), answers data-flow queries (`dataflow`), solves
-for the input that takes a branch or reaches an address (`solve`) and
-goes back in time (`reverse`). `tests/agent-bench/` measures agents
+for the input that takes a branch or reaches an address (`solve`),
+goes back in time (`reverse`) and runs linked sets of machines and
+scripted peers (`link`, docs/link.md). `tests/agent-bench/` measures agents
 rehosting with these tools (it spends agent tokens: not in the gate).
 `ladybug diff` is the same divergence finder on the command line.
 

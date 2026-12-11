@@ -10219,6 +10219,29 @@ and are kept, so they have gaps.
   `dev:log` and `print` are its console in the output, not a
   `<member>.log` file. Not done: a peer on a machine's timebase other
   than ns, a peer with two ends of one kind (refused, saying so).
+  *Done, stage 2 (3): MCP (2026-12-11).* The `link` tool
+  (python/ladybug/mcp.py's `LinkSets`; docs/mcp.md "Linked machines",
+  docs/json.md `ladybug.link-set/1`): `open` (a link file, or members
+  and links to write one; the set built at power-on by a run to 0 ns
+  that saves it), `run` (`for_ns`, `until_ns`, or to the stop rule:
+  `ladybug link --restore STATE --snapshot-out STATE'`, each member's
+  stop and the console since the last call), `log` (the ends' link logs
+  decoded, pcap paths), `snapshot` (save, restore, list, delete: named
+  copies of the `LBLINK`), `status`, `list`, `close`; several sets by
+  name, held by the server (the hub's, whichever machine is current).
+  Tests in python/tests/test_mcp.py: two peers over a UART opened from
+  their parts, run in pieces with arrival times checked by hand, the log
+  decoded, a snapshot restored and the run repeated in other pieces to
+  the same link log bytes; the example firmware with a peer through the
+  hub beside an open machine (which does not move), two sets at once,
+  set-up failures as tool errors that leave nothing behind. The
+  one-machine tools are unchanged. Not done, as the design said: members
+  as `target`s, `fork`/`compare` of sets (the set is not behind the C
+  API); and, against the design, no "open a member with its UART log"
+  through MCP -- `open` takes no recorded input; docs/mcp.md gives the
+  `emu --replay-input` and `--replay-member` commands instead. A set a
+  plugin or script error stopped cannot be saved, so `run` returns the
+  error and the state before it.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values

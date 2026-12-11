@@ -672,3 +672,158 @@ def test_a_machine_holding_a_host_port_is_closed_before_its_successor(tmp_path, 
         s._replace({"machine": str(new)}, fresh=False)
         want = [("close", "old"), ("build", None)] if closed_first else [("build", None), ("close", "old")]
         assert events == want, (old.name, new.name, events)
+
+
+# -- linked sets (PLAN.md M33 FT-12 stage 2) ---------------------------------------
+
+TALKER = """
+local peer = {}
+function peer.create(dev, args)
+  if args.every then dev:schedule(0, args.every) end
+  return { every = args.every, n = 0, line = "" }
+end
+function peer.tick(self, dev, key, now)
+  if key == 0 then
+    dev:console_write("tick " .. self.n .. "\\n")
+    self.n = self.n + 1
+    dev:schedule(0, now + self.every)
+    return
+  end
+  while true do
+    local b = dev:console_read()
+    if not b then break end
+    if b == 10 then
+      dev:log("got '" .. self.line .. "' at " .. now)
+      self.line = ""
+    else
+      self.line = self.line .. string.char(b)
+    end
+  end
+end
+function peer.read() return 0 end
+function peer.write() end
+return { name = "talker", models = { peer = peer } }
+"""
+
+
+def link_env(lb, tmp_path):
+    binary = os.environ.get("LADYBUG_BIN") or os.path.join(os.path.dirname(os.path.dirname(LIB)), "bin", "ladybug")
+    if not os.path.exists(binary):
+        pytest.skip(f"no {binary}")
+    os.environ.setdefault("LADYBUG_BIN", binary)
+    script = tmp_path / "talker.lua"
+    script.write_text(TALKER)
+    return str(script)
+
+
+def test_link_open_run_log_snapshot(server, lb, tmp_path):
+    """A set of two scripted peers over a UART: opened from its members,
+    run in pieces, its link log read, snapshotted, run on, restored and
+    run again to the same bytes."""
+    script = link_env(lb, tmp_path)
+    assert "link" in {t["name"] for t in rpc(server, "tools/list")["result"]["tools"]}
+    o = ok(server, "link", action="open",
+           members={"p": {"script": script, "args": {"every": 1_000_000}}, "q": {"script": script}},
+           links=[{"kind": "uart", "ends": ["p:tty", "q:tty"], "baud": 115200}])
+    assert o["schema"] == "ladybug.link-set/1" and o["set"] == "set" and o["time_ns"] == 0 and o["ended"] is None
+    assert [(m["name"], m["kind"], m["stopped"]) for m in o["members"]] == [("p", "peer", False), ("q", "peer", False)]
+    assert o["links"][0]["kind"] == "uart" and o["links"][0]["ends"] == ["p:tty", "q:tty"]
+    assert o["quantum_ns"] == o["links"][0]["latency_ns"] == 86805
+
+    # "tick 0\n" leaves at 1 ms, a character every 86805 ns: the line is
+    # in at 1 ms + 7 characters.
+    r = ok(server, "link", action="run", for_ns=2_700_000)
+    assert r["time_ns"] == 2_700_000 and r["ended"] == "max_time" and r["exit_code"] == 0
+    q = {m["name"]: m for m in r["members"]}["q"]
+    assert q["console"] == f"[q] got 'tick 0' at {1_000_000 + 7 * 86805}\n[q] got 'tick 1' at {2_000_000 + 7 * 86805}\n"
+    assert q["events"] == 14 and r["links"][0]["bytes"] == [14, 0]
+
+    lg = ok(server, "link", action="log")
+    assert [(e["end"], e["arrivals"]) for e in lg["ends"]] == [("p:tty", 0), ("q:tty", 14)] and lg["pcaps"] == []
+    lg = ok(server, "link", action="log", end="q:tty", limit=7)
+    assert lg["total"] == 14 and "".join(a["text"] for a in lg["arrivals"]) == "tick 0\n"
+    assert [a["clock"] for a in lg["arrivals"]] == [1_000_000 + (i + 1) * 86805 for i in range(7)]
+    assert lg["set_end"] == {"time_ns": 2_700_000, "why": "max_time"} and os.path.exists(lg["file"])
+    lg = ok(server, "link", action="log", end="q:tty", **{"from": 7})
+    assert "".join(a["text"] for a in lg["arrivals"]) == "tick 1\n"
+
+    sv = ok(server, "link", action="snapshot", snapshot="save", name="two")
+    assert sv["saved"] == "two" and sv["snapshots"] == [{"name": "two", "time_ns": 2_700_000}]
+    with open(sv["snapshot_file"], "rb") as f:
+        assert f.read(8) == b"LBLINK\0\0"
+    first = ok(server, "link", action="run", until_ns=5_200_000)
+    q1 = {m["name"]: m for m in first["members"]}["q"]
+    # Only what is new since the last run.
+    assert q1["console"] == "".join(f"[q] got 'tick {n}' at {(n + 1) * 1_000_000 + 7 * 86805}\n" for n in (2, 3))
+    assert first["time_ns"] == 5_200_000
+    log1 = open(ok(server, "link", action="log", end="q:tty")["file"], "rb").read()
+
+    back = ok(server, "link", action="snapshot", snapshot="restore", name="two")
+    assert back["restored"] == "two" and back["time_ns"] == 2_700_000
+    # In other pieces: the same run.
+    ok(server, "link", action="run", for_ns=1_000_000)
+    again = ok(server, "link", action="run", until_ns=5_200_000)
+    q2 = {m["name"]: m for m in again["members"]}["q"]
+    assert q2["console_total"] == q1["console_total"] and q2["events"] == q1["events"]
+    assert again["links"] == first["links"]
+    assert open(ok(server, "link", action="log", end="q:tty")["file"], "rb").read() == log1
+
+    _, err = call(server, "link", action="run", until_ns=1)
+    assert "past until_ns" in err
+    _, err = call(server, "link", action="snapshot", snapshot="restore", name="nope")
+    assert "no snapshot 'nope'" in err
+    _, err = call(server, "link", action="log", end="x:y")
+    assert "no end 'x:y'" in err
+    st = ok(server, "link", action="status")
+    assert st["time_ns"] == 5_200_000 and st["snapshots"][0]["name"] == "two"
+    d = os.path.dirname(sv["snapshot_file"])
+    assert ok(server, "link", action="close") == {"closed": "set"}
+    assert not os.path.exists(d)
+    _, err = call(server, "link", action="run")
+    assert "no linked set is open" in err
+    # The one-machine tools never saw it.
+    assert ok(server, "status")["image"] is None
+
+
+def test_link_a_machine_and_a_peer_and_refusals(hub, lb, tmp_path):
+    """A machine (the example firmware) with a peer on its UART, through
+    the hub and beside an open machine; a link file that cannot be set up
+    is a tool error and leaves nothing behind."""
+    script = link_env(lb, tmp_path)
+    ok(hub, "open", machine=MACHINE, image=IMAGE, plugin_dirs=[PLUGINS])
+    before = ok(hub, "status")["retired"]
+    lf = tmp_path / "pair.json"
+    lf.write_text(json.dumps({"link": 1, "members": {"a": {"machine": MACHINE, "image": IMAGE, "hz": 1_000_000},
+                                                     "p": {"script": str(script)}},
+                              "links": [{"kind": "uart", "ends": ["a:uart0", "p:tty"], "baud": 115200}], "stop": "a"}))
+    o = ok(hub, "link", action="open", file=str(lf), set="pair")
+    assert o["file"] == str(lf) and [m["kind"] for m in o["members"]] == ["machine", "peer"]
+    # The firmware writes "hello\n" to its UART -- the link -- and halts:
+    # the set stops at the next boundary, bytes still on the wire.
+    r = ok(hub, "link", action="run", set="pair")
+    a = r["members"][0]
+    assert r["ended"] == "stopped" and r["time_ns"] % r["quantum_ns"] == 0 and a["stopped"] and a["stop"]["kind"] == "halt"
+    assert a["retired"] > 0 and a["console"] == "" and r["links"][0]["bytes"] == [6, 0]
+    # Stopped is stopped: more time changes nothing.
+    r2 = ok(hub, "link", action="run", set="pair", for_ns=1_000_000)
+    assert r2["time_ns"] == r["time_ns"] and r2["ended"] == "stopped"
+    # A second set beside it; `set` says which.
+    ok(hub, "link", action="open", set="solo", members={"p": {"script": script, "args": {"every": 500_000}}}, links=[])
+    _, err = call(hub, "link", action="run", for_ns=1)
+    assert "which set?" in err
+    assert ok(hub, "link", action="run", set="solo", for_ns=2_000_000)["members"][0]["events"] == 3
+    assert [s["set"] for s in ok(hub, "link", action="list")["sets"]] == ["pair", "solo"]
+    _, err = call(hub, "link", action="open", set="pair", file=str(lf))
+    assert "is open" in err
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"link": 1, "members": {"a": {"machine": MACHINE, "image": IMAGE, "hz": 1_000_000},
+                                                      "p": {"script": str(script)}},
+                               "links": [{"kind": "uart", "ends": ["a:uart9", "p:tty"]}]}))
+    _, err = call(hub, "link", action="open", file=str(bad), set="bad")
+    assert "ladybug link failed (exit 3)" in err and "uart9" in err
+    _, err = call(hub, "link", action="open", set="bad2", members={"p": {"script": str(tmp_path / "none.lua")}})
+    assert "none.lua" in err
+    assert [s["set"] for s in ok(hub, "link", action="list")["sets"]] == ["pair", "solo"]
+    # The open machine is where it was.
+    assert ok(hub, "status")["retired"] == before
