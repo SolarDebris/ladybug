@@ -221,17 +221,24 @@ order.
 "seed": 1, "pcap": "air.pcap"}`: one 2.4 GHz medium that two or more
 radios share. An end is a peripheral with a packet port (`"net": {}`, as
 an Ethernet end's) whose model speaks radio frames through it --
-plugins/lib/nrf.lua's `radio`, the nRF52 RADIO in BLE 1 Mb/s and 2 Mb/s
-(tests/firmware/link/nrf52840-radio-a.json and -b.json are two nRF52840
-DKs for Zephyr's Bluetooth samples).
+plugins/lib/nrf.lua's `radio`, the nRF52 RADIO in its BLE and Nordic
+modes at 1 Mb/s and 2 Mb/s (tests/firmware/link/nrf52840-radio-a.json and
+-b.json are two nRF52840 DKs for Zephyr's Bluetooth samples; `ladybug
+scaffold` on an nRF52 image wires the same models).
 
 **A frame** is what the model hands `dev:net_send` when it starts to
-transmit: a 12-byte header, little endian -- the frequency in MHz (u16),
-the mode (u8: 0 BLE 1 Mb/s, 1 BLE 2 Mb/s), a zero byte, and the tick of
-the sender's clock at which the first preamble bit is on air (u64) --
-then the bytes on air after the preamble: the address, then the PDU and
-the CRC as they are sent (whitened). The model computes the CRC and the
-whitening itself, so these are the bits a sniffer would see.
+transmit: a 12-byte header, little endian, then the bits on air after
+the preamble -- the address, then everything to the CRC's last bit as it
+is sent (whitened if the sender whitens), first bit on air in bit 0 of
+the first byte, the last byte padded with zeros. The model computes the
+CRC and the whitening itself, so these are the bits a sniffer would see.
+
+| header | |
+|---|---|
+| u16 | the frequency in MHz |
+| u8 | the mode: 0 BLE 1 Mb/s, 1 BLE 2 Mb/s, 2 Nordic 1 Mb/s, 3 Nordic 2 Mb/s |
+| u8 | flags. Bit 0: the sender whitened what follows the address. Bits 1-3: the address's bytes on air; bits 4-7: the preamble's (0 in either: the mode's BLE lengths, four address bytes and a preamble of one byte at 1 Mb/s, two at 2) |
+| u64 | the tick of the sender's clock at which the first preamble bit is on air |
 
 **Its time.** The frame leaves at the header's tick, not at the
 instruction that handed it over: a model's event is handled at the first
@@ -239,14 +246,22 @@ block boundary at or after its time (a block is at most 64 instructions;
 a sleeping core is woken at the tick), and the model works out its
 START from the event's own time. The link believes the header within 8
 us of the hand-over, before it or after (the first bit is a chain delay
-after START); a member slower than 8 MHz, whose block can be longer than
-that, has its frames timed that much late. It waits for no line -- two
-ends may transmit at once -- and takes its bytes at the mode's rate (8
-us a byte at 1 Mb/s, 4 at 2). It arrives at every other end at its
-ADDRESS time, start plus the preamble and four address bytes (40 us at 1
-Mb/s, 24 at 2): the first moment a receiver can tell it is there. The
-link's latency for the slice is 16 us -- the shortest of those less the
-8 us -- so `"quantum": "auto"` is 16 us.
+after START). A frame whose header says a time outside that is timed at
+the bound, and counted: the link's `late` (the header's time was more
+than 8 us before the hand-over -- a member slower than 8 MHz, whose block
+can be longer than that; a model that learnt of its event late) and
+`early` (more than 8 us after) in the JSON, and in the text summary's
+link line when either is not 0. Both are 0 for a model that keeps event
+time on a 64 MHz machine, and the gate's `link-radio` check holds its
+pairs to that; a count that is not 0 says the air's times are not the
+model's. The counts are of this run (a restored run counts from the
+restore). The link waits for no line -- two ends may transmit at once --
+and takes its bytes at the mode's rate (8 us a byte at 1 Mb/s, 4 at 2).
+A frame arrives at every other end at its ADDRESS time, start plus the
+preamble and the address as the header gives them (40 us for BLE at 1
+Mb/s, 24 at 2), and never sooner than 24 us after its start: the first
+moment a receiver can tell it is there. The link's latency for the slice
+is 16 us -- those 24 less the 8 us -- so `"quantum": "auto"` is 16 us.
 
 **Arrivals** are queued as an Ethernet end's, in the receiver's ticks,
 and the link arms the receiving device's timer 15 at the first queued
@@ -259,25 +274,40 @@ in the future), or nil.
 state at the frame's time; the link gives every frame to every other
 end. nrf.lua's RADIO takes a frame if it has been in RX on the frame's
 frequency and mode since before the address began and one of its enabled
-addresses is the frame's; a frame whose ADDRESS falls while another is
-being received on that frequency is not received and corrupts the other
-(its CRC fails). There is no distance and no power: every radio hears
-every other at `args.rssi`. `loss` is the probability (0 to 1; default
-0) that one receiver loses one frame, decided by a hash of `seed`, the
+addresses is the frame's. Two frames that overlap in time on a
+receiver's frequency corrupt each other there (the one it takes ends
+with CRCERROR), whichever began first and whether or not the other was
+one it would have taken -- a third radio's frame for somebody else jams
+as well as any. (One exception: a frame is given at its ADDRESS, so one
+whose address ends after another's END event is not seen to have
+overlapped it by its preamble.) There is no distance and no power: every
+radio hears every other at `args.rssi`, and no frame captures a
+receiver over another. `loss` is the probability (0 to 1; default 0)
+that one receiver loses one frame, decided by a hash of `seed`, the
 sending end, the frame's sequence number at that end and the receiving
 end -- the same frames in every run and for every slice.
 
-`"pcap"` writes the frames as they left, each at its first bit in set
-time, as LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR (256; nanosecond pcap): the
-RF channel from the frequency, the access address, then the address,
-the PDU and the CRC, which the link dewhitens with the BLE channel's
-sequence (flag 0x0001 says so; off the BLE channel grid they are left
-as sent), and the PHY in the flags. Wireshark reads it.
+`"pcap"` writes the BLE frames as they left, each at its first bit in
+set time, as LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR (256; nanosecond pcap):
+the RF channel from the frequency, the access address, then the address,
+the PDU and the CRC, and the PHY in the flags. Wireshark reads it. The
+PDU and CRC are written dewhitened (flag 0x0001) when the header says
+the sender did not whiten them, or whitened them on a BLE channel's
+frequency -- the link then takes that channel's sequence off, as a BLE
+receiver would; whitened off the BLE channel grid they are written as
+sent, the flag clear. A frame in a Nordic mode is not Bluetooth and has
+no record.
+
+A scripted peer ("A scripted peer" below) can be an end: it gets every
+frame and sends its own, header and all (a peer's ticks are ns).
+tests/firmware/link/peer_radio_jam.lua is a jammer the gate runs beside
+a beacon and an observer.
 
 Not modelled: propagation delay, fading and capture (who wins a
 collision is the rule above, not power), a transmission cut short by its
-sender (it is on the link whole from its START), the Coded PHY and IEEE
-802.15.4.
+sender (it is on the link whole from its START), the Coded PHY, IEEE
+802.15.4 and Nrf_250Kbit (nrf.lua's RADIO stops the machine with a
+plugin error naming the mode at TXEN or RXEN in one).
 
 ## Logs and replay
 

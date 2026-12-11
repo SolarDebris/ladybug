@@ -10,6 +10,9 @@
 #   tests/firmware/link/radio-bsim/beacon.d0.Tx.csv   samples/bluetooth/beacon, 2 s
 #   tests/firmware/link/radio-bsim/hr.d0.Tx.csv       peripheral_hr, 4 s
 #   tests/firmware/link/radio-bsim/hr.d1.Tx.csv       central_hr, with it
+#   tests/firmware/link/radio-bsim/hrtifs.d0.Tx.csv, hrtifs.d1.Tx.csv
+#       the same pair with CONFIG_BT_CTLR_RADIO_ENABLE_FAST=n (and so
+#       CONFIG_BT_CTLR_TIFS_HW=y: the RADIO's own TIFS turns it round), 3 s
 #
 # (the observer transmits nothing). A line is the packet's first and last
 # microsecond on air, its frequency above 2400 MHz, the access address,
@@ -135,12 +138,18 @@ build_zephyr() {
         say "build $n for nrf52_bsim"
         b="$WORK/build/$n"
         rm -rf "$b"; mkdir -p "$WORK/build"
+        # NAME_tifs: the sample NAME with the hardware T_IFS switch.
+        local conf=()
+        [[ "$n" == *_tifs ]] && conf=(-DCONFIG_BT_CTLR_ADVANCED_FEATURES=y -DCONFIG_BT_CTLR_RADIO_ENABLE_FAST=n)
         ZEPHYR_BASE="$s/zephyr" ZEPHYR_TOOLCHAIN_VARIANT=host \
-            cmake -G Ninja -S "$s/zephyr/samples/bluetooth/$n" -B "$b" -DBOARD=nrf52_bsim \
+            cmake -G Ninja -S "$s/zephyr/samples/bluetooth/${n%_tifs}" -B "$b" -DBOARD=nrf52_bsim "${conf[@]}" \
             -DZEPHYR_MODULES="$s/hal_nordic;$s/nrf_hw_models;$s/tinycrypt;$s/cmsis" \
             -DPython3_EXECUTABLE="$WORK/venv/bin/python3" -DUSER_CACHE_DIR="$WORK/zephyr-cache" \
             -DBUILD_VERSION="$ZEPHYR_TAG" >"$b.log" 2>&1 || { tail -30 "$b.log" >&2; return 1; }
         ninja -C "$b" >>"$b.log" 2>&1 || { tail -30 "$b.log" >&2; return 1; }
+        if [[ "$n" == *_tifs ]] && ! grep -q '^CONFIG_BT_CTLR_TIFS_HW=y' "$b/zephyr/.config"; then
+            echo "$n: CONFIG_BT_CTLR_TIFS_HW is not set" >&2; return 1
+        fi
     done
 }
 
@@ -180,10 +189,11 @@ export BSIM_COMPONENTS_PATH="$WORK/bsim/components" BSIM_OUT_PATH="$WORK/bsim" B
 mkdir -p "$WORK/com"
 sources
 build_bsim
-build_zephyr beacon observer peripheral_hr central_hr
+build_zephyr beacon observer peripheral_hr central_hr peripheral_hr_tifs central_hr_tifs
 rm -rf "$WORK/out"
 simulate beacon 2e6 beacon observer
 simulate hr 4e6 peripheral_hr central_hr
+simulate hrtifs 3e6 peripheral_hr_tifs central_hr_tifs
 rc=0
 for f in "$WORK"/out/*.csv; do
     if [[ $update == 1 ]]; then

@@ -367,11 +367,15 @@ and `frames`, the frames sent from each end:
 
 A `radio` link is listed with the Ethernet links, in the file's order:
 `loss` and `seed` as the link file has them, `latency_ns` 16000, the
-`frames` each end sent and their `bytes` on air after the preamble, and
-`malformed`, the frames a model handed over without a header (dropped):
+`frames` each end sent and their `bytes` on air after the preamble,
+`malformed`, the frames a model handed over without a header (dropped),
+and `late` and `early`, the frames whose header gave a first bit more
+than 8 us before the hand-over, or after it, and that the link timed at
+that bound instead (docs/link.md, "Its time"; 0 for a model that keeps
+event time; counted from a restore in a restored run):
 
 ```json
-{"kind":"radio","ends":["a:radio","b:radio"],"loss":0,"seed":1,"malformed":0,"latency_ns":16000,"frames":[9,0],"bytes":[387,0]}
+{"kind":"radio","ends":["a:radio","b:radio"],"loss":0,"seed":1,"malformed":0,"late":0,"early":0,"latency_ns":16000,"frames":[9,0],"bytes":[387,0]}
 ```
 
 A `can` link's `bitrate` (bits a second), `latency_ns` the shortest

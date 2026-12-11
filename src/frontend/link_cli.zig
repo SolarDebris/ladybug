@@ -580,7 +580,10 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
         for (set.eth_links) |l| {
             try out.writeAll(if (l.spec.kind == .radio) "link radio" else "link ethernet");
             for (l.ends) |e| try out.print(" {s}:{s} ({d} frame(s), {d} bytes)", .{ e.member.name, e.device, e.frames, e.bytes });
-            try out.writeAll(" sent\n");
+            try out.writeAll(" sent");
+            // A radio frame timed at the bound, not where its header said.
+            if (l.late != 0 or l.early != 0) try out.print("; {d} late, {d} early (not at the time their headers gave)", .{ l.late, l.early });
+            try out.writeAll("\n");
         }
         for (set.can_links) |l| {
             try out.writeAll("link can");

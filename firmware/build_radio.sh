@@ -13,6 +13,14 @@
 #                            once a second
 #   radio/central_hr.elf     samples/bluetooth/central_hr: scans, connects,
 #                            discovers the service and subscribes
+#   radio/peripheral_hr_tifs.elf, radio/central_hr_tifs.elf
+#                            the same two with
+#                            CONFIG_BT_CTLR_ADVANCED_FEATURES=y and
+#                            CONFIG_BT_CTLR_RADIO_ENABLE_FAST=n, which
+#                            makes CONFIG_BT_CTLR_TIFS_HW=y: the controller
+#                            turns the radio round by the RADIO's own TIFS
+#                            and DISABLED_TXEN/DISABLED_RXEN shortcuts (the
+#                            default build does it with a TIMER and the PPI)
 #
 # Zephyr 3.7.1 (LTS; Apache-2.0) with the modules cmsis (Apache-2.0),
 # hal_nordic (BSD-3-Clause) and tinycrypt (BSD-3-Clause; the host's
@@ -20,7 +28,7 @@
 # the inputs, toolchain and Python pins of build_agent_bench.sh, whose
 # downloads are reused when they are there.
 #
-#   firmware/build_radio.sh            build all four (a few minutes)
+#   firmware/build_radio.sh            build all six (a few minutes)
 #   firmware/build_radio.sh --verify   only check what is present
 #   firmware/build_radio.sh NAME...    build those (beacon, observer, ...)
 #
@@ -54,7 +62,7 @@ TINYCRYPT_SHA=6d15ad83883302d094866d4a0122e2f247cc2adae0ad1bd74693acebe3a55c98
 PY_PINS=(PyYAML==6.0.2 pyelftools==0.31 pykwalify==1.8.0 ruamel.yaml==0.19.1 python-dateutil==4.0.0 docopt==0.6.2
          packaging==26.4 tzdata==2026.6)
 
-NAMES=(beacon observer peripheral_hr central_hr)
+NAMES=(beacon observer peripheral_hr central_hr peripheral_hr_tifs central_hr_tifs)
 # What the builds give (two clean builds in different directories, the
 # same bytes).
 declare -A ELF_SHA=(
@@ -62,6 +70,8 @@ declare -A ELF_SHA=(
     [observer]=c60c493a9cc47cff5be0fd3feab418f6496e73b68a961b8f14f7253ddddde49b
     [peripheral_hr]=bbf4bd0470650d58c2e4b9906c5d2b1b61bd54eea1822c1b8e782b5b409fcbe9
     [central_hr]=0989246dcb43f4db55e15b31381ce764e0da6e58d0b8ac2eec74ddd68a3f490d
+    [peripheral_hr_tifs]=d53ee0656791453fc56dbda5f28e1c016d23a9a5bce6665bb09b0f159f000282
+    [central_hr_tifs]=3a633532aa87a23066c8fc163e5b93382c51662a1956bd01afe6a96d6511d5d3
 )
 
 say() { printf '==> %s\n' "$*" >&2; }
@@ -137,19 +147,25 @@ build() {
         "$WORK/venv/bin/pip" install -q "${PY_PINS[@]}"
     fi
     mkdir -p "$WORK/build" "$DEST"
-    local n b
+    local n b conf
     for n in "$@"; do
         say "build $n"
         b="$WORK/build/$n"
         rm -rf "$b"
+        # NAME_tifs: the sample NAME with the hardware T_IFS switch.
+        conf=()
+        [[ "$n" == *_tifs ]] && conf=(-DCONFIG_BT_CTLR_ADVANCED_FEATURES=y -DCONFIG_BT_CTLR_RADIO_ENABLE_FAST=n)
         ZEPHYR_BASE="$zephyr" ZEPHYR_TOOLCHAIN_VARIANT=gnuarmemb GNUARMEMB_TOOLCHAIN_PATH="$tc" \
-            cmake -G Ninja -S "$zephyr/samples/bluetooth/$n" -B "$b" -DBOARD=nrf52840dk/nrf52840 \
+            cmake -G Ninja -S "$zephyr/samples/bluetooth/${n%_tifs}" -B "$b" -DBOARD=nrf52840dk/nrf52840 "${conf[@]}" \
             -DZEPHYR_MODULES="$cmsis;$nordic;$tinycrypt" -DPython3_EXECUTABLE="$WORK/venv/bin/python3" \
             -DUSER_CACHE_DIR="$WORK/zephyr-cache" -DBUILD_VERSION="$ZEPHYR_TAG" \
             -DEXTRA_CFLAGS="-ffile-prefix-map=$WORK=." \
             -DEXTRA_AFLAGS="-ffile-prefix-map=$WORK=." >"$b.log" 2>&1 \
             || { tail -30 "$b.log" >&2; return 1; }
         ninja -C "$b" >>"$b.log" 2>&1 || { tail -30 "$b.log" >&2; return 1; }
+        if [[ "$n" == *_tifs ]] && ! grep -q '^CONFIG_BT_CTLR_TIFS_HW=y' "$b/zephyr/.config"; then
+            echo "$n: CONFIG_BT_CTLR_TIFS_HW is not set" >&2; return 1
+        fi
         cp "$b/zephyr/zephyr.elf" "$DEST/$n.elf"
         "$tc/bin/arm-none-eabi-size" "$DEST/$n.elf"
     done

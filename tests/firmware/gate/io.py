@@ -104,9 +104,14 @@ M31 ST-6).
                  intervals, T_IFS, the transmit window, Channel Selection
                  Algorithm #2, sequence numbers, the PHY update's
                  instant); identical twice, in the other order and in
-                 other slices; each member replayed alone; cut and
-                 restored; loss by seed; refusals (skipped without
-                 firmware/build_radio.sh's images; ~5 min)
+                 other slices, the end's snapshot byte for byte; each
+                 member replayed alone; cut and restored; loss by seed;
+                 the HR pair built for the RADIO's own TIFS; a third
+                 radio jamming (a scripted peer) and the link's late and
+                 early counts; the beacon on the machine `scaffold`
+                 writes, unedited; refusals -- with BabbleSim's runs of
+                 the same builds as the reference (skipped without
+                 firmware/build_radio.sh's images; ~7 min)
 """
 
 from . import C, HERE
@@ -153,7 +158,7 @@ CHECKS = [
     # ... stage 4: two nRF52840s on a 2.4 GHz link, Zephyr's BLE controller
     # advertising, scanning and in a connection, the air against the
     # specification's known answers.
-    C("link-radio", [f"{HERE}/link_radio_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=300),
+    C("link-radio", [f"{HERE}/link_radio_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=420),
 ]
 
 QUICK_TIER = ()
