@@ -9937,6 +9937,13 @@ and are kept, so they have gaps.
   Wi-Fi stub. Reference: Zephyr's BLE and 802.15.4 samples to their
   consoles, the pcaps against Zephyr's own simulated boards.
 
+  *The merge gates (2026-12-11).* The full gate on cef8b7c (FT-12
+  stage 2 and FT-13 S5 merged): 168 jobs, 0 failed, 0 skipped, against
+  a reference built from 0d1d0cd. The full gate on b9b103e (this item
+  merged beside them): 0 failed, 0 skipped, against cef8b7c's
+  ReleaseFast; library 71, fuzz-solve 48, sym-p2im 47, python 174,
+  link-snap and link-peer passed, every kernel fingerprint agreeing.
+
   *Design (2026-12-10, for review).* **A linked set.** One process, one
   unchanged `Session` per member, and a coordinator (src/core/linkset.zig)
   over them and the links. A member is a machine file and image, used as
