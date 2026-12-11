@@ -22,6 +22,13 @@
 #   io/stm32f407-net/app.elf  IO-1: the same lwIP application on ST's STM32F4
 #                             HAL ETH driver (stm32f4xx_hal_driver v1.8.6,
 #                             cmsis_device_f4 v2.6.12) and a LAN8742A PHY.
+#   io/stm32f407-can/app.elf  M33 FT-12: two STM32F407s on one CAN bus under ST's
+#                             HAL CAN (bxCAN's CAN1), one image whose node
+#                             (A or B) is PA0's level: simultaneous frames
+#                             arbitrated, a ping-pong, three mailboxes taken
+#                             by identifier, an extended and a remote frame
+#                             -- the two ends of a CAN link (`ladybug link`).
+#                             Sources in firmware/io/can/.
 #   io/stm32f407-usb/app.elf  IO-3: a CDC-ACM echo on the STM32F407's OTG_FS
 #                             through ST's HAL PCD and the STM32 USB Device
 #                             library (stm32-mw-usb-device v2.11.7, ST's
@@ -47,7 +54,7 @@
 #
 #   firmware/build_io.sh            build all (a few minutes)
 #   firmware/build_io.sh --verify   only check what is present
-#   firmware/build_io.sh g474bus | g474busfuzz | an385net | an385netc | f407net | f407usb | f407tusb | n52usb | n52bus
+#   firmware/build_io.sh g474bus | g474busfuzz | an385net | an385netc | f407net | f407can | f407usb | f407tusb | n52usb | n52bus
 #                        | n52spim3
 #
 # Inputs are pinned by SHA-256 (GitHub tarballs by commit); the Arm GNU
@@ -98,6 +105,7 @@ N52USB_SHA=13635fd21c9fafd042b9ae08d07da14f04256ba0a633d3bd3a596befbddab419
 N52BUS_SHA=aa08c8acbf45ed53364706d4efd21cb45a636d591ac27e56bd48f73544718294
 G474BUSFUZZ_SHA=0d2796be785d4e5970bb668144d2280bd1b58f13b9183ea6350a489a9f0fe1c8
 N52SPIM3_SHA=dc369611ceec7d7a84739214bb6c274dbd6563c95168f19d040fa46be3af10cf
+F407CAN_SHA=10daff1e1fb6e0d107213f30e9f7898c2795ecf8979659fdccabc62950a98d56
 
 say() { printf '==> %s\n' "$*" >&2; }
 
@@ -150,6 +158,7 @@ verify() {
     if [[ -f "$DEST/nrf52840-bus/app.elf" || -n "$N52BUS_SHA" ]]; then check "$N52BUS_SHA" "$DEST/nrf52840-bus/app.elf"; fi
     if [[ -f "$DEST/stm32g474-busfuzz/app.elf" || -n "$G474BUSFUZZ_SHA" ]]; then check "$G474BUSFUZZ_SHA" "$DEST/stm32g474-busfuzz/app.elf"; fi
     if [[ -f "$DEST/nrf52840-spim3/app.elf" || -n "$N52SPIM3_SHA" ]]; then check "$N52SPIM3_SHA" "$DEST/nrf52840-spim3/app.elf"; fi
+    if [[ -f "$DEST/stm32f407-can/app.elf" || -n "$F407CAN_SHA" ]]; then check "$F407CAN_SHA" "$DEST/stm32f407-can/app.elf"; fi
 }
 
 arm_toolchain() {
@@ -337,6 +346,50 @@ build_f407net() {
     "$bin/arm-none-eabi-size" "$DEST/stm32f407-net/app.elf"
 }
 
+# PLAN.md M33 FT-12: two STM32F407s on a CAN bus, ST's HAL CAN
+# (firmware/io/can/main_f407.c; one image, its node from PA0). As the echo
+# client's, the working directory, the work and source trees and the
+# toolchain are mapped out of its debug information (the last map that
+# matches wins: the toolchain's last), so it is these bytes wherever it is
+# built.
+build_f407can() {
+    local bin; bin="$(arm_toolchain)"
+    local hal dev core
+    hal="$(gh STMicroelectronics/stm32f4xx_hal_driver "$F4HAL_COMMIT" "$F4HAL_SHA" f4hal)"
+    dev="$(gh STMicroelectronics/cmsis_device_f4 "$F4DEV_COMMIT" "$F4DEV_SHA" f4dev)"
+    core="$(gh STMicroelectronics/cmsis_core "$CORE_COMMIT" "$CORE_SHA" core)"
+    local b="$WORK/build/stm32f407-can" c="$SRCDIR/can"
+    rm -rf "$b"; mkdir -p "$b"
+    sed -E -e 's#^(\#define HAL_[A-Z0-9]+_MODULE_ENABLED)#// \1#' \
+        -e 's#^// (\#define HAL_((CORTEX|DMA|EXTI|FLASH|GPIO|PWR|RCC|UART|CAN)_)?MODULE_ENABLED)#\1#' \
+        "$hal/Inc/stm32f4xx_hal_conf_template.h" > "$b/stm32f4xx_hal_conf.h"
+    local cflags=(-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -Os -g
+        -ffunction-sections -fdata-sections -Wall -DUSE_HAL_DRIVER -DSTM32F407xx
+        -ffile-prefix-map="$PWD"=. -ffile-prefix-map="$WORK"=. -ffile-prefix-map="$SRCDIR"=.
+        -ffile-prefix-map="$(realpath "$bin/..")"=/arm-gnu-toolchain
+        -I"$b" -I"$hal/Inc" -I"$dev/Include" -I"$core/Include")
+    local objs=() f o
+    for f in hal hal_cortex hal_dma hal_exti hal_flash hal_flash_ex hal_gpio hal_pwr hal_pwr_ex \
+             hal_rcc hal_rcc_ex hal_uart hal_can; do
+        "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$hal/Src/stm32f4xx_$f.c" -o "$b/$f.o"
+        objs+=("$b/$f.o")
+    done
+    for f in "$c/main_f407.c" "$dev/Source/Templates/system_stm32f4xx.c"; do
+        o="$b/$(basename "$f" .c).o"
+        "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$f" -o "$o"
+        objs+=("$o")
+    done
+    "$bin/arm-none-eabi-gcc" "${cflags[@]}" -c "$dev/Source/Templates/gcc/startup_stm32f407xx.s" -o "$b/startup.o"
+    objs+=("$b/startup.o")
+    "$bin/arm-none-eabi-gcc" -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard \
+        -T "$SRCDIR/net/f407.ld" --specs=nano.specs --specs=nosys.specs \
+        -Wl,--gc-sections -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-Map="$b/app.map" "${objs[@]}" -o "$b/app.elf"
+    mkdir -p "$DEST/stm32f407-can"
+    cp "$b/app.elf" "$DEST/stm32f407-can/app.elf"
+    "$bin/arm-none-eabi-size" "$DEST/stm32f407-can/app.elf"
+    check "$F407CAN_SHA" "$DEST/stm32f407-can/app.elf"
+}
+
 build_f407usb() {
     local bin; bin="$(arm_toolchain)"
     local hal dev core usbd
@@ -512,8 +565,9 @@ build_n52spim3() {
 
 case "${1:-}" in
     --verify) verify ;;
-    "") build_g474bus; build_g474busfuzz; build_an385net; build_an385netc; build_f407net; build_f407usb; build_f407tusb; build_n52usb; build_n52bus; build_n52spim3; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_g474bus; build_g474busfuzz; build_an385net; build_an385netc; build_f407net; build_f407can; build_f407usb; build_f407tusb; build_n52usb; build_n52bus; build_n52spim3; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     f407net) build_f407net ;;
+    f407can) build_f407can ;;
     f407usb) build_f407usb ;;
     f407tusb) build_f407tusb ;;
     n52usb) build_n52usb ;;
@@ -526,5 +580,5 @@ case "${1:-}" in
     g474busfuzz) build_g474busfuzz ;;
     an385net) build_an385net ;;
     an385netc) build_an385netc ;;
-    *) echo "usage: $0 [--verify|g474bus|g474busfuzz|an385net|an385netc|f407net|f407usb|f407tusb|n52usb|n52bus|n52spim3]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--verify|g474bus|g474busfuzz|an385net|an385netc|f407net|f407can|f407usb|f407tusb|n52usb|n52bus|n52spim3]" >&2; exit 2 ;;
 esac

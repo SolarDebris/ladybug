@@ -2754,12 +2754,8 @@ fn devNetPending(L0: ?*State) callconv(.c) c_int {
     return 1;
 }
 
-fn canPort(L: *State, d: *LuaDev) *candev.Port {
-    return d.inst.host.can orelse {
-        _ = c.luaL_error(L, "this peripheral has no CAN port (give it \"can\": {} in the machine file)");
-        unreachable;
-    };
-}
+// A model with no CAN port is a controller alone on its bus: what it
+// sends goes nowhere, nothing arrives, and its mode is nobody's concern.
 
 /// dev:can_send(frame): offer a 16-byte frame (candev.zig) to the bus.
 fn devCanSend(L0: ?*State) callconv(.c) c_int {
@@ -2767,7 +2763,7 @@ fn devCanSend(L0: ?*State) callconv(.c) c_int {
     const d = devOf(L);
     const frame = checkBytes(L, 2);
     if (candev.check(frame)) |why| return c.luaL_argerror(L, 2, why.ptr);
-    canPort(L, d).send(frame[0..candev.FRAME_LEN]);
+    if (d.inst.host.can) |p| p.send(frame[0..candev.FRAME_LEN]);
     return 0;
 }
 
@@ -2775,7 +2771,11 @@ fn devCanSend(L0: ?*State) callconv(.c) c_int {
 fn devCanRecv(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
     const d = devOf(L);
-    if (canPort(L, d).recv(d.inst.icount())) |f| {
+    const port = d.inst.host.can orelse {
+        c.lua_pushnil(L);
+        return 1;
+    };
+    if (port.recv(d.inst.icount())) |f| {
         _ = c.lua_pushlstring(L, f, f.len);
     } else c.lua_pushnil(L);
     return 1;
@@ -2799,7 +2799,7 @@ fn devCanOnline(L0: ?*State) callconv(.c) c_int {
     const d = devOf(L);
     const m = c.luaL_checkinteger(L, 2);
     if (m < 0 or m > 2) return c.luaL_argerror(L, 2, "0 (off the bus), 1 (on it) or 2 (listening only)");
-    canPort(L, d).setMode(@enumFromInt(@as(u8, @intCast(m))));
+    if (d.inst.host.can) |p| p.setMode(@enumFromInt(@as(u8, @intCast(m))));
     return 0;
 }
 

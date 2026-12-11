@@ -1,0 +1,28 @@
+{
+  "name": "stm32f407-can-b",
+  "description": "PLAN.md M33 FT-12: an STM32F407 on the model library for firmware/io/can (io/stm32f407-can/app.elf): RCC/PWR/FLASH (F4), GPIO, USART2 (the console), bxCAN's CAN1 with a CAN port (\"can\": {}), the other end of a CAN link. PA0 high: node B (f407-can-a.json: low, node A). Semihosting for the image's exit.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x08000000", "size": "1M" },
+    { "name": "flash_alias", "kind": "alias", "base": "0x00000000", "size": "1M", "target": "0x08000000" },
+    { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "128K" },
+    { "name": "ccm", "kind": "ram", "base": "0x10000000", "size": "64K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x08000000",
+  "peripherals": [
+    { "name": "rcc", "plugin": "../../../plugins/lib/stm32.lua", "model": "rcc", "base": "0x40023800", "size": "0x400", "args": { "family": "f4" } },
+    { "name": "flash_if", "plugin": "../../../plugins/lib/stm32.lua", "model": "flash", "base": "0x40023c00", "size": "0x400", "args": { "family": "f4" } },
+    { "name": "pwr", "plugin": "../../../plugins/lib/stm32.lua", "model": "pwr", "base": "0x40007000", "size": "0x400", "args": { "family": "f4" } },
+    { "name": "gpioa", "plugin": "../../../plugins/lib/stm32.lua", "model": "gpio", "base": "0x40020000", "size": "0x400", "args": { "layout": "v2", "moder": "0xa8000000", "pupdr": "0x64000000", "idr": "0x0001" } },
+    { "name": "gpiob", "plugin": "../../../plugins/lib/stm32.lua", "model": "gpio", "base": "0x40020400", "size": "0x400", "args": { "layout": "v2", "moder": "0x00000280", "pupdr": "0x00000100" } },
+    { "name": "usart2", "plugin": "../../../plugins/lib/stm32.lua", "model": "usart", "base": "0x40004400", "size": "0x400", "irq": 38, "args": { "layout": "v1" } },
+    { "name": "can1", "plugin": "../../../plugins/lib/stm32.lua", "model": "can", "base": "0x40006400", "size": "0x400", "irqs": [19, 20, 21, 22],
+      "can": {}, "args": { "banks": 28 } }
+  ],
+  "nvic_irqs": 82,
+  "nvic_prio_bits": 4,
+  "semihosting": true,
+  "unmapped": "log"
+}
