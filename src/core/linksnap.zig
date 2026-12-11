@@ -139,6 +139,7 @@ pub fn describe(file: *const linkset.LinkFile) [32]u8 {
             .uart => l.baud,
             .ethernet => l.rate,
             .can => l.bitrate,
+            .radio => (@as(u64, l.loss_ppm) << 32) ^ l.seed,
         });
         put.int(&h, l.delay_ns);
         put.int(&h, l.ends.len);

@@ -1,0 +1,40 @@
+{
+  "name": "nrf52840-radio-b",
+  "description": "PLAN.md M33 FT-12 stage 4: an nRF52840 DK on the model library for Zephyr's Bluetooth samples (firmware/build_radio.sh): CLOCK, UARTE0 (the console), the RADIO with a packet port (\"net\": {}), the end of a radio link, TIMER0-2 and RTC0/RTC1 on event time (timer_exact, rtc_exact: 64 MHz), the PPI with its fixed channels, RNG, ECB, TEMP and the CCM/AAR as stubs, NVMC, FICR with this board's device address (nrf52840-radio-a.json: another). No semihosting: the samples never exit.",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x00000000", "size": "1M" },
+    { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "256K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "peripherals": [
+    { "name": "clock", "plugin": "../../../plugins/lib/nrf.lua", "model": "clock", "base": "0x40000000", "size": "0x1000", "irq": 0 },
+    { "name": "radio", "plugin": "../../../plugins/lib/nrf.lua", "model": "radio", "base": "0x40001000", "size": "0x1000", "irq": 1, "net": {} },
+    { "name": "uarte0", "plugin": "../../../plugins/lib/nrf.lua", "model": "uart", "base": "0x40002000", "size": "0x1000", "irq": 2, "args": { "rx": "none" } },
+    { "name": "gpiote", "plugin": "../../../plugins/lib/nrf.lua", "model": "instant", "base": "0x40006000", "size": "0x1000", "irq": 6 },
+    { "name": "timer0", "plugin": "../../../plugins/lib/nrf.lua", "model": "timer_exact", "base": "0x40008000", "size": "0x1000", "irq": 8 },
+    { "name": "timer1", "plugin": "../../../plugins/lib/nrf.lua", "model": "timer_exact", "base": "0x40009000", "size": "0x1000", "irq": 9 },
+    { "name": "timer2", "plugin": "../../../plugins/lib/nrf.lua", "model": "timer_exact", "base": "0x4000a000", "size": "0x1000", "irq": 10 },
+    { "name": "rtc0", "plugin": "../../../plugins/lib/nrf.lua", "model": "rtc_exact", "base": "0x4000b000", "size": "0x1000", "irq": 11 },
+    { "name": "temp", "plugin": "../../../plugins/lib/nrf.lua", "model": "instant", "base": "0x4000c000", "size": "0x1000", "irq": 12 },
+    { "name": "rng", "plugin": "../../../plugins/lib/nrf.lua", "model": "rng", "base": "0x4000d000", "size": "0x1000", "irq": 13, "args": { "period": 7680, "seed": "0x0badf00d" } },
+    { "name": "ecb", "plugin": "../../../plugins/lib/nrf.lua", "model": "ecb", "base": "0x4000e000", "size": "0x1000", "irq": 14 },
+    { "name": "ccm_aar", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x4000f000", "size": "0x1000", "args": { "size": "0x1000" } },
+    { "name": "rtc1", "plugin": "../../../plugins/lib/nrf.lua", "model": "rtc_exact", "base": "0x40011000", "size": "0x1000", "irq": 17 },
+    { "name": "nvmc", "plugin": "../../../plugins/lib/nrf.lua", "model": "nvmc", "base": "0x4001e000", "size": "0x1000", "args": { "page_size": 4096, "flash_size": "1M" } },
+    { "name": "ppi", "plugin": "../../../plugins/lib/nrf.lua", "model": "ppi", "base": "0x4001f000", "size": "0x1000" },
+    { "name": "p0", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x50000000", "size": "0x1000", "args": { "size": "0x1000" } },
+    { "name": "ficr", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x10000000", "size": "0x1000",
+      "args": { "size": "0x1000", "fill": "0xffffffff",
+                "init": { "0x10": "4096", "0x14": "256", "0x60": "0x2b3c4d5e", "0x64": "0x0a0a0a0a",
+                          "0xa0": "0xffffffff", "0xa4": "0x7e57b0b0", "0xa8": "0x0000e2b2",
+                          "0x100": "0x52840", "0x130": "8", "0x134": "0" } } },
+    { "name": "uicr", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x10001000", "size": "0x1000",
+      "args": { "size": "0x1000", "fill": "0xffffffff", "init": { "0x200": "18", "0x204": "18" } } }
+  ],
+  "nvic_irqs": 48,
+  "nvic_prio_bits": 3,
+  "unmapped": "log"
+}

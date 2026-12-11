@@ -2304,6 +2304,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "net_send", devNetSend },
     .{ "net_recv", devNetRecv },
     .{ "net_pending", devNetPending },
+    .{ "net_next", devNetNext },
     .{ "can_send", devCanSend },
     .{ "can_recv", devCanRecv },
     .{ "can_pending", devCanPending },
@@ -2810,9 +2811,30 @@ fn devNetRecv(L0: ?*State) callconv(.c) c_int {
     const L = L0.?;
     const d = devOf(L);
     const port = netPort(L, d);
+    // A linked port's frame comes with the tick it arrived at (the head
+    // of the timed queue, read before `recv` takes it).
+    const at: ?u64 = if (port.link != null and port.timed.items.len != 0) port.timed.items[0].at else null;
     if (port.recv(d.inst.icount(), d.inst.host.input)) |f| {
         _ = c.lua_pushlstring(L, f.ptr, f.len);
+        if (at) |a| {
+            c.lua_pushinteger(L, @bitCast(a));
+            return 2;
+        }
     } else c.lua_pushnil(L);
+    return 1;
+}
+
+/// dev:net_next(): the tick the next frame of a linked port arrives at
+/// (it may be in the future), or nil -- what a model whose timing is the
+/// frame's (a radio) schedules itself by.
+fn devNetNext(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    if (d.inst.host.net) |port| if (port.link != null and port.timed.items.len != 0) {
+        c.lua_pushinteger(L, @bitCast(port.timed.items[0].at));
+        return 1;
+    };
+    c.lua_pushnil(L);
     return 1;
 }
 
@@ -5326,6 +5348,270 @@ test "Lua: host counters, capture tasks and write shadows need no Lua call" {
     try testing.expectEqual(0xc3, try ts.load(0x4000_00a4));
     try testing.expectEqual(50, try ts.load(0x4000_0098));
     try testing.expectEqual(44, try ts.load(0x4000_0090));
+}
+
+/// PLAN.md M33 FT-12 stage 4: two nRF52 RADIOs (nrf.lua's `radio`) with
+/// TIMER0 and the PPI in one machine, each radio's packet port joined to a
+/// sink that keeps what it sends.
+const RadioBench = struct {
+    ts: *TestSys,
+    ports: [2]*netdev.Port = undefined,
+    sent: [2][8][96]u8 = undefined,
+    len: [2][8]usize = undefined,
+    n: [2]usize = .{ 0, 0 },
+    sinks: [2]Sink = undefined,
+
+    const Sink = struct { b: *RadioBench, i: usize };
+    const radio = [2]u64{ 0x4000_1000, 0x4004_1000 };
+    const timer0 = 0x4000_8000;
+    const ppi = 0x4001_f000;
+
+    fn init(self: *RadioBench) !void {
+        self.* = .{ .ts = try TestSys.init(
+            \\{ "arch": "armv7m", "cpu": "cortex-m4",
+            \\  "memory": [ { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "4K" } ],
+            \\  "peripherals": [
+            \\    { "name": "radio", "plugin": "lib-nrf", "model": "radio", "base": "0x40001000", "size": "0x1000", "irq": 1, "net": {} },
+            \\    { "name": "radio2", "plugin": "lib-nrf", "model": "radio", "base": "0x40041000", "size": "0x1000", "irq": 3, "net": {} },
+            \\    { "name": "timer0", "plugin": "lib-nrf", "model": "timer_exact", "base": "0x40008000", "size": "0x1000", "irq": 8 },
+            \\    { "name": "ppi", "plugin": "lib-nrf", "model": "ppi", "base": "0x4001f000", "size": "0x1000" } ] }
+        , &.{shippedPlugin("lib/nrf.lua")}) };
+        for (0..2) |i| {
+            self.sinks[i] = .{ .b = self, .i = i };
+            self.ports[i] = self.ts.sys.net_ports.items[i].port;
+            self.ports[i].linkTo(.{ .ctx = &self.sinks[i], .send = send });
+            // BLE advertising: 1 Mb/s, channel 37, the advertising access
+            // address, CRC-24 from 0x555555, whitening by the channel.
+            const r = radio[i];
+            try self.ts.store(r + 0x510, 3); // MODE: Ble_1Mbit
+            try self.ts.store(r + 0x650, 0x201); // MODECNF0: fast ramp-up
+            try self.ts.store(r + 0x508, 2); // 2402 MHz
+            try self.ts.store(r + 0x504, 0x2000_0100 + 0x100 * @as(u64, i)); // PACKETPTR
+            try self.ts.store(r + 0x514, 0x108); // PCNF0: S0 a byte, LENGTH 8 bits
+            try self.ts.store(r + 0x518, (1 << 25) | (3 << 16) | 37); // PCNF1: whitened, BALEN 3, MAXLEN 37
+            try self.ts.store(r + 0x51c, 0x89be_d600); // BASE0
+            try self.ts.store(r + 0x524, 0x8e); // PREFIX0
+            try self.ts.store(r + 0x52c, 0); // TXADDRESS
+            try self.ts.store(r + 0x530, 1); // RXADDRESSES
+            try self.ts.store(r + 0x534, 0x103); // CRCCNF: three bytes, the address skipped
+            try self.ts.store(r + 0x538, 0x65b);
+            try self.ts.store(r + 0x53c, 0x555555);
+            try self.ts.store(r + 0x554, 37); // DATAWHITEIV
+        }
+    }
+
+    fn send(ctx: *anyopaque, frame: []const u8) void {
+        const s: *Sink = @ptrCast(@alignCast(ctx));
+        const k = s.b.n[s.i];
+        @memcpy(s.b.sent[s.i][k][0..frame.len], frame);
+        s.b.len[s.i][k] = frame.len;
+        s.b.n[s.i] = k + 1;
+    }
+
+    /// The clock to `t`, the timers due there handled.
+    fn at(self: *RadioBench, t: u64) void {
+        self.ts.clock = t;
+        self.ts.sys.serviceTimers(t);
+    }
+
+    /// `frame` to radio `i` with its ADDRESS on air at tick `t`, as a link
+    /// gives it: into the port's queue, the device's timer 15 armed.
+    fn arrive(self: *RadioBench, i: usize, t: u64, frame: []const u8) !void {
+        try self.ports[i].arrive(.{ .at = t, .ns = t, .ord = 0, .data = frame });
+        self.ts.sys.peripherals.items[i].instance.scheduleKeyed(15, t);
+    }
+
+    /// BLE's CRC-24 and whitening, written apart from the model's.
+    fn crc24(pdu: []const u8) [3]u8 {
+        var crc: u32 = 0x555555;
+        for (pdu) |b| for (0..8) |k| {
+            const top = (crc >> 23) & 1;
+            crc = (crc << 1) & 0xffffff;
+            if (top ^ ((b >> @intCast(k)) & 1) != 0) crc ^= 0x65b;
+        };
+        return .{ @bitReverse(@as(u8, @truncate(crc >> 16))), @bitReverse(@as(u8, @truncate(crc >> 8))), @bitReverse(@as(u8, @truncate(crc))) };
+    }
+    fn whiten(channel: u8, data: []u8) void {
+        // Position 0 a one, positions 1-6 the channel from its top bit;
+        // the output is position 6, fed back into 0 and 4.
+        var p = [7]u1{ 1, @truncate(channel >> 5), @truncate(channel >> 4), @truncate(channel >> 3), @truncate(channel >> 2), @truncate(channel >> 1), @truncate(channel) };
+        for (data) |*b| for (0..8) |k| {
+            const o = p[6];
+            b.* ^= @as(u8, o) << @intCast(k);
+            const q = p;
+            p = .{ o, q[0], q[1], q[2], q[3] ^ o, q[4], q[5] };
+        };
+    }
+};
+
+test "nrf radio: TXEN by PPI from TIMER0's compare: the frame's bits, and its first one 40.9 us after the compare's own time whatever boundary hears of it (M33 FT-12)" {
+    var b: RadioBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = RadioBench.radio[0];
+    try ts.sys.space.writeBytes(0x2000_0100, &.{ 0x42, 3, 'a', 'b', 'c' });
+    try ts.store(r + 0x200, 3); // SHORTS: READY_START, END_DISABLE
+    try ts.store(r + 0x304, 1 << 4); // INTENSET: DISABLED
+    // TIMER0 at 1 MHz, 24 bits; COMPARE[0] at 100 us to TXEN (channel 20),
+    // ADDRESS and END captured into CC[1] and CC[2] (26, 27).
+    try ts.store(RadioBench.timer0 + 0x510, 4);
+    try ts.store(RadioBench.timer0 + 0x508, 2);
+    try ts.store(RadioBench.timer0 + 0x540, 100);
+    try ts.store(RadioBench.ppi + 0x504, (1 << 20) | (1 << 26) | (1 << 27));
+    try ts.store(RadioBench.timer0 + 0x000, 1); // START at 0
+    try testing.expectEqual(6400, ts.sys.nextDeadline().?);
+    // Heard of 50 instructions late: the compare was at 6400 all the same.
+    b.at(6450);
+    try testing.expectEqual(1, try ts.load(RadioBench.timer0 + 0x140));
+    try testing.expectEqual(9, try ts.load(r + 0x550)); // TXRU
+    // READY 40.3 us after TXEN (2579 ticks at 64 MHz), START with it, and
+    // the first bit 0.6 us (38 ticks) later.
+    try testing.expectEqual(6400 + 2579, ts.sys.nextDeadline().?);
+    b.at(6400 + 2579 + 30);
+    try testing.expectEqual(11, try ts.load(r + 0x550)); // TX
+    try testing.expectEqual(@as(usize, 1), b.n[0]);
+    const f = b.sent[0][0][0..b.len[0][0]];
+    try testing.expectEqual(@as(u16, 2402), std.mem.readInt(u16, f[0..2], .little));
+    try testing.expectEqual(@as(u8, 0), f[2]);
+    try testing.expectEqual(@as(u64, 6400 + 2579 + 38), std.mem.readInt(u64, f[4..12], .little));
+    var want = [_]u8{ 0x42, 3, 'a', 'b', 'c', 0, 0, 0 };
+    want[5..8].* = RadioBench.crc24(want[0..5]);
+    RadioBench.whiten(37, &want);
+    try testing.expectEqualSlices(u8, &.{ 0xd6, 0xbe, 0x89, 0x8e }, f[12..16]);
+    try testing.expectEqualSlices(u8, &want, f[16..]);
+    // ADDRESS a preamble and four address bytes after START (40 us), END
+    // eight more bytes on (64 us), DISABLED 6 us after it.
+    b.at(30000);
+    try testing.expectEqual((6400 + 2579 + 2560) / 64, try ts.load(RadioBench.timer0 + 0x544));
+    try testing.expectEqual((6400 + 2579 + 2560 + 8 * 512) / 64, try ts.load(RadioBench.timer0 + 0x548));
+    try testing.expectEqual(1, try ts.load(r + 0x110));
+    try testing.expectEqual(0, try ts.load(r + 0x550));
+    try testing.expect(ts.sys.nextDeadline() == null or ts.sys.nextDeadline().? > 30000);
+}
+
+test "nrf radio: a receiver takes a frame it was listening for from before the address, on its frequency; a bad CRC is CRCERROR (M33 FT-12)" {
+    var b: RadioBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = RadioBench.radio[1];
+    var body = [_]u8{ 0x42, 3, 'a', 'b', 'c', 0, 0, 0 };
+    body[5..8].* = RadioBench.crc24(body[0..5]);
+    RadioBench.whiten(37, &body);
+    const frame = [_]u8{ 0x62, 0x09, 0, 0 } ++ [_]u8{0} ** 8 ++ [_]u8{ 0xd6, 0xbe, 0x89, 0x8e } ++ body;
+    try ts.store(r + 0x200, 1); // SHORTS: READY_START
+    try ts.store(r + 0x004, 1); // RXEN at 0: READY, and RX, at 2579
+    b.at(2579);
+    try testing.expectEqual(3, try ts.load(r + 0x550));
+    // The receiver's events are 9.4 us (601 ticks) after the air's. A
+    // frame whose address began at 2500, before RX: not heard.
+    try b.arrive(1, 2500 + 4 * 512, &frame);
+    b.at(2500 + 4 * 512 + 601);
+    try testing.expectEqual(0, try ts.load(r + 0x104));
+    // One whose address begins at 2600: ADDRESS 601 ticks after its last
+    // bit, END eight bytes later, the packet in RAM, CRCSTATUS 1.
+    try b.arrive(1, 2600 + 4 * 512, &frame);
+    b.at(2600 + 4 * 512 + 600);
+    try testing.expectEqual(0, try ts.load(r + 0x104));
+    b.at(2600 + 4 * 512 + 601);
+    try testing.expectEqual(1, try ts.load(r + 0x104));
+    try testing.expectEqual(0, try ts.load(r + 0x10c));
+    b.at(2600 + 4 * 512 + 601 + 8 * 512);
+    try testing.expectEqual(1, try ts.load(r + 0x10c));
+    try testing.expectEqual(1, try ts.load(r + 0x400));
+    try testing.expectEqual(2, try ts.load(r + 0x550)); // RXIDLE
+    var ram: [5]u8 = undefined;
+    try ts.sys.space.readBytes(0x2000_0200, &ram);
+    try testing.expectEqualSlices(u8, &.{ 0x42, 3, 'a', 'b', 'c' }, &ram);
+    // A bit wrong on air: END with CRCSTATUS 0 and CRCERROR.
+    try ts.store(r + 0x10c, 0);
+    try ts.store(r + 0x008, 1); // START: RX again
+    var bad = frame;
+    bad[18] ^= 0x10;
+    try b.arrive(1, 20000, &bad);
+    b.at(20000 + 601 + 8 * 512);
+    try testing.expectEqual(1, try ts.load(r + 0x10c));
+    try testing.expectEqual(0, try ts.load(r + 0x400));
+    try testing.expectEqual(1, try ts.load(r + 0x134));
+    // On another frequency, or another address: nothing.
+    try ts.store(r + 0x10c, 0);
+    try ts.store(r + 0x104, 0);
+    try ts.store(r + 0x008, 1);
+    try ts.store(r + 0x508, 26);
+    try b.arrive(1, 40000, &frame);
+    b.at(40000 + 601 + 8 * 512);
+    try ts.store(r + 0x508, 2);
+    try ts.store(r + 0x524, 0x8f);
+    try b.arrive(1, 60000, &frame);
+    b.at(60000 + 601 + 8 * 512);
+    try testing.expectEqual(0, try ts.load(r + 0x104));
+    try testing.expectEqual(0, try ts.load(r + 0x10c));
+    // It snapshots: a frame under way when saved ends after a restore.
+    try ts.store(r + 0x524, 0x8e);
+    try b.arrive(1, 80000, &frame);
+    b.at(80000 + 601);
+    try testing.expectEqual(1, try ts.load(r + 0x104));
+    var snap = try ts.sys.saveDevices(testing.allocator);
+    defer snap.deinit();
+    b.at(80000 + 601 + 8 * 512);
+    try testing.expectEqual(1, try ts.load(r + 0x10c));
+    try ts.sys.restoreDevices(&snap);
+    try testing.expectEqual(0, try ts.load(r + 0x10c));
+    b.at(80000 + 601 + 8 * 512);
+    try testing.expectEqual(1, try ts.load(r + 0x10c));
+    try testing.expectEqual(1, try ts.load(r + 0x400));
+}
+
+test "nrf rtc_exact and timer_exact: counts and compares at their own ticks, not a whole number of instructions a count (M33 FT-12)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "rtc0", "plugin": "lib-nrf", "model": "rtc_exact", "base": "0x4000b000", "size": "0x1000", "irq": 11 },
+        \\    { "name": "timer0", "plugin": "lib-nrf", "model": "timer_exact", "base": "0x40008000", "size": "0x1000", "irq": 8 },
+        \\    { "name": "ppi", "plugin": "lib-nrf", "model": "ppi", "base": "0x4001f000", "size": "0x1000" } ] }
+    , &.{shippedPlugin("lib/nrf.lua")});
+    defer ts.deinit();
+    // 64 MHz / 32768 Hz is 1953.125 instructions a count: count 8 begins
+    // at tick 15625 exactly, count 3 at 5860 (5859.375 rounded up).
+    try ts.store(0x4000_b540, 3); // CC[0]
+    try ts.store(0x4000_b548, 8); // CC[2]
+    try ts.store(0x4000_b304, 1 << 16); // INTENSET: COMPARE0
+    try ts.store(0x4000_b344, 1 << 18); // EVTENSET: COMPARE2
+    try ts.store(0x4000_b000, 1); // START
+    try testing.expectEqual(5860, ts.sys.nextDeadline().?);
+    ts.clock = 5859;
+    try testing.expectEqual(2, try ts.load(0x4000_b504));
+    ts.clock = 5860;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(3, try ts.load(0x4000_b504));
+    try testing.expectEqual(1, try ts.load(0x4000_b140));
+    // RTC0's COMPARE[2] starts TIMER0 through a channel the firmware sets
+    // (Zephyr's radio_tmr_start): heard of late, the timer still counts
+    // from the compare's tick.
+    try ts.store(0x4001_f510 + 8 * 6, 0x4000_b148);
+    try ts.store(0x4001_f514 + 8 * 6, 0x4000_8000);
+    try ts.store(0x4001_f504, 1 << 6);
+    try ts.store(0x4000_8510, 4);
+    try ts.store(0x4000_8540, 10); // CC[0]: 10 us after the start
+    try testing.expectEqual(15625, ts.sys.nextDeadline().?);
+    ts.clock = 15700;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(0x4000_b148));
+    try testing.expectEqual(15625 + 640, ts.sys.nextDeadline().?);
+    try ts.store(0x4000_8044, 1); // CAPTURE[1] at 15700: 75 ticks, one count
+    try testing.expectEqual(1, try ts.load(0x4000_8544));
+    ts.clock = 15625 + 640;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(0x4000_8140));
+    // COMPARE0_CLEAR and COMPARE0_STOP.
+    try ts.store(0x4000_8140, 0);
+    try ts.store(0x4000_8200, 1);
+    ts.clock = 15625 + 640 + 65536 * 64;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(0x4000_8140));
+    try ts.store(0x4000_8040, 1);
+    try testing.expectEqual(0, try ts.load(0x4000_8540));
 }
 
 test "Lua: static and shadowed registers are answered by the host, and snapshotted" {

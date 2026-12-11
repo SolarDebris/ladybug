@@ -9,7 +9,8 @@
 -- INTEN/INTENSET/INTENCLR 0x300/304/308, else a plain register file.
 -- Models: clock, uart (nRF51 UART + nRF52 UARTE by ENABLE), rng, rtc, timer,
 -- twi, instant, nvmc (ABI-style flash controller via rom_write), and (M29
--- CV-2, at the end) twim and spim with busdev.lua's devices, gpio. irq line 0.
+-- CV-2, at the end) twim and spim with busdev.lua's devices, gpio; and (M33
+-- FT-12, last) timer_exact, rtc_exact, radio and ecb. irq line 0.
 local NREGS = 0x400   -- words
 -- TIMER BITMODE -> counter mask. One table for the module: a table
 -- constructor in a function that runs on every access is an allocation
@@ -17,7 +18,12 @@ local NREGS = 0x400   -- words
 local MASKS = {[0]=0xffff,0xff,0xffffff,0xffffffff}
 
 local function newdev(kind, args)
-  local self = { kind = kind, regs = {}, inten = 0, rng = 0x2545f491,
+  -- rng: args.seed starts its sequence; args.period (instructions) makes
+  -- VALRDY come again that long after it is cleared while the RNG runs,
+  -- as an interrupt-driven driver needs (Zephyr's entropy_nrf5; without
+  -- it the event returns only when it is read).
+  local self = { kind = kind, regs = {}, inten = 0, rng = math.tointeger(args.seed) or 0x2545f491,
+                 period = math.tointeger(args.period),
                  running = false, last = 0, base_ic = 0, prev = 0,
                  rx = args.rx or (kind == "uart" and "console" or "none"),
                  ipt = math.tointeger(args.insns_per_tick) or 488,
@@ -219,7 +225,7 @@ local function task(self, dev, off)
     elseif off == 0x004 then self.rx_started = false; fire(self, 0x144, dev)
     elseif off == 0x00c then fire(self, 0x158, dev) end
   elseif k == "rng" then
-    if off == 0x000 then self.running = true; fire(self, 0x100, dev) end
+    if off == 0x000 then self.running = true; if not self.period then fire(self, 0x100, dev) end end
     if off == 0x004 then self.running = false end
   elseif k == "rtc" then
     if off == 0x000 and not self.running then
@@ -277,14 +283,14 @@ function common.read(self, dev, offset, size)
   -- the host counter the capture tasks read.
   if self.kind == "timer" then timer_pull_cc(self, dev); timer_update(self,dev); timer_sync(self, dev) end
   if self.kind == "uart" then uart_rx_refill(self,dev); uart_rx_keep(self, dev) end
-  if self.kind == "rng" and w == 0x100 and self.running then fire(self, 0x100, dev) end
+  if self.kind == "rng" and w == 0x100 and self.running and not self.period then fire(self, 0x100, dev) end
   local v = R(self, w)
   if w == 0x304 or w == 0x308 then v = self.inten end
   if self.kind == "rng" and w == 0x508 then
     self.rng = self.rng ~ (self.rng << 13) & 0xffffffff
     self.rng = self.rng ~ (self.rng >> 17)
     self.rng = self.rng ~ (self.rng << 5) & 0xffffffff
-    v = self.rng & 0xff; fire(self, 0x100, dev)
+    v = self.rng & 0xff; if not self.period then fire(self, 0x100, dev) end
   end
   if self.kind == "rtc" and w == 0x504 then v = rtc_counter(self, dev) end
   if self.kind == "timer" and w == 0x504 then v = timer_counter(self, dev) end
@@ -322,6 +328,9 @@ function common.write(self, dev, offset, size, value)
   end
   if self.kind == "rtc" then rtc_update(self,dev) end
   if self.kind == "timer" then timer_update(self,dev) end
+  if self.kind == "rng" and self.period and self.running and R(self, 0x100) == 0 and (w == 0x100 or w == 0x000) then
+    dev:schedule(0, clk(dev) + self.period)
+  end
   irq(self, dev)
   if self.kind == "rtc" or self.kind == "timer" or (self.kind == "uart" and self.rx == "fuzz") then
     reschedule(self, dev)
@@ -332,6 +341,11 @@ end
 function common.tick(self, dev, key, now)
   if key == K_RXPOLL and self.kind == "uart" and self.rx == "console" then
     crx.tick(self, dev, K_RXPOLL, self.rx_gap, uart_rx_ready, uart_rx_take)
+    irq(self, dev)
+    return
+  end
+  if self.kind == "rng" and self.period then
+    if self.running then fire(self, 0x100, dev) end
     irq(self, dev)
     return
   end
@@ -359,17 +373,26 @@ local ppi_depth = 0
 local function ppi_task(addr)
   local d = DEVS[addr & ~0xfff]
   if not d or (addr & 0xfff) >= 0x100 then return end
+  if d.task then d.task(d.s, d.dev, addr & 0xfff) return end
   common.write(d.s, d.dev, addr & 0xfff, 4, 1)
 end
+-- The nRF52's fixed channels 20-31 (PLAN.md M33 FT-12): the radio's
+-- timing, between TIMER0, RTC0, the RADIO and the CCM/AAR.
+local FIXED_EEP = { [20] = 0x40008140, [21] = 0x40008140, [22] = 0x40008144, [23] = 0x40001128,
+                    [24] = 0x40001100, [25] = 0x40001104, [26] = 0x40001104, [27] = 0x4000110c,
+                    [28] = 0x4000b140, [29] = 0x4000b140, [30] = 0x4000b140, [31] = 0x4000b140 }
+local FIXED_TEP = { [20] = 0x40001000, [21] = 0x40001004, [22] = 0x40001010, [23] = 0x4000f000,
+                    [24] = 0x4000f000, [25] = 0x4000f004, [26] = 0x40008044, [27] = 0x40008048,
+                    [28] = 0x40001000, [29] = 0x40001004, [30] = 0x4000800c, [31] = 0x40008000 }
 ppi_event = function(addr)
   if ppi_depth >= 8 then return end
   ppi_depth = ppi_depth + 1
   for _, p in ipairs(PPIS) do
     local en = p.chen
     if en ~= 0 then
-      for ch = 0, 19 do
-        if (en >> ch) & 1 ~= 0 and p.eep[ch] == addr then
-          ppi_task(p.tep[ch])
+      for ch = 0, 31 do
+        if (en >> ch) & 1 ~= 0 and (FIXED_EEP[ch] or p.eep[ch]) == addr then
+          ppi_task(FIXED_TEP[ch] or p.tep[ch])
           if p.fork[ch] ~= 0 then ppi_task(p.fork[ch]) end
         end
       end
@@ -764,8 +787,9 @@ end
 -- channel groups CHG[n] with TASKS_CHG[n].EN/DIS. An event of another
 -- instance of this script (fire) runs the tasks of the enabled channels
 -- whose EEP is its address -- Zephyr's UARTE driver connects ENDTX to
--- STOPTX so, and waits for TXSTOPPED. Channels 20-31 (the radio's fixed
--- ones) are not modelled.
+-- STOPTX so, and waits for TXSTOPPED. Channels 20-31 are the nRF52's
+-- fixed ones (FIXED_EEP/FIXED_TEP above), with their FORK.TEP; a task of
+-- the PPI itself (a group's EN or DIS) can be a channel's too.
 local ppi = {}
 local function ppi_new()
   local s = { chen = 0, eep = {}, tep = {}, fork = {}, chg = {} }
@@ -776,6 +800,7 @@ end
 function ppi.create(dev, args)
   local s = ppi_new()
   PPIS[#PPIS + 1] = s
+  DEVS[dev.base] = { s = s, dev = dev, task = function(self, d, off) ppi.write(self, d, off, 4, 1) end }
   return s
 end
 function ppi.reset(self, dev, kind)
@@ -812,8 +837,798 @@ function ppi.write(self, dev, offset, size, value)
   elseif w >= 0x910 and w < 0x990 then self.fork[(w - 0x910) // 4] = v end
 end
 
+-- ======== timer_exact, rtc_exact, radio: models on event time =============
+-- (PLAN.md M33 FT-12 stage 4; docs/link.md "A radio link".) The models
+-- above hear of a deadline at the first block boundary at or after it and
+-- act at the clock they are told there. A radio's timing is finer than a
+-- block: Zephyr's controller arms TXEN from a TIMER compare through PPI
+-- and expects the first bit 150 us after the last packet's end, give or
+-- take 2 us. So these models work on the time an event is due at: each
+-- says when its next event is (`next`), and `x_drain` -- run from any of
+-- their ticks -- handles every one due, of all of them, in time order,
+-- with EVT set to the event's own time; a task the event triggers through
+-- PPI (the TIMER's CAPTURE or CLEAR, the RADIO's TXEN) then happens at
+-- that time, not at the block boundary. A machine without these models is
+-- untouched: the models above never see EVT.
+--
+-- args.hz: the machine's instructions a second (its clock; default
+-- 64000000, the nRF52's HCLK), as the link file's "hz" for the member.
+local EVT = nil
+local XS = {}                       -- {s=, dev=, m=model}, in creation order
+local function tnow(dev) return EVT or dev:icount() end
+local function cdiv(a, b) return (a + b - 1) // b end
+
+local function x_arm(e)
+  local t = e.m.next(e.s)
+  if e.m.wake then
+    local w = e.m.wake(e.s, e.dev)
+    if w and (not t or w < t) then t = w end
+  end
+  if t then e.dev:schedule(0, t < 1 and 1 or t) else e.dev:schedule(0, 0) end
+end
+local function x_drain(now)
+  for _, e in ipairs(XS) do if e.m.pull then e.m.pull(e.s, e.dev, now) end end
+  local guard = 0
+  while guard < 100000 do
+    guard = guard + 1
+    local best, bt
+    for _, e in ipairs(XS) do
+      local t = e.m.next(e.s)
+      if t and t <= now and (not bt or t < bt) then best, bt = e, t end
+    end
+    if not best then break end
+    EVT = bt
+    best.m.run(best.s, best.dev, bt)
+    EVT = nil
+  end
+  for _, e in ipairs(XS) do x_arm(e) end
+end
+-- An event register set, its PPI channels run.
+local function x_event(self, dev, off)
+  self.ev[off] = 1
+  if PPIS[1] then ppi_event(dev.base + off) end
+end
+local function x_irq(self, dev)
+  local pend = false
+  for off, v in pairs(self.ev) do
+    if v ~= 0 and (self.inten >> ((off - 0x100) // 4) & 1) ~= 0 then pend = true; break end
+  end
+  dev:irq(0, pend)
+end
+local function x_sub(offset, size, v)
+  if size < 4 then v = (v >> ((offset & 3) * 8)) & ((1 << (size * 8)) - 1) end
+  return v & 0xffffffff
+end
+-- A model from its parts: task(self, dev, off, t), reg_read(self, dev, w),
+-- reg_write(self, dev, w, v, t), next(self), run(self, dev, t).
+local function x_model(m)
+  local t = {}
+  function t.create(dev, args)
+    local self = m.new(dev, args)
+    self.hz = math.tointeger(args.hz) or 64000000
+    local e = { s = self, dev = dev, m = m }
+    XS[#XS + 1] = e
+    DEVS[dev.base] = { s = self, dev = dev, task = function(s, d, off)
+      m.task(s, d, off, tnow(d)); x_irq(s, d); x_arm(e) end }
+    self.xi = #XS
+    m.reset(self, dev)
+    return self
+  end
+  function t.reset(self, dev, kind)
+    m.reset(self, dev)
+    dev:irq(0, false)
+    x_arm(XS[self.xi])
+  end
+  function t.read(self, dev, offset, size)
+    local w = offset & ~3
+    local v
+    if w >= 0x100 and w < 0x200 then v = self.ev[w] or 0
+    elseif w == 0x304 or w == 0x308 then v = self.inten
+    else v = m.reg_read(self, dev, w) or 0 end
+    return x_sub(offset, size, v)
+  end
+  function t.write(self, dev, offset, size, value)
+    local w = offset & ~3
+    local v = value & 0xffffffff
+    if size < 4 then
+      local old = t.read(self, dev, w, 4)
+      local sh = (offset & 3) * 8
+      local mask = ((1 << (size * 8)) - 1) << sh
+      v = (old & ~mask) | ((value << sh) & mask)
+    end
+    local now = tnow(dev)
+    if w < 0x100 then
+      if v & 1 ~= 0 then m.task(self, dev, w, now) end
+    elseif w < 0x200 then
+      if v == 0 then self.ev[w] = 0 end
+    elseif w == 0x304 then self.inten = self.inten | v
+    elseif w == 0x308 then self.inten = self.inten & ~v
+    else m.reg_write(self, dev, w, v, now) end
+    if m.touch then m.touch(self, now) end
+    x_irq(self, dev)
+    x_arm(XS[self.xi])
+  end
+  function t.tick(self, dev, key, now)
+    x_drain(now)
+    for _, e in ipairs(XS) do x_irq(e.s, e.dev) end
+  end
+  return t
+end
+
+-- ---- timer_exact: TIMER in timer mode, 16 MHz / 2^PRESCALER --------------
+-- START, STOP, CLEAR, SHUTDOWN, CAPTURE[0-5]; COMPARE[0-5] when the counter
+-- comes to CC (not when CC is written to what it is, nor at START);
+-- SHORTS' COMPAREn_CLEAR and COMPAREn_STOP; BITMODE, PRESCALER, INTEN.
+-- Counter mode (COUNT) is not modelled.
+local xt = {}
+local XT_MASK = { [0] = 0xffff, 0xff, 0xffffff, 0xffffffff }
+function xt.new(dev, args) return { ev = {} } end
+local function xt_num(self) return self.hz << self.presc end      -- ticks per 16000000 counts
+local function xt_count(self, t)                                 -- counts since base, unmasked
+  return ((t - self.base) * 16000000) // xt_num(self)
+end
+local function xt_time(self, n) return self.base + cdiv(n * xt_num(self), 16000000) end
+local function xt_value(self, t)
+  if not self.run then return self.held end
+  return xt_count(self, t) & XT_MASK[self.bitmode]
+end
+local function xt_plan(self)
+  self.nx = nil
+  if not self.run then return end
+  local span = XT_MASK[self.bitmode] + 1
+  local n0 = xt_count(self, self.done)
+  for i = 0, 5 do
+    local n = n0 - n0 % span + (self.cc[i] & (span - 1))
+    if n <= n0 then n = n + span end
+    local t = xt_time(self, n)
+    if not self.nx or t < self.nx then self.nx = t end
+  end
+end
+function xt.reset(self, dev)
+  self.ev = {}; self.inten = 0; self.shorts = 0
+  self.run = false; self.base = 0; self.held = 0; self.done = 0
+  self.presc = 4; self.bitmode = 0; self.mode = 0
+  self.cc = { [0] = 0, 0, 0, 0, 0, 0 }
+  self.nx = nil
+end
+function xt.next(self) return self.nx end
+function xt.run(self, dev, t)
+  local span = XT_MASK[self.bitmode] + 1
+  local n = xt_count(self, t)
+  self.done = t
+  local v = n & (span - 1)
+  local clear, stop = false, false
+  for i = 0, 5 do
+    if (self.cc[i] & (span - 1)) == v then
+      x_event(self, dev, 0x140 + 4 * i)
+      if (self.shorts >> i & 1) ~= 0 then clear = true end
+      if (self.shorts >> (8 + i) & 1) ~= 0 then stop = true end
+    end
+  end
+  if clear then self.base = t; v = 0 end
+  if stop then self.held = v; self.run = false end
+  xt_plan(self)
+end
+function xt.task(self, dev, off, t)
+  if off == 0x000 then
+    if not self.run then
+      self.run = true
+      self.base = t - cdiv(self.held * xt_num(self), 16000000)
+      if t > self.done then self.done = t end
+    end
+  elseif off == 0x004 or off == 0x010 then
+    if self.run then self.held = xt_value(self, t); self.run = false end
+  elseif off == 0x00c then
+    if self.run then self.base = t; if t > self.done then self.done = t end else self.held = 0 end
+  elseif off >= 0x040 and off < 0x058 then
+    self.cc[(off - 0x040) // 4] = xt_value(self, t)
+    if t > self.done then self.done = t end
+  end
+  xt_plan(self)
+end
+function xt.reg_read(self, dev, w)
+  if w == 0x200 then return self.shorts
+  elseif w == 0x504 then return self.mode
+  elseif w == 0x508 then return self.bitmode
+  elseif w == 0x510 then return self.presc
+  elseif w >= 0x540 and w < 0x558 then return self.cc[(w - 0x540) // 4] end
+end
+function xt.reg_write(self, dev, w, v, t)
+  if w == 0x200 then self.shorts = v
+  elseif w == 0x504 then self.mode = v & 3
+  elseif w == 0x508 or w == 0x510 then
+    -- The count so far is kept across a change of width or rate.
+    local held = xt_value(self, t)
+    if w == 0x508 then self.bitmode = v & 3 else self.presc = math.min(v & 0xf, 9) end
+    if self.run then self.base = t - cdiv(held * xt_num(self), 16000000) else self.held = held & XT_MASK[self.bitmode] end
+  elseif w >= 0x540 and w < 0x558 then
+    self.cc[(w - 0x540) // 4] = v & XT_MASK[self.bitmode]
+  else return end
+  if t > self.done then self.done = t end
+  xt_plan(self)
+end
+
+-- ---- rtc_exact: RTC at 32768 Hz / (PRESCALER + 1), 24 bits ---------------
+-- START, STOP, CLEAR, TRIGOVRFLW; TICK, OVRFLW, COMPARE[0-3], each only
+-- while EVTEN or INTEN enables it; COUNTER, PRESCALER, CC.
+local xr = {}
+function xr.new(dev, args) return { ev = {} } end
+local function xr_num(self) return self.hz * (self.presc + 1) end -- ticks per 32768 counts
+local function xr_count(self, t) return ((t - self.base) * 32768) // xr_num(self) end
+local function xr_time(self, n) return self.base + cdiv(n * xr_num(self), 32768) end
+local function xr_value(self, t)
+  if not self.run then return self.held end
+  return xr_count(self, t) & 0xffffff
+end
+local function xr_plan(self)
+  self.nx = nil
+  if not self.run then return end
+  local en = self.evten | self.inten
+  local n0 = xr_count(self, self.done)
+  local best
+  if en & 1 ~= 0 then best = n0 + 1 end
+  if en & 2 ~= 0 then
+    local n = n0 - n0 % 0x1000000 + 0x1000000
+    if not best or n < best then best = n end
+  end
+  for i = 0, 3 do
+    if (en >> (16 + i) & 1) ~= 0 then
+      local n = n0 - n0 % 0x1000000 + self.cc[i]
+      if n <= n0 then n = n + 0x1000000 end
+      if not best or n < best then best = n end
+    end
+  end
+  if best then self.nx = xr_time(self, best) end
+end
+function xr.reset(self, dev)
+  self.ev = {}; self.inten = 0; self.evten = 0
+  self.run = false; self.base = 0; self.held = 0; self.done = 0
+  self.presc = 0
+  self.cc = { [0] = 0, 0, 0, 0 }
+  self.nx = nil
+end
+function xr.next(self) return self.nx end
+function xr.run(self, dev, t)
+  local en = self.evten | self.inten
+  local n = xr_count(self, t)
+  local v = n & 0xffffff
+  self.done = t
+  if en & 1 ~= 0 then x_event(self, dev, 0x100) end
+  if en & 2 ~= 0 and v == 0 then x_event(self, dev, 0x104) end
+  for i = 0, 3 do
+    if (en >> (16 + i) & 1) ~= 0 and self.cc[i] == v then x_event(self, dev, 0x140 + 4 * i) end
+  end
+  xr_plan(self)
+end
+function xr.task(self, dev, off, t)
+  if off == 0x000 then
+    if not self.run then
+      self.run = true
+      self.base = t - cdiv(self.held * xr_num(self), 32768)
+    end
+  elseif off == 0x004 then
+    if self.run then self.held = xr_value(self, t); self.run = false end
+  elseif off == 0x008 or off == 0x00c then
+    local v = (off == 0x008) and 0 or 0xfffff0
+    if self.run then self.base = t - cdiv(v * xr_num(self), 32768) else self.held = v end
+  end
+  if t > self.done then self.done = t end
+  xr_plan(self)
+end
+function xr.reg_read(self, dev, w)
+  if w == 0x340 or w == 0x344 or w == 0x348 then return self.evten
+  elseif w == 0x504 then return xr_value(self, tnow(dev))
+  elseif w == 0x508 then return self.presc
+  elseif w >= 0x540 and w < 0x550 then return self.cc[(w - 0x540) // 4] end
+end
+function xr.reg_write(self, dev, w, v, t)
+  if w == 0x340 then self.evten = v
+  elseif w == 0x344 then self.evten = self.evten | v
+  elseif w == 0x348 then self.evten = self.evten & ~v
+  elseif w == 0x508 then if not self.run then self.presc = v & 0xfff end
+  elseif w >= 0x540 and w < 0x550 then self.cc[(w - 0x540) // 4] = v & 0xffffff
+  else return end
+  if t > self.done then self.done = t end
+  xr_plan(self)
+end
+-- INTENSET/INTENCLR change what is generated too, from now on: an event
+-- enabled after its time is not made up for.
+function xr.touch(self, t)
+  if t > self.done then self.done = t end
+  xr_plan(self)
+end
+
+-- ---- radio: the nRF52 RADIO, BLE 1 Mb/s and 2 Mb/s ------------------------
+-- Its machine-file entry needs a packet port ("net": {}), the end of a
+-- linked set's radio link; alone it transmits to nobody and hears nothing.
+-- States and their times are the nRF52840's as Zephyr's controller counts
+-- them (radio_nrf52840.h): TXEN to the first bit on air 40.9 us with
+-- MODECNF0.RU fast and 140.9 us without at 1 Mb/s (40.0 and 144.9 at 2),
+-- of which the last 0.6 us is the transmit chain (READY and the END event
+-- come that much before the air does); RXEN to READY 40.3 and 140.3 us
+-- (144.8 at 2 Mb/s); a receiver's ADDRESS and END 9.4 us after the air's
+-- (5.0 at 2 Mb/s); TXDISABLE 6 us (4 at 2 Mb/s), RXDISABLE none.
+-- A frame on the link: frequency (u16 MHz), mode (0: BLE 1 Mb/s, 1: 2),
+-- 0, the tick of the first preamble bit (u64); then the address, and the
+-- PDU and CRC as whitened. A receiver takes it when it has been in RX on
+-- that frequency and mode since before the address began, one of its
+-- enabled addresses is the frame's, and it is not in the middle of
+-- another frame -- which the newcomer then corrupts (CRCERROR).
+-- Leaves out: the Coded PHY, IEEE 802.15.4 and Nordic's own modes
+-- (nothing is sent or heard in them), CTE, EDSTART and CCA, RSSI other
+-- than args.rssi (RSSISAMPLE, default 50: -50 dBm), a transmission cut
+-- short by DISABLE (it is on the link whole from START).
+local xd = {}
+local RD = { DISABLED = 0, RXRU = 1, RXIDLE = 2, RX = 3, RXDISABLE = 4,
+             TXRU = 9, TXIDLE = 10, TX = 11, TXDISABLE = 12 }
+-- ns: [mode][fast] TXEN to air, RXEN to READY; the chains; TX disable.
+local RD_TXRU = { [0] = { [true] = 40900, [false] = 140900 }, { [true] = 40000, [false] = 144900 } }
+local RD_RXRU = { [0] = { [true] = 40300, [false] = 140300 }, { [true] = 40300, [false] = 144800 } }
+local RD_TXCHAIN = 600
+local RD_RXCHAIN = { [0] = 9400, 5000 }
+local RD_TXDIS = { [0] = 6000, 4000 }
+local RD_BYTE = { [0] = 8000, 4000 }
+local RD_PRE = { [0] = 1, 2 }
+
+function xd.new(dev, args)
+  -- Without a packet port the calls are errors: ask once.
+  return { ev = {}, rssi = math.tointeger(args.rssi) or 50, has_port = pcall(dev.net_recv, dev) }
+end
+function xd.reset(self, dev)
+  self.ev = {}; self.inten = 0
+  self.regs = {}
+  self.regs[0x518] = 0                      -- PCNF1
+  self.regs[0x524] = 0; self.regs[0x528] = 0
+  self.regs[0x534] = 0; self.regs[0x538] = 0; self.regs[0x53c] = 0
+  self.regs[0x554] = 0x40                   -- DATAWHITEIV
+  self.regs[0x650] = 0x200                  -- MODECNF0
+  self.regs[0xffc] = 1                      -- POWER
+  self.regs[0x510] = 0
+  self.st = RD.DISABLED
+  self.q = {}                               -- {t, kind, frame?} by time
+  self.rxp = nil                            -- the frame being received
+  self.rx_since = 0
+  self.t_end = nil                          -- the last END (TIFS counts from it)
+  self.addr_t = nil                         -- the last ADDRESS (the bit counter's start)
+  self.warned = false
+end
+local function rd_reg(self, w) return self.regs[w] or 0 end
+local function rd_ticks(self, ns) return ns * self.hz // 1000000000 end
+local function rd_mode(self)                -- 0, 1, or nil for a mode not modelled
+  local m = rd_reg(self, 0x510) & 0xf
+  if m == 3 then return 0 elseif m == 4 then return 1 end
+  return nil
+end
+local function rd_push(self, t, kind, frame)
+  local q = self.q
+  local i = #q + 1
+  while i > 1 and q[i - 1][1] > t do i = i - 1 end
+  table.insert(q, i, { t, kind, frame })
+end
+local function rd_drop(self, kinds)
+  local q, out = self.q, {}
+  for _, e in ipairs(q) do if not kinds[e[2]] then out[#out + 1] = e end end
+  self.q = out
+end
+local RD_OWN = { ready = true, txaddr = true, txpayload = true, txend = true, rxend = true, bcmatch = true, disabled = true }
+
+-- The 7-bit whitening register (x^7 + x^4 + 1), started from DATAWHITEIV
+-- with bit 6 set; one sequence over the PDU and the CRC.
+local function rd_whiten(iv, s)
+  local lfsr = (iv & 0x3f) | 0x40
+  local out = {}
+  for i = 1, #s do
+    local m = 0
+    for b = 0, 7 do
+      local o = lfsr & 1
+      m = m | (o << b)
+      lfsr = lfsr >> 1
+      if o ~= 0 then lfsr = lfsr ~ 0x44 end
+    end
+    out[i] = string.char(string.byte(s, i) ~ m)
+  end
+  return table.concat(out)
+end
+-- The CRC over `s` (each byte's least significant bit first), CRCCNF.LEN
+-- bytes wide, CRCPOLY and CRCINIT; on air its most significant bit first.
+local function rd_crc(self, s)
+  local len = rd_reg(self, 0x534) & 3
+  if len == 0 then return 0, 0 end
+  local width = 8 * len
+  local mask = (1 << width) - 1
+  local poly = rd_reg(self, 0x538) & mask
+  local crc = rd_reg(self, 0x53c) & mask
+  for i = 1, #s do
+    local b = string.byte(s, i)
+    for k = 0, 7 do
+      local top = (crc >> (width - 1)) & 1
+      crc = (crc << 1) & mask
+      if (top ~ ((b >> k) & 1)) ~= 0 then crc = crc ~ poly end
+    end
+  end
+  return crc, len
+end
+local function rev8(b)
+  local r = 0
+  for k = 0, 7 do r = r | (((b >> k) & 1) << (7 - k)) end
+  return r
+end
+local function rd_crc_bytes(crc, len)
+  local t = {}
+  for i = 1, len do t[i] = string.char(rev8((crc >> (8 * (len - i))) & 0xff)) end
+  return table.concat(t)
+end
+-- Logical address n (0-7) as it is on air: BALEN base bytes, then the prefix.
+local function rd_address(self, n)
+  local balen = (rd_reg(self, 0x518) >> 16) & 7
+  local base = rd_reg(self, (n == 0) and 0x51c or 0x520)
+  local prefix = (rd_reg(self, (n < 4) and 0x524 or 0x528) >> (8 * (n & 3))) & 0xff
+  local t = {}
+  for i = 1, balen do t[i] = string.char((base >> (8 * (4 - balen + i - 1))) & 0xff) end
+  t[#t + 1] = string.char(prefix)
+  return table.concat(t)
+end
+-- PCNF0's fields.
+local function rd_pcnf0(self)
+  local p = rd_reg(self, 0x514)
+  local lflen, s0len, s1len = p & 0xf, (p >> 8) & 1, (p >> 16) & 0xf
+  return lflen, s0len, s1len, ((p >> 20) & 1) ~= 0 or s1len > 0
+end
+
+local rd_task
+local function rd_event(self, dev, off) x_event(self, dev, off) end
+
+-- START in TXIDLE: the packet from RAM onto the link.
+local function rd_start_tx(self, dev, t)
+  local mode = rd_mode(self)
+  self.st = RD.TX
+  local lflen, s0len, s1len, s1ram = rd_pcnf0(self)
+  local pcnf1 = rd_reg(self, 0x518)
+  local maxlen, statlen = pcnf1 & 0xff, (pcnf1 >> 8) & 0xff
+  local ptr = rd_reg(self, 0x504)
+  local hlen = s0len + ((lflen > 0) and 1 or 0) + (s1ram and 1 or 0)
+  local hdr = dev:mem_read(ptr, hlen) or string.rep("\0", hlen)
+  local pos = 1
+  local s0 = ""
+  if s0len == 1 then s0 = hdr:sub(1, 1); pos = 2 end
+  local length, s1 = 0, 0
+  if lflen > 0 then length = hdr:byte(pos) & ((1 << lflen) - 1); pos = pos + 1 end
+  if s1ram then s1 = hdr:byte(pos) & ((1 << s1len) - 1) end
+  local plen = math.min(length + statlen, maxlen)
+  local payload = ""
+  if plen > 0 then payload = dev:mem_read(ptr + hlen, plen) or string.rep("\0", plen) end
+  -- LENGTH and S1 on air: LFLEN then S1LEN bits, least significant first.
+  local bits = lflen + s1len
+  local v = length | (s1 << lflen)
+  local ls = {}
+  for i = 1, (bits + 7) // 8 do ls[i] = string.char((v >> (8 * (i - 1))) & 0xff) end
+  local pdu = s0 .. table.concat(ls) .. payload
+  local addr = rd_address(self, rd_reg(self, 0x52c) & 7)
+  local crcin = pdu
+  if ((rd_reg(self, 0x534) >> 8) & 3) == 0 then crcin = addr .. pdu end
+  local crc, crclen = rd_crc(self, crcin)
+  local body = pdu .. rd_crc_bytes(crc, crclen)
+  if (pcnf1 >> 25) & 1 ~= 0 then body = rd_whiten(rd_reg(self, 0x554), body) end
+  local f = rd_reg(self, 0x508)
+  local mhz = ((f >> 8) & 1 ~= 0 and 2360 or 2400) + (f & 0x7f)
+  local byte = rd_ticks(self, RD_BYTE[mode])
+  local sync = (RD_PRE[mode] + #addr) * byte
+  local total = sync + #body * byte
+  if self.has_port then
+    dev:net_send(string.pack("<I2BBI8", mhz, mode, 0, t + rd_ticks(self, RD_TXCHAIN)) .. addr .. body)
+  end
+  rd_push(self, t + sync, "txaddr")
+  rd_push(self, t + total - crclen * byte, "txpayload")
+  rd_push(self, t + total, "txend")
+end
+
+-- A frame's ADDRESS at this receiver, at t (the air's plus the chain).
+local function rd_air(self, dev, t, frame)
+  local mode = rd_mode(self)
+  if not mode or self.st ~= RD.RX then return end
+  local mhz, fmode, _, start = string.unpack("<I2BBI8", frame)
+  local f = rd_reg(self, 0x508)
+  if mhz ~= ((f >> 8) & 1 ~= 0 and 2360 or 2400) + (f & 0x7f) or fmode ~= mode then return end
+  if self.rxp then self.rxp.bad = true; return end
+  local byte = rd_ticks(self, RD_BYTE[mode])
+  local chain = rd_ticks(self, RD_RXCHAIN[mode])
+  local balen = (rd_reg(self, 0x518) >> 16) & 7
+  -- In RX before the address began (the preamble may be half heard).
+  if self.rx_since > t - chain - (balen + 1) * byte then return end
+  local addr = frame:sub(13, 13 + balen)
+  local en = rd_reg(self, 0x530)
+  local match
+  for n = 0, 7 do
+    if (en >> n) & 1 ~= 0 and rd_address(self, n) == addr then match = n; break end
+  end
+  if not match then return end
+  local body = frame:sub(14 + balen)
+  local pcnf1 = rd_reg(self, 0x518)
+  if (pcnf1 >> 25) & 1 ~= 0 then body = rd_whiten(rd_reg(self, 0x554), body) end
+  local lflen, s0len, s1len, s1ram = rd_pcnf0(self)
+  local maxlen, statlen = pcnf1 & 0xff, (pcnf1 >> 8) & 0xff
+  local lbytes = (lflen + s1len + 7) // 8
+  local length, s1 = 0, 0
+  if #body >= s0len + lbytes and lbytes > 0 then
+    local v = 0
+    for i = 1, lbytes do v = v | (body:byte(s0len + i) << (8 * (i - 1))) end
+    length = v & ((1 << lflen) - 1)
+    s1 = (v >> lflen) & ((1 << s1len) - 1)
+  end
+  local plen = math.min(length + statlen, maxlen)
+  local crclen = rd_reg(self, 0x534) & 3
+  local hlen = s0len + lbytes
+  local pdu = body:sub(1, hlen + plen)
+  local got = body:sub(hlen + plen + 1, hlen + plen + crclen)
+  local crcin = pdu
+  if ((rd_reg(self, 0x534) >> 8) & 3) == 0 then crcin = addr .. pdu end
+  local crc = rd_crc(self, crcin)
+  local ok = #pdu == hlen + plen and got == rd_crc_bytes(crc, crclen)
+  -- What goes to RAM: S0, LENGTH, S1 (a byte each, as PCNF0 has them), the payload.
+  local ram = pdu:sub(1, s0len)
+  if lflen > 0 then ram = ram .. string.char(length) end
+  if s1ram then ram = ram .. string.char(s1) end
+  ram = ram .. pdu:sub(hlen + 1)
+  self.rxp = { ram = ram, ok = ok, crc = crc, match = match, bad = false,
+               s0 = (s0len == 1 and #pdu >= 1) and pdu:byte(1) or 0, payload = pdu:sub(hlen + 1) }
+  self.regs[0x408] = match
+  self.addr_t = t
+  rd_push(self, t + (hlen + plen + crclen) * byte, "rxend")
+  rd_event(self, dev, 0x104)                                    -- ADDRESS
+  local sh = rd_reg(self, 0x200)
+  if sh & 0x10 ~= 0 then rd_task(self, dev, 0x014, t) end        -- ADDRESS_RSSISTART
+  if sh & 0x40 ~= 0 then rd_task(self, dev, 0x01c, t) end        -- ADDRESS_BCSTART
+end
+
+-- DACNF's device address match on a received advertising PDU.
+local function rd_devmatch(self, dev, p)
+  local dacnf = rd_reg(self, 0x640)
+  if dacnf & 0xff == 0 or #p.payload < 6 then return end
+  local lo = string.unpack("<I4", p.payload)
+  local hi = string.unpack("<I2", p.payload, 5)
+  local txadd = (p.s0 >> 6) & 1
+  for i = 0, 7 do
+    if (dacnf >> i) & 1 ~= 0 and rd_reg(self, 0x600 + 4 * i) == lo and (rd_reg(self, 0x620 + 4 * i) & 0xffff) == hi
+       and ((dacnf >> (8 + i)) & 1) == txadd then
+      self.regs[0x410] = i
+      rd_event(self, dev, 0x114)
+      return
+    end
+  end
+  rd_event(self, dev, 0x118)
+end
+
+local function rd_enable(self, dev, t, tx, short)
+  local mode = rd_mode(self) or 0
+  local fast = rd_reg(self, 0x650) & 1 ~= 0
+  local ru
+  if tx then ru = rd_ticks(self, RD_TXRU[mode][fast] - RD_TXCHAIN) else ru = rd_ticks(self, RD_RXRU[mode][fast]) end
+  local ready = t + ru
+  -- Through a DISABLED shortcut, READY is TIFS after the last END at the
+  -- earliest.
+  if short and self.t_end then
+    local tifs = self.t_end + rd_ticks(self, (rd_reg(self, 0x544) & 0x3ff) * 1000)
+    if tifs > ready then ready = tifs end
+  end
+  self.st = tx and RD.TXRU or RD.RXRU
+  rd_push(self, ready, "ready")
+end
+
+rd_task = function(self, dev, off, t)
+  local st = self.st
+  if off == 0x000 or off == 0x004 then                           -- TXEN, RXEN
+    if st == RD.DISABLED then rd_enable(self, dev, t, off == 0x000, false) end
+  elseif off == 0x008 then                                       -- START
+    if st == RD.TXIDLE then
+      if rd_mode(self) then rd_start_tx(self, dev, t)
+      elseif not self.warned then
+        self.warned = true
+        dev:log(string.format("radio: MODE %d is not modelled (BLE 1 Mb/s and 2 Mb/s are): nothing is sent or heard", rd_reg(self, 0x510) & 0xf))
+      end
+    elseif st == RD.RXIDLE then
+      self.st = RD.RX; self.rx_since = t; self.rxp = nil
+    end
+  elseif off == 0x00c then                                       -- STOP
+    if st == RD.TX then self.st = RD.TXIDLE; rd_drop(self, { txaddr = true, txpayload = true, txend = true })
+    elseif st == RD.RX then self.st = RD.RXIDLE; self.rxp = nil; rd_drop(self, { rxend = true, bcmatch = true }) end
+  elseif off == 0x010 then                                       -- DISABLE
+    rd_drop(self, RD_OWN)
+    self.rxp = nil
+    if st == RD.DISABLED then
+      rd_event(self, dev, 0x110)
+    elseif st >= RD.TXRU then
+      self.st = RD.TXDISABLE
+      rd_push(self, t + rd_ticks(self, RD_TXDIS[rd_mode(self) or 0]), "disabled")
+    else
+      self.st = RD.RXDISABLE
+      rd_push(self, t, "disabled")
+    end
+  elseif off == 0x014 then                                       -- RSSISTART
+    self.regs[0x548] = self.rssi
+    rd_event(self, dev, 0x11c)
+  elseif off == 0x01c then                                       -- BCSTART
+    rd_drop(self, { bcmatch = true })
+    local mode = rd_mode(self)
+    if mode and self.addr_t and (self.st == RD.RX or self.st == RD.TX) then
+      local bt = self.addr_t + rd_reg(self, 0x560) * rd_ticks(self, RD_BYTE[mode]) // 8
+      if bt >= t then rd_push(self, bt, "bcmatch") end
+    end
+  elseif off == 0x020 then                                       -- BCSTOP
+    rd_drop(self, { bcmatch = true })
+  end
+end
+xd.task = function(self, dev, off, t) rd_task(self, dev, off, t) end
+
+function xd.next(self)
+  local e = self.q[1]
+  return e and e[1] or nil
+end
+-- The port's arrivals wake the model by timer 15 (the link arms it); the
+-- model keeps timer 0 at the next frame's tick too, so one already queued
+-- behind the one just taken is not missed.
+function xd.wake(self, dev) return self.has_port and dev:net_next() or nil end
+function xd.pull(self, dev, now)
+  while self.has_port and dev:net_pending() do
+    local frame, at = dev:net_recv()
+    if not frame then break end
+    if #frame >= 13 then
+      local mode = frame:byte(3)
+      rd_push(self, (at or now) + rd_ticks(self, RD_RXCHAIN[mode] or RD_RXCHAIN[0]), "air", frame)
+    end
+  end
+end
+function xd.run(self, dev, t)
+  local e = table.remove(self.q, 1)
+  local kind = e[2]
+  local sh = rd_reg(self, 0x200)
+  if kind == "air" then
+    rd_air(self, dev, t, e[3])
+  elseif kind == "ready" then
+    local tx = self.st == RD.TXRU
+    self.st = tx and RD.TXIDLE or RD.RXIDLE
+    rd_event(self, dev, 0x100)
+    rd_event(self, dev, tx and 0x154 or 0x158)
+    if sh & 1 ~= 0 or (tx and sh & (1 << 18) ~= 0) or (not tx and sh & (1 << 19) ~= 0) then
+      rd_task(self, dev, 0x008, t)
+    end
+  elseif kind == "txaddr" then
+    self.addr_t = t
+    rd_event(self, dev, 0x104)
+    if sh & 0x40 ~= 0 then rd_task(self, dev, 0x01c, t) end
+  elseif kind == "txpayload" then
+    rd_event(self, dev, 0x108)
+  elseif kind == "txend" or kind == "rxend" then
+    if kind == "rxend" then
+      local p = self.rxp
+      self.rxp = nil
+      if p then
+        local ok = p.ok and not p.bad
+        dev:mem_write(rd_reg(self, 0x504), p.ram)
+        self.regs[0x400] = ok and 1 or 0
+        self.regs[0x40c] = p.crc
+        rd_event(self, dev, 0x108)
+        rd_devmatch(self, dev, p)
+        rd_event(self, dev, ok and 0x130 or 0x134)
+      end
+      self.st = RD.RXIDLE
+    else
+      self.st = RD.TXIDLE
+    end
+    self.t_end = t
+    rd_drop(self, { bcmatch = true })
+    rd_event(self, dev, 0x10c)                                   -- END
+    rd_event(self, dev, 0x16c)                                   -- PHYEND
+    if sh & 2 ~= 0 or sh & (1 << 20) ~= 0 then rd_task(self, dev, 0x010, t)
+    elseif sh & 0x20 ~= 0 or sh & (1 << 21) ~= 0 then rd_task(self, dev, 0x008, t) end
+  elseif kind == "bcmatch" then
+    rd_event(self, dev, 0x128)
+  elseif kind == "disabled" then
+    self.st = RD.DISABLED
+    rd_event(self, dev, 0x110)
+    if sh & 4 ~= 0 then rd_enable(self, dev, t, true, true)
+    elseif sh & 8 ~= 0 then rd_enable(self, dev, t, false, true) end
+  end
+end
+function xd.reg_read(self, dev, w)
+  if w == 0x550 then return self.st end
+  if w == 0x554 then return rd_reg(self, w) | 0x40 end
+  return rd_reg(self, w)
+end
+function xd.reg_write(self, dev, w, v, t)
+  if w == 0x400 or w == 0x408 or w == 0x40c or w == 0x410 or w == 0x548 or w == 0x550 then return end
+  if w == 0xffc and v & 1 == 0 then                              -- POWER off: the reset values
+    xd.reset(self, dev)
+    self.regs[0xffc] = 0
+    return
+  end
+  self.regs[w] = v
+end
+
+-- ---- ecb: AES-128 ECB (STARTECB on ECBDATAPTR's key, clear text, cipher) ---
+local AES_S
+local function aes_tables()
+  -- The S-box from the field: inverse, then the affine map.
+  local s = {}
+  local p, q = 1, 1
+  repeat
+    p = p ~ ((p << 1) & 0xff) ~ ((p & 0x80 ~= 0) and 0x1b or 0)
+    q = q ~ (q << 1); q = q ~ (q << 2); q = q ~ (q << 4); q = q & 0xff
+    if q & 0x80 ~= 0 then q = q ~ 0x09 end
+    local x = q ~ ((q << 1 | q >> 7) & 0xff) ~ ((q << 2 | q >> 6) & 0xff) ~ ((q << 3 | q >> 5) & 0xff) ~ ((q << 4 | q >> 4) & 0xff)
+    s[p] = (x ~ 0x63) & 0xff
+  until p == 1
+  s[0] = 0x63
+  AES_S = s
+end
+local function xtime(a) a = a << 1; if a & 0x100 ~= 0 then a = a ~ 0x11b end; return a end
+local function aes128(key, pt)
+  if not AES_S then aes_tables() end
+  local S = AES_S
+  local w = {}
+  for i = 0, 15 do w[i] = key:byte(i + 1) end
+  local rcon = 1
+  for i = 16, 175, 4 do
+    local a, b, c, d = w[i - 4], w[i - 3], w[i - 2], w[i - 1]
+    if i % 16 == 0 then a, b, c, d = S[b] ~ rcon, S[c], S[d], S[a]; rcon = xtime(rcon) end
+    w[i], w[i + 1], w[i + 2], w[i + 3] = w[i - 16] ~ a, w[i - 15] ~ b, w[i - 14] ~ c, w[i - 13] ~ d
+  end
+  local st = {}
+  for i = 0, 15 do st[i] = pt:byte(i + 1) ~ w[i] end
+  for round = 1, 10 do
+    local t = {}
+    for c = 0, 3 do for r = 0, 3 do t[4 * c + r] = S[st[4 * ((c + r) & 3) + r]] end end
+    if round < 10 then
+      for c = 0, 3 do
+        local a0, a1, a2, a3 = t[4 * c], t[4 * c + 1], t[4 * c + 2], t[4 * c + 3]
+        local all = a0 ~ a1 ~ a2 ~ a3
+        t[4 * c] = a0 ~ all ~ xtime(a0 ~ a1)
+        t[4 * c + 1] = a1 ~ all ~ xtime(a1 ~ a2)
+        t[4 * c + 2] = a2 ~ all ~ xtime(a2 ~ a3)
+        t[4 * c + 3] = a3 ~ all ~ xtime(a3 ~ a0)
+      end
+    end
+    for i = 0, 15 do st[i] = (t[i] ~ w[16 * round + i]) & 0xff end
+  end
+  local out = {}
+  for i = 0, 15 do out[i + 1] = string.char(st[i]) end
+  return table.concat(out)
+end
+local ecb = {}
+function ecb.create(dev, args)
+  local self = { ev = {}, inten = 0, ptr = 0 }
+  DEVS[dev.base] = { s = self, dev = dev, task = function(s, d, off) ecb.write(s, d, off, 4, 1) end }
+  return self
+end
+function ecb.reset(self, dev, kind) self.ev = {}; self.inten = 0; self.ptr = 0; dev:irq(0, false) end
+function ecb.read(self, dev, offset, size)
+  local w = offset & ~3
+  local v = 0
+  if w >= 0x100 and w < 0x200 then v = self.ev[w] or 0
+  elseif w == 0x304 or w == 0x308 then v = self.inten
+  elseif w == 0x504 then v = self.ptr end
+  return x_sub(offset, size, v)
+end
+function ecb.write(self, dev, offset, size, value)
+  local w = offset & ~3
+  local v = value & 0xffffffff
+  if w == 0x000 and v & 1 ~= 0 then                              -- STARTECB
+    local blk = dev:mem_read(self.ptr, 32)
+    if blk and dev:mem_write(self.ptr + 32, aes128(blk:sub(1, 16), blk:sub(17, 32))) then
+      x_event(self, dev, 0x100)                                  -- ENDECB
+    else
+      x_event(self, dev, 0x104)                                  -- ERRORECB
+    end
+  elseif w == 0x004 and v & 1 ~= 0 then                          -- STOPECB: nothing runs
+  elseif w >= 0x100 and w < 0x200 then if v == 0 then self.ev[w] = 0 end
+  elseif w == 0x304 then self.inten = self.inten | v
+  elseif w == 0x308 then self.inten = self.inten & ~v
+  elseif w == 0x504 then self.ptr = v end
+  x_irq(self, dev)
+end
+
 return { name = "lib-nrf", models = {
   clock = model("clock"), uart = model("uart"), rng = model("rng"),
   rtc = model("rtc"), timer = model("timer"), twi = model("twi"),
   instant = model("instant"), nvmc = model("nvmc"),
-  twim = bus_model("twim"), spim = bus_model("spim"), gpio = gpio, ppi = ppi } }
+  twim = bus_model("twim"), spim = bus_model("spim"), gpio = gpio, ppi = ppi,
+  timer_exact = x_model(xt), rtc_exact = x_model(xr), radio = x_model(xd), ecb = ecb } }

@@ -578,7 +578,7 @@ pub fn run(gpa: Allocator, io: Io, args: []const []const u8, out: *Io.Writer, er
             l.ends[0].member.name, l.ends[0].device, l.ends[1].member.name, l.ends[1].device, l.sent[0], l.sent[1],
         });
         for (set.eth_links) |l| {
-            try out.writeAll("link ethernet");
+            try out.writeAll(if (l.spec.kind == .radio) "link radio" else "link ethernet");
             for (l.ends) |e| try out.print(" {s}:{s} ({d} frame(s), {d} bytes)", .{ e.member.name, e.device, e.frames, e.bytes });
             try out.writeAll(" sent\n");
         }
@@ -789,8 +789,17 @@ fn writeJson(out: *Io.Writer, set: *linkset.Set, lf: *const linkset.LinkFile, pa
             try jw.write(std.fmt.bufPrint(&nb, "{s}:{s}", .{ e.member.name, e.device }) catch e.device);
         }
         try jw.endArray();
-        try jw.objectField("rate");
-        try jw.write(l.spec.rate);
+        if (l.spec.kind == .radio) {
+            try jw.objectField("loss");
+            try jw.write(@as(f64, @floatFromInt(l.spec.loss_ppm)) / 1_000_000.0);
+            try jw.objectField("seed");
+            try jw.write(l.spec.seed);
+            try jw.objectField("malformed");
+            try jw.write(l.malformed);
+        } else {
+            try jw.objectField("rate");
+            try jw.write(l.spec.rate);
+        }
         try jw.objectField("latency_ns");
         try jw.write(l.spec.latencyNs());
         try jw.objectField("frames");

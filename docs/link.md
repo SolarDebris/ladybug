@@ -215,6 +215,69 @@ read.
 S) in a nanosecond pcap of SocketCAN frames (link type 227), in bus
 order.
 
+## A radio link
+
+`{"kind": "radio", "ends": ["a:radio", "b:radio", ...], "loss": 0,
+"seed": 1, "pcap": "air.pcap"}`: one 2.4 GHz medium that two or more
+radios share. An end is a peripheral with a packet port (`"net": {}`, as
+an Ethernet end's) whose model speaks radio frames through it --
+plugins/lib/nrf.lua's `radio`, the nRF52 RADIO in BLE 1 Mb/s and 2 Mb/s
+(tests/firmware/link/nrf52840-radio-a.json and -b.json are two nRF52840
+DKs for Zephyr's Bluetooth samples).
+
+**A frame** is what the model hands `dev:net_send` when it starts to
+transmit: a 12-byte header, little endian -- the frequency in MHz (u16),
+the mode (u8: 0 BLE 1 Mb/s, 1 BLE 2 Mb/s), a zero byte, and the tick of
+the sender's clock at which the first preamble bit is on air (u64) --
+then the bytes on air after the preamble: the address, then the PDU and
+the CRC as they are sent (whitened). The model computes the CRC and the
+whitening itself, so these are the bits a sniffer would see.
+
+**Its time.** The frame leaves at the header's tick, not at the
+instruction that handed it over: a model's event is handled at the first
+block boundary at or after its time (a block is at most 64 instructions;
+a sleeping core is woken at the tick), and the model works out its
+START from the event's own time. The link believes the header up to 8 us
+before the hand-over and never after it. It waits for no line -- two
+ends may transmit at once -- and takes its bytes at the mode's rate (8
+us a byte at 1 Mb/s, 4 at 2). It arrives at every other end at its
+ADDRESS time, start plus the preamble and four address bytes (40 us at 1
+Mb/s, 24 at 2): the first moment a receiver can tell it is there. The
+link's latency for the slice is 16 us -- the shortest of those less the
+8 us -- so `"quantum": "auto"` is 16 us, and a member must run at 8 MHz
+or more (64 instructions in 8 us).
+
+**Arrivals** are queued as an Ethernet end's, in the receiver's ticks,
+and the link arms the receiving device's timer 15 at the first queued
+frame's tick -- `tick(self, dev, 15, now)`, waking a sleeping core.
+`dev:net_recv()` gives a linked port's frame and, as a second value,
+that tick; `dev:net_next()` the tick of the next one queued (it may be
+in the future), or nil.
+
+**Who hears what** is each receiving model's to decide from its own
+state at the frame's time; the link gives every frame to every other
+end. nrf.lua's RADIO takes a frame if it has been in RX on the frame's
+frequency and mode since before the address began and one of its enabled
+addresses is the frame's; a frame whose ADDRESS falls while another is
+being received on that frequency is not received and corrupts the other
+(its CRC fails). There is no distance and no power: every radio hears
+every other at `args.rssi`. `loss` is the probability (0 to 1; default
+0) that one receiver loses one frame, decided by a hash of `seed`, the
+sending end, the frame's sequence number at that end and the receiving
+end -- the same frames in every run and for every slice.
+
+`"pcap"` writes the frames as they left, each at its first bit in set
+time, as LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR (256; nanosecond pcap): the
+RF channel from the frequency, the access address, then the address,
+the PDU and the CRC, which the link dewhitens with the BLE channel's
+sequence (flag 0x0001 says so; off the BLE channel grid they are left
+as sent), and the PHY in the flags. Wireshark reads it.
+
+Not modelled: propagation delay, fading and capture (who wins a
+collision is the rule above, not power), a transmission cut short by its
+sender (it is on the link whole from its START), the Coded PHY and IEEE
+802.15.4.
+
 ## Logs and replay
 
 `--link-log D` writes each end's arrivals to `D/<member>.<device>.lbinput`,
@@ -269,6 +332,7 @@ is only the end's name in logs:
 | a UART link | `dev:console_write(bytes)` sends; `dev:console_read()` is the next byte that has arrived, or nil; `dev:console_pending()` |
 | a CAN link | `dev:can_online(1)` joins the bus (a peer starts off it); `dev:can_send(frame)`, `dev:can_recv()`, `dev:can_pending()`, `dev:can_abort(tag)` -- the 16-byte frames and confirmations of docs/plugins.md |
 | an Ethernet link | `dev:net_send(frame)`, `dev:net_recv()`, `dev:net_pending()` |
+| a radio link | the same three with radio frames ("A radio link"), and `dev:net_next()`; an arrival is a `tick` with key 15 as any |
 | time | `dev:icount()` is set time in ns; `dev:schedule(key, t)` arms timer `key` (0 to 14; 15 is the link's and an error) for set time `t` |
 | | `dev:log(text)` (and `print`) write the peer's log: its console in the output |
 
