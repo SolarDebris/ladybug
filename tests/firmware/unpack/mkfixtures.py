@@ -55,6 +55,11 @@ def main() -> int:
     t = text()
     put("text.txt", t)
     put("text.xz", run(["xz", "-c", "--check=crc32"], input=t))
+    # Each check xz writes, and four blocks under one index.
+    put("text-crc64.xz", run(["xz", "-c", "--check=crc64"], input=t))
+    put("text-sha256.xz", run(["xz", "-c", "--check=sha256"], input=t))
+    put("text-none.xz", run(["xz", "-c", "--check=none"], input=t))
+    put("text-blocks.xz", run(["xz", "-c", "--check=crc64", "--block-size=6000"], input=t))
     put("text.lzma", run(["xz", "-c", "--format=lzma"], input=t))
     # Longer than its dictionary: the decoder's window wraps.
     put("text-dict4k.lzma", run(["xz", "-c", "--format=lzma", "--lzma1=dict=4096"], input=t))

@@ -133,7 +133,91 @@ fn xz(gpa: Allocator, data: []const u8, max: usize, used: *usize, made: *usize) 
         } else Error.Corrupt,
     };
     used.* = r.seek;
+    errdefer gpa.free(out);
+    try xzVerify(data[0..r.seek], out);
     return out;
+}
+
+/// xz's integrity check, which std's decoder reads past (a `// TODO` in
+/// xz/Decompress.zig) and never compares: each block's CRC32, CRC64 or
+/// SHA-256 over what it decompressed to. `stream` is one whole xz
+/// stream as std accepted it (its header, index and footer CRCs good),
+/// `out` all it made. The index at the stream's end says where each
+/// block ends in both -- std does not compare its records with the
+/// blocks either, so they must add up exactly, to the stream and to the
+/// output, or the stream is Corrupt.
+fn xzVerify(stream_bytes: []const u8, out: []const u8) Error!void {
+    const s = stream_bytes;
+    if (s.len < 12 + 8 + 12) return Error.Corrupt;
+    const footer = s[s.len - 12 ..];
+    // The footer's flags are the header's (std checks neither against
+    // the other).
+    if (!std.mem.eql(u8, footer[8..10], s[6..8]) or !std.mem.eql(u8, footer[10..12], "YZ")) return Error.Corrupt;
+    const check: u4 = @truncate(s[7]);
+    // The check's size by its id (the xz format, 2.1.1.2): ids std does
+    // not know never get here (Unsupported).
+    const check_len: usize = switch (check) {
+        0 => 0,
+        1...3 => 4,
+        4...6 => 8,
+        7...9 => 16,
+        10...12 => 32,
+        13...15 => 64,
+    };
+    const backward = (@as(u64, std.mem.readInt(u32, footer[4..8], .little)) + 1) * 4;
+    if (backward > s.len - 24) return Error.Corrupt;
+    const index_at: usize = s.len - 12 - @as(usize, @intCast(backward));
+    var ip: usize = index_at;
+    const index_end = s.len - 12;
+    if (s[ip] != 0) return Error.Corrupt;
+    ip += 1;
+    const records = try xzVarint(s[0..index_end], &ip);
+    var pos: u64 = 12;
+    var made: u64 = 0;
+    for (0..std.math.cast(usize, records) orelse return Error.Corrupt) |_| {
+        const unpadded = try xzVarint(s[0..index_end], &ip);
+        const unpacked = try xzVarint(s[0..index_end], &ip);
+        // A block: its header (at least 8 bytes), data, padding to four
+        // bytes, the check. It ends before the index; its output within
+        // what was made.
+        if (unpadded < 8 + check_len or unpadded > index_at - pos) return Error.Corrupt;
+        if (unpacked > out.len - made) return Error.Corrupt;
+        // The unpadded size leaves the padding out; the check is after it.
+        const padded = std.mem.alignForward(u64, unpadded, 4);
+        if (padded > index_at - pos) return Error.Corrupt;
+        const stored = s[@intCast(pos + padded - check_len)..][0..check_len];
+        const body = out[@intCast(made)..][0..@intCast(unpacked)];
+        switch (check) {
+            1 => if (std.hash.Crc32.hash(body) != std.mem.readInt(u32, stored[0..4], .little)) return Error.Corrupt,
+            4 => if (std.hash.crc.Crc64Xz.hash(body) != std.mem.readInt(u64, stored[0..8], .little)) return Error.Corrupt,
+            10 => {
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
+                if (!std.mem.eql(u8, &digest, stored)) return Error.Corrupt;
+            },
+            else => {},
+        }
+        pos += std.mem.alignForward(u64, unpadded, 4);
+        made += unpacked;
+        if (pos > index_at) return Error.Corrupt;
+    }
+    if (pos != index_at or made != out.len) return Error.Corrupt;
+}
+
+/// An xz multibyte integer (at most nine bytes, 63 bits) at `ip.*`.
+fn xzVarint(s: []const u8, ip: *usize) Error!u64 {
+    var v: u64 = 0;
+    for (0..9) |i| {
+        if (ip.* >= s.len) return Error.Corrupt;
+        const b = s[ip.*];
+        ip.* += 1;
+        v |= @as(u64, b & 0x7f) << @intCast(7 * i);
+        if (b & 0x80 == 0) {
+            if (b == 0 and i != 0) return Error.Corrupt;
+            return v;
+        }
+    }
+    return Error.Corrupt;
 }
 
 /// The .lzma format, or with `size` the raw stream after a 5-byte
@@ -494,6 +578,87 @@ test "lz4 block: literals and an overlapping match" {
     try testing.expectEqual(12, n);
     try testing.expectEqualStrings("ababababab" ++ "xy", &out);
     try testing.expectError(Error.Corrupt, lz4Block("\x24ab\x03\x00\x20xy", &out, false));
+}
+
+test "xz: a block's check is verified -- a flipped byte anywhere in the stream is refused" {
+    const gpa = testing.allocator;
+    const text = @embedFile("testdata/text.txt");
+    // xz --check=crc32 / crc64 / sha256; four blocks (--block-size=6000)
+    // with crc64; --check=none.
+    const streams = [_][]const u8{
+        @embedFile("testdata/text.xz"),
+        @embedFile("testdata/text-crc64.xz"),
+        @embedFile("testdata/text-sha256.xz"),
+        @embedFile("testdata/text-blocks.xz"),
+    };
+    for (streams, [_]usize{ 4, 8, 32, 8 }) |z, check_len| {
+        const o = try stream(gpa, .xz, z, 1 << 20, null);
+        defer gpa.free(o);
+        try testing.expectEqualStrings(text, o);
+        const copy = try gpa.dupe(u8, z);
+        defer gpa.free(copy);
+        // The last block's check is just before the index: backward size
+        // from the footer.
+        const index_at = z.len - 12 - (@as(usize, std.mem.readInt(u32, z[z.len - 8 ..][0..4], .little)) + 1) * 4;
+        var i: usize = 0;
+        var accepted: usize = 0;
+        while (i < z.len) : (i += if (i + 80 >= z.len or (i + check_len + 8 >= index_at and i < index_at)) 1 else 7) {
+            @memcpy(copy, z);
+            copy[i] ^= 0x10;
+            if (stream(gpa, .xz, copy, 1 << 20, null)) |got| {
+                // Refused, or the same bytes: std does not ask that the
+                // range coder end at zero, so the last byte of a chunk
+                // can change under it without changing what it decodes
+                // to (xz refuses that too). Never other bytes.
+                defer gpa.free(got);
+                try testing.expectEqualStrings(text, got);
+                accepted += 1;
+            } else |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => {},
+            }
+        }
+        try testing.expect(accepted <= 4);
+        // The check itself, each byte: std alone accepted all of these.
+        for (index_at - check_len..index_at) |k| {
+            @memcpy(copy, z);
+            copy[k] ^= 1;
+            try testing.expectError(Error.Corrupt, stream(gpa, .xz, copy, 1 << 20, null));
+        }
+    }
+    // No check: nothing to verify, the stream reads.
+    const o = try stream(gpa, .xz, @embedFile("testdata/text-none.xz"), 1 << 20, null);
+    defer gpa.free(o);
+    try testing.expectEqualStrings(text, o);
+    try mutateBlock(.xz, @embedFile("testdata/text-blocks.xz"), text.len);
+    try mutateBlock(.xz, @embedFile("testdata/text-sha256.xz"), text.len);
+}
+
+test "xz: an index that does not add up to its blocks is refused" {
+    // The index's records are not compared with the blocks by std: one
+    // that names a shorter block (its CRC made good) would move where
+    // the check is looked for.
+    const gpa = testing.allocator;
+    const z = @embedFile("testdata/text.xz");
+    const copy = try gpa.dupe(u8, z);
+    defer gpa.free(copy);
+    const index_at = z.len - 12 - (@as(usize, std.mem.readInt(u32, z[z.len - 8 ..][0..4], .little)) + 1) * 4;
+    // 0, one record, unpadded size (two bytes here), uncompressed size.
+    try testing.expectEqual(0, z[index_at]);
+    try testing.expectEqual(1, z[index_at + 1]);
+    for ([_]usize{ index_at + 2, index_at + 4 }) |k| {
+        @memcpy(copy, z);
+        copy[k] -%= 4;
+        const crc_at = z.len - 16;
+        std.mem.writeInt(u32, copy[crc_at..][0..4], std.hash.Crc32.hash(copy[index_at..crc_at]), .little);
+        try testing.expectError(Error.Corrupt, stream(gpa, .xz, copy, 1 << 20, null));
+    }
+    var ip: usize = 0;
+    try testing.expectEqual(300, try xzVarint("\xac\x02", &ip));
+    ip = 0;
+    try testing.expectError(Error.Corrupt, xzVarint("\xac\x80\x00", &ip));
+    ip = 0;
+    try testing.expectError(Error.Corrupt, xzVarint("\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", &ip));
 }
 
 test "an .lzma stream longer than its dictionary (std's buffer asserted once it wrapped)" {

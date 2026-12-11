@@ -25,6 +25,9 @@ the directories -- with what a reference tool extracts from the same image:
                offsets, Python's lzma for the kernel
   seama        a crafted SEAMA in junk: binwalk's offset and size
   streams      gzip, xz and zstd streams in junk: Python's gzip/lzma, zstd
+  xz-check     xz streams of each check (CRC32, CRC64, SHA-256) with one
+               byte flipped -- in the data, in the check, in the index:
+               `xz -t` refuses each, and so must unpack
   squashfs-*   mksquashfs with each compressor (and without fragments, with
                small blocks and fragments always, uncompressed tables), and
                the OpenWrt rootfs: unsquashfs -d, its listing's devices
@@ -592,6 +595,52 @@ def case_streams(c: Check) -> None:
     c.ok("streams", got == want, f"{got}")
 
 
+def case_xz_check(c: Check) -> None:
+    """A block's check is verified: what `xz -t` refuses, unpack does not
+    unpack. (One difference is allowed for, and counted: the decoder does
+    not ask that a chunk's range coder end at zero, so a flip in a chunk's
+    last byte can decode to the same bytes, which pass their check; xz
+    refuses the stream all the same. Never different bytes.)"""
+    d = c.dir("xz-check")
+    data = images.payload(100000, 9)
+    want = sha(data)
+    for check, clen in (("crc32", 4), ("crc64", 8), ("sha256", 32)):
+        z = subprocess.run(["xz", "-c", f"--check={check}", "--block-size=40000"], input=data, stdout=subprocess.PIPE,
+                           check=True).stdout
+        index_at = len(z) - 12 - (int.from_bytes(z[-8:-4], "little") + 1) * 4
+        # Through the stream, each byte of the last block's check, the index.
+        places = [len(z) * k // 23 for k in range(1, 23)] + list(range(index_at - clen, index_at)) + [index_at + 2]
+        same = refused = 0
+        for pos in places:
+            b = bytearray(z)
+            b[pos] ^= 0x04
+            p = os.path.join(d, f"{check}-{pos}.xz")
+            with open(p, "wb") as f:
+                f.write(b)
+            xz_ok = subprocess.run(["xz", "-t", "-q", "-q", p]).returncode == 0
+            j = c.unpack(p, os.path.join(d, f"out-{check}-{pos}"))
+            got = [n["files"][0].get("sha256") for n in j["found"] if n["format"] == "xz"]
+            if xz_ok:
+                c.ok(f"xz-check {check} byte {pos}", False, "xz -t accepts a flipped stream")
+            elif not got:
+                refused += 1
+            elif got == [want]:
+                same += 1
+            else:
+                c.ok(f"xz-check {check} byte {pos}", False, "xz -t refuses it; unpack wrote other bytes")
+        c.ok(f"xz-check {check}", refused + same == len(places) and same <= 2 and refused >= len(places) - 2,
+             f"{refused} refused, {same} the same bytes, of {len(places)}")
+        in_check = sum(1 for pos in range(index_at - clen, index_at))
+        print(f"  xz-check {check}: {refused} of {len(places)} flips refused as xz -t does ({in_check} in the check itself), "
+              f"{same} decoded to the same bytes")
+        # The stream as xz made it is unpacked.
+        p = os.path.join(d, f"{check}.xz")
+        with open(p, "wb") as f:
+            f.write(z)
+        j = c.unpack(p, os.path.join(d, f"out-{check}"))
+        c.ok(f"xz-check {check} intact", [n["files"][0].get("sha256") for n in j["found"] if n["format"] == "xz"] == [want], "")
+
+
 def case_bcmtag(c: Check) -> None:
     print("  bcmtag: no reference tool here (binwalk has no BCM63xx tag); a round trip of the writer only")
     d = c.dir("bcmtag")
@@ -808,7 +857,7 @@ def case_ubi(c: Check) -> None:
 
 CASES = {
     "cpio": case_cpio, "hostile": case_hostile, "dfu": case_dfu, "mcuboot": case_mcuboot, "esp": case_esp,
-    "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams,
+    "uf2": case_uf2, "trx": case_trx, "tplink": case_tplink, "seama": case_seama, "streams": case_streams, "xz-check": case_xz_check,
     "bcmtag": case_bcmtag, "squashfs": case_squashfs, "squashfs3": case_squashfs3, "jffs2": case_jffs2, "ubi": case_ubi,
     "otadata": case_otadata, "adversarial": case_adversarial,
 }
@@ -821,7 +870,7 @@ def main() -> int:
     ap.add_argument("--keep", default="")
     a = ap.parse_args()
     venv = os.environ.get("LADYBUG_UNPACK_VENV", os.path.join(ROOT, ".tmp", "unpack-venv"))
-    missing = [t for t in ("cpio", "binwalk", "zstd", "mksquashfs", "unsquashfs", "7z") if not shutil.which(t)]
+    missing = [t for t in ("cpio", "binwalk", "zstd", "mksquashfs", "unsquashfs", "7z", "xz") if not shutil.which(t)]
     if missing:
         print(f"unpack_check: skipped: {', '.join(missing)} not installed")
         return SKIP

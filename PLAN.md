@@ -8447,6 +8447,32 @@ and are kept, so they have gaps.
   `--max-bytes` 64 MiB): 1200 runs over the Kamikaze image, the four
   fixtures and the small-dictionary stream, every exit 0 or 1, the
   slowest 0.8 s -- after the fix; before it, 1 panic in 750.
+  *Done, stage 2 (2026-12-11): the xz check.* `decomp.xzVerify`, run on
+  every xz stream std has decoded (the `xz` format and SquashFS's xz
+  blocks): the footer's flags against the header's, the index's records
+  walked from byte 12 -- each block's padded size and what it
+  decompressed to must add up to the index's offset and to the output
+  exactly, which std does not check either -- and each block's CRC32,
+  CRC64 or SHA-256 compared with the bytes it made (the check sits
+  after the block's padding: the index's unpadded size leaves the
+  padding out). A mismatch is Corrupt; the stream is not unpacked.
+  Tests, failing before (verification switched off: 9 of 620 flips
+  accepted with other bytes, the lying index accepted): "xz: a block's
+  check is verified" -- committed streams of each check and one of four
+  blocks, a byte flipped every seventh offset and at every offset of
+  the check and the stream's end: refused, or (at most 4 times a
+  stream) the same bytes -- and "an index that does not add up". Gate
+  `unpack` (282 cases): `xz-check`, 113 one-byte flips over `xz
+  --check=crc32/crc64/sha256` streams, each refused by `xz -t` and by
+  unpack (on the base's build 40 of them -- every flip inside a CRC64 or
+  SHA-256 check -- were unpacked). Fuzzing through the command: 1000
+  runs over the five xz fixtures, 999 refused, none wrong, no crash.
+  **Finding, not fixed (std's, harmless to the bytes):** std's LZMA2
+  decoder does not require a chunk's range coder to end at zero, so a
+  flip in a chunk's last byte can decode to the same bytes, which then
+  pass their check; `xz -t` refuses such a stream, unpack accepts it
+  with the right contents. The unit test and the gate case allow for
+  exactly that (same bytes, a bounded count) and nothing else.
 - **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
   No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
   region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's
