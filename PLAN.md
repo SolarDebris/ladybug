@@ -10289,6 +10289,12 @@ and are kept, so they have gaps.
   - Finding: sym-p2im's run is about twice S3's time (1180 s against
     598 s). The rounds rerun each seed up to 10 times, and seeds that
     now pass their waits run on to the 3M-instruction budget.
+  Gate (Debug and ReleaseFast of 50ddf41 against the S3 reference's
+  ReleaseFast, z3 on PATH; --only unit, fmt, corpus, trace, trace-opt1,
+  trace-defer, jit, fuzz, sym, sym-z3, sym-p2im, sym-p2im-z3, mcp,
+  python): 0 failed, 0 skipped. Corpus 127 of 127; the traces 126
+  identical each and jit 254, so no trace moved. sym 122, sym-z3 137,
+  sym-p2im 47, sym-p2im-z3 48, mcp 28, python 166.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
