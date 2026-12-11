@@ -60,7 +60,18 @@ M31 ST-6).
                  against two qemu-system-arm -M mps2-an385 over -netdev
                  stream; the client against the server on an STM32F407,
                  deterministic and replayed alike (skipped without the
-                 images)
+                 AN385 images; without QEMU or the F407 image the rest
+                 runs, then it skips)
+  link-can       link_can_check.py (PLAN.md M33 FT-12 stage 3): two
+                 STM32F407s on a CAN bus (bxCAN, ST's HAL CAN,
+                 io/stm32f407-can) -- simultaneous frames arbitrated, a
+                 ping-pong, three mailboxes by identifier, an extended
+                 frame by a list filter, a remote frame; consoles, the
+                 bus's pcap against a hand-checked log with an
+                 independent bit stuffer; traces, link logs and pcap
+                 identical across runs, member order and four slices;
+                 each member replayed alone; refusals (no QEMU has a CAN
+                 bus on such a board; skipped without the image)
 """
 
 from . import C, HERE
@@ -94,6 +105,10 @@ CHECKS = [
     # deterministic in every order and slice, replayed alone, and against a
     # QEMU pair's consoles and frames.
     C("link-eth", [f"{HERE}/link_eth_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=60),
+    # ... and CAN: two F407s' bxCAN on one bus, arbitration and frame times
+    # against a hand-checked log, deterministic in every order and slice,
+    # replayed alone.
+    C("link-can", [f"{HERE}/link_can_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=20),
 ]
 
 QUICK_TIER = ()
