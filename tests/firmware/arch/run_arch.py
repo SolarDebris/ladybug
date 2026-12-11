@@ -302,6 +302,12 @@ ARCHES = {
         oracle="oracle_a32.py", omachine="mps3-an536", unicorn=False,
         oflags=["--mem", "3G", "--qemu-args", "-icount shift=4,sleep=off"],
         lmachine="../machines/mps3-an536.json",
+        # t_smp has both cores (QEMU enters a bare ELF on every core at
+        # once). Its trace is not compared: which core QEMU's round-robin
+        # runs first is a race at its start-up (PLAN.md M33 FT-2).
+        qemu_test_extra={"t_smp": ["-smp", "2"]},
+        lmachines={"t_smp": "../machines/mps3-an536-smp2.json"},
+        trace_skip={"t_smp": "two cores: QEMU's first turn is a start-up race"},
         # Hyp mode's own prefetch aborts leave a line's state as it was
         # (fold_fetch_faults' `hyp_fetch`).
         hyp_fetch_fold=True),
@@ -617,6 +623,8 @@ def main(argv=None):
                              f"{(lgot.strip().splitlines() or ['(no output)'])[-1]!r})"
             if args.trace and t in TIMING_DEPENDENT and not a.get("exact_time"):
                 tnote = "  trace: skipped (timer-driven: QEMU counts real time)"
+            elif args.trace and t in a.get("trace_skip", {}):
+                tnote += f"  trace: skipped ({a['trace_skip'][t]})"
             elif args.trace and a.get("oracle"):
                 with tempfile.TemporaryDirectory() as d:
                     ref = oracle_trace(a, elf, "qemu", args.max_insns, os.path.join(d, "q"))

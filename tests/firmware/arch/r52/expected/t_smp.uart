@@ -1,0 +1,51 @@
+t_smp: mpidr 80000000
+t_smp: gicd_typer 03780003
+t_smp: gicr0_typer 01000000
+t_smp: gicr0_typer_hi 00000000
+t_smp: gicr1_typer 01000110
+t_smp: gicr1_typer_hi 00000001
+t_smp: gicr1_waker 00000006
+t_smp: gicd_ctlr 00000053
+c1: mpidr 80000001
+c1: vmpidr 80000001
+c1: cpsr 200001da
+c1: uart ctrl 00000000
+c1: uart ctrl on 00000001
+c1: ram 00000000
+c1: ram written c1c1c1c1
+c1: prbar3 00000000
+c1: hprbar3 00000000
+c1: waker 00000006
+c1: typer 01000110
+c1: typer_hi 00000001
+c0: ram c0c0c0c0
+c0: prbar3 30000000
+c0: uart ctrl 00000001
+c0: gicr1_waker 00000000
+c1: sgi iar 00000005
+c1: sgi rpr 00000068
+c0: hppir1 000003ff
+c1: iar after irm 000003ff
+c0: iar a 00000006
+c0: iar b 000003ff
+c0: iar c 00000007
+c0: iar none 000003ff
+c0: irouter40 00000001
+c0: hppir1 spi40 000003ff
+c1: irqs 00000001
+c1: irq iar 00000028
+c1: irq spsr 6000015a
+c0: hppir1 spi41 00000029
+c0: iar spi41 00000029
+c1: hsctlr 00000001
+c1: rd a5a5a5a5
+c1: aborts 00000001
+c1: hsr 9600004c
+c1: hdfar 28000000
+c0: rd a5a5a5a5
+c0: rd after wr 5a5a5a5a
+c0: dabts 00000000
+c1: rd2 5a5a5a5a
+c1: aborts 2 00000002
+c0: rd end 00000000
+DONE 51dcf346

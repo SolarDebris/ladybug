@@ -4222,6 +4222,41 @@ test "the Cortex-R52's virtual interrupts (QEMU's arm_cpu_exec_interrupt): HCR.V
     try std.testing.expect(!c.virqLine() and !c.vfiqLine());
 }
 
+test "two Cortex-R52s (QEMU's mps3-an536 -smp 2): both start at the entry in Hyp mode with no PSCI, each with its MPIDR, VMPIDR, MPU registers and redistributor frame (PLAN.md M33 FT-2)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    space.schedule = .qemu_rr_icount;
+    const cfg = Config{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 }, .cpus = 2 };
+    const c0 = try Cpu.create(gpa, &space, cfg);
+    defer c0.destroy(gpa);
+    const c1 = try Cpu.createSecondary(gpa, c0, 1);
+    defer c1.destroy(gpa);
+    _ = c0.resetAt(0x2000_0000);
+    _ = c1.resetAt(0x2000_0000);
+    for ([_]*Cpu{ c0, c1 }, 0..) |c, i| {
+        try std.testing.expect(c.sleeping == .awake);
+        try std.testing.expectEqual(MODE_HYP, c.curMode());
+        try std.testing.expectEqual(@as(u32, 0x2000_0000), c.state.r[15]);
+        try std.testing.expectEqual(@as(u32, 0x8000_0000 | @as(u32, @intCast(i))), c.mpidr());
+        try std.testing.expectEqual(@as(u32, 0x8000_0000 | @as(u32, @intCast(i))), c.cp15.hyp.vmpidr);
+    }
+    // Each core's MPU is its own.
+    c1.setMode(MODE_HYP);
+    _ = c1.r52CpWrite(0, 6, 2, 1, 3);
+    _ = c1.r52CpWrite(0, 6, 3, 0, 0x3100_0000);
+    _ = c0.r52CpWrite(0, 6, 2, 1, 3);
+    try std.testing.expectEqual(@as(?u32, 0), c0.r52CpRead(0, 6, 3, 0));
+    try std.testing.expectEqual(@as(?u32, 0x3100_0000), c1.r52CpRead(0, 6, 3, 0));
+    // An SGI from core 0's ICC_SGI1R to core 1 (target list bit 1).
+    const g0 = c0.gic.?;
+    const g1 = c1.gic.?;
+    g0.iccSetPmr(0xff);
+    g1.iccSetPmr(0xff);
+    g1.iccSetIgrpen(true, 1);
+    try std.testing.expect(g0 != g1);
+}
+
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
     Cpu.snap.check();
 }

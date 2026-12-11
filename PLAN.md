@@ -9141,6 +9141,36 @@ and are kept, so they have gaps.
   mode with QEMU's HSR.
   Out of scope: a third core (QEMU's board stops at two), the GICv2's
   virtual interface beyond what t_vgic has, NMIs, GICv4.
+  *Done (2026-12-11), (2) virtual interrupts.* a/cpu.zig: `hypInterrupts`
+  takes VIRQ and VFIQ as the design says (`virqLine`/`vfiqLine`: HCR.VI/
+  VF unless TGE, or the GIC's virtual CPU interface), ISR, `hasWork` and
+  the WFI trap read the same lines, an HCR write ends the block so a VI
+  set is taken at the next instruction as QEMU's. Nothing in gic.zig
+  changed: the ICH/ICV side was a64's already. Covered by r52's t_vgic
+  and t_vgic_t (UART and 72,148 / 61,809 instructions of trace equal
+  QEMU's) and a unit test in a/cpu.zig. One thing the test found and
+  shows rather than hides: QEMU's maintenance_interrupt_state tests
+  ICH_VMCR.VENG1 for VGrp0D (gic.zig already had it). Not done: a64 has
+  no port of t_vgic's later phases (its t_vgic3 covers the shared code).
+  *Done (2026-12-11), (1) the second core.* a/frontend.zig starts every
+  core of an EL2 model without `psci` at the entry (`createSecondary`);
+  a peripheral takes `"cores"` (machine_file.zig `coresMask`, system.zig
+  `forCores`), cmsdk_uart.lua takes `"tx": "none"` for core 1's UART
+  (QEMU's serial 1, which no test reads); tests/firmware/machines/
+  mps3-an536-smp2.json. Covered by r52's t_smp (51 lines of UART equal
+  QEMU's `-smp 2`) and unit tests in a/cpu.zig and machine_file.zig.
+  The trace is *not* compared, skipped by name (`trace_skip` in
+  run_arch.py): ladybug's turns equal QEMU's exactly when QEMU gives
+  core 0 the first turn ([0,7678],[1,211],[0,2204],[1,25],... the same
+  for all 40,131 instructions QEMU logged), but QEMU sometimes gives
+  core 0 an empty first turn ("Stopped execution of TB chain before
+  [20000020]", then core 1's twelve instructions to its WFE) -- one of
+  twelve direct runs here, every run for a while through the oracle, with
+  the same command line: a race at QEMU's start-up, not something a
+  schedule can reproduce; and oracle_a32.py reads one core's states
+  (a line's state after is the next line's, which at a turn's end is the
+  other core's). An oracle that splits by `Trace N:` and tolerates the
+  first turn would make the trace comparable: not done.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console

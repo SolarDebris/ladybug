@@ -5,7 +5,7 @@ CC := clang
 CFLAGS := --target=armv8r-none-eabi -mcpu=cortex-r52 -marm -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -Wall -Wextra -Wno-unused-parameter -Wno-inline-asm \
           -mfloat-abi=soft -Isrc
-TESTS := t_cp15 t_hyp t_mpu t_mpu_t t_mpu2 t_mpu2_t t_s2fault t_gic t_gic_t t_timer t_timer_t t_gic2 t_htimer t_vgic t_vgic_t
+TESTS := t_cp15 t_hyp t_mpu t_mpu_t t_mpu2 t_mpu2_t t_s2fault t_gic t_gic_t t_timer t_timer_t t_gic2 t_htimer t_vgic t_vgic_t t_smp
 all: $(TESTS:%=build/%.elf)
 build/start.o: src/start.S
 	@mkdir -p build
@@ -30,6 +30,13 @@ build/t_vgic_t.o: src/t_vgic.c src/rt.h
 build/t_mpu_t.o: src/t_mpu.c src/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -mthumb -c -o $@ $<
+# t_smp runs on both cores (QEMU -smp 2): its start.S sends core 1 to the
+# test's sec_start.
+build/start_smp.o: src/start.S
+	@mkdir -p build
+	$(CC) $(CFLAGS) -DSMP -c -o $@ $<
+build/t_smp.elf: build/t_smp.o build/rt.o build/start_smp.o src/link.ld
+	ld.lld -T src/link.ld -o $@ build/start_smp.o $< build/rt.o
 build/%.o: src/%.c src/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c -o $@ $<
