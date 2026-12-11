@@ -3848,6 +3848,201 @@ test "kinetis K64F PIT: LDVAL loads at the enable and the reload, TIF and the in
     ts.sys.serviceTimers(ts.clock);
     try testing.expectEqual(3, try ts.load(pit + 0x114));
 }
+test "sam3x PMC, UART and PIO: the status the clock setup waits on, MOR's key, the transmitter's TXRDY, the set/clear/status registers (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m3", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "pmc", "plugin": "lib-sam3x", "model": "pmc", "base": "0x400e0600", "size": "0x200", "irq": 5 },
+        \\    { "name": "uart", "plugin": "lib-sam3x", "model": "uart", "base": "0x400e0800", "size": "0x140", "irq": 8, "args": { "poll": 100 } },
+        \\    { "name": "piob", "plugin": "lib-sam3x", "model": "pio", "base": "0x400e1000", "size": "0x200", "args": { "input": "0x02000000" } } ] }
+    , &.{shippedPlugin("lib/sam3x.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    IrqLevels.level[5] = false;
+    IrqLevels.level[8] = false;
+    // PMC (ATSAM3X8E.svd): the RC oscillator on, the slow clock selected.
+    const pmc = 0x400e_0600;
+    try testing.expectEqual(0x8, try ts.load(pmc + 0x20));
+    try testing.expectEqual(0x1, try ts.load(pmc + 0x30));
+    try testing.expectEqual(0x0003_0008, try ts.load(pmc + 0x68)); // MOSCRCS, MOSCSELS, MCKRDY
+    // CKGR_MOR without its key is not written; with it MOSCXTEN gives MOSCXTS.
+    try ts.store(pmc + 0x20, 0x0000_ff09);
+    try testing.expectEqual(0x8, try ts.load(pmc + 0x20));
+    try ts.store(pmc + 0x20, 0x0037_ff09);
+    try testing.expectEqual(0x0000_ff09, try ts.load(pmc + 0x20));
+    try testing.expectEqual(0x0003_0009, try ts.load(pmc + 0x68));
+    // PLLA: MULA not 0 locks it; the UTMI PLL the same with UPLLEN.
+    try ts.store(pmc + 0x28, 0x200d_3f01);
+    try testing.expectEqual(0x0003_000b, try ts.load(pmc + 0x68));
+    try ts.store(pmc + 0x1c, 0x0001_0000);
+    try testing.expectEqual(0x0003_004b, try ts.load(pmc + 0x68));
+    try ts.store(pmc + 0x30, 0x12);
+    try testing.expectEqual(0x12, try ts.load(pmc + 0x30));
+    // The peripheral clocks: PCER0 sets, PCDR0 clears, PCSR0 reads; PCER1
+    // its own register.
+    try ts.store(pmc + 0x10, (1 << 8) | (1 << 12));
+    try ts.store(pmc + 0x14, 1 << 12);
+    try testing.expectEqual(1 << 8, try ts.load(pmc + 0x18));
+    try ts.store(pmc + 0x100, 1 << 5);
+    try testing.expectEqual(1 << 5, try ts.load(pmc + 0x108));
+    try testing.expectEqual(0, try ts.load(pmc + 0x10));
+    // MCFR: a finished measurement. The interrupt: SR & IMR.
+    try testing.expect(try ts.load(pmc + 0x24) & (1 << 16) != 0);
+    try ts.store(pmc + 0x60, 1 << 3);
+    try testing.expect(IrqLevels.level[5]);
+    try ts.store(pmc + 0x64, 1 << 3);
+    try testing.expect(!IrqLevels.level[5]);
+
+    // UART: nothing ready until the transmitter is enabled; THR prints
+    // only then; TXRDY's interrupt follows IER/IDR.
+    const u = 0x400e_0800;
+    try testing.expectEqual(0x1818, try ts.load(u + 0x14));
+    try ts.store(u + 0x1c, 'x');
+    try testing.expectEqualStrings("", ts.out.buffered());
+    try ts.store(u + 0x00, 0x150); // RSTSTA, TXEN, RXEN
+    try testing.expectEqual(0x1a1a, try ts.load(u + 0x14));
+    try ts.store(u + 0x1c, 'S');
+    try testing.expectEqualStrings("S", ts.out.buffered());
+    try ts.store(u + 0x20, 45);
+    try testing.expectEqual(45, try ts.load(u + 0x20));
+    try ts.store(u + 0x08, 0x2);
+    try testing.expectEqual(0x2, try ts.load(u + 0x10));
+    try testing.expect(IrqLevels.level[8]);
+    try ts.store(u + 0x0c, 0x2);
+    try testing.expect(!IrqLevels.level[8]);
+    // A console byte by the poll: RXRDY and its interrupt, RHR takes it.
+    ts.sys.space.console_in.reset("d");
+    try ts.store(u + 0x08, 0x1);
+    try testing.expect(!IrqLevels.level[8]);
+    ts.clock = 50;
+    try testing.expect(ts.sys.wakeSoonestTimer());
+    try testing.expect(IrqLevels.level[8]);
+    try testing.expectEqual(0x1a1b, try ts.load(u + 0x14));
+    try testing.expectEqual('d', try ts.load(u + 0x18));
+    try testing.expectEqual(0x1a1a, try ts.load(u + 0x14));
+    try testing.expect(!IrqLevels.level[8]);
+    // TXDIS: TXRDY and TXEMPTY drop.
+    try ts.store(u + 0x00, 0x80);
+    try testing.expectEqual(0x1818, try ts.load(u + 0x14));
+
+    // PIO: OER/ODR/OSR, SODR/CODR/ODSR, PDSR reading outputs back and
+    // args.input on the inputs, ODSR written directly only under OWSR,
+    // PUDR/PUER/PUSR, ABSR as written, ISR 0.
+    const pb = 0x400e_1000;
+    try ts.store(pb + 0x00, 0x0a00_0000);
+    try testing.expectEqual(0x0a00_0000, try ts.load(pb + 0x08));
+    try ts.store(pb + 0x10, 0x0800_0000);
+    try ts.store(pb + 0x14, 0x0200_0000);
+    try testing.expectEqual(0x0800_0000, try ts.load(pb + 0x18));
+    try testing.expectEqual(0x0200_0000, try ts.load(pb + 0x3c)); // PB25 in: 1; PB27 out: 0
+    try ts.store(pb + 0x30, 0x0800_0000);
+    try testing.expectEqual(0x0800_0000, try ts.load(pb + 0x38));
+    try testing.expectEqual(0x0a00_0000, try ts.load(pb + 0x3c));
+    try ts.store(pb + 0x34, 0x0800_0000);
+    try testing.expectEqual(0, try ts.load(pb + 0x38));
+    try ts.store(pb + 0x38, 0xffff_ffff); // no OWSR bit: nothing
+    try testing.expectEqual(0, try ts.load(pb + 0x38));
+    try ts.store(pb + 0xa0, 0x0800_0000);
+    try ts.store(pb + 0x38, 0xffff_ffff);
+    try testing.expectEqual(0x0800_0000, try ts.load(pb + 0x38));
+    try ts.store(pb + 0x60, 0x3);
+    try ts.store(pb + 0x64, 0x1);
+    try testing.expectEqual(0x2, try ts.load(pb + 0x68));
+    try ts.store(pb + 0x70, 0x1234);
+    try testing.expectEqual(0x1234, try ts.load(pb + 0x70));
+    try testing.expectEqual(0, try ts.load(pb + 0x4c));
+}
+
+test "sam3x TC: the divided clock, RC's period, the compare flags and interrupts, a channel counting another's TIOA through BMR (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m3", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "tc0", "plugin": "lib-sam3x", "model": "tc", "base": "0x40080000", "size": "0x100", "irqs": [27, 28, 29] } ] }
+    , &.{shippedPlugin("lib/sam3x.lua")});
+    defer ts.deinit();
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    IrqLevels.level[27] = false;
+    IrqLevels.level[28] = false;
+    const tc = 0x4008_0000;
+    // Channel 2, waveform mode on MCK/8, free running: enabled but not
+    // triggered it stands; SWTRG starts it at 0.
+    try ts.store(tc + 0x84, 0x8001);
+    try ts.store(tc + 0x80, 0x1);
+    ts.clock += 800;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(tc + 0x90));
+    try testing.expectEqual(0x10000, try ts.load(tc + 0xa0)); // CLKSTA alone
+    try ts.store(tc + 0x80, 0x4);
+    ts.clock += 80;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(10, try ts.load(tc + 0x90));
+    // RA = 15: CPAS when the counter gets there, cleared by the read.
+    try ts.store(tc + 0x94, 15);
+    ts.clock += 39;
+    try testing.expectEqual(0x10000, try ts.load(tc + 0xa0));
+    ts.clock += 1;
+    try testing.expectEqual(0x10004, try ts.load(tc + 0xa0));
+    try testing.expectEqual(0x10000, try ts.load(tc + 0xa0));
+    // CLKDIS stops it where it is.
+    try ts.store(tc + 0x80, 0x2);
+    ts.clock += 1000;
+    try testing.expectEqual(15, try ts.load(tc + 0x90));
+    try testing.expectEqual(0, try ts.load(tc + 0xa0));
+
+    // RIOT's pair. Channel 1: MCK/2 up to RC = 25, toggling TIOA1: a
+    // period of 50 instructions, a rising edge every 100. Its own RC
+    // compare with CPCS's interrupt, every 50, late delivery or not.
+    try ts.store(tc + 0xc4, 0x2); // XC0 = TIOA1
+    try ts.store(tc + 0x44, 0xcc000);
+    try ts.store(tc + 0x5c, 25);
+    try ts.store(tc + 0x64, 0x10);
+    try ts.store(tc + 0x40, 0x5);
+    const t0 = ts.clock;
+    ts.clock = t0 + 49;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(!IrqLevels.level[28]);
+    try testing.expectEqual(24, try ts.load(tc + 0x50));
+    ts.clock = t0 + 50;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(IrqLevels.level[28]);
+    try testing.expectEqual(0, try ts.load(tc + 0x50));
+    // CPCS; and CPAS and CPBS, RA and RB being 0, which the counter is again.
+    try testing.expectEqual(0x1001c, try ts.load(tc + 0x60));
+    try testing.expect(!IrqLevels.level[28]);
+    try ts.store(tc + 0x68, 0x10);
+    // Channel 0 on XC0, counting up: one count per 100 instructions from
+    // its start; RB = 3 with its interrupt.
+    try ts.store(tc + 0x04, 0x8405);
+    try ts.store(tc + 0x00, 0x5);
+    try ts.store(tc + 0x18, 3);
+    try ts.store(tc + 0x24, 0x8);
+    const t1 = ts.clock;
+    ts.clock = t1 + 250;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(2, try ts.load(tc + 0x10));
+    try testing.expect(!IrqLevels.level[27]);
+    ts.clock = t1 + 299;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(!IrqLevels.level[27]);
+    ts.clock = t1 + 300;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expect(IrqLevels.level[27]);
+    try testing.expectEqual(0x10008, try ts.load(tc + 0x20));
+    try testing.expect(!IrqLevels.level[27]);
+    // The prescaler stopped (RIOT's timer_stop): channel 0 stands; started
+    // again it goes on from its count.
+    try ts.store(tc + 0x40, 0x2);
+    ts.clock += 1000;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(3, try ts.load(tc + 0x10));
+    try ts.store(tc + 0x40, 0x5);
+    ts.clock += 200;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(5, try ts.load(tc + 0x10));
+    // BCR's SYNC restarts every enabled channel at 0.
+    try ts.store(tc + 0xc0, 0x1);
+    try testing.expectEqual(0, try ts.load(tc + 0x10));
+}
 test "stm32 bxCAN: only normal mode, not silent, transmits; leaving the bus or an abort takes a frame back; reset drops it (M33 FT-12)" {
     var b: CanBench = undefined;
     try b.init();

@@ -9739,6 +9739,52 @@ and are kept, so they have gaps.
   SAM3 timer has the channel the test sets), the Arduino core's Serial
   and GPIO. Not in this stage: SPI, TWI, PWM, the ADC and DAC
   conversions, the PDC, pin interrupts.
+
+  *Done, the SAM3X (2026-12-11).* As designed: plugins/lib/sam3x.lua
+  (`pmc`, `uart`, `pio`, `tc`, `regfile`), family `sam3x` (19 instances
+  on the first round), machines/arduino-due.json,
+  firmware/build_library.sh sam3x for the pinned SVD (no image is
+  built). The reference is the SVD, the datasheet and the firmware's
+  arithmetic: RIOT's BRGR 45 is 115200 baud and the Arduino sketch's 546
+  is 9600 of the 84 MHz the PMC walk sets up; RIOT's RC 21000 on MCK/2,
+  toggling TIOA1, is a rising edge every 84000 instructions, 1 kHz.
+  Gate cases (library_check.py), seven: sam3-usart (also on the shipped
+  machine), sam3-usart-image (raw .bin, the family by `arduino-due`),
+  sam3-usart-read, sam3-gpio, sam3-timer (TC0's interrupt exactly
+  8400000 instructions after the timer's start, SR read 0x10008 in the
+  handler: the test's `timerCB`, its ground truth), sam3-arduino-serial
+  (console "0840"), sam3-arduino-gpio. Unit tests: PMC/UART/PIO and the
+  TC (lua_plugin.zig), the manifest (modellib.zig). Model choices where
+  the datasheet leaves room, each said in the file's header: PMC_SR's
+  MOSCRCS reads set at reset (the RC oscillator is on; the SVD's reset
+  value has it clear), PIO_PSR resets to 0 (the SVD gives none), a TC
+  compare register at 0 matches at every wrap, and a chained channel's
+  first count comes one full period after its start (the half period of
+  TIOA's phase is not kept). Of the seventeen SAM3X unit tests six are
+  gate cases (seven cases with the raw-image one); not claimed: both GPIO_INT (a pin edge), both ADC,
+  both DAC, both PWM, both SPI, the Arduino I2C (no model or a device
+  needed), and ARDUINO-SAM3-Serial's *write* ground truth -- the
+  transmit ring buffer's drain in the interrupt handler -- which an
+  instant transmitter (TXRDY always set while enabled) never takes: the
+  sketch's bytes go out directly. Findings: (1) the manifest has no
+  per-instance size (a `"size"` on an instance is ignored, silently):
+  CHIPID, 0xc0 bytes between the UART and EFC0, had to be a model of
+  its own, and scaffold's note counted it "left out" until then -- a
+  per-instance size, or an error for the unknown key, would be better
+  (not changed here); (2) an Arduino-core image carries no family
+  string at all, so without an SVD the family must be given.
+
+  *Not done in FT-7 (2026-12-11):* GD32 (item 3), and item 4 -- an ADC
+  model for the families without one and wiring the bxCAN `can` model
+  into more families. Neither was started: the WB, U5, K64F and SAM3X
+  each took their unit tests, a gate case per claim and a comparison of
+  every reused struct, and a fifth family or a new ADC model done to
+  that standard did not fit in what was left of this session. For
+  whoever takes them: GD32F1/F4 would start from the `f1`/`f4` branches
+  with GigaDevice's SVDs (cmsis-svd-data has data/GigaDevice) for the
+  struct comparison; K64F-RIOT-ADC and the two SAM3 ADC tests are
+  ready-made images for an ADC (the K64F's spins in
+  kinetis_adc_calibrate reading ADC0 at 0x4003b000).
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

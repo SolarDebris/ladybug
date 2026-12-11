@@ -717,6 +717,37 @@ test "the shipped manifest knows the Kinetis K64F: NXP's SVD device, RIOT's boar
     try testing.expectEqual(0, (try lib.match(aa, "k64f", "LPTMR0", 0x4004_0000, 0x1000, &amb)).len);
     try testing.expectEqual(0, (try lib.match(aa, "k64f", "ADC0", 0x4003_b000, 0x1000, &amb)).len);
 }
+test "the shipped manifest knows the SAM3X: Atmel's SVD device, RIOT's board string, its map, UART and USARTs, the TC's lines (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    try testing.expectEqualStrings("sam3x", lib.familyOfDevice("ATSAM3X8E").?);
+    try testing.expectEqualStrings("sam3x", lib.familyOfImage("..a(n) %s board.\x00arduino-due\x00sam3\x00..").?.id);
+    try testing.expect(lib.family("sam3x").?.memory != null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    const u = try lib.match(aa, "sam3x", "UART", 0x400e_0800, 0x140, &amb);
+    try testing.expectEqualStrings("sam3x.uart", u[0].model.id);
+    try testing.expectEqual(8, u[0].irq.?);
+    const us = try lib.match(aa, "sam3x", "USART1", 0x4009_c000, 0x4000, &amb);
+    try testing.expectEqualStrings("sam3x.uart", us[0].model.id);
+    try testing.expectEqual(18, us[0].irq.?);
+    try testing.expectEqualStrings("sam3x.pmc", (try lib.match(aa, "sam3x", null, 0x400e_0600, 0x200, &amb))[0].model.id);
+    try testing.expectEqualStrings("sam3x.pio", (try lib.match(aa, "sam3x", "PIOD", 0x400e_1400, 0x200, &amb))[0].model.id);
+    // CHIPID sits between the UART and EFC0, a model of its own size.
+    try testing.expectEqualStrings("sam3x.chipid", (try lib.match(aa, "sam3x", "CHIPID", 0x400e_0940, 0xc0, &amb))[0].model.id);
+    const t = try lib.match(aa, "sam3x", "TC1", 0x4008_4000, 0x4000, &amb);
+    try testing.expectEqualStrings("sam3x.tc", t[0].model.id);
+    try testing.expectEqual(3, t[0].irqs.?.array.items.len);
+    try testing.expectEqual(30, t[0].irqs.?.array.items[0].integer);
+    // No model for SPI, TWI or the PWM.
+    try testing.expectEqual(0, (try lib.match(aa, "sam3x", "SPI0", 0x4000_8000, 0x4000, &amb)).len);
+    try testing.expectEqual(0, (try lib.match(aa, "sam3x", "PWM", 0x4009_4000, 0x4000, &amb)).len);
+}
 test "an instance's several interrupt lines, a family's note and machine keys (M31 RE-3, M32 RE-6)" {
     var diag: []const u8 = "";
     var lib = try parse(testing.allocator, "/lib",

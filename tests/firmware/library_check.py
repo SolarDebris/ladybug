@@ -148,6 +148,30 @@ Kinetis K board; the SVD is NXP's MK64F12.svd:
                      channel the timer does not have, so its callback
                      cannot fire and main ends
 
+And the SAM3X's (PLAN.md M33 FT-7; plugins/lib/sam3x.lua), the P2IM unit
+tests' images for the Arduino Due, RIOT's and the Arduino core's, the same
+way; the SVD is Atmel's ATSAM3X8E.svd:
+
+  sam3-usart         SAM3-RIOT-USART: the crystal, the PLL and the master
+                     clock switch on PMC_SR, the UART at 115200 baud of 84
+                     MHz, RIOT's banner and hello, main's end
+  sam3-usart-image   the same from the raw .bin alone: the family from
+                     RIOT's board string
+  sam3-usart-read    SAM3-RIOT-USART-Read: ten console bytes, each by the
+                     UART's interrupt (the test's _pop)
+  sam3-gpio          SAM3-RIOT-GPIO: PC28 set and cleared in turn, PB25
+                     read every round
+  sam3-timer         SAM3-RIOT-TIMER: TC0's channel 1 the 1 kHz prescaler
+                     (RC 21000 of MCK/2, toggling TIOA1), channel 0 counting
+                     its edges through BMR; timer_set's RB compare 100
+                     counts on, and its interrupt 100 * 84000 instructions
+                     after the timer starts: the test's callback
+  sam3-arduino-serial ARDUINO-SAM3-Serial (the Arduino core, 9600 baud):
+                     "123\n" parsed by Stream::parseInt through the receive
+                     interrupt's ring buffer, 255 - 123 printed in hex
+  sam3-arduino-gpio  ARDUINO-SAM3-GPIO: pin 13 (PB27) driven from pin 2
+                     (PB25) every loop
+
 Exit 77 (skipped) without the images (firmware/fetch.sh; the AG-7 trial
 images in firmware/images/agent-trial/; firmware/build_library.sh's).
 """
@@ -186,6 +210,9 @@ LIB = os.path.join(IMG, "library")
 # The P2IM unit tests (fuzzware's copy), and the K64F's SVD.
 P2IM_UNIT = os.path.join(IMG, "fuzzware/01-access-modeling-for-fuzzing/p2im-unittests")
 K64_SVD = os.path.join(LIB, "k64f/MK64F12.svd")
+SAM3_SVD = os.path.join(LIB, "sam3x/ATSAM3X8E.svd")
+SAM3_HELLO = ["main(): This is RIOT! (Version: 2020.01-devel-1516-g3a29d)\nHello World!\n"
+              "You are running RIOT on a(n) arduino-due board.\nThis board features a(n) sam3 MCU.\n"]
 K64_HELLO = ["main(): This is RIOT! (Version: 2020.01-devel-1516-g3a29d)\nHello World!\n"
              "You are running RIOT on a(n) frdm-k64f board.\nThis board features a(n) kinetis MCU.\n"]
 
@@ -266,7 +293,89 @@ EXAMPLES = {
                  ["main(): This is RIOT!"]),
     "k64-timer": (os.path.join(P2IM_UNIT, "K64F/K64F-RIOT-TIMER/K64F-RIOT-TIMER.elf"), K64_SVD, None, 300_000,
                   ["main(): This is RIOT!"]),
+    "sam3-usart": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART/SAM3-RIOT-USART.elf"), SAM3_SVD, None, 300_000, SAM3_HELLO),
+    "sam3-usart-image": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART/SAM3-RIOT-USART.bin"), None, None, 300_000, SAM3_HELLO),
+    "sam3-usart-read": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-USART-Read/SAM3-RIOT-USART-Read.elf"), SAM3_SVD, None, 300_000,
+                        ["main(): This is RIOT!"]),
+    "sam3-gpio": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-GPIO/SAM3-RIOT-GPIO.elf"), SAM3_SVD, None, 300_000,
+                  ["main(): This is RIOT!"]),
+    "sam3-timer": (os.path.join(P2IM_UNIT, "SAM3X/SAM3-RIOT-TIMER/SAM3-RIOT-TIMER.elf"), SAM3_SVD, None, 30_000_000,
+                   ["main(): This is RIOT!"]),
+    "sam3-arduino-serial": (os.path.join(P2IM_UNIT, "SAM3X/ARDUINO-SAM3-Serial/ARDUINO-SAM3-Serial.elf"), SAM3_SVD, None,
+                            1_000_000, ["0840"]),
+    "sam3-arduino-gpio": (os.path.join(P2IM_UNIT, "SAM3X/ARDUINO-SAM3-GPIO/ARDUINO-SAM3-GPIO.elf"), SAM3_SVD, None, 300_000, []),
 }
+
+
+def sam3_usart(brgr, mr):
+    """The UART as the firmware sets it up: BRGR (the baud rate is MCK /
+    (16 * BRGR): 45 is 116667 baud of 84 MHz, RIOT's 115200; 546 is 9615,
+    the Arduino sketch's 9600), MR, and the transmitter and receiver on."""
+    def check(log, stop):
+        acc, _ = mmio(log, 0x400E0800)
+        w = {}
+        for op, off, v in acc:
+            if op == "w":
+                w[off] = v
+        ok = w.get(0x20) == brgr and w.get(0x04) == mr and w.get(0, 0) & 0x50 == 0x50
+        return ok, f"UART BRGR {w.get(0x20)} MR {w.get(0x04):#x} CR {w.get(0, 0):#x}"
+    return check
+
+
+def sam3_usart_read(text):
+    """Console input through the UART: each byte read from RHR, in order,
+    each in the UART's handler (exception 16 + 8)."""
+    def check(log, stop):
+        acc, exc = mmio(log, 0x400E0800)
+        got = bytes(v for op, off, v in acc if op == "r" and off == 0x18).decode("latin-1")
+        n = exc.count(24)
+        return got == text and n == len(text), f"UART RHR read {got!r} in {n} interrupts"
+    return check
+
+
+def sam3_gpio(log, stop):
+    """RIOT's gpio test: PC28 an output, set (SODR) and cleared (CODR) in
+    turn; PB25 read (PIOB's PDSR) every round."""
+    acc, _ = mmio(log, 0x400E0E00)
+    c28 = [off for op, off, v in acc if op == "w" and off in (0x430, 0x434) and v == 1 << 28]
+    turns = all(a != b for a, b in zip(c28, c28[1:]))
+    reads = sum(1 for op, off, v in acc if op == "r" and off == 0x23C)
+    ok = len(c28) >= 1000 and turns and reads >= 500
+    return ok, f"PC28 switched {len(c28)} times, set and clear in turn: {turns}; PIOB read {reads} times"
+
+
+def sam3_arduino_gpio(log, stop):
+    """The Arduino sketch: pin 13 (PB27) made an output and driven low
+    (pin 2, PB25, reads 0) every loop."""
+    acc, _ = mmio(log, 0x400E1000)
+    oer = sum(1 for op, off, v in acc if op == "w" and off == 0x10 and v == 1 << 27)
+    codr = sum(1 for op, off, v in acc if op == "w" and off == 0x34 and v == 1 << 27)
+    sodr = sum(1 for op, off, v in acc if op == "w" and off == 0x30 and v == 1 << 27)
+    pdsr = [v for op, off, v in acc if op == "r" and off == 0x3C]
+    ok = oer >= 500 and codr >= 500 and sodr == 0 and len(pdsr) >= 500 and not any(v & (1 << 25) for v in pdsr)
+    return ok, f"PB27 output enabled {oer} times, cleared {codr}, set {sodr}; PB25 read {len(pdsr)} times"
+
+
+def sam3_timer(log, stop):
+    """RIOT's timer on TC0: BMR routing TIOA1 to XC0, channel 1 on MCK/2
+    up to RC 21000 toggling TIOA1 (a rising edge every 84000 instructions:
+    1 kHz of 84 MHz), channel 0 counting XC0; RB0 = 100 with its interrupt
+    (exception 16 + 27) once, 100 * 84000 instructions after the last
+    start of channel 1, and SR read with CPBS in the handler."""
+    lines = [json.loads(x) for x in open(log)][1:] if os.path.exists(log) else []
+    w = {}
+    for x in lines:
+        if x.get("op") == "w":
+            w.setdefault(x["addr"] - 0x40080000, []).append((x["value"], x["t"]))
+    ent = [x["t"] for x in lines if x.get("exc") == 43 and x.get("event") != "return"]
+    sr = [x["value"] for x in lines if x.get("op") == "r" and x["addr"] == 0x40080020]
+    start = w.get(0x40, [(None, 0)])[-1]
+    vals = {k: [a for a, _ in v] for k, v in w.items()}
+    ok = (vals.get(0xC4) == [2] and vals.get(0x04) == [0x8405] and vals.get(0x44) == [0xCC000] and vals.get(0x5C) == [21000]
+          and vals.get(0x18) == [100] and start[0] == 5 and len(ent) == 1 and 0 <= ent[0] - (start[1] + 100 * 84000) <= 64
+          and sr == [0x10008] and stop.get("kind") == "halt")
+    return ok, (f"TC0 RC1 {vals.get(0x5C)}, RB0 {vals.get(0x18)}, interrupt at "
+                f"{ent[0] - start[1] if ent else None} instructions after the start, SR {[hex(v) for v in sr]}")
 
 
 def mmio(log, base):
@@ -419,6 +528,13 @@ EXAMPLE_RUNS = {
                        "check": k64_usart_read("0123456789")},
     "k64-gpio": {"mmio_log": "0x400ff000+0x1000", "check": k64_gpio},
     "k64-timer": {"mmio_log": "0x40037000+0x1000", "check": k64_timer},
+    "sam3-usart": {"mmio_log": "0x400e0800+0x140", "check": sam3_usart(45, 0x8C0),
+                   "shipped": os.path.join(ROOT, "machines", "arduino-due.json"), "shipped_stop": "halt"},
+    "sam3-usart-read": {"console_in": "0123456789", "mmio_log": "0x400e0800+0x140", "check": sam3_usart_read("0123456789")},
+    "sam3-gpio": {"mmio_log": "0x400e0e00+0x800", "check": sam3_gpio},
+    "sam3-timer": {"mmio_log": "0x40080000+0x100", "check": sam3_timer},
+    "sam3-arduino-serial": {"console_in": "123\n", "mmio_log": "0x400e0800+0x140", "check": sam3_usart(546, 0x800)},
+    "sam3-arduino-gpio": {"mmio_log": "0x400e1000+0x200", "check": sam3_arduino_gpio},
 }
 
 
