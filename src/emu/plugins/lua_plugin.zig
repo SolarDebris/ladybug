@@ -3779,6 +3779,73 @@ test "kinetis K64F: MCG's status follows the mode, the UART's bytes, GPIO's set/
     try testing.expect(IrqLevels.level[31]);
     try sp.store(u + 0x13, 1, .little, 0x05); // TWFIFO: storage
     try testing.expectEqual(0x05, try sp.load(u + 0x13, 1, .little));
+    // S2: the configuration bits (1-5) as written; RXEDGIF (6) and LBKDIF
+    // (7) are write-1-to-clear flags nothing sets, RAF (0) read-only.
+    try sp.store(u + 5, 1, .little, 0xff);
+    try testing.expectEqual(0x3e, try sp.load(u + 5, 1, .little));
+    try sp.store(u + 5, 1, .little, 0xc0);
+    try testing.expectEqual(0x00, try sp.load(u + 5, 1, .little));
+}
+
+test "kinetis K64F PIT: an LDVAL written in a later period loads at the next expiry, a full new period after it (M33 FT-7 proofreading)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [], "nvic_irqs": 86,
+        \\  "peripherals": [
+        \\    { "name": "pit", "plugin": "lib-kinetis", "model": "pit", "base": "0x40037000", "size": "0x1000", "irqs": [48, 49, 50, 51] } ] }
+    , &.{shippedPlugin("lib/kinetis.lua")});
+    defer ts.deinit();
+    const pit = 0x4003_7000;
+    // MCR: MDIS and FRZ as written; bit 2 has no field in NXP's SVD and
+    // is set in its reset value 0x6: it reads 1.
+    try ts.store(pit, 0x0);
+    try testing.expectEqual(0x4, try ts.load(pit));
+    try ts.store(pit + 0x100, 99);
+    try ts.store(pit + 0x108, 0x1);
+    // Expiries at 100, 200, ... 900, each delivered and cleared.
+    var t: u64 = 100;
+    while (t <= 900) : (t += 100) {
+        ts.clock = t - 1;
+        ts.sys.serviceTimers(ts.clock);
+        try testing.expectEqual(0, try ts.load(pit + 0x10c));
+        ts.clock = t;
+        ts.sys.serviceTimers(ts.clock);
+        try testing.expectEqual(1, try ts.load(pit + 0x10c));
+        try ts.store(pit + 0x10c, 1);
+    }
+    // LDVAL 69 written at 950: the period under way ends at 1000 as it
+    // was; then 70 clocks a period: 1070, 1140, and not before.
+    ts.clock = 950;
+    try ts.store(pit + 0x100, 69);
+    try testing.expectEqual(49, try ts.load(pit + 0x104));
+    for ([_]u64{ 1000, 1070, 1140 }) |due| {
+        ts.clock = due - 1;
+        ts.sys.serviceTimers(ts.clock);
+        try testing.expectEqual(0, try ts.load(pit + 0x10c));
+        ts.clock = due;
+        ts.sys.serviceTimers(ts.clock);
+        try testing.expectEqual(1, try ts.load(pit + 0x10c));
+        try ts.store(pit + 0x10c, 1);
+    }
+    // 1300 is 20 clocks into the period that began at 1280.
+    ts.clock = 1300;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(49, try ts.load(pit + 0x104));
+    // The same with the ticks delivered late: LDVAL 9 written at 1310
+    // loads at 1350; at 1395 four periods of 10 have passed since.
+    try ts.store(pit + 0x10c, 1);
+    ts.clock = 1310;
+    try ts.store(pit + 0x100, 9);
+    ts.clock = 1395;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(pit + 0x10c));
+    try testing.expectEqual(4, try ts.load(pit + 0x104));
+    try ts.store(pit + 0x10c, 1);
+    ts.clock = 1399;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(pit + 0x10c));
+    ts.clock = 1400;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(pit + 0x10c));
 }
 
 test "kinetis K64F PIT: LDVAL loads at the enable and the reload, TIF and the interrupt, a chained channel, MDIS (M33 FT-7)" {

@@ -243,6 +243,9 @@ function uart.write(self, dev, offset, size, value)
     if (u_c2(self) & 0x08) ~= 0 then dev:console_write(string.char((value >> ((7 - offset) * 8)) & 0xff)) end
   end
   self.regs[w] = merge(self.regs[w] or 0, offset, size, value)
+  -- S2 (byte 5): RXEDGIF (6) and LBKDIF (7) are write-1-to-clear flags the
+  -- model never sets, RAF (0) is read-only: the three read 0.
+  if w == 0x04 then self.regs[w] = self.regs[w] & ~0xc100 end
   u_irq(self, dev)
 end
 
@@ -310,18 +313,30 @@ function pit.tick(self, dev, key, now)
   local c = self.ch[key]
   if not c or not c.run then return end
   local t = dev:icount()
-  local due = c.base + (c.cur + 1) * c.tick
+  local old = (c.cur + 1) * c.tick
   p_sync(self, dev)
   c.fired = true
-  if t >= due then
+  if t >= c.base + old then
     c.tflg = 1
+    -- The start of the period under way, at the old length.
+    local last = c.base + ((t - c.base) // old) * old
     if c.ldval ~= c.cur then
-      -- The reload takes the new LDVAL: periods of the new length from
-      -- the expiry on.
-      local per = (c.ldval + 1) * c.tick
-      c.cur = c.ldval
-      c.base = due + ((t - due) // per) * per
-      c.o_cur = c.cur
+      -- A new LDVAL loads at the first expiry after it was written (the
+      -- period then under way ends as it began), and whole periods of the
+      -- new length follow from there -- wherever in them a late tick
+      -- finds the counter.
+      local k = ((c.ld_at or c.base) - c.base) // old + 1
+      local load = c.base + (k < 1 and 1 or k) * old
+      if load <= t then
+        local per = (c.ldval + 1) * c.tick
+        c.cur = c.ldval
+        c.base = load + ((t - load) // per) * per
+        c.o_cur = c.cur
+      else
+        c.base = last
+      end
+    else
+      c.base = last
     end
   end
   p_start(self, dev)
@@ -340,11 +355,13 @@ end
 function pit.write(self, dev, offset, size, value)
   local w = offset & ~3
   p_sync(self, dev)
-  if w == 0 then self.mcr = merge(self.mcr, offset, size, value) & 0x3
+  -- MCR: MDIS and FRZ; bit 2 has no field in the SVD and is set in its
+  -- reset value (0x6): it reads 1 whatever is written.
+  if w == 0 then self.mcr = (merge(self.mcr, offset, size, value) & 0x3) | 0x4
   elseif w >= 0x100 and w < 0x140 then
     local n, r = (w - 0x100) >> 4, w & 0xc
     local c = self.ch[n]
-    if r == 0 then c.ldval = merge(c.ldval, offset, size, value)
+    if r == 0 then c.ldval = merge(c.ldval, offset, size, value); c.ld_at = dev:icount()
     elseif r == 8 then c.tctrl = merge(c.tctrl, offset, size, value) & 0x7
     elseif r == 0xc then c.tflg = c.tflg & ~merge(0, offset, size, value) & 1 end
   end
