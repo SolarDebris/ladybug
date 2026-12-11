@@ -8,7 +8,7 @@ t_smp: gicr1_waker 00000006
 t_smp: gicd_ctlr 00000053
 c1: mpidr 80000001
 c1: vmpidr 80000001
-c1: cpsr 200001da
+c1: cpsr 000001da
 c1: uart ctrl 00000000
 c1: uart ctrl on 00000001
 c1: ram 00000000
@@ -48,4 +48,4 @@ c0: dabts 00000000
 c1: rd2 5a5a5a5a
 c1: aborts 2 00000002
 c0: rd end 00000000
-DONE 51dcf346
+DONE 51dce8a3

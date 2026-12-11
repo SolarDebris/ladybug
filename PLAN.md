@@ -9270,12 +9270,18 @@ and are kept, so they have gaps.
   cores do to each other in order is on the UART) and how often a wait
   loop goes round -- an immediate repeat of up to 16 lines with every
   register the same (`collapse_waits`): t_smp's waits (`while (step !=
-  n) WFE()`, the IAR poll) hold no count, so the program needed no
-  change; QEMU's WFE is a yield, so core 1's first wait goes round once
-  more when QEMU runs it first. Each core's QEMU sequence must be covered
-  to its end (less a last loop's part). `--self-test` checks what it must
-  and must not let through. Result: core 0 13,606 and core 1 568
-  instructions equal, four runs of four with either first turn.
+  n) WFE()`, the IAR poll) hold no count. The program had one real race
+  and the comparison found it in the gate's run: core 1's first wait
+  loaded a flag core 0 sets, 0 then 1 when QEMU ran core 1 first and 1 at
+  once otherwise -- a register that differs. Core 1 now waits with one
+  WFE and no load: the event register holds core 0's SEV if it came
+  first (QEMU's helper_wfe; ladybug's the same), so core 1 runs the same
+  instructions either way (its expected UART changed in one line, core
+  1's CPSR flags without the compare). Each core's QEMU sequence must be
+  covered to its end (less a last loop's part). `--self-test` checks what
+  it must and must not let through. Result: core 0 13,603 and core 1 565
+  instructions equal in eleven runs of eleven; QEMU ran core 1 first in
+  three of six counted.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console

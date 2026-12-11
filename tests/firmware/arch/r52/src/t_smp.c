@@ -2,7 +2,7 @@
  * (PLAN.md M33 FT-2, the leftovers). QEMU enters a bare ELF on both cores
  * at once, in Hyp mode (hw/arm/boot.c: no PSCI, nothing powered off);
  * start.S (built with -DSMP) sends core 1 to sec_start here, where it
- * waits for core 0 to finish its start-up. Core 1 stays in Hyp mode; core
+ * waits (one WFE) for core 0 to finish its start-up. Core 1 stays in Hyp mode; core
  * 0 runs main() in SVC mode as every r52 test does.
  *  - each core's MPIDR, VMPIDR and mode; both redistributor frames'
  *    GICR_TYPER, read from core 0;
@@ -38,9 +38,11 @@
 #define WFE() __asm__ volatile("wfe" ::: "memory")
 #define SEV() __asm__ volatile("dsb\n\tsev" ::: "memory")
 
-/* Core 1 waits on this before it touches anything core 0's start-up
- * writes: in .data, which start.S does not zero. */
-volatile u32 smp_go __attribute__((section(".data"))) = 0;
+/* Core 1 waits for core 0's first SEV before it touches anything core
+ * 0's start-up writes: one WFE and no loop, so that it runs the same
+ * instructions whichever core QEMU's start-up race runs first -- the
+ * event register holds the SEV if it came before the WFE (QEMU's
+ * helper_wfe), and nothing else sets it here. */
 static volatile u32 step;
 static volatile u32 c1_mpidr = 9, c1_vmpidr = 9, c1_cpsr = 9, c1_uart0 = 9, c1_uart1 = 9, c1_ram0 = 9, c1_ram1 = 9;
 static volatile u32 c1_prbar = 9, c1_hprbar = 9, c1_waker = 9, c1_typer = 9, c1_typer_hi = 9;
@@ -54,13 +56,8 @@ __asm__(".arm\n.global sec_start\nsec_start:\n"
         "\tmcr p15, 4, r0, c12, c0, 0\n"
         "\tisb\n"
         "\tldr sp, =stk1 + 8192\n"
-        "\tldr r0, =smp_go\n"
-        "1:\tldr r1, [r0]\n"
-        "\tcmp r1, #0\n"
-        "\tbne 2f\n"
         "\twfe\n"
-        "\tb 1b\n"
-        "2:\tbl sec_main\n"
+        "\tbl sec_main\n"
         "3:\twfi\n"
         "\tb 3b\n"
         "\t.ltorg\n");
@@ -191,7 +188,6 @@ int main(void) {
     wr(AREA, 0xa5a5a5a5u);
     MCR(0, 6, 2, 1, 3);
     MCR(0, 6, 3, 0, 0x30000000u);
-    smp_go = 1;
     SEV();
     wait(1);
     report("c1", "mpidr", c1_mpidr);
