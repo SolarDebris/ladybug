@@ -10606,6 +10606,21 @@ and are kept, so they have gaps.
   python): 0 failed, 0 skipped. Corpus 127 of 127; the traces 126
   identical each and jit 254, so no trace moved. sym 122, sym-z3 137,
   sym-p2im 47, sym-p2im-z3 48, mcp 28, python 166.
+  *S4's and CAN's fixes' merge gate (2026-12-10, Debug of 5f31e3f against
+  343305f's ReleaseFast, z3 on PATH):* 0 failed; sym and sym-z3 skipped
+  (S4's fz-symmmio images not yet made in the checkout) and passed on a
+  rerun once made (122 and 137). Traces 127 identical each, sym-p2im 47,
+  sym-p2im-z3 48, link-uart, link-eth, link-can all passed. S4's
+  proofreading held soundness (models frozen before any answer, the set
+  index in range, the written models reproducing the search, two K64F
+  reaches confirmed). Found, a fix in hand: a data loop modelled as a
+  wait whose set drops the values other branches test (a newline loop's
+  0x0a: the target reachable without --sym-mmio becomes unreachable),
+  constants through extract unrecognised, a silent cap of six;
+  tracecheck leaves a run missing from its reference out of the count
+  without failing (the 126 of S4's own gate: t_tail uncompared); the
+  gate's sym-p2im description and estimate stale; PLAN.md's note on model
+  files wrong; passthrough's byte lane on MIPS big-endian.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
