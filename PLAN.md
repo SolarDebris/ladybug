@@ -8335,6 +8335,86 @@ and are kept, so they have gaps.
   formats (123 ELFs), agent, python (161), unpack (230): 0 failed, 0
   skipped. Open: Zig 0.16's std xz does not verify block checks (a
   corrupted xz stream is accepted); MCUboot and TRX have no extent.
+  *Design, the leftovers (2026-12-11): big-endian SquashFS, the xz
+  check, UBIFS.* Three stages, each committed with its test.
+  (1) *SquashFS 3.x, both endians; 4.0 big-endian.* "Big-endian
+  squashfs" in the field is the 3.x format (2006-2009: `sqsh` on
+  big-endian MIPS and PowerPC routers, `hsqs` on little-endian ones),
+  whose byte order is the target's and whose headers are packed C
+  bitfields; 4.0 fixed the order to little-endian. In scope: 3.0 and
+  3.1 in both byte orders (the superblock at its packed offsets, the
+  12-byte inode header with type:4/mode:12, directory inodes with
+  size:19/offset:13 and the long form's size:27/offset:13, the 9-byte
+  directory header and 5-byte entries with offset:13/type:3, files with
+  a 64-bit start and 32-bit block words, 16-bit device numbers, the
+  check byte after a metadata header when the image's flags ask for
+  it), with zlib and with OpenWrt's LZMA (squashfs-lzma of Kamikaze:
+  each block a raw LZMA1 stream, lc=3 lp=0 pb=2, no header, an end
+  marker), told apart per block by zlib's two header bytes as 7-Zip
+  does. Also 4.0 with the `sqsh` magic read as 4.0 with every integer
+  big-endian: squashfs.zig's reader takes the byte order as a
+  parameter, so this costs nothing, but no tool here writes or reads
+  such an image (mksquashfs cannot, unsquashfs and 7-Zip refuse it), so
+  it is tested on a crafted image only and said so. Out of scope:
+  1.x and 2.x (other inode layouts, 2.x's 32-bit tables), the other
+  vendors' LZMA framings (DD-WRT's properties byte, Broadcom's and
+  Ralink's variants that sasquatch brute-forces), 3.x's uid/gid tables
+  (owners are not reported for any format). Where: squashfs.zig (the
+  3.x superblock, inodes and directories beside the 4.0 ones, the
+  metadata, fragment and data readers shared), decomp.zig `lzmaRaw`.
+  Reference: 7-Zip (7z on the PATH; 26.03 here), which reads 3.x in both
+  orders -- `7z x` for every regular file's bytes, `7z l -slt` for the
+  links' targets -- on (a) OpenWrt Kamikaze 8.09's ar71xx root.squashfs
+  (3.0, big-endian, LZMA; fetch.sh --unpack, pinned by sha256) and (b)
+  images of the check's source tree from a small 3.x writer in
+  unpack/images.py, both byte orders, zlib, with and without fragments
+  (mksquashfs 4.x cannot write 3.x, and no 3.x mksquashfs is here).
+  Unit tests: committed fixtures of both orders from the writer, the
+  mutation test and the declared-number sweep on them.
+  (2) *The xz check.* std's xz decoder reads each block's check and
+  drops it. decomp.zig verifies after decoding, from the stream's own
+  index: the footer (its CRC32, flags equal to the header's) gives the
+  index, whose records give each block's unpadded and uncompressed
+  size; the blocks must add up to the stream and the output exactly,
+  and each block's CRC32, CRC64 or SHA-256 (ids 1, 4, 10; id 0 has
+  none; the reserved ids are sizes only, as xz skips them) is computed
+  over its slice of the output and compared. A mismatch is
+  `error.Corrupt`, charged as any failed stream. Tests: a unit test per
+  check type on committed streams with one byte flipped in the block's
+  data, in its check and in the index; the gate's `streams` case flips
+  bytes in an xz made by `xz --check=crc32/crc64/sha256` and asks
+  `xz -t` the same question (refused by both, or accepted by both).
+  (3) *UBIFS* (the kernel's ubifs-media.h), in unpack/ubifs.zig: a
+  volume is LEBs of `leb_size` (the superblock's) at lnum x leb_size --
+  ubi.zig already lays a volume out so, an unmapped LEB erased; a bare
+  mkfs.ubifs image is the same. The superblock node (LEB 0: sizes, the
+  key format and hash, the format version, the default compressor), the
+  newest valid master node of LEBs 1 and 2 (the root index node's
+  lnum:offs:len), then the index walked from the root: index nodes'
+  branches down to level 0, whose branches name the leaves by key --
+  inode nodes (mode, size, a symlink's target or a device's number in
+  the inode's data), directory entries (parent, name, inode, type) and
+  data nodes (inode, block; none, LZO, zlib's raw deflate, zstd). Every
+  node read is checked: magic, CRC32, its type against its key, its
+  length against its LEB. The tree is then named from inode 1: a
+  directory's entries by parent, a file's blocks of 4096 placed by
+  block number (a hole is zeros, the size is the inode's). Bounds, as
+  the other filesystems': each index node visited once (a set of
+  lnum:offs; a second visit or a level that does not fall is Corrupt),
+  the entry limit, a file's size and every node list charged to
+  --max-bytes, a directory entered once (a loop is Corrupt), depth and
+  path length as squashfs's. Not read: the journal (an image whose log
+  holds uncommitted nodes is read as of its last commit, said in a fact
+  when the log is not empty), xattrs, encrypted or authenticated
+  volumes (Unsupported), the orphan and LPT areas. Reference:
+  ubireader_extract_files (already pinned) on (a) a real mkfs.ubifs
+  image, OpenWrt 23.05.5's at91 sam9263ek ubifs-root.ubi (fetch.sh
+  --unpack, pinned), which also tests ubi.zig on a ubinize-made image,
+  and (b) images of the check's source tree from a UBIFS writer in
+  unpack/images.py for each compressor and a multi-level index, alone
+  and inside a UBI. Unit tests: a committed fixture from the writer,
+  the mutation test, the sweep with node CRCs made good, and crafted
+  loops (an index node naming itself, a directory holding its parent).
 - **FT-2. The Cortex-M MPU, then Cortex-R and ARMv8-R (PMSA)** (M).
   No MPU is modelled on any M core (arm/m/cpu.zig:2060; TT reports no
   region), so MPU-enabled FreeRTOS and Zephyr builds and TF-M's
