@@ -8,7 +8,13 @@
 //!   - `dev:can_pending()`: is one waiting? Consumes nothing;
 //!   - `dev:can_online(mode)`: where the controller is now -- 0 off the bus
 //!     (initialisation, sleep), 1 on it (receives and acknowledges), 2
-//!     listening only (receives, acknowledges nothing).
+//!     listening only (receives, acknowledges nothing, sends nothing);
+//!   - `dev:can_abort(tag)`: take back the frame tagged `tag`; false with
+//!     no link (no confirmation will come).
+//!
+//! Only an end on the bus (mode 1) transmits: a frame offered while it is
+//! not, or not yet on the bus when it leaves it or listens only, or when
+//! it is aborted, is confirmed `withdrawn` and never sent.
 //!
 //! A frame is 16 bytes, SocketCAN's `struct can_frame` in little-endian
 //! order: the identifier (bits 0-28; bit 31 extended, bit 30 remote), the
@@ -17,8 +23,9 @@
 //! frame's confirmation. Flags on a frame sent: `one_shot` (no automatic
 //! retransmission). On a frame received: none for another node's frame;
 //! `confirm` for the confirmation of this controller's own frame, with
-//! `no_ack` (nobody acknowledged it: a one-shot frame) or `arb_lost` (a
-//! one-shot frame that lost arbitration), neither when it was sent.
+//! `no_ack` (nobody acknowledged it: a one-shot frame), `arb_lost` (a
+//! one-shot frame that lost arbitration) or `withdrawn` (taken back before
+//! it went on the bus), none when it was sent.
 //!
 //! Only a linked set's CAN link (src/core/linkset.zig) carries frames: it
 //! takes what is sent (`linkTo`) and puts what arrives -- other nodes'
@@ -46,6 +53,9 @@ pub const Flags = struct {
     pub const no_ack: u8 = 0x02;
     /// ... which lost arbitration.
     pub const arb_lost: u8 = 0x04;
+    /// ... which never went on the bus: taken back by an abort, or by the
+    /// controller leaving the bus (or listening only) before it won.
+    pub const withdrawn: u8 = 0x08;
 };
 
 /// Where a controller is on its bus (`dev:can_online`).
@@ -56,6 +66,7 @@ pub const LinkHook = struct {
     ctx: *anyopaque,
     send: *const fn (ctx: *anyopaque, frame: *const Frame) void,
     online: *const fn (ctx: *anyopaque, mode: Mode) void,
+    abort: *const fn (ctx: *anyopaque, tag: u8) void,
 };
 
 /// The frame's fields, from its 16 bytes.
@@ -220,6 +231,15 @@ pub const Port = struct {
         if (self.link) |h| h.send(h.ctx, frame);
     }
 
+    /// Take back the frame tagged `tag`: a link confirms it withdrawn if it
+    /// was not yet on the bus, sent if it was. False with no link (nothing
+    /// will be confirmed: the controller completes its abort itself).
+    pub fn abort(self: *Port, tag: u8) bool {
+        const h = self.link orelse return false;
+        h.abort(h.ctx, tag);
+        return true;
+    }
+
     /// The controller is now `mode` on the bus; a link hears of changes.
     pub fn setMode(self: *Port, mode: Mode) void {
         if (mode == self.mode) return;
@@ -331,6 +351,7 @@ test "a CAN port: frames checked, sends and mode changes to the link, arrivals i
         sent: usize = 0,
         modes: [4]Mode = undefined,
         n: usize = 0,
+        aborted: ?u8 = null,
         fn send(ctx: *anyopaque, _: *const Frame) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.sent += 1;
@@ -340,10 +361,17 @@ test "a CAN port: frames checked, sends and mode changes to the link, arrivals i
             self.modes[self.n] = m;
             self.n += 1;
         }
+        fn abort(ctx: *anyopaque, tag: u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.aborted = tag;
+        }
     };
     var sink: Sink = .{};
     p.send(&make(1, false, false, &.{}, 0, 0, 0)); // no link: goes nowhere
-    p.linkTo(.{ .ctx = &sink, .send = Sink.send, .online = Sink.online });
+    try testing.expect(!p.abort(1)); // no link: nothing will confirm it
+    p.linkTo(.{ .ctx = &sink, .send = Sink.send, .online = Sink.online, .abort = Sink.abort });
+    try testing.expect(p.abort(5));
+    try testing.expectEqual(@as(?u8, 5), sink.aborted);
     p.setMode(.on);
     p.setMode(.on);
     p.setMode(.off);

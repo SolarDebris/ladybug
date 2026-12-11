@@ -178,7 +178,16 @@ arrives, at its EOF, at every other end on the bus or listening, and its
 sender gets its confirmation at that time. Unacknowledged, it reaches
 nobody and is tried again at the next idle bit -- unless it is one-shot
 (bxCAN's NART), which is confirmed "not acknowledged", as a one-shot
-frame that loses arbitration is "arbitration lost". Error frames, error
+frame that loses arbitration is "arbitration lost". Only an end on the
+bus transmits: a frame offered by an end off it or listening only (a
+controller in initialisation, sleep or silent mode), or not yet on the
+bus when its end leaves it or listens only, or when the model aborts it
+(`dev:can_abort`, bxCAN's ABRQ), is taken back -- it contends in no round
+beginning at or after that time, and its sender gets it confirmed
+"withdrawn" the link's latency later (so at or after any boundary the
+withdrawal is learnt at). One already on the bus then is sent. A
+receiver gets only the data bytes the frame carried: none past its DLC,
+none of a remote frame. Error frames, error
 counters and bus-off are not modelled; neither is `delay_ns` (a bus's
 propagation is inside its bit time).
 

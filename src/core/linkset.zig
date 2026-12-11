@@ -763,13 +763,21 @@ const FrameLog = struct {
 
 /// A frame offered to a CAN bus and not yet sent: ready from the bit
 /// boundary `ready` (set time), from end `from`, its place among that end's
-/// offers, and its arbitration field (`candev.arbitrationKey`).
+/// offers, and its arbitration field (`candev.arbitrationKey`). `gone`: when
+/// it was taken back (an abort, or its end leaving the bus): it contends
+/// in no round beginning then or later.
 const CanOffer = struct {
     ready: u64,
     from: u32,
     seq: u64,
     key: u64,
     frame: candev.Frame,
+    gone: ?u64 = null,
+
+    /// Does it contend in the round beginning at `s`?
+    fn contends(o: CanOffer, s: u64) bool {
+        return o.ready <= s and (o.gone == null or o.gone.? > s);
+    }
 
     /// Who wins among offers ready together: the least arbitration field;
     /// equal fields (a bus error on hardware) by end, an end's own by its
@@ -831,8 +839,20 @@ pub const CanEnd = struct {
         };
     }
 
+    fn hookAbort(ctx: *anyopaque, tag: u8) void {
+        const self: *CanEnd = @ptrCast(@alignCast(ctx));
+        if (self.replaying) return;
+        const s = self.member.s orelse return;
+        self.link.abort(self, self.member.clock.ns(s.accessClock()), tag);
+    }
+
+    /// A mode change at `t`: an end that is no longer on the bus (off, or
+    /// listening only) takes back every frame it offered -- one already
+    /// on the bus at `t` is sent all the same (a round beginning before
+    /// `t` still has it).
     fn setMode(self: *CanEnd, t: u64, mode: candev.Mode) Allocator.Error!void {
         try self.changes.append(self.link.gpa, .{ .t = t, .mode = mode });
+        if (mode != .on) self.link.withdraw(self, t, null);
     }
 
     fn deinit(self: *CanEnd, gpa: Allocator) void {
@@ -849,7 +869,10 @@ pub const CanEnd = struct {
 /// arrives at its end (EOF) at every other end on the bus or listening;
 /// its sender gets its confirmation then. Unacknowledged, it is tried
 /// again at the next idle bit (a one-shot frame is confirmed "not
-/// acknowledged"; one that loses arbitration, "arbitration lost").
+/// acknowledged"; one that loses arbitration, "arbitration lost"). Only an
+/// end on the bus transmits: an offer made off it or listening, or not yet
+/// on the bus when its end leaves or an abort comes, is confirmed
+/// "withdrawn" (PLAN.md M33 FT-12's fixes).
 pub const CanLink = struct {
     spec: LinkFile.Link,
     ends: []*CanEnd = &.{},
@@ -866,8 +889,27 @@ pub const CanLink = struct {
     fn offer(self: *CanLink, from: *CanEnd, t: u64, frame: *const candev.Frame) Allocator.Error!void {
         const bit = self.spec.bitNs();
         const ready = (std.math.divCeil(u64, t, bit) catch unreachable) * bit;
-        try self.pending.append(self.gpa, .{ .ready = ready, .from = from.index, .seq = from.offers, .key = candev.arbitrationKey(candev.Fields.of(frame)), .frame = frame.* });
+        // Only an end on the bus may offer (a listening one cannot start a
+        // transmission): offered otherwise, it is taken back at once.
+        const gone: ?u64 = if (from.modeAt(t) == .on) null else t;
+        try self.pending.append(self.gpa, .{ .ready = ready, .from = from.index, .seq = from.offers, .key = candev.arbitrationKey(candev.Fields.of(frame)), .frame = frame.*, .gone = gone });
         from.offers += 1;
+    }
+
+    /// `from` takes back, at `t`, its frames tagged `tag` (all of them when
+    /// null) not taken back already.
+    fn withdraw(self: *CanLink, from: *CanEnd, t: u64, tag: ?u8) void {
+        for (self.pending.items) |*o| {
+            if (o.from != from.index or o.gone != null) continue;
+            if (tag) |x| if (o.frame[6] != x) continue;
+            o.gone = t;
+        }
+    }
+
+    /// An abort at `t` (bxCAN's ABRQ) of `from`'s frame tagged `tag`: one
+    /// not yet on the bus is confirmed withdrawn, one already on it sent.
+    pub fn abort(self: *CanLink, from: *CanEnd, t: u64, tag: u8) void {
+        self.withdraw(from, t, tag);
     }
 
     /// At the boundary `now`: the rounds that begin before it, in time
@@ -878,16 +920,30 @@ pub const CanLink = struct {
     fn deliver(self: *CanLink, now: u64) Allocator.Error!void {
         const bit = self.spec.bitNs();
         while (self.pending.items.len > 0) {
-            var first = self.pending.items[0].ready;
-            for (self.pending.items) |o| first = @min(first, o.ready);
-            const s = @max(self.bus_free, first);
-            if (s >= now) break;
-            var w: usize = 0;
-            for (self.pending.items, 0..) |o, i| {
-                if (o.ready > s) continue;
-                if (self.pending.items[w].ready > s or o.beats(self.pending.items[w])) w = i;
+            // The next round: the first bit the bus is idle at with an offer
+            // ready and not taken back by then.
+            var first: ?u64 = null;
+            var gone: ?u64 = null;
+            for (self.pending.items) |o| {
+                const at = @max(self.bus_free, o.ready);
+                if (o.contends(at)) first = if (first) |x| @min(x, at) else at;
+                if (o.gone) |g| gone = if (gone) |x| @min(x, g) else g;
             }
-            const win = self.pending.items[w];
+            // Offers taken back before it (or before `now`, no round
+            // sooner) are done first: confirmed a latency later, so at or
+            // after the boundary they are learnt at.
+            if (gone) |g| if (g < now and (first == null or g <= first.?)) {
+                try self.confirmWithdrawn(g);
+                continue;
+            };
+            const s = first orelse break;
+            if (s >= now) break;
+            var w: ?usize = null;
+            for (self.pending.items, 0..) |o, i| {
+                if (!o.contends(s)) continue;
+                if (w == null or o.beats(self.pending.items[w.?])) w = i;
+            }
+            const win = self.pending.items[w.?];
             const sender = self.ends[win.from];
             const f = candev.Fields.of(&win.frame);
             const end = s + @as(u64, candev.frameBits(f)) * bit;
@@ -901,6 +957,9 @@ pub const CanLink = struct {
                 var rx = win.frame;
                 rx[5] = 0;
                 rx[6] = 0;
+                // What the bus carried: no data bytes past the DLC, none of
+                // a remote frame's.
+                @memset(rx[8 + f.dataLen() ..], 0);
                 for (self.ends) |e| if (e != sender and e.modeAt(s) != .off) try self.put(e, end, round, 0, &rx);
                 if (self.pcap) |pw| if (!self.pcap_failed) writeCanPcapRecord(pw, s, f) catch {
                     self.pcap_failed = true;
@@ -914,7 +973,7 @@ pub const CanLink = struct {
                 const o = self.pending.items[i];
                 const won = o.from == win.from and o.seq == win.seq;
                 const one_shot = o.frame[5] & candev.Flags.one_shot != 0;
-                if (o.ready > s or !(won and acked) and !one_shot) {
+                if (!o.contends(s) or !(won and acked) and !one_shot) {
                     i += 1;
                     continue;
                 }
@@ -935,6 +994,25 @@ pub const CanLink = struct {
             e.changes.replaceRangeAssumeCapacity(0, k, &.{});
         }
         for (self.ends) |e| e.flog.flush(self.gpa, e.member.clock.ticksFor(now + 1));
+    }
+
+    /// Confirm the offers taken back at `g`, a latency later (at or after
+    /// any boundary the withdrawal is learnt at), after every round before
+    /// `g`; at one end by their offering order.
+    fn confirmWithdrawn(self: *CanLink, g: u64) Allocator.Error!void {
+        const at = g + self.spec.latencyNs();
+        var i: usize = 0;
+        while (i < self.pending.items.len) {
+            const o = self.pending.items[i];
+            if (o.gone != g) {
+                i += 1;
+                continue;
+            }
+            var conf = o.frame;
+            conf[5] = candev.Flags.confirm | candev.Flags.withdrawn;
+            try self.put(self.ends[o.from], at, self.rounds, 1 + o.seq, &conf);
+            _ = self.pending.orderedRemove(i);
+        }
     }
 
     /// A frame (or confirmation) for `e` at set time `at`.
@@ -1250,7 +1328,7 @@ pub const Set = struct {
             // Where the controller is already (a reset that put it on the
             // bus): from the set's start.
             e.mode = port.mode;
-            port.linkTo(.{ .ctx = e, .send = CanEnd.hookSend, .online = CanEnd.hookOnline });
+            port.linkTo(.{ .ctx = e, .send = CanEnd.hookSend, .online = CanEnd.hookOnline, .abort = CanEnd.hookAbort });
             e.port = port;
         }
     }
@@ -1961,6 +2039,99 @@ test "a CAN bus: acknowledged only while another end is on it; retried until the
     try testing.expectEqual([3]u64{ g[1][0], 0x060, candev.Flags.confirm | candev.Flags.arb_lost }, g[2]);
 }
 
+test "a CAN bus: a receiver gets only the data bytes a frame carries -- none of a remote frame's, none past the DLC (PLAN.md M33 FT-12)" {
+    const gpa = testing.allocator;
+    var b: TestBus = undefined;
+    try b.init(gpa);
+    defer b.deinit(gpa);
+    for (&b.ends) |*e| e.mode = .on;
+    var f = candev.make(0x150, false, true, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, 4, 0, 0);
+    try b.link.offer(&b.ends[0], 0, &f);
+    f = candev.make(0x151, false, false, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, 2, 0, 1);
+    try b.link.offer(&b.ends[0], 0, &f);
+    try b.link.deliver(1_000_000);
+    try testing.expectEqual(@as(usize, 2), b.ports[1].timed.items.len);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, b.ports[1].timed.items[0].data[8..16]);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 0, 0, 0, 0, 0, 0 }, b.ports[1].timed.items[1].data[8..16]);
+    b.ends[1].flog.flush(gpa, null);
+    try testing.expect(std.mem.indexOf(u8, b.logs[1].written(), &.{ 1, 2, 3 }) == null);
+}
+
+test "a CAN bus: an end that goes off the bus takes back its offers; it is confirmed withdrawn, nobody receives it (PLAN.md M33 FT-12)" {
+    // HAL_CAN_Stop (INRQ) or HAL_CAN_DeInit (MCR.RESET) with a frame
+    // nobody acknowledged yet: bxCAN in initialisation transmits nothing.
+    const gpa = testing.allocator;
+    var b: TestBus = undefined;
+    try b.init(gpa);
+    defer b.deinit(gpa);
+    b.ends[0].mode = .on;
+    try b.link.offer(&b.ends[0], 0, &candev.make(0x100, false, false, &.{}, 0, 0, 3));
+    try b.ends[0].setMode(10_000, .off);
+    try b.ends[1].setMode(100_000, .on);
+    try b.link.deliver(1_000_000);
+    var g: [8][3]u64 = undefined;
+    try testing.expectEqual(@as(usize, 0), b.got(1, &g));
+    try testing.expectEqual(@as(usize, 1), b.got(0, &g));
+    // Confirmed a latency (the shortest frame) after it was withdrawn:
+    // at or after any boundary the withdrawal can be learnt at.
+    try testing.expectEqual([3]u64{ 10_000 + candev.min_frame_bits * 2000, 0x100, candev.Flags.confirm | candev.Flags.withdrawn }, g[0]);
+    try testing.expectEqual(@as(u8, 3), b.ports[0].timed.items[0].data[6]);
+    try testing.expectEqual(@as(usize, 0), b.link.pending.items.len);
+    try testing.expectEqual(@as(usize, 24), b.pcap.written().len);
+    try testing.expectEqual(@as(u64, 0), b.ends[0].frames);
+}
+
+test "a CAN bus: a listening end (silent mode) neither wins arbitration nor is acknowledged; it still receives (PLAN.md M33 FT-12)" {
+    const gpa = testing.allocator;
+    var b: TestBus = undefined;
+    try b.init(gpa);
+    defer b.deinit(gpa);
+    b.ends[0].mode = .listen;
+    b.ends[1].mode = .on;
+    b.ends[2].mode = .on;
+    try b.link.offer(&b.ends[0], 0, &TestBus.frame(0x050, &.{}));
+    try b.link.offer(&b.ends[1], 0, &TestBus.frame(0x100, &.{9}));
+    try b.link.deliver(1_000_000);
+    var g: [8][3]u64 = undefined;
+    // 0x100 alone on the bus from 0; the listener receives it.
+    try testing.expectEqual(@as(usize, 1), b.got(2, &g));
+    try testing.expectEqual(@as(u64, 0x100), g[0][1]);
+    // The listener's own frame, offered while listening: taken back at
+    // once, confirmed 88 us on, before 0x100 ends.
+    try testing.expectEqual(@as(usize, 2), b.got(0, &g));
+    try testing.expectEqual([3]u64{ candev.min_frame_bits * 2000, 0x050, candev.Flags.confirm | candev.Flags.withdrawn }, g[0]);
+    try testing.expectEqual(@as(u64, 0x100), g[1][1]);
+    try testing.expectEqual(@as(usize, 24 + 16 + 9), b.pcap.written().len);
+}
+
+test "a CAN bus: an abort takes back a frame not yet on the bus; one already on it is sent (PLAN.md M33 FT-12)" {
+    const gpa = testing.allocator;
+    var b: TestBus = undefined;
+    try b.init(gpa);
+    defer b.deinit(gpa);
+    for (&b.ends) |*e| e.mode = .on;
+    // 0x010 wins at 0; 0x300 (tag 0) and 0x301 (tag 1) wait behind it.
+    try b.link.offer(&b.ends[1], 0, &TestBus.frame(0x010, &.{}));
+    try b.link.offer(&b.ends[0], 0, &candev.make(0x300, false, false, &.{}, 0, 0, 0));
+    try b.link.offer(&b.ends[0], 0, &candev.make(0x301, false, false, &.{}, 0, 0, 1));
+    const b1: u64 = candev.frameBits(candev.Fields.of(&TestBus.frame(0x010, &.{})));
+    const s2 = (b1 + 3) * 2000;
+    b.link.abort(&b.ends[0], 50_000, 0);
+    // 0x301 goes at s2; aborted while on the bus, it is sent.
+    b.link.abort(&b.ends[0], s2 + 1000, 1);
+    try b.link.deliver(1_000_000);
+    var g: [8][3]u64 = undefined;
+    try testing.expectEqual(@as(usize, 2), b.got(2, &g));
+    try testing.expectEqual(@as(u64, 0x010), g[0][1]);
+    try testing.expectEqual(@as(u64, 0x301), g[1][1]);
+    const b2: u64 = candev.frameBits(candev.Fields.of(&TestBus.frame(0x301, &.{})));
+    try testing.expectEqual(s2 + b2 * 2000, g[1][0]);
+    try testing.expectEqual(@as(usize, 3), b.got(0, &g));
+    try testing.expectEqual([3]u64{ 50_000 + candev.min_frame_bits * 2000, 0x300, candev.Flags.confirm | candev.Flags.withdrawn }, g[1]);
+    try testing.expectEqual([3]u64{ s2 + b2 * 2000, 0x301, candev.Flags.confirm }, g[2]);
+    try testing.expectEqual(@as(usize, 0), b.link.pending.items.len);
+}
+
 test "a CAN bus: what each end is given, and its link log, do not depend on the boundaries the rounds were resolved at" {
     // PLAN.md M33 FT-12: offers and mode changes made in a slice are known
     // at its end; a round is resolved at the first boundary after it
@@ -1968,14 +2139,20 @@ test "a CAN bus: what each end is given, and its link log, do not depend on the 
     // every Q for several Q no longer than the latency give the same.
     const gpa = testing.allocator;
     const Ev = struct { t: u64, end: u2, what: enum { offer, offer1, on, off, listen }, id: u32 = 0, n: u8 = 0 };
+    // In time order (the feed below stops at the first event at or after
+    // a boundary). 0x010 is offered at 1600, inside the bit before the
+    // round at 2000 and after the boundary at 1500 (q = 1500): a round
+    // resolved before it begins would miss its winner.
     const evs = [_]Ev{
         .{ .t = 0, .end = 0, .what = .on },
         .{ .t = 10, .end = 1, .what = .on },
-        .{ .t = 30_000, .end = 2, .what = .listen },
+        .{ .t = 20, .end = 2, .what = .on },
         .{ .t = 1_000, .end = 0, .what = .offer, .id = 0x300, .n = 8 },
         .{ .t = 1_200, .end = 1, .what = .offer, .id = 0x100, .n = 2 },
+        .{ .t = 1_600, .end = 2, .what = .offer, .id = 0x010, .n = 1 },
         .{ .t = 1_999, .end = 1, .what = .offer, .id = 0x200, .n = 0 },
         .{ .t = 2_001, .end = 0, .what = .offer, .id = 0x080, .n = 1 },
+        .{ .t = 30_000, .end = 2, .what = .listen },
         .{ .t = 90_000, .end = 2, .what = .on },
         .{ .t = 91_000, .end = 2, .what = .offer1, .id = 0x7f0, .n = 3 },
         .{ .t = 91_000, .end = 0, .what = .offer, .id = 0x18ff0001, .n = 8 },
@@ -1985,10 +2162,11 @@ test "a CAN bus: what each end is given, and its link log, do not depend on the 
         .{ .t = 401_000, .end = 2, .what = .offer, .id = 0x222, .n = 5 },
         .{ .t = 700_000, .end = 1, .what = .on },
     };
+    for (evs[1..], evs[0 .. evs.len - 1]) |x, y| try testing.expect(x.t >= y.t);
     const end_t: u64 = 3_000_000;
     var want: ?[4][]u8 = null;
     defer if (want) |w| for (w) |x| gpa.free(x);
-    for ([_]u64{ end_t, 88_000, 44_000, 1_000, 30_011 }) |q| {
+    for ([_]u64{ end_t, 88_000, 44_000, 1_000, 1_500, 30_011 }) |q| {
         var b: TestBus = undefined;
         try b.init(gpa);
         defer b.deinit(gpa);
@@ -2019,14 +2197,20 @@ test "a CAN bus: what each end is given, and its link log, do not depend on the 
             for (w, got) |x, y| try testing.expectEqualSlices(u8, x, y);
         } else want = got;
     }
-    // Something happened: every log holds records; the pcap seven frames
-    // (0x100, 0x080, 0x200, 0x300, the extended one, 0x111, 0x222 once b
-    // is back; 0x7f0, a one-shot, lost).
+    // Something happened: every log holds records; the pcap five frames
+    // (0x010 -- on the bus before c listens at 30 us, so sent -- 0x080,
+    // 0x100, 0x111, and 0x222 once b is back; 0x7f0, a one-shot, lost; b's
+    // 0x200 taken back when b left the bus at 250 us, a's 0x300 and its
+    // extended frame when a left at 400 us).
     for (want.?[0..3]) |l| try testing.expect(l.len > 2 * (17 + 4 + 16));
+    var ids: [8]u32 = undefined;
     var n: usize = 0;
     var at: usize = 24;
-    while (at < want.?[3].len) : (n += 1) at += 16 + std.mem.readInt(u32, want.?[3][at + 8 ..][0..4], .little);
-    try testing.expectEqual(@as(usize, 7), n);
+    while (at < want.?[3].len) : (n += 1) {
+        ids[n] = std.mem.readInt(u32, want.?[3][at + 16 ..][0..4], .big);
+        at += 16 + std.mem.readInt(u32, want.?[3][at + 8 ..][0..4], .little);
+    }
+    try testing.expectEqualSlices(u32, &.{ 0x010, 0x080, 0x100, 0x111, 0x222 }, ids[0..n]);
 }
 
 test "a UART link: each byte leaves when the line is free, arrives a character later" {

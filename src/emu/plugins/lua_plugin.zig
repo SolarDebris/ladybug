@@ -2254,6 +2254,7 @@ const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
     .{ "can_recv", devCanRecv },
     .{ "can_pending", devCanPending },
     .{ "can_online", devCanOnline },
+    .{ "can_abort", devCanAbort },
     // The USB port (PLAN.md M28 IO-3).
     .{ "usb_next", devUsbNext },
     .{ "usb_done", devUsbDone },
@@ -2801,6 +2802,19 @@ fn devCanOnline(L0: ?*State) callconv(.c) c_int {
     if (m < 0 or m > 2) return c.luaL_argerror(L, 2, "0 (off the bus), 1 (on it) or 2 (listening only)");
     if (d.inst.host.can) |p| p.setMode(@enumFromInt(@as(u8, @intCast(m))));
     return 0;
+}
+
+/// dev:can_abort(tag): take back the frame tagged `tag` (0-255). True when
+/// a link will confirm it (withdrawn, or sent if it was on the bus
+/// already); false with no link, when the model completes the abort.
+fn devCanAbort(L0: ?*State) callconv(.c) c_int {
+    const L = L0.?;
+    const d = devOf(L);
+    const tag = c.luaL_checkinteger(L, 2);
+    if (tag < 0 or tag > 255) return c.luaL_argerror(L, 2, "a frame's tag, 0 to 255");
+    const linked = if (d.inst.host.can) |p| p.abort(@intCast(tag)) else false;
+    c.lua_pushboolean(L, @intFromBool(linked));
+    return 1;
 }
 
 fn usbPort(L: *State, d: *LuaDev) *usbdev.Port {
@@ -3467,6 +3481,190 @@ test "stm32 channel DMA (F0/L0): a USART's TX on its channel, memory-to-memory, 
     try ts.store(0x4003_00a8, 4 << 4);
     try testing.expectEqualStrings("hi!OK", ts.out.buffered());
     try testing.expectEqual(4 << 4, try ts.load(0x4003_00a8));
+}
+
+/// A bxCAN (stm32.lua's `can`) whose CAN port is linked to a sink: what it
+/// sends, where it says it is, what it aborts; and frames put in for it.
+const CanBench = struct {
+    ts: *TestSys,
+    port: *candev.Port,
+    sent: [16]candev.Frame = undefined,
+    n: usize = 0,
+    mode: candev.Mode = .off,
+    aborted: [4]u8 = undefined,
+    na: usize = 0,
+    ord: u64 = 0,
+
+    const base = 0x4000_6400;
+
+    fn init(self: *CanBench) !void {
+        self.* = .{ .ts = try TestSys.init(
+            \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [],
+            \\  "peripherals": [
+            \\    { "name": "can1", "plugin": "lib-stm32", "model": "can", "base": "0x40006400", "size": "0x400",
+            \\      "irqs": [19, 20, 21, 22], "can": {} } ] }
+        , &.{shippedPlugin("lib/stm32.lua")}), .port = undefined };
+        self.port = self.ts.sys.can_ports.items[0];
+        self.port.linkTo(.{ .ctx = self, .send = send, .online = online, .abort = abort });
+    }
+
+    fn send(ctx: *anyopaque, f: *const candev.Frame) void {
+        const self: *CanBench = @ptrCast(@alignCast(ctx));
+        self.sent[self.n] = f.*;
+        self.n += 1;
+    }
+    fn online(ctx: *anyopaque, m: candev.Mode) void {
+        const self: *CanBench = @ptrCast(@alignCast(ctx));
+        self.mode = m;
+    }
+    fn abort(ctx: *anyopaque, tag: u8) void {
+        const self: *CanBench = @ptrCast(@alignCast(ctx));
+        self.aborted[self.na] = tag;
+        self.na += 1;
+    }
+
+    fn load(self: *CanBench, off: u64) !u64 {
+        return self.ts.load(base + off);
+    }
+    fn store(self: *CanBench, off: u64, v: u64) !void {
+        return self.ts.store(base + off, v);
+    }
+    /// The last frame sent, confirmed with `flags` (candev.Flags).
+    fn confirm(self: *CanBench, f: candev.Frame, flags: u8) !void {
+        var conf = f;
+        conf[5] = candev.Flags.confirm | flags;
+        try self.put(conf);
+    }
+    fn put(self: *CanBench, f: candev.Frame) !void {
+        self.ord += 1;
+        try self.port.arrive(.{ .at = 0, .ns = 0, .ord = self.ord, .data = &f });
+    }
+    /// Fill mailbox `i` and request it: identifier, DLC, data.
+    fn request(self: *CanBench, i: u64, id: u32, rtr: bool, dlc: u64, lo: u32, hi: u32) !void {
+        try self.store(0x184 + 0x10 * i, dlc);
+        try self.store(0x188 + 0x10 * i, lo);
+        try self.store(0x18c + 0x10 * i, hi);
+        try self.store(0x180 + 0x10 * i, @as(u64, id) << 21 | @as(u64, @intFromBool(rtr)) << 1 | 1);
+    }
+};
+
+test "stm32 bxCAN: only normal mode, not silent, transmits; leaving the bus or an abort takes a frame back; reset drops it (M33 FT-12)" {
+    var b: CanBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    try b.store(0x00, 1); // MCR: INRQ, out of sleep
+    // Requested in initialisation: nothing sent. A frame of DLC 2 carries
+    // two bytes, a remote frame none.
+    try b.request(0, 0x123, false, 2, 0x4433_2211, 0x8877_6655);
+    try testing.expectEqual(@as(usize, 0), b.n);
+    try b.store(0x00, 0); // normal
+    try testing.expectEqual(candev.Mode.on, b.mode);
+    try testing.expectEqual(@as(usize, 1), b.n);
+    try testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0, 0, 0, 0, 0, 0 }, b.sent[0][8..16]);
+    // Back to initialisation before it was sent: off the bus (the link
+    // takes the frame back), still pending; confirmed withdrawn, it waits
+    // for normal mode again -- not silent mode's: that cannot transmit.
+    try b.store(0x00, 1);
+    try testing.expectEqual(candev.Mode.off, b.mode);
+    try b.confirm(b.sent[0], candev.Flags.withdrawn);
+    try testing.expectEqual(@as(u64, 0), (try b.load(0x08)) >> 26 & 1); // TME0 clear
+    try b.store(0x1c, (1 << 31) | 0x1c0000); // BTR: SILM
+    try b.store(0x00, 0);
+    try testing.expectEqual(candev.Mode.listen, b.mode);
+    try testing.expectEqual(@as(usize, 1), b.n);
+    try b.store(0x00, 1);
+    try b.store(0x1c, 0x1c0000);
+    try b.store(0x00, 0);
+    try testing.expectEqual(@as(usize, 2), b.n);
+    try testing.expectEqual(candev.Fields.of(&b.sent[0]).id, candev.Fields.of(&b.sent[1]).id);
+    // Sent: RQCP0 and TXOK0, each cleared by writing it 1 (rc_w1);
+    // RQCP0 clears all four.
+    try b.confirm(b.sent[1], 0);
+    try testing.expectEqual(@as(u64, 3), (try b.load(0x08)) & 0xf);
+    try b.store(0x08, 2);
+    try testing.expectEqual(@as(u64, 1), (try b.load(0x08)) & 0xf);
+    try b.confirm(b.sent[1], 0); // a confirmation for nothing pending: ignored
+    try b.store(0x08, 1);
+    try testing.expectEqual(@as(u64, 0), (try b.load(0x08)) & 0xf);
+    // A remote frame: no data on the bus. TXRQ clears the mailbox's
+    // RQCP, TXOK, ALST and TERR.
+    try b.request(1, 0x150, true, 4, 0xdead_beef, 0xdead_beef);
+    try testing.expectEqualSlices(u8, &(.{0} ** 8), b.sent[2][8..16]);
+    try b.confirm(b.sent[2], 0);
+    try testing.expectEqual(@as(u64, 3 << 8), (try b.load(0x08)) & 0xf00);
+    try b.request(1, 0x151, false, 0, 0, 0);
+    try testing.expectEqual(@as(u64, 0), (try b.load(0x08)) & 0xf00);
+    // ABRQ1 of a frame offered: the link is asked; pending until it
+    // answers. Withdrawn: RQCP1 alone, the mailbox empty.
+    try b.store(0x08, 1 << 15);
+    try testing.expectEqual(@as(usize, 1), b.na);
+    try testing.expectEqual(b.sent[3][6], b.aborted[0]);
+    try testing.expectEqual(@as(u64, 0), (try b.load(0x08)) >> 27 & 1);
+    try b.confirm(b.sent[3], candev.Flags.withdrawn);
+    const tsr = try b.load(0x08);
+    try testing.expectEqual(@as(u64, 1 << 8), tsr & 0xf00);
+    try testing.expectEqual(@as(u64, 1), tsr >> 27 & 1);
+    try testing.expectEqual(@as(usize, 4), b.n); // not offered again
+    // MCR.RESET with a frame offered: dropped; the old frame's late
+    // confirmation is not taken for the next one's.
+    try b.request(2, 0x222, false, 0, 0, 0);
+    const old = b.sent[4];
+    try b.store(0x00, 1 << 15);
+    try testing.expectEqual(candev.Mode.off, b.mode);
+    try testing.expectEqual(@as(u64, 7), (try b.load(0x08)) >> 26 & 7);
+    try b.store(0x00, 1);
+    try b.store(0x00, 0);
+    try b.request(2, 0x223, false, 0, 0, 0);
+    try testing.expect(b.sent[5][6] != old[6]);
+    try b.confirm(old, 0);
+    try testing.expectEqual(@as(u64, 0), (try b.load(0x08)) >> 16 & 0xf);
+    try testing.expectEqual(@as(u64, 0), (try b.load(0x08)) >> 28 & 1);
+    try b.confirm(b.sent[5], 0);
+    try testing.expectEqual(@as(u64, 3), (try b.load(0x08)) >> 16 & 0xf);
+}
+
+test "stm32 bxCAN: TSR's LOWx with two mailboxes pending; RFxR's FULL latched until written 1 (RM0090 32.9) (M33 FT-12)" {
+    var b: CanBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    try b.store(0x00, 1);
+    // A filter taking everything into FIFO 0: bank 0, 32-bit mask 0.
+    try b.store(0x200, 0x0e01); // FINIT, CAN2SB 14
+    try b.store(0x20c, 1);
+    try b.store(0x21c, 1);
+    try b.store(0x200, 0x0e00);
+    try b.store(0x00, 0);
+    // Two pending, mailbox 2 free: CODE 2, LOW of the lower priority one
+    // (the higher identifier).
+    try b.request(0, 0x200, false, 0, 0, 0);
+    try b.request(1, 0x100, false, 0, 0, 0);
+    var tsr = try b.load(0x08);
+    try testing.expectEqual(@as(u64, 2), tsr >> 24 & 3);
+    try testing.expectEqual(@as(u64, 0b001), tsr >> 29);
+    // Equal identifiers: the higher mailbox number goes last.
+    try b.confirm(b.sent[0], 0);
+    _ = try b.load(0x08); // taken at a status read
+    try b.request(0, 0x100, false, 0, 0, 0);
+    tsr = try b.load(0x08);
+    try testing.expectEqual(@as(u64, 0b010), tsr >> 29);
+    // All three pending: CODE the lowest priority one.
+    try b.request(2, 0x050, false, 0, 0, 0);
+    tsr = try b.load(0x08);
+    try testing.expectEqual(@as(u64, 1), tsr >> 24 & 3);
+    try testing.expectEqual(@as(u64, 0b010), tsr >> 29);
+    // One pending: no LOW.
+    try b.confirm(b.sent[2], 0);
+    try b.confirm(b.sent[1], 0);
+    tsr = try b.load(0x08);
+    try testing.expectEqual(@as(u64, 0), tsr >> 29);
+    // Three frames in FIFO 0: FULL0; released one, FULL0 stays until
+    // written 1.
+    for (0..3) |k| try b.put(candev.make(0x300 + @as(u32, @intCast(k)), false, false, &.{}, 0, 0, 0));
+    try testing.expectEqual(@as(u64, 3 | 8), try b.load(0x0c));
+    try b.store(0x0c, 32); // RFOM0
+    try testing.expectEqual(@as(u64, 2 | 8), try b.load(0x0c));
+    try b.store(0x0c, 8);
+    try testing.expectEqual(@as(u64, 2), try b.load(0x0c));
 }
 
 test "stm32 EXTI: SWIER pends an unmasked line, PR clears it, a line per group (M33 FT-7)" {

@@ -9944,6 +9944,56 @@ and are kept, so they have gaps.
   link transmits a sender's frame whatever its mode (off, reset, silent),
   no withdraw or abort; the slices unit test's events out of time order;
   TSR LOW/FULL/rc_w1 and unused data bytes carried by short frames.
+
+  *Done (2026-12-10): CAN's proofreading fixes.* (1) The link checked
+  only receivers' and ACKers' modes, never the sender's: an end that went
+  off the bus at 10 us (HAL_CAN_Stop, MCR.RESET) still had its 0x100 sent
+  once another end came on, and got TXOK while off; a silent-mode end
+  (`can_online(2)`) won arbitration and was acknowledged. Now an offer
+  carries the time it was taken back (`gone`): set when its end leaves
+  the bus or only listens (`setMode`), when it is offered while not on,
+  or by an abort (`dev:can_abort(tag)`, a new port call and link hook;
+  false unlinked). It contends in no round beginning at or after then; a
+  round that began before still has it (a frame on the bus is sent). Its
+  sender is confirmed `withdrawn` (candev flag 0x08) the link's latency
+  after `gone` -- at or after any boundary the withdrawal can be learnt
+  at, ordered after the rounds before it -- so slice independence holds.
+  bxCAN: silent mode (without LBKM) offers nothing; a frame withdrawn as
+  the controller left normal mode stays requested and is offered again
+  in normal mode; ABRQ of an offered frame asks the port and completes on
+  its confirmation (withdrawn: RQCP alone; sent: TXOK), ABRQx reading 1
+  meanwhile; MCR.RESET (and a machine reset) drops it, and a mailbox's
+  tag now carries a generation (bits 2-7) beside its number so a dropped
+  frame's late confirmation is not taken for the next. (2) The slices
+  test's events are in time order (asserted), and a q = 1500 case puts a
+  boundary inside the bit before the round at 2000 with c's 0x010
+  offered at 1600, in that gap: resolving a round one bit early (`if (s
+  >= now + 2_000) break`) now fails it (it passed before, and passes
+  without the 1500 case). (3) stm32.lua: LOWx is set when more than one
+  mailbox is pending, on the lowest priority one (the highest arbitration
+  field, of equal ones the higher mailbox number -- was: only with all
+  three pending, ties to the lower number); CODE with none free is that
+  one. FULLx is latched when the FIFO reaches three and cleared by
+  writing it 1 (was: computed from the count); FFIE follows the latch.
+  TSR's RQCP, TXOK, ALST and TERR are each rc_w1, RQCP clearing all four
+  (was: only RQCP cleared anything), and TXRQ clears them (RM0090:
+  "cleared by hardware on transmission request"). A frame carries only
+  its DLC's bytes, a remote frame none: the model zeroes the rest of
+  TDLR/TDHR in the frame it offers, and the link zeroes them in what
+  receivers get and log. Tests: linkset.zig's "an end that goes off the
+  bus takes back its offers", "a listening end (silent mode) neither wins
+  arbitration nor is acknowledged", "an abort takes back a frame not yet
+  on the bus; one already on it is sent", "a receiver gets only the data
+  bytes a frame carries" and the slices test; lua_plugin.zig's two
+  "stm32 bxCAN" tests (normal/silent/withdrawn/abort/reset/rc_w1/TXRQ/
+  remote; LOWx, CODE, FULL) on a port linked to a sink -- each failed
+  before its fix. `link-can` passes unchanged (pcap, consoles, slices,
+  replay): the HAL firmware never leaves the bus with a frame pending.
+  Not done: a withdrawn frame is re-offered only once its confirmation
+  is in (the latency, 88 us at 500 kb/s, after leaving the bus), where
+  hardware could transmit at once on returning to normal mode -- earlier
+  would risk sending twice a frame that was on the bus; ALST/TERR on a
+  retried attempt (automatic retransmission) remain unmodelled.
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
