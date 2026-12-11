@@ -47,6 +47,7 @@ says).
 | STM32L0 (M33 FT-7) | RCC (MSI with its range, HSI16, HSE, the PLL, HSI48, LSI/LSE; the clock tree as the HAL reads it back), PWR (the voltage range: VOSF never busy), FLASH (ACR's latency, PECR's three key pairs, SR ready), GPIOA-E/H on the IOPORT bus, USART1/2/4/5 and LPUART1 (v2; cmsis-svd-data's `LPUSART1`), TIM2/3/6/7/21/22, the channel DMA with CSELR choosing each channel's request (USART1/2's and LPUART1's), EXTI, SYSCFG as storage, I2C v2, SPI v1. machines/nucleo-l073rz.json is the family's first round (its data EEPROM as RAM). cmsis-svd-data's STM32L0x3.svd has wrong interrupt numbers: the manifest's are used |
 | STM32WB (M33 FT-7) | the WB55's application core: RCC (MSI/HSI16/HSE/HSI48, the PLL and PLLSAI1, LSI1/LSI2/LSE; the prescaler-applied flags of CFGR and EXTCFGR; the clock tree as the HAL reads it back), PWR (VOSF never busy, the SMPS ready), FLASH (the L4's layout at 0x58004000), GPIOA-E/H, USART1 and LPUART1 (v2), TIM1/2/16/17, the channel DMA (`dma_ch`: DMA1/DMA2, each channel's request chosen by DMAMUX1 -- the USARTs' DMAT/DMAR) and DMAMUX1, EXTI/SYSCFG as storage, I2C v2, SPI v2. machines/nucleo-wb55rg.json is the family's first round. The family is matched by `stm32wbxx`, `stm32wb5`/`3`/`1`, not by `stm32wb`: the STM32WB0x and STM32WBA are other parts. Not the radio's core (CPU2), IPCC or HSEM: a BLE or Thread application stops where it waits for CPU2. cmsis-svd-data has no WB SVD; ST's own names FLASH `Flash` and SYSCFG `SYSCFG_VREFBUF`, which the models' globs match |
 | STM32U5 (M33 FT-7) | the U575/U585 without TrustZone, at the non-secure addresses: RCC (the U5's own layout: MSIS/MSIK with their ranges, HSI16, HSI48, SHSI, HSE, PLL1-3, LSE/LSI in BDCR; the clock tree as the HAL reads it back), PWR (VOSR's range ready and the booster, SVMSR's active range and regulator), FLASH (ACR's latency, NSCR's key, NSSR never busy), GPIOA-I at 0x42020000, USART1-3, UART4/5 and LPUART1 (v2), TIM1-8/15-17, ICACHE (enabled and disabled as the HAL asks; nothing is cached), EXTI/SYSCFG as storage, I2C v2; the memory map (2 MiB flash, SRAM1-3 as one region, SRAM4; no boot alias at 0). machines/nucleo-u575zi-q.json is the family's first round. With no SVD and no `--cpu` scaffold takes the Cortex-M33 from the family: the default M4 cannot map the U5's GPIO, which is inside an M4's bit-band alias. Not the secure aliases or GTZC, GPDMA/LPDMA, the U5's SPI (the H7's generation), its ADCs |
+| Kinetis K64F (M33 FT-7) | MCG (S following the mode C1/C2/C5/C6 ask for at once: FEI to PEE and back), SIM (the clock gates and dividers as written), WDOG (the unlock and the disable stored; it never counts), OSC, SMC/RCM/PMC, PORTA-E (pin control as storage), GPIOA-E (PDOR with set/clear/toggle, PDIR, PDDR), UART0-5 (the K-series byte-register UART: D to the console, console input with RDRF and the RX_TX interrupt), the PIT (four channels, LDVAL latched at the enable and the reload, TIF, chaining, an interrupt each), the RTC and the DSPIs as registers only; the memory map (1 MiB flash at 0, SRAM either side of 0x20000000). machines/frdm-k64f.json is the family's first round. Not the LPTMR, FTM, ADC, I2C, SPI transfers, the flash controller, pin interrupts, USB, Ethernet |
 | nRF51/nRF52 | CLOCK/POWER, UART/UARTE, RTC, TIMER, RNG, TWI, GPIOTE/TEMP/ECB/ADC (events at once), NVMC (with the flash's stores routed to it), the PPI (an `nrf.lua` model's event triggers the tasks its channels name: Zephyr's UARTE driver waits for TXSTOPPED through ENDTX -> STOPTX; M31 RE-3), GPIO/WDT as storage, nRF51 FICR, an nRF52 UICR with PSELRESET programmed (M31 RE-3) |
 | ESP32-C3 | UART, TIMG, SYSTIMER, AES, SHA, RSA, HMAC, DS, GDMA (`plugins/esp32c3.lua`'s) |
 | ESP32-S3 (M29 CV-2) | AES, SHA (with the SHA-512 family), RSA and DS (4096 bits), HMAC, GDMA (the S3's map): `plugins/esp32c3.lua`'s with the S3's args |
@@ -65,7 +66,9 @@ Lua files' headers say the same per register. The STM32 models are in
 `plugins/lib/stm32.lua` (from tests/firmware/plugins/stm32.lua and AG-7's
 G4 trial model), the nRF ones in `plugins/lib/nrf.lua` (the test models,
 receiving from the console), the FE310's in `plugins/lib/sifive.lua`
-(AG-7's trial model); the rest are the shipped plugins themselves.
+(AG-7's trial model), the Kinetis K64F's in `plugins/lib/kinetis.lua`
+(written from NXP's SVD and reference manual); the rest are the shipped
+plugins themselves.
 
 ## How a model is matched
 
@@ -196,3 +199,17 @@ machines/nucleo-u575zi-q.json, and once from the image alone, where the
 family gives the Cortex-M33) and NUCLEO-U575ZI-Q's `HAL_TimeBase_TIM`
 (TIM7's prescaler 159 from the 160 MHz the HAL reads back, a tick every
 160000 instructions).
+
+The Kinetis K64F's are not SDK examples but the P2IM unit tests' RIOT
+images for the FRDM-K64F (firmware/images/fuzzware, `fetch.sh`), run
+with NXP's MK64F12.svd; QEMU has no Kinetis K board. Each runs to what
+the tests' ground truth names as its pass, where a model can get there
+with no fuzzer: `K64F-RIOT-USART` (RIOT's banner and hello on UART0 at
+115200 baud of 60 MHz, to main's end; also on machines/frdm-k64f.json,
+and from the raw `.bin` alone, the family by RIOT's board string),
+`K64F-RIOT-USART-Read` (ten console bytes, each through the RX_TX
+interrupt), `K64F-RIOT-GPIO` (PTB22 set and cleared in turn, PTC6 read)
+and `K64F-RIOT-TIMER` (the PIT as RIOT programs it: a 1 kHz prescaler
+channel and a chained counter; the test's own timer_set fails, so its
+callback cannot fire). The other tests of the set need a device on a
+bus or a pin driven from outside.

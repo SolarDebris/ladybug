@@ -9678,6 +9678,42 @@ and are kept, so they have gaps.
   LPTMR and RTC, I2C, SPI (DSPI), FTM (PWM), the ADC, the flash
   controller, USB, Ethernet -- the images for those are fuzzing targets
   that need a device on the bus.
+
+  *Done, the Kinetis K64F (2026-12-11).* As designed, plus two storage
+  blocks the images made necessary (the gate's machines fault on an
+  unmapped access): the RTC (board_init sets CR's oscillator enable) and
+  the DSPIs (RIOT's periph_init initialises SPI0 in every image), both
+  registers only and said so in the manifest. plugins/lib/kinetis.lua:
+  `mcg`, `uart`, `gpio` (one model for the five ports of the one page),
+  `port`, `pit`, `regfile`; family `k64f` (24 instances on the first
+  round); machines/frdm-k64f.json; firmware/build_library.sh k64f
+  fetches the pinned MK64F12.svd (no image is built: the P2IM unit
+  tests' are in firmware/images/fuzzware). The reference is the SVD and
+  the manual, and the firmware: RIOT's UART divisor (SBR 32, BRFA 18) is
+  115200 baud of 60 MHz and its PIT prescaler 59999 is 1 kHz of the 60
+  MHz bus clock, which is the clock tree its MCG walk asks for. Gate
+  cases (library_check.py): k64-usart (the whole console, main's end;
+  also on the shipped machine), k64-usart-image (the raw .bin, no SVD:
+  the family from `frdm-k64f`), k64-usart-read (ten bytes, ten RX_TX
+  interrupts), k64-gpio, k64-timer. Unit tests: the models
+  (lua_plugin.zig, two tests: the PIT's reload latch, chaining, MDIS and
+  late-delivered ticks on its own), the manifest (modellib.zig). The PIT
+  test found two bugs in the model before any firmware ran it: a
+  chained channel's base drifted by its phase at every tick of the
+  channel before, and rescheduling every channel on any write lost a
+  tick due at that very instruction; the model now keeps a channel's
+  base and timer unless the change touches it. Of the nine K64F unit
+  tests four are gate cases; the others cannot pass without what the
+  fuzzer supplies and are not claimed: GPIO_INT (a pin edge), ADC (no
+  model: kinetis_adc_calibrate waits on ADC0), SPI and I2C (a device),
+  PWM (FTM0, no model). Findings: (1) the K64F ELFs carry `mk64f` 95
+  times in their debug strings, so the family is found without an SVD;
+  the raw .bin has only RIOT's board name, which is why `frdm-k64f` is a
+  match string; (2) for a raw image scaffold's memory comes from the
+  base finder and the stack pointer (16 KiB of RAM here), not the
+  family's map -- enough for these images, but a family with a map
+  could give it to raw images too (not changed: outside this item's
+  tests).
 - **FT-12. Linked machines and a radio** (L). Two machines, or one and
   a scripted peer, over UART, CAN, Ethernet, BLE or 802.15.4. There is
   the packet port (a Unix socket, TAP, pcap) and MCP's several

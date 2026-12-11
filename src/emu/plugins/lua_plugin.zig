@@ -3681,6 +3681,173 @@ test "stm32 U5 RCC, PWR and FLASH: the ready bits, the booster, the active range
     try testing.expectEqual(0x4000_0000, try ts.load(fl + 0x28));
     try testing.expectEqual(0x8000_0000, try ts.load(fl + 0x2c));
 }
+test "kinetis K64F: MCG's status follows the mode, the UART's bytes, GPIO's set/clear/toggle, the port's masked writes (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [], "nvic_irqs": 86,
+        \\  "peripherals": [
+        \\    { "name": "mcg", "plugin": "lib-kinetis", "model": "mcg", "base": "0x40064000", "size": "0x1000" },
+        \\    { "name": "wdog", "plugin": "lib-kinetis", "model": "regfile", "base": "0x40052000", "size": "0x1000",
+        \\      "args": { "init": { "0x0": "0x000101d3", "0xc": "0xd928b480" } } },
+        \\    { "name": "porta", "plugin": "lib-kinetis", "model": "port", "base": "0x40049000", "size": "0x1000", "args": { "init": { "0x0": "0x742" } } },
+        \\    { "name": "gpio", "plugin": "lib-kinetis", "model": "gpio", "base": "0x400ff000", "size": "0x1000", "args": { "input": "0x40" } },
+        \\    { "name": "uart0", "plugin": "lib-kinetis", "model": "uart", "base": "0x4006a000", "size": "0x1000", "irq": 31, "args": { "rx": "none" } } ] }
+    , &.{shippedPlugin("lib/kinetis.lua")});
+    defer ts.deinit();
+    const sp = &ts.sys.space;
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    IrqLevels.level[31] = false;
+    // MCG (MK64F12.svd): C1 0x04, C2 0x80, S 0x10 (IREFST, the FLL), C8 0x80.
+    const mcg = 0x4006_4000;
+    try testing.expectEqual(0x04, try sp.load(mcg + 0, 1, .little));
+    try testing.expectEqual(0x80, try sp.load(mcg + 1, 1, .little));
+    try testing.expectEqual(0x10, try sp.load(mcg + 6, 1, .little));
+    try testing.expectEqual(0x80, try sp.load(mcg + 0xd, 1, .little));
+    // FBE: the external reference (IREFS clear, CLKS 2), the crystal (EREFS0).
+    try sp.store(mcg + 1, 1, .little, 0x24);
+    try sp.store(mcg + 0, 1, .little, 0x98);
+    try testing.expectEqual(0x0a, try sp.load(mcg + 6, 1, .little)); // CLKST 2, OSCINIT0
+    // PBE: PLLS: PLLST and LOCK0, CLKST still external.
+    try sp.store(mcg + 5, 1, .little, 0x40);
+    try testing.expectEqual(0x6a, try sp.load(mcg + 6, 1, .little));
+    // PEE: CLKS 0 with PLLS: CLKST 3.
+    try sp.store(mcg + 0, 1, .little, 0x18);
+    try testing.expectEqual(0x6e, try sp.load(mcg + 6, 1, .little));
+    // The whole word reads the same bytes; S is not writable.
+    try sp.store(mcg + 6, 1, .little, 0xff);
+    try testing.expectEqual(0x006e_4000, try sp.load(mcg + 4, 4, .little));
+    // Back to FEI: the internal reference, the FLL.
+    try sp.store(mcg + 5, 1, .little, 0);
+    try sp.store(mcg + 0, 1, .little, 0x04);
+    try testing.expectEqual(0x12, try sp.load(mcg + 6, 1, .little));
+    // BLPI's clock: CLKS 1, the fast internal reference (IRCS).
+    try sp.store(mcg + 1, 1, .little, 0x01);
+    try sp.store(mcg + 0, 1, .little, 0x44);
+    try testing.expectEqual(0x15, try sp.load(mcg + 6, 1, .little));
+
+    // WDOG: 16-bit registers at their resets, the disable stored.
+    const wd = 0x4005_2000;
+    try testing.expectEqual(0x01d3, try sp.load(wd, 2, .little));
+    try testing.expectEqual(0xd928, try sp.load(wd + 0xe, 2, .little));
+    try sp.store(wd + 0xe, 2, .little, 0xc520);
+    try sp.store(wd + 0xe, 2, .little, 0xd928);
+    try sp.store(wd, 2, .little, 0x01d2);
+    try testing.expectEqual(0x01d2, try sp.load(wd, 2, .little));
+    try testing.expectEqual(0x0001, try sp.load(wd + 2, 2, .little)); // STCTRLL untouched
+
+    // PORT: a PCR as written but ISF; GPCLR writes the low half of the
+    // PCRs its mask names; ISFR reads 0.
+    const pa = 0x4004_9000;
+    try testing.expectEqual(0x742, try ts.load(pa));
+    try ts.store(pa + 4 * 5, 0x0100_0103);
+    try testing.expectEqual(0x103, try ts.load(pa + 4 * 5));
+    try ts.store(pa + 0x80, 0x0006_0300); // pins 1 and 2: MUX 3
+    try testing.expectEqual(0x300, try ts.load(pa + 4));
+    try testing.expectEqual(0x300, try ts.load(pa + 8));
+    try testing.expectEqual(0x742, try ts.load(pa));
+    try ts.store(pa + 0xa0, 0xffff_ffff);
+    try testing.expectEqual(0, try ts.load(pa + 0xa0));
+
+    // GPIO port B (0x40): PSOR, PCOR, PTOR on PDOR; PDIR reads an output
+    // pin's PDOR bit and args.input on the input pins.
+    const pb = 0x400f_f040;
+    try ts.store(pb + 0x14, 0x0060_0000); // PDDR: PTB21, PTB22
+    try ts.store(pb + 0x04, 0x0040_0000);
+    try testing.expectEqual(0x0040_0000, try ts.load(pb));
+    try ts.store(pb + 0x0c, 0x0060_0000);
+    try testing.expectEqual(0x0020_0000, try ts.load(pb));
+    try testing.expectEqual(0x0020_0040, try ts.load(pb + 0x10));
+    try ts.store(pb + 0x08, 0x0020_0000);
+    try testing.expectEqual(0, try ts.load(pb));
+    try testing.expectEqual(0, try ts.load(pb + 0x04)); // PSOR reads 0
+    // Port A is its own.
+    try testing.expectEqual(0, try ts.load(0x400f_f014));
+
+    // UART0: S1 TDRE | TC, SFIFO both empty; D prints with TE; C2's TIE
+    // raises the RX_TX interrupt (TDRE is always set), and clearing it
+    // lowers it.
+    const u = 0x4006_a000;
+    try testing.expectEqual(0x04, try sp.load(u + 1, 1, .little));
+    try testing.expectEqual(0xc0, try sp.load(u + 4, 1, .little));
+    try testing.expectEqual(0xc0, try sp.load(u + 0x12, 1, .little));
+    try testing.expectEqual(0x01, try sp.load(u + 0x15, 1, .little));
+    try sp.store(u + 7, 1, .little, 'x'); // TE clear: nothing
+    try sp.store(u + 3, 1, .little, 0x0c);
+    try sp.store(u + 7, 1, .little, 'K');
+    try testing.expectEqualStrings("K", ts.out.buffered());
+    try testing.expect(!IrqLevels.level[31]);
+    try sp.store(u + 3, 1, .little, 0x8c);
+    try testing.expect(IrqLevels.level[31]);
+    try sp.store(u + 0x13, 1, .little, 0x05); // TWFIFO: storage
+    try testing.expectEqual(0x05, try sp.load(u + 0x13, 1, .little));
+}
+
+test "kinetis K64F PIT: LDVAL loads at the enable and the reload, TIF and the interrupt, a chained channel, MDIS (M33 FT-7)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [], "nvic_irqs": 86,
+        \\  "peripherals": [
+        \\    { "name": "pit", "plugin": "lib-kinetis", "model": "pit", "base": "0x40037000", "size": "0x1000", "irqs": [48, 49, 50, 51] } ] }
+    , &.{shippedPlugin("lib/kinetis.lua")});
+    defer ts.deinit();
+    const pit = 0x4003_7000;
+    ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    IrqLevels.level[48] = false;
+    IrqLevels.level[49] = false;
+    try testing.expectEqual(0x06, try ts.load(pit));
+    // Channel 0: 100 clocks a period. With MDIS set nothing counts.
+    try ts.store(pit + 0x100, 99);
+    try ts.store(pit + 0x108, 0x3); // TEN | TIE
+    ts.clock += 250;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(pit + 0x10c));
+    try testing.expect(!IrqLevels.level[48]);
+    // MDIS clear: LDVAL is loaded and it counts down one a clock.
+    try ts.store(pit, 0x1);
+    ts.clock += 30;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(69, try ts.load(pit + 0x104));
+    // A new LDVAL waits for the reload.
+    try ts.store(pit + 0x100, 49);
+    ts.clock += 69;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(pit + 0x104));
+    try testing.expect(!IrqLevels.level[48]);
+    ts.clock += 1;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(pit + 0x10c));
+    try testing.expect(IrqLevels.level[48]);
+    try testing.expectEqual(49, try ts.load(pit + 0x104));
+    // TIF is write-1-to-clear; the next expiry is 50 clocks after the last.
+    try ts.store(pit + 0x10c, 1);
+    try testing.expectEqual(0, try ts.load(pit + 0x10c));
+    ts.clock += 49;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(pit + 0x10c));
+    ts.clock += 1;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(pit + 0x10c));
+    try ts.store(pit + 0x10c, 1);
+    // Channel 1 chained to channel 0: one count per 50 clocks, its own
+    // interrupt after LDVAL + 1 of them; without TIE no interrupt.
+    try ts.store(pit + 0x110, 3);
+    try ts.store(pit + 0x118, 0x5); // TEN | CHN
+    try testing.expectEqual(3, try ts.load(pit + 0x114));
+    ts.clock += 50;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(2, try ts.load(pit + 0x114));
+    ts.clock += 149;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(pit + 0x11c));
+    ts.clock += 1;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(pit + 0x11c));
+    try testing.expect(!IrqLevels.level[49]);
+    try testing.expectEqual(3, try ts.load(pit + 0x114));
+    // Channel 0 stopped: the chained channel stops with it.
+    try ts.store(pit + 0x108, 0);
+    ts.clock += 500;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(3, try ts.load(pit + 0x114));
+}
 test "stm32 bxCAN: only normal mode, not silent, transmits; leaving the bus or an abort takes a frame back; reset drops it (M33 FT-12)" {
     var b: CanBench = undefined;
     try b.init();

@@ -687,6 +687,36 @@ test "the shipped manifest knows the STM32U5: its SVD's device, the non-secure b
     // The U5's SPI is the H7's generation: no model claims it.
     try testing.expectEqual(0, (try lib.match(aa, "stm32u5", "SPI1", 0x4001_3000, 0x400, &amb)).len);
 }
+test "the shipped manifest knows the Kinetis K64F: NXP's SVD device, RIOT's board string, its map, the PIT's four lines (M33 FT-7)" {
+    var diag: []const u8 = "";
+    const dir = try std.fs.path.join(testing.allocator, &.{ build_options.src_root, "plugins", "lib" });
+    defer testing.allocator.free(dir);
+    var lib = try load(testing.allocator, testing.io, dir, &diag);
+    defer lib.deinit();
+    try testing.expectEqualStrings("k64f", lib.familyOfDevice("MK64F12").?);
+    try testing.expectEqualStrings("k64f", lib.familyOfImage("..a(n) %s board.\x00frdm-k64f\x00kinetis\x00..").?.id);
+    try testing.expect(lib.family("k64f").?.memory != null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var amb = false;
+    const u = try lib.match(aa, "k64f", "UART0", 0x4006_a000, 0x1000, &amb);
+    try testing.expectEqualStrings("k64f.uart", u[0].model.id);
+    try testing.expect(std.mem.endsWith(u8, u[0].model.plugin.?, "kinetis.lua"));
+    try testing.expectEqual(31, u[0].irq.?);
+    try testing.expectEqual(66, (try lib.match(aa, "k64f", "UART4", 0x400e_a000, 0x1000, &amb))[0].irq.?);
+    try testing.expectEqualStrings("k64f.mcg", (try lib.match(aa, "k64f", null, 0x4006_4000, 0x1000, &amb))[0].model.id);
+    // SIM is two pages: SOPT1 in the first, the clock gates in the second.
+    try testing.expectEqualStrings("k64f.sim", (try lib.match(aa, "k64f", null, 0x4004_8000, 0x1000, &amb))[0].model.id);
+    try testing.expectEqualStrings("k64f.gpio", (try lib.match(aa, "k64f", "GPIOB", 0x400f_f040, 0x40, &amb))[0].model.id);
+    const pit = try lib.match(aa, "k64f", "PIT", 0x4003_7000, 0x1000, &amb);
+    try testing.expectEqualStrings("k64f.pit", pit[0].model.id);
+    try testing.expectEqual(4, pit[0].irqs.?.array.items.len);
+    try testing.expectEqual(51, pit[0].irqs.?.array.items[3].integer);
+    // No model for the LPTMR, the FTMs or the ADC.
+    try testing.expectEqual(0, (try lib.match(aa, "k64f", "LPTMR0", 0x4004_0000, 0x1000, &amb)).len);
+    try testing.expectEqual(0, (try lib.match(aa, "k64f", "ADC0", 0x4003_b000, 0x1000, &amb)).len);
+}
 test "an instance's several interrupt lines, a family's note and machine keys (M31 RE-3, M32 RE-6)" {
     var diag: []const u8 = "";
     var lib = try parse(testing.allocator, "/lib",

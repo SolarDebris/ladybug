@@ -93,6 +93,11 @@
 #                                HAL tick from TIM7's interrupt
 #   stm32u5/STM32U575.svd        cmsis-svd-data's
 #
+# And the Kinetis K64F's (PLAN.md M33 FT-7), whose images are the P2IM
+# unit tests' already in firmware/images/fuzzware (fetch.sh): only the SVD.
+#
+#   k64f/MK64F12.svd             cmsis-svd-data's (NXP's)
+#
 #   firmware/build_library.sh           build them
 #   firmware/build_library.sh --verify  only check what is present
 #
@@ -209,6 +214,7 @@ CUBEU5_SUBS=(
     "Drivers/BSP/STM32U5xx_Nucleo stm32u5xx-nucleo-bsp ed50f1d2d4940e4efe23104027b8008ce79037f5 bc69b0ec838df2347f912363e086ecf293a99a551fab0cb894dbdedb1abb4997"
 )
 U575_SVD_SHA=2e45c70a3387a46a07092b145301e7bee3e95480377e67e252db6bf4ecfd701a
+MK64F12_SVD_SHA=d5d9b9a41078bad4f3ccb60c01f2e97e86e29f7b4a8ba55336792eee00e63ca8
 STM32U5_EXAMPLES=(
     "uart_printf 9aa4cf04faee364b8b6bcf2d0f369baa625d438fecf26bb6e1e3dcd64b52b8a3"
     "timebase_tim c843c629c995f0949d9cf7dffd7fb3f91a03f38302a44237c268d0cfd35927f0"
@@ -281,6 +287,7 @@ verify() {
         check "${2:-}" "$DEST/stm32u5/$1.elf"
     done
     check "$U575_SVD_SHA" "$DEST/stm32u5/STM32U575.svd"
+    check "$MK64F12_SVD_SHA" "$DEST/k64f/MK64F12.svd"
 }
 
 arm_toolchain() {
@@ -603,14 +610,21 @@ build_stm32u5() {
     "$tc/bin/arm-none-eabi-size" "$DEST"/stm32u5/*.elf >&2
 }
 
+build_k64f() {
+    fetch "https://raw.githubusercontent.com/cmsis-svd/cmsis-svd-data/$SVD_COMMIT/data/Freescale/MK64F12.svd" "$MK64F12_SVD_SHA" "$DL/k64f/MK64F12.svd"
+    mkdir -p "$DEST/k64f"
+    cp "$DL/k64f/MK64F12.svd" "$DEST/k64f/MK64F12.svd"
+}
+
 case "${1:-}" in
     --verify) verify ;;
-    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; build_stm32wb; build_stm32u5; rm -rf "$WORK/build" "$WORK/src"; verify ;;
+    "") build_rp2040; build_stm32h7; build_stm32f0; build_stm32l0; build_stm32wb; build_stm32u5; build_k64f; rm -rf "$WORK/build" "$WORK/src"; verify ;;
     rp2040) build_rp2040 ;;
     stm32h7) build_stm32h7 ;;
     stm32f0) build_stm32f0 ;;
     stm32l0) build_stm32l0 ;;
     stm32wb) build_stm32wb ;;
     stm32u5) build_stm32u5 ;;
-    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0|stm32wb|stm32u5]" >&2; exit 2 ;;
+    k64f) build_k64f ;;
+    *) echo "usage: $0 [--verify|rp2040|stm32h7|stm32f0|stm32l0|stm32wb|stm32u5|k64f]" >&2; exit 2 ;;
 esac
