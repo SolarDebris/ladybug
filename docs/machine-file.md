@@ -473,9 +473,9 @@ Each entry in `peripherals` maps a device into the address space:
 | `irq` / `irqs` | The machine interrupt(s) the device's lines 0, 1, ... map to. |
 | `args` | An object passed to the plugin's `create`. |
 | `files` | Host files the model may read and write by name: `{ "eeprom": "ee.bin", "fb": { "path": "fb.png", "write": true, "size": "4K", "fill": "0xff" } }`, relative to the machine file (PLAN.md M28 IO-2, [`docs/devices.md`](devices.md)). |
-| `net` | An Ethernet port for the model: `{ "socket": PATH \| "pcap_in": FILE \| "tap": IFNAME \| "fuzz": true, "pcap": FILE }` ([`docs/devices.md`](devices.md)). |
+| `net` | An Ethernet port for the model: `{ "socket": PATH \| "pcap_in": FILE \| "tap": IFNAME \| "fuzz": true \| "fuzz": "STREAM", "pcap": FILE }` (`"fuzz": "STREAM"`: a typed fuzz input's record of that name) ([`docs/devices.md`](devices.md)). |
 | `comment`, `wired` | For the reader; loading ignores them. `ladybug scaffold` writes them: `comment` says which model library entry a device is and what it leaves out, `wired` how it got into the machine -- `"reach"` (a run's MMIO report saw the firmware touch it), `"family"` (every library model of the part's family, wired on scaffold's first round whether reached or not) or `"triage"` (the ones `ladybug triage`'s static device map says the code touches; `scaffold --triage`). A device nothing touches costs nothing at run time; delete the `"family"` ones you do not want (PLAN.md M32 RE-4). |
-| `usb` | A USB port for a device controller model: `{ "usbip": "@NAME" \| PATH \| "HOST:PORT" \| "fuzz": true, "record": FILE, "timeout": N, "grace": N, "exit_on_detach": true }` -- a USB/IP server, or URBs from the fuzz input (PLAN.md M28 IO-3, [`docs/devices.md`](devices.md)). |
+| `usb` | A USB port for a device controller model: `{ "usbip": "@NAME" \| PATH \| "HOST:PORT" \| "fuzz": true \| "fuzz": "STREAM", "record": FILE, "timeout": N, "grace": N, "exit_on_detach": true }` -- a USB/IP server, or URBs from the fuzz input (PLAN.md M28 IO-3, [`docs/devices.md`](devices.md)). |
 
 ### Built-in models
 

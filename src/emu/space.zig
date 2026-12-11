@@ -160,6 +160,10 @@ pub const InputStream = struct {
     /// A typed fuzz input whole (`setFuzz`): the devices' named streams.
     /// Empty for a plain input.
     typed: []const u8 = &.{},
+    /// How many inputs this stream was given (`reset`, `setFuzz`): a port
+    /// reading a named stream with a cursor of its own (`"net"`/`"usb"`
+    /// with `"fuzz": "NAME"`) starts again when it changes. 0: none yet.
+    epoch: u32 = 0,
     /// Told of every byte taken, with who took it: a concolic run
     /// attributes each byte to its consumer (src/analysis/solve.zig,
     /// PLAN.md M33 FT-13). Null on every other run.
@@ -240,7 +244,7 @@ pub const InputStream = struct {
     /// New data; a `watch` stays.
     pub fn reset(self: *InputStream, data: []const u8) void {
         const w = self.watch;
-        self.* = .{ .data = data, .watch = w };
+        self.* = .{ .data = data, .watch = w, .epoch = self.epoch +% 1 };
     }
 
     /// A fuzz input (the fuzzer's exec, `emu --input`, the C API's): a
@@ -250,7 +254,7 @@ pub const InputStream = struct {
     pub fn setFuzz(self: *InputStream, input: []const u8) void {
         if (!streams.isTyped(input)) return self.reset(input);
         const w = self.watch;
-        self.* = .{ .data = streams.defaultOf(input), .typed = input, .watch = w };
+        self.* = .{ .data = streams.defaultOf(input), .typed = input, .watch = w, .epoch = self.epoch +% 1 };
     }
 
     /// Has a fuzz input been given -- bytes for this stream, or a typed

@@ -92,6 +92,28 @@ io-bus done
 results: list[tuple[bool, str]] = []
 
 
+def typed(name: str, kind: int, data: bytes) -> bytes:
+    """A typed fuzz input of one record (src/fuzz/streams.zig; PLAN.md M33
+    FT-5): kind 4 a network port's frames, 5 a USB port's transfers."""
+    return b"LBS1" + bytes([len(name)]) + name.encode() + bytes([kind]) + struct.pack("<H", len(data)) + data
+
+
+def typed_record(data: bytes, name: str) -> tuple[int | None, bytes]:
+    """The kind and data of a typed input's first record `name`."""
+    at = 4
+    while data.startswith(b"LBS1") and at < len(data):
+        nl = data[at]
+        if at + 1 + nl + 3 > len(data):
+            break
+        kind = data[at + 1 + nl]
+        n = struct.unpack("<H", data[at + 2 + nl:at + 4 + nl])[0]
+        body = data[at + 4 + nl:at + 4 + nl + n]
+        if data[at + 1:at + 1 + nl] == name.encode():
+            return kind, body
+        at += 4 + nl + len(body)
+    return None, b""
+
+
 def check(ok, line):
     results.append((bool(ok), line))
     return ok
@@ -631,6 +653,7 @@ def t_net(lb, tmp):
     text = rf.stdout + rf.stderr
     import re
     mm = re.search(r"first crash: exec (\d+)", text)
+    mm0 = mm.group(1) if mm else None
     crash = os.path.join(fz, "out", "crashes", "id-000001")
     data = open(crash, "rb").read() if os.path.exists(crash) else b""
     # The crash's frame: a UDP command 1 to port 7777 with a length past the buffer.
@@ -649,6 +672,47 @@ def t_net(lb, tmp):
           f"net: packet fuzzing from a valid UDP seed finds the planted overflow at exec "
           f"{mm.group(1) if mm else None} (command 1, length {payload[1] if len(payload) > 1 else None}); "
           f"replayed: {stop.group(1) if stop else None}")
+
+    # The same from a typed seed (PLAN.md M33 FT-5): the port on the record
+    # "eth0", the seed's frames its data, mutated a frame at a time.
+    tz = os.path.join(d, "fuzz-typed")
+    os.makedirs(tz, exist_ok=True)
+    mt = net_machine(tz, {"fuzz": "eth0"})
+    runs = []
+    for k in (1, 2):
+        sd = os.path.join(tz, f"seeds{k}")
+        os.makedirs(sd, exist_ok=True)
+        open(os.path.join(sd, "udp.bin"), "wb").write(typed("eth0", 4, netframes.seed()))
+        out = os.path.join(tz, f"out{k}")
+        rt = run([lb, "fuzz", "--machine", mt, "--corpus", sd, "--out", out, "--start", "pc=net_idle", "--iters", "20000",
+                  "--max-insns", "200000", "--seed", "1", "--stop-on-crash", NET_AN385], 600)
+        mm = re.search(r"first crash: exec (\d+), (\d+) instructions, stop: (.*)", rt.stdout + rt.stderr)
+        crash = os.path.join(out, "crashes", "id-000001")
+        runs.append((mm.groups() if mm else None, open(crash, "rb").read() if os.path.exists(crash) else b""))
+    (g1, c1), (g2, c2) = runs
+    kind, body = typed_record(c1, "eth0")
+    payload, at, whole = b"", 0, True
+    while at + 2 <= len(body):
+        n = struct.unpack("<H", body[at:at + 2])[0]
+        f = body[at + 2:at + 2 + n]
+        whole = whole and len(f) == n
+        at += 2 + n
+        # The longest command 1 among the frames.
+        if len(f) >= 44 and f[36:38] == b"\x1e\x61" and f[42] == 1 and (len(payload) < 2 or f[43] > payload[1]):
+            payload = f[42:]
+    alone = os.path.join(tz, "alone")
+    os.makedirs(alone, exist_ok=True)
+    ma = net_machine(alone, {"fuzz": "eth0"})
+    open(os.path.join(alone, "crash"), "wb").write(c1)
+    rp = run([lb, "emu", "--machine", ma, "--input", os.path.join(alone, "crash"), "--start", "pc=net_idle", "--stop-on-fault",
+              "--max-insns", "3000000", NET_AN385], 120) if c1 else None
+    stop = re.search(r"^stop: (.*)$", (rp.stdout + rp.stderr) if rp else "", re.M)
+    check(g1 is not None and g1 == g2 and c1 == c2 and kind == 4 and len(payload) >= 2 and payload[1] > 16
+          and stop and stop.group(1).strip() == g1[2].strip(),
+          f"net: typed, the port on the record \"eth0\" (frames): the planted overflow at exec {g1[0] if g1 else None} "
+          f"(the plain seed's: {mm0}), twice the same input ({g1 == g2 and c1 == c2}); the crash's record kind {kind}, "
+          f"every frame whole {whole}, command 1 with length {payload[1] if len(payload) > 1 else None}; replayed alone: "
+          f"{stop.group(1) if stop else None} (the fuzzer's {g1[2] if g1 else None})")
 
     # TAP: refused with the reason unless the user has one; never configured.
     m = net_machine(d, {"tap": "lbio-notap0"})
@@ -904,6 +968,48 @@ def t_usb(lb, tmp):
           f"usb: and a host-driven write through a NULL pointer in ST's stack (finding: EP0 OUT left armed with "
           f"a NULL buffer -- USBD_LL_PrepareReceive(NULL, 0) -- takes an unexpected data stage) first, at exec "
           f"{nl[0]['first_exec'] if nl else None}: {(nl[0]['stop'] or {}).get('text') if nl else None}")
+
+    # The same from a typed seed (PLAN.md M33 FT-5): the port on the record
+    # "usb0", the session its data, mutated a transfer at a time.
+    tz = os.path.join(d, "fuzz-typed")
+    os.makedirs(os.path.join(tz, "seeds"), exist_ok=True)
+    open(os.path.join(tz, "seeds", "session.bin"), "wb").write(typed("usb0", 5, seed))
+    mt = usb_machine(tz, {"fuzz": "usb0"}, {"log": False, "debounce": 5000})
+    tc = []
+    for k in (1, 2):
+        p0 = planted_of(tc[0]) if tc else []
+        iters = 2000 if k == 1 else (min(x["first_exec"] for x in p0) if p0 else 2000)
+        rf = run([lb, "fuzz", "--machine", mt, "--corpus", os.path.join(tz, "seeds"), "--out", os.path.join(tz, f"out{k}"),
+                  "--start", "pc=usb_idle", "--iters", str(iters), "--max-insns", "2000000", "--seed", "1",
+                  "--triage", "--json", USB_F407], 900)
+        try:
+            tc.append(json.loads(rf.stdout))
+        except ValueError:
+            tc.append({"error": (rf.stdout + rf.stderr)[-300:]})
+    t1, t2 = planted_of(tc[0]), planted_of(tc[1])
+    tfirst = [min(x["first_exec"] for x in t) if t else None for t in (t1, t2)]
+    tin = t1[0].get("input") if t1 else None
+    tin = tin if tin and os.path.isabs(tin) else (os.path.join(tz, tin) if tin else None)
+    tdata = open(tin, "rb").read() if tin and os.path.exists(tin) else b""
+    kind, body = typed_record(tdata, "usb0")
+    alone = os.path.join(tz, "alone")
+    os.makedirs(alone, exist_ok=True)
+    ma = usb_machine(alone, {"fuzz": "usb0"}, {"log": False, "debounce": 5000})
+    open(os.path.join(alone, "crash"), "wb").write(tdata)
+    rp = run([lb, "emu", "--machine", ma, "--input", os.path.join(alone, "crash"), "--start", "pc=usb_idle",
+              "--stop-on-fault", "--max-insns", "20000000", "--json", USB_F407], 300) if tdata else None
+    try:
+        rj = json.loads(rp.stdout) if rp else {}
+    except ValueError:
+        rj = {}
+    bt = [b.get("symbol") for b in rj.get("backtrace", [])]
+    stop = (rj.get("stop") or {}).get("text")
+    check(tfirst[0] is not None and tfirst == [tfirst[0]] * 2 and kind == 5 and body
+          and (rj.get("stop") or {}).get("fault") and any("run_command" in (b or "") for b in bt + [stop or ""]),
+          f"usb: typed, the port on the record \"usb0\" (transfers): the planted overflow in run_command at exec "
+          f"{tfirst[0]} (exec {tfirst[1]} on a second run; the plain seed's: {first[0]}); the crash's record kind {kind}, "
+          f"{len(body)} bytes; replayed alone: {stop}, backtrace {bt}"
+          + (f" -- {tc[0].get('error')}" if tc[0].get("error") else ""))
 
     # Scaffold's library rounds wire the OTG_FS (by address: no SVD), and
     # the machine they make enumerates once given a USB port.

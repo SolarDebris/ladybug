@@ -9501,6 +9501,34 @@ and are kept, so they have gaps.
   case each: the planted overflow found from the same seed wrapped as
   a typed record, twice at the same exec, the crash typed and replaying
   alone.
+
+  *Done (2026-12-11): typed streams for `"net"` and `"usb"`.* As
+  designed. streams.zig: kinds `frames` (4) and `transfers` (5) with
+  their mutators; space.zig: `InputStream.epoch`; netdev.zig and
+  usbdev.zig: `"fuzz": "NAME"` (at most 64 bytes), the port's own
+  cursor over its record (`src`, `sync`), nothing else of either port
+  changed and no snapshot format. Tests: streams.zig -- 20 000 chained
+  mutations of a frames record never leave a cut frame, of a transfers
+  record never a byte outside a whole entry (a host-to-device data
+  stage always wLength long), with every kind of change seen, and
+  through `mutate` one record changes at a time; netdev.zig and
+  usbdev.zig -- a named port reads its record and leaves the default
+  stream alone, starts at 0 on the next input, ends the run when used
+  up (usb after its grace), is silent without a record or on a plain
+  input, and the machine file's spelling parses. Gate, as measured:
+  `io-net` -- the AN385 lwIP image's planted overflow from
+  `netframes.seed()` as the record `eth0`: exec 2997, twice the same
+  input, every frame of the crash whole, replayed alone to the
+  fuzzer's stop (the plain seed: exec 1223 -- typed is slower on this
+  one; why was not looked into); `io-usb` -- the F407 CDC image's overflow in
+  run_command from the recorded session as the record `usb0`: exec 154
+  on both runs (the plain seed: 501), the crash a transfers record,
+  replayed alone into run_command. *Not done:* a named port's place in
+  its record is not in a snapshot (a snapshot taken mid-run and
+  restored without a new input would read on from where the port was;
+  the fuzzer and `--input` always give one); `--taint`/`--sym` sources
+  for the two kinds; a link's fuzz peer (`link.<end>`, FT-12's) is
+  still kind 0.
 - **FT-7. The model library wider** (M a family). 69 models over
   STM32F1/F2/F4/F7/L4/G4, nRF51/52, the RP2040, ESP32-C3/S3 and the
   FE310. Next by what devices in the field carry: STM32H7 (the I2C and

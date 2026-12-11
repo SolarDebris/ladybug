@@ -15,14 +15,17 @@ M31 ST-6).
                  (lwIP on the MPS2-AN385's LAN9118: a scripted peer's
                  ARP, pings, TCP echo and UDP over a socket on ladybug and
                  on QEMU, a pcap replayed twice to the same bytes, packet
-                 fuzzing finding the planted overflow, TAP refused with the
-                 reason), io-usb (PLAN.md M28 IO-3: ST's USB Device
+                 fuzzing finding the planted overflow -- and from a typed
+                 seed, the port on a named frames record (PLAN.md M33
+                 FT-5), twice the same, replayed alone -- TAP refused with
+                 the reason), io-usb (PLAN.md M28 IO-3: ST's USB Device
                  library CDC-ACM on the F407's OTG_FS, stm32_otg.lua,
                  exported over USB/IP and enumerated by a user-mode client
                  with CDC echoes and an unlink; the session recorded as a
                  seed; fuzzing it finds the planted overflow at the same
-                 exec twice and the crash replays) (skipped without the
-                 images; ~2 min)
+                 exec twice and the crash replays, and so from a typed
+                 seed, the port on a named transfers record) (skipped
+                 without the images; ~3 min)
   cv2-bus        bus_check.py: the nRF52's TWIM/SPIM (nrfx) and the ESP32-C3/
                  S3's I2C and SPI2 (ESP-IDF) on busdev.lua's devices, each
                  app's console and hwtrace lines (no QEMU models them)
@@ -102,7 +105,7 @@ CHECKS = [
     C("io", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "bus"], group="io", est=30),
     C("io-hw", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "hw"], group="io", est=60),
     C("io-net", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "net"], group="io", est=40),
-    C("io-usb", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "usb"], group="io", est=150),
+    C("io-usb", [f"{HERE}/io_check.py", "--ladybug", "{lb}", "--only", "usb"], group="io", est=400),
     # The bus controllers no QEMU models (PLAN.md M29 CV-2): the nRF52's
     # TWIM/SPIM under nrfx, the ESP32-C3/S3's I2C and GP-SPI2 under ESP-IDF,
     # on busdev.lua's devices; skipped without the images.

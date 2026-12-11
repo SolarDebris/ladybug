@@ -32,6 +32,18 @@
 //!   patches  entries `u32le offset, u16le n, n bytes` over a storage's
 //!            contents (a SPI flash) -- length-like windows set to
 //!            boundary values, offsets nudged, patches grown or added
+//!   frames   entries `u16le length, a frame`: what a `"net"` port with
+//!            `"fuzz": "NAME"` receives, in order -- havoc inside one
+//!            frame, a big-endian 16-bit window at a boundary value, a
+//!            frame cut, padded, duplicated, dropped or swapped
+//!   transfers  a `"usb"` port's host side (`"fuzz": "NAME"`): entries of
+//!            a header byte (bit 6: a bus reset, nothing more; else the
+//!            endpoint in the low nibble, bit 7 IN), then for endpoint 0
+//!            the 8-byte SETUP and, host to device, wLength bytes; for
+//!            another endpoint `u16le length` and, OUT, the bytes -- a
+//!            SETUP's fields at boundary values with its data stage kept
+//!            to wLength, an OUT's data or length, entries duplicated or
+//!            dropped, a reset put in
 
 const std = @import("std");
 
@@ -42,6 +54,8 @@ pub const Kind = enum(u8) {
     replies = 1,
     deltas = 2,
     patches = 3,
+    frames = 4,
+    transfers = 5,
     _,
 };
 
@@ -194,13 +208,18 @@ pub const Mutator = struct {
         if (n == 0) return havoc(rand, seed, buf);
         const pick = live[rand.intRangeLessThan(usize, 0, n)];
         const r = pick.rec;
-        const structured = r.kind == .replies or r.kind == .deltas or r.kind == .patches;
+        const structured = switch (r.kind) {
+            .replies, .deltas, .patches, .frames, .transfers => true,
+            else => false,
+        };
         const new = if (!structured or rand.intRangeLessThan(u8, 0, 3) == 0)
             havoc(rand, r.data, &self.data)
         else switch (r.kind) {
             .replies => self.replies(rand, r.data),
             .deltas => self.deltas(rand, r.data),
             .patches => self.patches(rand, r.data),
+            .frames => self.frames(rand, r.data, havoc),
+            .transfers => self.transfers(rand, r.data, havoc),
             else => unreachable,
         };
         var o = Out{ .buf = buf };
@@ -424,6 +443,239 @@ pub const Mutator = struct {
         o.put(data[tailOf(6, list[0..k], data.len)..]);
         return o.slice();
     }
+
+    // frames: u16le length, the frame.
+    fn frameLen(d: []const u8) usize {
+        return std.mem.readInt(u16, d[0..2], .little);
+    }
+
+    fn frames(self: *Mutator, rand: std.Random, data: []const u8, havoc: Havoc) []u8 {
+        var list: [256]Entry = undefined;
+        const k = entries(2, data, &list, frameLen, patchReg);
+        var o = Out{ .buf = &self.data };
+        if (k == 0) {
+            // A broadcast frame of the least length.
+            o.int(u16, 60);
+            o.put(&(.{0xff} ** 6 ++ .{0} ** 54));
+            o.put(data);
+            return o.slice();
+        }
+        const e = rand.intRangeLessThan(usize, 0, k);
+        const op = rand.intRangeLessThan(u8, 0, 7);
+        var i: usize = 0;
+        while (i < k) : (i += 1) {
+            const x = list[i];
+            const body = data[x.at + 2 ..][0..x.n];
+            if (i != e) {
+                o.int(u16, @intCast(x.n));
+                o.put(body);
+                continue;
+            }
+            switch (op) {
+                // Havoc inside this frame alone.
+                0 => {
+                    const h = havoc(rand, body, &self.scratch);
+                    const n = @min(h.len, 0xffff);
+                    o.int(u16, @intCast(n));
+                    o.put(h[0..n]);
+                },
+                // A big-endian 16-bit window (a length, a checksum, a port)
+                // at a boundary value.
+                1 => {
+                    o.int(u16, @intCast(x.n));
+                    const at = o.len;
+                    o.put(body);
+                    if (x.n < 2 or o.len != at + x.n) continue;
+                    const n16: u16 = @intCast(x.n);
+                    const vals = [_]u16{ 0, 1, n16 -| 14, n16 -| 1, n16, n16 +| 1, 0x5dc, 0x5dd, 0x7fff, 0x8000, 0xffff };
+                    const j = rand.intRangeLessThan(usize, 0, x.n - 1);
+                    std.mem.writeInt(u16, o.buf[at + j ..][0..2], vals[rand.intRangeLessThan(usize, 0, vals.len)], .big);
+                },
+                // Cut short, or padded with its last byte.
+                2 => {
+                    const lens = [_]usize{ x.n -| rand.intRangeAtMost(usize, 1, 16), x.n + rand.intRangeAtMost(usize, 1, 64), 14, 59, 60, 1514, 1515 };
+                    const m = @min(lens[rand.intRangeLessThan(usize, 0, lens.len)], 0xffff);
+                    o.int(u16, @intCast(m));
+                    for (0..m) |j| o.byte(if (j < x.n) body[j] else if (x.n > 0) body[x.n - 1] else 0);
+                },
+                // Duplicated.
+                3 => for (0..2) |_| {
+                    o.int(u16, @intCast(x.n));
+                    o.put(body);
+                },
+                // Dropped.
+                4 => {},
+                // After the next one (twice, when it is the last).
+                5 => {
+                    if (i + 1 < k) {
+                        const y = list[i + 1];
+                        o.int(u16, @intCast(y.n));
+                        o.put(data[y.at + 2 ..][0..y.n]);
+                        i += 1;
+                    }
+                    o.int(u16, @intCast(x.n));
+                    o.put(body);
+                },
+                // A byte at a boundary value.
+                6 => {
+                    o.int(u16, @intCast(x.n));
+                    const at = o.len;
+                    o.put(body);
+                    if (x.n == 0 or o.len != at + x.n) continue;
+                    o.buf[at + rand.intRangeLessThan(usize, 0, x.n)] = boundary8[rand.intRangeLessThan(usize, 0, boundary8.len)];
+                },
+                else => unreachable,
+            }
+        }
+        o.put(data[tailOf(2, list[0..k], data.len)..]);
+        return o.slice();
+    }
+
+    // transfers: see the top of the file.
+    const Xfer = struct { at: usize, n: usize, kind: enum { reset, control, data } };
+
+    /// The entries of a transfers record that are whole (the last one's
+    /// data may be cut by the record's end); returns how many.
+    pub fn xfers(data: []const u8, list: []Xfer) usize {
+        var k: usize = 0;
+        var at: usize = 0;
+        while (at < data.len and k < list.len) {
+            const h = data[at];
+            const left = data.len - at;
+            var x: Xfer = .{ .at = at, .n = 1, .kind = .reset };
+            if (h & 0x40 == 0) {
+                if (h & 0x0f == 0) {
+                    if (left < 9) break;
+                    x.kind = .control;
+                    x.n = 9;
+                    if (data[at + 1] & 0x80 == 0) x.n += @min(std.mem.readInt(u16, data[at + 7 ..][0..2], .little), left - 9);
+                } else {
+                    if (left < 3) break;
+                    x.kind = .data;
+                    x.n = 3;
+                    if (h & 0x80 == 0) x.n += @min(std.mem.readInt(u16, data[at + 1 ..][0..2], .little), left - 3);
+                }
+            }
+            list[k] = x;
+            k += 1;
+            at += x.n;
+        }
+        return k;
+    }
+
+    /// A data stage or an OUT's bytes of `m` bytes from `body`, padded
+    /// with its last byte.
+    fn stage(o: *Out, body: []const u8, m: usize) void {
+        for (0..m) |j| o.byte(if (j < body.len) body[j] else if (body.len > 0) body[body.len - 1] else 0);
+    }
+
+    const out_lens = [_]u16{ 0, 1, 2, 7, 8, 9, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 512, 1024 };
+
+    fn transfers(self: *Mutator, rand: std.Random, data: []const u8, havoc: Havoc) []u8 {
+        var list: [256]Xfer = undefined;
+        const k = xfers(data, &list);
+        var o = Out{ .buf = &self.data };
+        if (k == 0) {
+            // GET_DESCRIPTOR(device), 18 bytes.
+            o.put(&.{ 0x80, 0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00 });
+            o.put(data);
+            return o.slice();
+        }
+        const e = rand.intRangeLessThan(usize, 0, k);
+        const op = rand.intRangeLessThan(u8, 0, 7);
+        for (list[0..k], 0..) |x, i| {
+            const whole = data[x.at..][0..x.n];
+            if (i != e) {
+                o.put(whole);
+                continue;
+            }
+            switch (op) {
+                4 => { // duplicated
+                    o.put(whole);
+                    o.put(whole);
+                    continue;
+                },
+                5 => continue, // dropped
+                6 => { // a bus reset before it
+                    o.byte(0x40);
+                    o.put(whole);
+                    continue;
+                },
+                else => {},
+            }
+            switch (x.kind) {
+                .reset => o.put(whole),
+                .control => {
+                    var su: [8]u8 = whole[1..9].*;
+                    const out_dir = su[0] & 0x80 == 0;
+                    var body = whole[9..];
+                    switch (op) {
+                        // wValue, wIndex or wLength at a boundary value.
+                        0 => {
+                            const f = 2 * rand.intRangeAtMost(usize, 1, 3);
+                            const v = if (f == 6 and out_dir)
+                                out_lens[rand.intRangeLessThan(usize, 0, out_lens.len)]
+                            else
+                                boundary16[rand.intRangeLessThan(usize, 0, boundary16.len)];
+                            std.mem.writeInt(u16, su[f..][0..2], v, .little);
+                        },
+                        1 => su[1] = if (rand.boolean()) rand.int(u8) else su[1] +% (if (rand.boolean()) @as(u8, 1) else 0xff),
+                        // The type or recipient; the direction stays.
+                        2 => su[0] ^= @as(u8, 1) << rand.intRangeLessThan(u3, 0, 7),
+                        // The data stage havocked, wLength following it.
+                        3 => if (out_dir) {
+                            const h = havoc(rand, body, &self.scratch);
+                            body = h[0..@min(h.len, 1024)];
+                            std.mem.writeInt(u16, su[6..8], @intCast(body.len), .little);
+                        } else {
+                            su[6] +%= 1;
+                        },
+                        else => unreachable,
+                    }
+                    o.byte(whole[0]);
+                    o.put(&su);
+                    // Host to device: as many bytes as wLength now says, so
+                    // the entries after this one are read where they are.
+                    if (out_dir) stage(&o, body, std.mem.readInt(u16, su[6..8], .little));
+                },
+                .data => {
+                    const in = whole[0] & 0x80 != 0;
+                    const len = std.mem.readInt(u16, whole[1..3], .little);
+                    const body = whole[3..];
+                    switch (op) {
+                        // An OUT's bytes havocked; an IN's length.
+                        0, 3 => if (!in) {
+                            const h = havoc(rand, body, &self.scratch);
+                            const n = @min(h.len, 1024);
+                            o.byte(whole[0]);
+                            o.int(u16, @intCast(n));
+                            o.put(h[0..n]);
+                        } else {
+                            o.byte(whole[0]);
+                            o.int(u16, boundary16[rand.intRangeLessThan(usize, 0, boundary16.len)]);
+                        },
+                        // Its length: an OUT's bytes cut or padded to it.
+                        1 => {
+                            const m = out_lens[rand.intRangeLessThan(usize, 0, out_lens.len)];
+                            o.byte(whole[0]);
+                            o.int(u16, m);
+                            if (!in) stage(&o, body, m);
+                        },
+                        // Another endpoint, the same direction.
+                        2 => {
+                            o.byte((whole[0] & 0x80) | rand.intRangeAtMost(u8, 1, 15));
+                            o.int(u16, if (in) len else @intCast(body.len));
+                            o.put(body);
+                        },
+                        else => unreachable,
+                    }
+                },
+            }
+        }
+        const last = list[k - 1];
+        o.put(data[@min(last.at + last.n, data.len)..]);
+        return o.slice();
+    }
 };
 
 // -- tests ---------------------------------------------------------------------
@@ -637,4 +889,127 @@ test "the mutator mutates the record that is read: a duplicate name's later reco
         try testing.expectEqual(@as(usize, 4), k);
     }
     try testing.expect(read_changed[0] and read_changed[1]);
+}
+
+test "the mutator: frames and transfers stay entries to their end, every kind of change seen" {
+    const m = try testing.allocator.create(Mutator);
+    defer testing.allocator.destroy(m);
+    var prng = std.Random.DefaultPrng.init(3);
+    const rand = prng.random();
+
+    // Two frames: 20 and 16 bytes.
+    const f_seed = "\x14\x00" ++ "\xff" ** 6 ++ "\x02" ** 6 ++ "\x08\x00" ++ "\x45\x00\x00\x06AB" ++
+        "\x10\x00" ++ "\x02" ** 6 ++ "\x04" ** 6 ++ "\x08\x06" ++ "CD";
+    var cur: [1 << 16]u8 = undefined;
+    var n: usize = f_seed.len;
+    @memcpy(cur[0..n], f_seed);
+    var counts = [_]bool{false} ** 6; // 0..5 frames seen
+    var be_window = false;
+    var long = false;
+    for (0..20000) |_| {
+        const out = m.frames(rand, cur[0..n], testHavoc);
+        var at: usize = 0;
+        var k: usize = 0;
+        while (at < out.len) : (k += 1) {
+            try testing.expect(at + 2 <= out.len);
+            const len = std.mem.readInt(u16, out[at..][0..2], .little);
+            try testing.expect(at + 2 + len <= out.len); // never a cut frame
+            const f = out[at + 2 ..][0..len];
+            if (len >= 18 and f[16] == 0xff and f[17] == 0xff) be_window = true;
+            if (len > 1514) long = true;
+            at += 2 + len;
+        }
+        if (k < counts.len) counts[k] = true;
+        // Keep the walk near the seed's size.
+        if (out.len > 0 and out.len < 4096 and k <= 4) {
+            @memcpy(cur[0..out.len], out);
+            n = out.len;
+        } else {
+            n = f_seed.len;
+            @memcpy(cur[0..n], f_seed);
+        }
+    }
+    try testing.expect(counts[0] and counts[1] and counts[2] and counts[3] and be_window and long);
+
+    // GET_DESCRIPTOR, a class request with a 4-byte data stage, a reset,
+    // an OUT of "ping" on endpoint 2, an IN of 64 on endpoint 1.
+    const t_seed = "\x80\x80\x06\x00\x01\x00\x00\x12\x00" ++ "\x00\x21\x20\x00\x00\x00\x00\x04\x00WXYZ" ++
+        "\x40" ++ "\x02\x04\x00ping" ++ "\x81\x40\x00";
+    n = t_seed.len;
+    @memcpy(cur[0..n], t_seed);
+    var wlen_grew = false;
+    var wlen_shrank = false;
+    var resets = false;
+    var out_changed = false;
+    var ep_changed = false;
+    for (0..20000) |_| {
+        const out = m.transfers(rand, cur[0..n], testHavoc);
+        var list: [256]Mutator.Xfer = undefined;
+        const k = Mutator.xfers(out, &list);
+        // Every byte is some whole entry's: nothing is cut, nothing left over.
+        var total: usize = 0;
+        var reset_count: usize = 0;
+        for (list[0..k]) |x| {
+            total += x.n;
+            const w = out[x.at..][0..x.n];
+            switch (x.kind) {
+                .reset => reset_count += 1,
+                .control => if (w[1] & 0x80 == 0) {
+                    const wl = std.mem.readInt(u16, w[7..9], .little);
+                    try testing.expectEqual(@as(usize, wl), x.n - 9); // the data stage is wLength's
+                    if (w[2] == 0x20 and wl > 4) wlen_grew = true;
+                    if (w[2] == 0x20 and wl < 4) wlen_shrank = true;
+                },
+                .data => if (w[0] & 0x80 == 0) {
+                    try testing.expectEqual(@as(usize, std.mem.readInt(u16, w[1..3], .little)), x.n - 3);
+                    if (w[0] & 0x0f != 2) ep_changed = true;
+                    if (x.n == 7 and !std.mem.eql(u8, w[3..7], "ping")) out_changed = true;
+                },
+            }
+        }
+        try testing.expectEqual(out.len, total);
+        if (reset_count >= 2) resets = true;
+        if (out.len > 0 and out.len < 2048 and k <= 8) {
+            @memcpy(cur[0..out.len], out);
+            n = out.len;
+        } else {
+            n = t_seed.len;
+            @memcpy(cur[0..n], t_seed);
+        }
+    }
+    try testing.expect(wlen_grew and wlen_shrank and resets and out_changed and ep_changed);
+
+    // Through `mutate`: the record keeps its name and kind, the others
+    // their bytes.
+    var seed_buf: [256]u8 = undefined;
+    const seed = build(&.{
+        .{ .name = "eth0", .kind = .frames, .data = f_seed },
+        .{ .name = "", .kind = .bytes, .data = "DEF" },
+        .{ .name = "usb0", .kind = .transfers, .data = t_seed },
+    }, &seed_buf);
+    var buf: [1 << 16]u8 = undefined;
+    var changed = [_]bool{false} ** 3;
+    for (0..500) |_| {
+        const out = m.mutate(rand, seed, &buf, testHavoc);
+        var it = iterate(out);
+        var differ: usize = 0;
+        for ([_][]const u8{ "eth0", "", "usb0" }, [_]Kind{ .frames, .bytes, .transfers }, 0..) |name, kind, i| {
+            const r = it.next().?;
+            try testing.expectEqualStrings(name, r.name);
+            try testing.expectEqual(kind, r.kind);
+            if (!std.mem.eql(u8, r.data, iterateNth(seed, i).data)) {
+                differ += 1;
+                changed[i] = true;
+            }
+        }
+        try testing.expect(it.next() == null);
+        try testing.expect(differ <= 1);
+    }
+    try testing.expect(changed[0] and changed[1] and changed[2]);
+}
+
+fn iterateNth(input: []const u8, n: usize) Record {
+    var it = iterate(input);
+    for (0..n) |_| _ = it.next();
+    return it.next().?;
 }
