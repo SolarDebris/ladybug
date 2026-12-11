@@ -20,7 +20,12 @@ instrumentation, the debugger stub, image formats and the firmware tests
   corpus        tracecheck.py --corpus: every run trace_corpus.txt lists is
                  built and no other exists -- the floor for the checks
                  below that walk the corpus (PLAN.md M32 BUG-1)
+  tracecheck     tracecheck.py --self-test: --compare's verdicts on
+                 made-up runs -- a run missing from the reference record
+                 fails, as one that differs (PLAN.md M33 FT-13)
   trace          tracecheck.py: every corpus run's trace against a reference
+                 record (a run the record lacks fails; percommit.py
+                 records the reference again when a built run is missing)
   trace-opt1     ... with --opt-after 1 (optimise every block at once)
   trace-defer    ... with --defer (deferred global writes)
   determinism    tracecheck.py --determinism: the same run twice, bit for bit
@@ -85,6 +90,7 @@ CHECKS = [
     C("fmt", ["zig", "fmt", "--check", "{src}/src", "{src}/build.zig"], script=False, est=3),
     C("proc", [f"{HERE}/proc.py", "--self-test"], est=3),
     C("corpus", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--corpus"], est=2),
+    C("tracecheck", [f"{HERE}/tracecheck.py", "--ladybug", "{lb}", "--self-test"], est=1),
     C("trace", TRACE, est=130),
     C("trace-opt1", TRACE + ["--flags=--opt-after 1"], est=155),
     C("trace-defer", TRACE + ["--flags=--defer"], est=130),
@@ -125,7 +131,7 @@ CHECKS = [
       est=90),
 ]
 
-QUICK_TIER = ("unit", "fmt", "corpus", "trace", "determinism", "snapshot")
+QUICK_TIER = ("unit", "fmt", "corpus", "tracecheck", "trace", "determinism", "snapshot")
 
 # --quick: extra arguments that narrow the slow checks. The runs named here
 # cover every trace formatter and plugin kind -- v6m, dspvfp (FP registers in

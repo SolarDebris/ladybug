@@ -50,23 +50,28 @@ a booted system, CmpLog, the sanitizers and crash triage (PLAN.md M31 ST-6).
                  (S3) each win_* as --sym-target from the zero seed,
                  reached by the generational search alone (the CRC's not
                  by the enumeration: exit 5), every query counted, none
-                 sat+missed or failed, the reaching input alone reaching it
+                 sat+missed or failed, the reaching input alone reaching it;
+                 (S4) --sym-mmio on sym_mmio.c's waits and sym_line.c's
+                 line reader (no wait: both its targets reached)
   sym-z3         sym_check.py --z3: the same with z3 as the solver, all
                  three answered, CRC included, and all three targets
                  reached by the search, z3 answering a run's queries in
                  one process (skipped without z3 on the PATH or
                  $LADYBUG_SMT)
-  sym-p2im       sym_check.py --p2im (ReleaseFast): Fuzzware's own
+  sym-p2im       sym_check.py --p2im (ReleaseFast): Fuzzware's own 66
                  targets (groundtruth.csv) on its 46 P2IM unit-test images,
-                 pinned by sym_p2im.sha256, each searched by --sym-flip
-                 from two seeds on an "unmapped": "fuzz" machine from its
-                 config.yml; every case reached is confirmed by its input's
-                 own instruction trace, and the 32 recorded must be;
-                 every flip's outcome counted, a sat answer that misses
-                 or a failed query a failure; K64F-RIOT-GPIO_INT's
+                 pinned by sym_p2im.sha256, each a --sym-target search
+                 with --sym-mmio (S3, S4) from the all-0x00 seed, then the
+                 all-0xff one, on an "unmapped": "fuzz" machine from its
+                 config.yml (regions in 4 KiB pages, as Fuzzware maps
+                 them); every case reached is confirmed by its input's own
+                 instruction trace with its models, and the 41 recorded
+                 must be; every query's outcome counted, a sat answer that
+                 misses or a failed query a failure; K64F-RIOT-GPIO_INT's
                  bit-band input attributed (skipped without
-                 firmware/fetch.sh's Fuzzware tree or llvm-nm)
-  sym-p2im-z3    the same with z3 answering the flips (skipped without z3)
+                 firmware/fetch.sh's Fuzzware tree or llvm-nm; ~20 min)
+  sym-p2im-z3    the same with z3 answering the queries, 42 recorded
+                 (skipped without z3; ~20 min)
 """
 
 from . import C, HERE
@@ -78,8 +83,9 @@ CHECKS = [
     C("fuzz-bus", [f"{HERE}/fuzz_bus_check.py", "--ladybug", "{lb}"], est=30),
     C("sym", [f"{HERE}/sym_check.py", "--ladybug", "{lb}"], est=20),
     C("sym-z3", [f"{HERE}/sym_check.py", "--ladybug", "{lb}", "--z3"], est=20),
-    C("sym-p2im", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im"], est=70),
-    C("sym-p2im-z3", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im", "--z3"], est=70),
+    # Measured on ReleaseFast (S4): ~1180 s and ~1153 s.
+    C("sym-p2im", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im"], est=1180),
+    C("sym-p2im-z3", [f"{HERE}/sym_check.py", "--ladybug", "{fast}", "--p2im", "--z3"], est=1155),
 ]
 
 QUICK_TIER = ()

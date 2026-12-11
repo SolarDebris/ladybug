@@ -10,8 +10,11 @@ compares a later build against that record:
   tracecheck.py --ladybug L --compare base.json    at each later commit
   tracecheck.py --ladybug L --determinism          fuzz replays, N times each
   tracecheck.py ... --flags "--opt-after 1"        extra `emu` options for every run
+  tracecheck.py --ladybug L --self-test            --compare's verdicts on made-up runs
 
-On a mismatch it names the run and, when --ref-ladybug is given (the
+A run the record lacks fails --compare (percommit.py records the
+reference again when a built run is missing from it). On a mismatch it
+names the run and, when --ref-ladybug is given (the
 baseline binary), diffs the two traces and prints the first diverging
 instruction.
 
@@ -202,6 +205,8 @@ def main(argv=None) -> int:
     g.add_argument("--determinism", action="store_true")
     g.add_argument("--corpus", action="store_true",
                    help="check that every run trace_corpus.txt lists exists and is built, and no other")
+    g.add_argument("--self-test", action="store_true",
+                   help="check --compare's verdicts on made-up runs (a run missing from the record fails)")
     ap.add_argument("--ref-ladybug", help="baseline binary, to locate the first diverging instruction")
     ap.add_argument("--repeat", type=int, default=5, help="--determinism: runs per replay")
     ap.add_argument("--only", help="substring filter on run names")
@@ -213,6 +218,8 @@ def main(argv=None) -> int:
     lb = os.path.abspath(a.ladybug)
     if a.corpus:
         return corpus_check()
+    if a.self_test:
+        return self_test()
     ws = [w for w in runs() if (not a.only or a.only in w["name"]) and os.path.exists(w["image"])]
 
     if a.determinism:
@@ -238,12 +245,22 @@ def main(argv=None) -> int:
         return 0
 
     base = json.load(open(a.compare))["runs"]
-    same = diff = 0
+    return compare(lb, ws, base, os.path.abspath(a.ref_ladybug) if a.ref_ladybug else None)
+
+
+def compare(lb, ws, base, ref_lb=None, runner=None):
+    """Each run of `ws` against its record in `base`. A run the record
+    does not have is a failure, not a pass left out of the count: its
+    trace was compared with nothing (percommit.py records the reference
+    again when a built run is missing from it)."""
+    runner = runner or run_one
+    same = diff = missing = 0
     for w in ws:
         if w["name"] not in base:
-            print(f"{w['name']:<40} (not in baseline)")
+            missing += 1
+            print(f"{w['name']:<40} NOT IN THE REFERENCE RECORD: nothing to compare its trace with")
             continue
-        r, b = run_one(lb, w), base[w["name"]]
+        r, b = runner(lb, w), base[w["name"]]
         if r == b:
             same += 1
             continue
@@ -251,14 +268,46 @@ def main(argv=None) -> int:
         what = [k for k in ("trace", "console", "stop") if r[k] != b[k]]
         print(f"{w['name']:<40} DIFFERS in {', '.join(what)}: insns {b['insns']} -> {r['insns']}; "
               f"stop {b['stop']!r} -> {r['stop']!r}")
-        if "trace" in what and a.ref_ladybug:
-            fd = first_divergence(os.path.abspath(a.ref_ladybug), lb, w)
+        if "trace" in what and ref_lb:
+            fd = first_divergence(ref_lb, lb, w)
             if fd:
                 print(f"    first diverging instruction #{fd[0]}:\n      base {fd[1]}\n      now  {fd[2]}")
             else:
                 print("    traces agree on their common prefix; one is longer")
-    print(f"{same} identical, {diff} differ (of {same + diff})")
-    return 1 if diff else 0
+    print(f"{same} identical, {diff} differ" + (f", {missing} not in the reference record" if missing else "")
+          + f" (of {same + diff + missing})")
+    return 1 if diff or missing else 0
+
+
+def self_test() -> int:
+    """compare() on made-up runs: a record with every run passes, one
+    that differs fails, and so does one with a run removed from it."""
+    ws = [dict(name=n) for n in ("a", "b", "c")]
+    got = {n: dict(trace=n * 4, insns=1, console="", stop="stop: halt") for n in "abc"}
+
+    def runner(lb, w):
+        return dict(got[w["name"]])
+    cases = []
+
+    def case(name, ok):
+        cases.append(ok)
+        print(f"  {'ok  ' if ok else 'FAIL'} {name}")
+    import contextlib
+    import io
+    for name, base, want in (("every run recorded and the same: passes", dict(got), 0),
+                             ("a run that differs: fails", {**got, "b": {**got["b"], "trace": "x"}}, 1),
+                             ("a run removed from the record: fails", {k: got[k] for k in "ac"}, 1)):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = compare("lb", ws, base, runner=runner)
+        case(f"{name} ({out.getvalue().strip().splitlines()[-1]})", rc == want)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        compare("lb", ws, {k: got[k] for k in "ac"}, runner=runner)
+    case("the removed run is named", "b " in out.getvalue() and "NOT IN THE REFERENCE RECORD" in out.getvalue())
+    bad = cases.count(False)
+    print(f"tracecheck self-test: {len(cases) - bad} passed, {bad} failed")
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":
