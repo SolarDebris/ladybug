@@ -52,11 +52,13 @@ pub const LongFs = struct {
 };
 
 /// Why a translation failed, as the fault registers want it: a short-
-/// format FS with its domain, or (`long`) a long-format STATUS.
+/// format FS with its domain, or (`long`) a long-format STATUS; and, on
+/// ARMv8-R, whether EL2's MPU refused it as stage 2 (taken to Hyp mode).
 pub const Fault = struct {
     fs: u6,
     domain: u4 = 0,
     long: bool = false,
+    stage2: bool = false,
 };
 
 /// The registers the walk reads. Passed in rather than reached for, so the

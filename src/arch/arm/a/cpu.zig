@@ -305,7 +305,33 @@ pub const Cp15 = extern struct {
     /// ARMv8-R: the PMSAv8-32 MPUs of EL1 and EL2, and EL2's registers.
     mpu8: pmsa8_mod.Mpu = .{},
     hyp: Hyp = .{},
+    pmu: Pmu = .{},
 };
+
+/// ARMv8-R's performance monitors as QEMU's Cortex-R52 has them
+/// (cpregs-pmu.c): no event counters (PMCR.N 0), so of each counter mask
+/// only the cycle counter's bit 31 (`PMU_C`). The registers are kept as
+/// QEMU keeps them; the cycle counter does not count (QEMU's counts host
+/// time, which no trace can match: PLAN.md M33 FT-2's notes).
+pub const Pmu = extern struct {
+    pmcr: u32 = 0,
+    /// PMCNTENSET/CLR, PMOVSR/PMOVSSET, PMINTENSET/CLR.
+    cnten: u32 = 0,
+    ovs: u32 = 0,
+    inten: u32 = 0,
+    selr: u32 = 0,
+    userenr: u32 = 0,
+    /// PMCCFILTR_EL0 (its M bit too, which AArch32's view hides).
+    ccfiltr: u32 = 0,
+    ccntr: u64 = 0,
+};
+
+/// pmu_counter_mask with no event counters: the cycle counter's bit.
+const PMU_C: u32 = 1 << 31;
+/// PMCR's bits a write keeps (PMCR_WRITABLE_MASK: LP, LC, DP, X, D, E).
+const PMCR_WRITABLE: u32 = 0xf9;
+const PMCCFILTR: u32 = 0xf800_0000;
+const PMCCFILTR_M: u32 = 1 << 26;
 
 /// EL2's AArch32 registers on a core with Hyp mode (the Cortex-R52), as
 /// QEMU keeps them: what an access traps or routes by is read from them,
@@ -343,6 +369,9 @@ pub const Hyp = extern struct {
     vtcr: u32 = 0,
     hc2: u32 = 0,
     fcseidr: u32 = 0,
+    /// HTTBR and VTTBR (MCRR/MRRC opc1 4 and 6, c2), likewise.
+    httbr: u64 = 0,
+    vttbr: u64 = 0,
 };
 
 /// HCR's bits the core acts on.
@@ -445,10 +474,11 @@ pub const Cpu = struct {
     /// The translation cache (ARMv7-A). Not snapshotted: it caches what
     /// the tables say, and a restore flushes it.
     mmu_tlb: mmu_mod.Tlb = .{},
-    /// What the last failed translation was, for DFSR/IFSR.
+    /// What the last failed translation was, for DFSR/IFSR (and on
+    /// ARMv8-R which stage refused it). Read only for a fault that is a
+    /// translation's (`error.Translation`): an alignment fault is raised
+    /// before any lookup, so what is here then is another access's.
     mmu_fault: mmu_mod.Fault = .{ .fs = 0 },
-    /// ARMv8-R: the last refusal was EL2's MPU as stage 2 (taken to Hyp).
-    s2_fault: bool = false,
     vic: ?*vic_mod.Vic = null,
     gic: ?*gic_mod.Gic = null,
     stop: ?Stop = null,
@@ -538,7 +568,6 @@ pub const Cpu = struct {
             // `Core`): the fault a translation failed with, the stop, the
             // redirect, an exception's timing.
             "mmu_fault",
-            "s2_fault",
             "stop",
             "redirect",
             "exc_timed",
@@ -1281,7 +1310,7 @@ pub const Cpu = struct {
             return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
         }
         self.state.r[15] = at;
-        if (self.cfg.model.el2 and (self.s2_fault or self.curMode() == MODE_HYP)) {
+        if (self.cfg.model.el2 and (self.stage2(f) or self.curMode() == MODE_HYP)) {
             self.hypAbort(f);
             return null;
         }
@@ -1328,19 +1357,27 @@ pub const Cpu = struct {
         self.cp15.dfar = @truncate(f.va);
     }
 
-    /// An abort taken to Hyp mode (arm_deliver_fault with target EL2): one
-    /// of Hyp mode's own (EC 0x21/0x25, "same EL"), or a stage-2 refusal of
-    /// an EL1/EL0 access (EC 0x20/0x24, HPFAR the address's page << 4 --
-    /// the IPA is the address: stage 1 is an MPU). The status is the long
-    /// format's; a stage-2 data abort of a single load or store without
-    /// writeback carries its instruction syndrome (`dataIss`).
+    /// Was the fault `f` a refusal by EL2's MPU as stage 2? A property of
+    /// the fault itself: only a translation fault has a stage, and its
+    /// lookup has just said which (`pmsa8Translate`).
+    fn stage2(self: *const Cpu, f: emu.engine.MemFault) bool {
+        return f.err == error.Translation and self.mmu_fault.stage2;
+    }
+
+    /// An abort taken to Hyp mode (arm_deliver_fault with target EL2):
+    /// EC 0x21/0x25 ("same EL") when raised in Hyp mode, 0x20/0x24 from
+    /// below -- the current level, as QEMU's, so Hyp mode's LDRT refused
+    /// by stage 2 is 0x25. A stage-2 refusal sets HPFAR (the address's
+    /// page << 4: the IPA is the address, stage 1 being an MPU). The
+    /// status is the long format's; a stage-2 data abort of a single load
+    /// or store without writeback carries its instruction syndrome
+    /// (`dataIss`).
     fn hypAbort(self: *Cpu, f: emu.engine.MemFault) void {
         const h = &self.cp15.hyp;
         const at: u32 = @truncate(f.pc);
         const va: u32 = @truncate(f.va);
-        const s2 = self.s2_fault;
-        self.s2_fault = false;
-        const same: u32 = @intFromBool(!s2);
+        const s2 = self.stage2(f);
+        const same: u32 = @intFromBool(self.curMode() == MODE_HYP);
         const fsc: u32 = switch (f.err) {
             error.Translation => self.mmu_fault.fs,
             error.Unaligned => mmu_mod.LongFs.alignment,
@@ -2127,6 +2164,7 @@ pub const Cpu = struct {
         const enc: u32 = @truncate(args[0]);
         const at: u32 = @truncate(args[1]);
         if ((enc >> 16) & 0xf != 15 or !self.cfg.model.arch.atLeast(.v7a)) return self.undefAt(at);
+        if (self.cfg.model.pmsa8 and !r52Elsewhere64(enc)) return self.r52Cp64(enc, null) orelse self.undefAt(at);
         if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, false)) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
@@ -2155,6 +2193,7 @@ pub const Cpu = struct {
         const v = args[1];
         const at: u32 = @truncate(args[2]);
         if ((enc >> 16) & 0xf != 15 or !self.cfg.model.arch.atLeast(.v7a)) return self.undefAt(at);
+        if (self.cfg.model.pmsa8 and !r52Elsewhere64(enc)) return if (self.r52Cp64(enc, v) != null) 0 else self.undefAt(at);
         if (self.curMode() == MODE_USR and !self.pl0Timer64(enc, true)) return self.undefAt(at);
         const op1 = (enc >> 12) & 0xf;
         const crm = enc & 0xf;
@@ -2612,41 +2651,42 @@ pub const Cpu = struct {
 
     // -- ARMv8-R's MPUs (PMSAv8-32; PLAN.md M33 FT-2 stage 3) ----------------
 
-    /// The permissions an access gets from the MPUs of its regime (QEMU's
+    /// What the MPUs of an access's regime answer: allowed, or which stage
+    /// refused it.
+    const Pmsa8Answer = enum { allowed, stage1, stage2 };
+
+    /// The answer an access gets from the MPUs of its regime (QEMU's
     /// get_phys_addr_pmsav8, and get_phys_addr_twostage under HCR.VM or
-    /// DC), or null with `s2_fault` saying which stage refused. Hyp mode
-    /// is EL2's MPU under HSCTLR; EL1 and User mode the EL1 MPU under
-    /// SCTLR (off with SCTLR.M clear or HCR.DC), then EL2's as stage 2. An
-    /// unprivileged access (LDRT) is User mode's, from Hyp mode too
-    /// (get_a32_user_mem_index).
-    fn pmsa8Lookup(self: *Cpu, addr: u32, need: u3, unpriv: bool) bool {
+    /// DC). Hyp mode is EL2's MPU under HSCTLR; EL1 and User mode the EL1
+    /// MPU under SCTLR (off with SCTLR.M clear or HCR.DC), then EL2's as
+    /// stage 2. An unprivileged access (LDRT) is User mode's, from Hyp
+    /// mode too (get_a32_user_mem_index). No state is changed.
+    fn pmsa8Lookup(self: *const Cpu, addr: u32, need: u3, unpriv: bool) Pmsa8Answer {
         const m = &self.cp15.mpu8;
         const h = &self.cp15.hyp;
         const regions = self.cfg.model.pmsa;
         const hregions = self.cfg.model.hregions;
-        self.s2_fault = false;
         const cur = self.curMode();
         if (cur == MODE_HYP and !unpriv) {
             const p = m.lookup(hregions, .el2, addr, h.hsctlr, h.hsctlr & pmsa8_mod.SCTLR_M == 0, false) orelse 0;
-            return p & need != 0;
+            return if (p & need != 0) .allowed else .stage1;
         }
         const user = cur == MODE_USR or unpriv;
         const s1off = self.sctlr & pmsa8_mod.SCTLR_M == 0 or h.hcr & HCR_DC != 0;
         const p1 = m.lookup(regions, .el10, addr, self.sctlr, s1off, user) orelse 0;
-        if (p1 & need == 0) return false;
-        if (h.hcr & (HCR_VM | HCR_DC) == 0) return true;
+        if (p1 & need == 0) return .stage1;
+        if (h.hcr & (HCR_VM | HCR_DC) == 0) return .allowed;
         const p2 = m.lookup(hregions, .stage2, addr, h.hsctlr, false, false) orelse 0;
-        if (p2 & need != 0) return true;
-        self.s2_fault = true;
-        return false;
+        return if (p2 & need != 0) .allowed else .stage2;
     }
 
     /// `Mmu.translate`: allowed, or a level-0 permission fault (the only
-    /// fault QEMU's PMSAv8 reports).
+    /// fault QEMU's PMSAv8 reports) of the stage that refused it.
     fn pmsa8Translate(ctx: *anyopaque, va: u64, kind: emu.space.AccessKind, unpriv: bool) emu.space.AccessError!u64 {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
-        if (self.pmsa8Lookup(@truncate(va), pmsaNeed(kind), unpriv)) return va;
-        self.mmu_fault = .{ .fs = @intCast(pmsa8_mod.FS_PERMISSION) };
+        const a = self.pmsa8Lookup(@truncate(va), pmsaNeed(kind), unpriv);
+        if (a == .allowed) return va;
+        self.mmu_fault = .{ .fs = @intCast(pmsa8_mod.FS_PERMISSION), .stage2 = a == .stage2 };
         return error.Translation;
     }
 
@@ -2664,9 +2704,7 @@ pub const Cpu = struct {
             if (!m.uniform(self.cfg.model.pmsa, .el10, a)) return null;
             if (self.cp15.hyp.hcr & (HCR_VM | HCR_DC) != 0 and !m.uniform(self.cfg.model.hregions, .stage2, a)) return null;
         }
-        const ok = self.pmsa8Lookup(a, pmsaNeed(kind), false);
-        self.s2_fault = false;
-        return if (ok) page else null;
+        return if (self.pmsa8Lookup(a, pmsaNeed(kind), false) == .allowed) page else null;
     }
 
     /// What the MPU answers may have changed (QEMU's tlb_flush): the fast
@@ -2782,6 +2820,112 @@ pub const Cpu = struct {
         };
     }
 
+    /// The R52's 64-bit registers left to the A profile's MRRC/MCRR: CRm
+    /// 12 (the GIC's SGI registers) and 14 (the generic timer's), stage
+    /// C's (PLAN.md M33 FT-2).
+    fn r52Elsewhere64(enc: u32) bool {
+        return enc & 0xf == 12 or enc & 0xf == 14;
+    }
+
+    /// A Cortex-R52's MRRC (`write` null) or MCRR of `write`: the value
+    /// read (0 for a write), or null for UNDEFINED -- QEMU's 64-bit
+    /// registers, as tests/firmware/arch/r52's t_cp15 reads them: TTBR0,
+    /// TTBR1, PAR and CPUACTLR at EL1 (stored, but CPUACTLR, a constant 0),
+    /// HTTBR and VTTBR in Hyp mode alone, PMCCNTR as the PMU's rules.
+    fn r52Cp64(self: *Cpu, enc: u32, write: ?u64) ?u64 {
+        const c = &self.cp15;
+        const el = self.curEl();
+        const r: *u64 = switch (r52Key((enc >> 12) & 0xf, 0, enc & 0xf, 0)) {
+            0x0020 => &c.ttbr0,
+            0x1020 => &c.ttbr1,
+            0x0070 => &c.par,
+            0x0090 => {
+                if (el == 0 and !self.pmuEl0(0x09d0, write != null)) return null;
+                if (write) |v| c.pmu.ccntr = v;
+                return if (write == null) c.pmu.ccntr else 0;
+            },
+            0x00f0 => return if (el == 0) null else 0, // CPUACTLR
+            0x4020 => &c.hyp.httbr,
+            0x6020 => &c.hyp.vttbr,
+            else => return null,
+        };
+        if (el == 0 or ((enc >> 12) & 0xf >= 4 and el != 2)) return null;
+        if (write) |v| {
+            r.* = v;
+            return 0;
+        }
+        return r.*;
+    }
+
+    /// May User mode reach this performance monitors register (QEMU's
+    /// pmreg_access and its variants)? PMUSERENR.EN opens them all but
+    /// PMINTENSET/CLR (EL1's alone) and PMUSERENR itself (always readable,
+    /// never writable); ER opens PMSELR and reading PMXEVCNTR, CR reading
+    /// PMCCNTR, SW writing PMSWINC. HDCR's trap bits are not acted on.
+    fn pmuEl0(self: *const Cpu, k: u16, write: bool) bool {
+        const u = self.cp15.pmu.userenr;
+        if (k == 0x09e0) return !write;
+        if (k == 0x09e1 or k == 0x09e2) return false;
+        if (u & 1 != 0) return true;
+        return switch (k) {
+            0x09c4 => write and u & 2 != 0,
+            0x09c5 => u & 8 != 0,
+            0x09d0 => !write and u & 4 != 0,
+            0x09d2 => !write and u & 8 != 0,
+            else => false,
+        };
+    }
+
+    /// Is this a performance monitors register (c9, c12-c14; PMCCFILTR)?
+    fn pmuReg(k: u16) bool {
+        return (k >= 0x09c0 and k <= 0x09c7) or (k >= 0x09d0 and k <= 0x09d2) or (k >= 0x09e0 and k <= 0x09e3) or k == 0x0ef7;
+    }
+
+    /// A PMU register's read (as QEMU's readfns): PMCR's N from EL1 or
+    /// User mode is HDCR.HPMN (pmcr_read, EL2 being enabled); PMXEVTYPER
+    /// with PMSELR.SEL 31 is PMCCFILTR_EL0 whole; no event counter.
+    fn pmuRead(self: *const Cpu, k: u16) u32 {
+        const p = &self.cp15.pmu;
+        return switch (k) {
+            0x09c0 => p.pmcr | if (self.curEl() <= 1) (self.cp15.hyp.hdcr & 0x1f) << 11 else 0,
+            0x09c1, 0x09c2 => p.cnten,
+            0x09c3, 0x09e3 => p.ovs,
+            0x09c5 => p.selr,
+            0x09d0 => @truncate(p.ccntr),
+            0x09d1 => if (p.selr == 31) p.ccfiltr else 0,
+            0x09e0 => p.userenr,
+            0x09e1, 0x09e2 => p.inten,
+            0x0ef7 => p.ccfiltr & PMCCFILTR,
+            else => 0, // PMCEID0/1, PMXEVCNTR
+        };
+    }
+
+    /// ... and its write (QEMU's writefns): PMCR.C zeroes the cycle
+    /// counter, the set/clear pairs, PMCCNTR's low word.
+    fn pmuWrite(self: *Cpu, k: u16, v: u32) void {
+        const p = &self.cp15.pmu;
+        switch (k) {
+            0x09c0 => {
+                if (v & 4 != 0) p.ccntr = 0;
+                p.pmcr = (p.pmcr & ~PMCR_WRITABLE) | (v & PMCR_WRITABLE);
+            },
+            0x09c1 => p.cnten |= v & PMU_C,
+            0x09c2 => p.cnten &= ~(v & PMU_C),
+            0x09c3 => p.ovs &= ~(v & PMU_C),
+            0x09e3 => p.ovs |= v & PMU_C,
+            0x09c5 => p.selr = v & 0x1f,
+            0x09d0 => p.ccntr = (p.ccntr & ~@as(u64, 0xffff_ffff)) | v,
+            0x09d1 => if (p.selr == 31) {
+                p.ccfiltr = v & (PMCCFILTR | PMCCFILTR_M);
+            },
+            0x09e0 => p.userenr = v & 0xf,
+            0x09e1 => p.inten |= v & PMU_C,
+            0x09e2 => p.inten &= ~(v & PMU_C),
+            0x0ef7 => p.ccfiltr = (p.ccfiltr & PMCCFILTR_M) | (v & PMCCFILTR),
+            else => {}, // PMSWINC, PMXEVCNTR: no event counters
+        }
+    }
+
     /// A Cortex-R52's CP15 register by opc1, CRn, CRm and opc2 as hex
     /// digits.
     fn r52Key(op1: u32, crn: u32, crm: u32, op2: u32) u16 {
@@ -2797,6 +2941,7 @@ pub const Cpu = struct {
         const el = self.curEl();
         if ((op1 == 4 and k != 0x4f00) or k == 0x0c01 or (k >= 0x0784 and k <= 0x0787)) return el == 2;
         if (el != 0) return true;
+        if (pmuReg(k)) return self.pmuEl0(k, write);
         return switch (k) {
             0x0d02 => true,
             0x0d03 => !write,
@@ -2813,9 +2958,9 @@ pub const Cpu = struct {
 
     /// A Cortex-R52's CP15 read (null: UNDEFINED), as QEMU 11's tables
     /// have it -- every encoding tests/firmware/arch/r52's t_cp15 scans.
-    /// The generic timer is the A profile's; the performance monitors read
-    /// as zero (QEMU's PMU has no event counters here, and its cycle
-    /// counter is off until PMCR.E: PLAN.md M33 FT-2's notes).
+    /// The generic timer is the A profile's; the performance monitors as
+    /// QEMU keeps them (`Pmu`: no event counters, and the cycle counter
+    /// does not count -- PLAN.md M33 FT-2's notes).
     fn r52CpRead(self: *Cpu, op1: u32, crn: u32, crm: u32, op2: u32) ?u32 {
         const c = &self.cp15;
         const h = &c.hyp;
@@ -2862,7 +3007,7 @@ pub const Cpu = struct {
             0x0631 => c.mpu8.selected(false, true).*,
             0x0740 => @truncate(c.par),
             0x0910, 0x0911, 0x0912 => 0, // the TCM region registers
-            0x09c0...0x09c3, 0x09c5...0x09c7, 0x09d0...0x09d2, 0x09e0...0x09e3, 0x0ef7 => 0, // the PMU
+            0x09c0...0x09c3, 0x09c5...0x09c7, 0x09d0...0x09d2, 0x09e0...0x09e3, 0x0ef7 => self.pmuRead(k),
             0x0a20 => c.mair0,
             0x0a21 => c.mair1,
             0x0a30, 0x0a31 => 0, // AMAIR0, AMAIR1
@@ -3046,11 +3191,12 @@ pub const Cpu = struct {
             0x4c00 => h.hvbar = v & ~@as(u32, 0x1f),
             0x4d02 => h.htpidr = v,
             // RAZ/WI: auxiliary control and fault status, the TCM regions,
-            // the PMU, the IMPLEMENTATION DEFINED ones; and the operations
+            // the IMPLEMENTATION DEFINED ones; and the operations
             // -- caches, branch predictors, barriers, TLBs (nothing to
             // keep), address translation (PLAN.md M33 FT-2's notes).
             0x0101, 0x0103, 0x0510, 0x0511, 0x0601, 0x0610, 0x0612, 0x0614, 0x0620 => {},
-            0x0910...0x0912, 0x09c0...0x09c5, 0x09d0...0x09d2, 0x09e0...0x09e3, 0x0ef7 => {},
+            0x09c0...0x09c5, 0x09d0...0x09d2, 0x09e0...0x09e3, 0x0ef7 => self.pmuWrite(k, v),
+            0x0910...0x0912 => {},
             0x0a30, 0x0a31, 0x0b00, 0x0f00, 0x0f01, 0x1910...0x1912, 0x1f31, 0x1f32, 0x1f34 => {},
             0x2f00, 0x2f01, 0x2f10, 0x2f11, 0x2f20, 0x2f21, 0x2f30, 0x2f31 => {},
             0x4101, 0x4103, 0x4117, 0x4510, 0x4511, 0x4a30, 0x4a31 => {},
@@ -3521,6 +3667,42 @@ test "the Cortex-R5F: QEMU's IDs and resets, and every access through its PMSAv7
     // ATS1CPR into PAR: the page and NS.
     try std.testing.expect(c.pmsaCpWrite(0, 7, 8, 0, 0x1234));
     try std.testing.expectEqual(@as(?u32, 0x1200), c.pmsaCpRead(0, 7, 4, 0));
+}
+
+test "the Cortex-R52: a fault's level is the fault's own -- an alignment fault after a stage-2 refusal is EL1's, Hyp's LDRT refused by stage 2 is EC 0x25 (PLAN.md M33 FT-2)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").? });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    const mmu = space.mmu.?;
+    // SVC mode, EL1's MPU off, HCR.VM with no EL2 region: stage 2 refuses
+    // everything -- here a fetch, as lifting a block asks.
+    c.setMode(MODE_SVC);
+    c.cp15.hyp.hcr = HCR_VM;
+    try std.testing.expectError(error.Translation, mmu.translate(mmu.ctx, 0x2800_2040, .fetch, false));
+    try std.testing.expect(c.mmu_fault.stage2);
+    // Then an unaligned load (checked before any lookup): EL1's data
+    // abort, DFSR the long format's alignment fault, not Hyp's.
+    _ = c.onMemFault(.{ .kind = .read, .va = 0x2800_0001, .pa = null, .pc = 0x2800_2030, .err = error.Unaligned });
+    try std.testing.expectEqual(MODE_ABT, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x221), c.cp15.dfsr);
+    try std.testing.expectEqual(@as(u32, 0), c.cp15.hyp.hsr);
+    // A stage-2 refusal from SVC mode: Hyp, EC 0x24 (from below).
+    c.setMode(MODE_SVC);
+    try std.testing.expectError(error.Translation, mmu.translate(mmu.ctx, 0x2800_8000, .read, false));
+    _ = c.onMemFault(.{ .kind = .read, .va = 0x2800_8000, .pa = null, .pc = 0x2000_0100, .err = error.Translation });
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x24), c.cp15.hyp.hsr >> 26);
+    // In Hyp mode, LDRT (User's regime, so stage 2 applies) refused by
+    // stage 2: Hyp's own abort, EC 0x25, HPFAR set.
+    c.cp15.hyp.hpfar = 0;
+    try std.testing.expectError(error.Translation, mmu.translate(mmu.ctx, 0x2800_9000, .read, true));
+    try std.testing.expect(c.mmu_fault.stage2);
+    _ = c.onMemFault(.{ .kind = .read, .va = 0x2800_9000, .pa = null, .pc = 0x2000_0200, .err = error.Translation });
+    try std.testing.expectEqual(@as(u32, 0x9600_000c), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u32, 0x0028_0090), c.cp15.hyp.hpfar);
 }
 
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
