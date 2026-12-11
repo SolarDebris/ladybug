@@ -12,7 +12,10 @@ two MPS2-AN385s (the lwIP echo client and server) and link-can's two
 STM32F407s -- the pair runs once uncut, then for three set times T, each
 taken from the uncut run where something is in flight (a byte on a UART's
 wire, a frame on the Ethernet line or the CAN bus; the first and third
-moved to the next boundary, the second as it is, off the slice's grid):
+moved to the next boundary, the second as it is, off the slice's grid),
+and for three more in the run's last slice (its start + 1, its middle, its
+end - 1: where a member that stops in it has stopped and the set has not
+yet seen it -- `cut` only):
 
   cut       the run to T with `--max-time T --snapshot-out F`, then
             `--restore F` to the uncut run's end: per member the saved
@@ -193,6 +196,9 @@ def part_pair(lb, work, pair: Pair):
     if cuts[1] % q == 0:
         cuts[1] += 1
     check(cuts[0] < cuts[1] < cuts[2] < end, f"three cuts in the traffic, the second off the {q} ns grid: {cuts} of {end} ns")
+    # ... and in the last slice: a member that stops there has stopped by
+    # the cut, and the set must still end at its boundary, not at the cut.
+    cuts += [end - q + 1, end - q // 2, end - 1]
     full = (fjs, fd)
     snaps = []
     for i, t in enumerate(cuts):
@@ -208,6 +214,9 @@ def part_pair(lb, work, pair: Pair):
                      f"cut {i}: restored (exit {r2.returncode}) {r2.stderr.decode()[-300:]}"):
             continue
         same_outputs(pair, f"cut at {t}", full, (js2, d2), [d1, d2])
+        if i >= 3:
+            # (--snapshot-at these is the end's own boundary: nothing new.)
+            continue
         # Taking the snapshot on the way changes nothing.
         at = os.path.join(work, f"{pair.name}-at{i}.lblink")
         r3, js3, d3 = pair.run(lb, work, f"at{i}", "--snapshot-at", str(t), "--snapshot-out", at)
@@ -225,6 +234,14 @@ def part_pair(lb, work, pair: Pair):
                  f"twice: restored at {cuts[0]}, saved at {cuts[2]}, restored ({ra.returncode}, {rb.returncode}) "
                  f"{ra.stderr.decode()[-150:]} {rb.stderr.decode()[-150:]}"):
             same_outputs(pair, "twice", full, (jsb, db), [os.path.join(work, f"{pair.name}-save0"), da, db])
+        # ... and both in the last slice.
+        late = os.path.join(work, f"{pair.name}-late.lblink")
+        ra, jsa, da = pair.run(lb, work, "late-a", "--restore", snaps[3], "--snapshot-out", late, end=cuts[5])
+        rb, jsb, db = pair.run(lb, work, "late-b", "--restore", late)
+        if check(ra.returncode in (0, 1) and rb.returncode in (0, 1) and jsa is not None and jsb is not None,
+                 f"twice in the last slice: restored at {cuts[3]}, saved at {cuts[5]}, restored ({ra.returncode}, {rb.returncode}) "
+                 f"{ra.stderr.decode()[-150:]} {rb.stderr.decode()[-150:]}"):
+            same_outputs(pair, "twice in the last slice", full, (jsb, db), [os.path.join(work, f"{pair.name}-save3"), da, db])
     return full, cuts, snaps
 
 

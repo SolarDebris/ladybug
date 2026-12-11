@@ -1275,38 +1275,62 @@ pub const Session = struct {
     /// `snap_diag`). Compares the machine file, the image and the plugins
     /// by content, and the CPU layout.
     pub fn checkSnapshot(self: *Session, snap: *const Snapshot) Allocator.Error!?[]const u8 {
+        return if (try self.snapshotMismatch(snap, false)) |_| self.snap_diag.message() else null;
+    }
+
+    /// How a snapshot is not this machine's: by `content` (the machine
+    /// file's, the image's or a plugin's bytes: `--force` restores it all
+    /// the same), or by `structure` (the architecture, the CPU state's
+    /// layout, the memory map, the peripherals: nothing could go back).
+    pub const Mismatch = enum { content, structure };
+
+    /// The first way `snap` is not this machine's (why in `snap_diag`), or
+    /// null. With `structure_only` the content is not compared: what a
+    /// forced restore still has to pass.
+    fn snapshotMismatch(self: *Session, snap: *const Snapshot, structure_only: bool) Allocator.Error!?Mismatch {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const d = &self.snap_diag;
         if (!std.mem.eql(u8, snap.prov.arch, self.traceArch().arch)) {
             d.set("the snapshot is of an {s} core, this machine is {s}", .{ snap.prov.arch, self.traceArch().arch });
-            return d.message();
+            return .structure;
         }
+        if (!structure_only) if (try self.contentMismatch(snap, arena.allocator())) return .content;
+        return self.structureMismatch(snap);
+    }
+
+    fn contentMismatch(self: *Session, snap: *const Snapshot, arena: Allocator) Allocator.Error!bool {
+        const d = &self.snap_diag;
         if (!std.mem.eql(u8, &snap.prov.machine, &emu.snapfile.sha256(self.text))) {
             d.set("the machine file differs from the one the snapshot was taken on", .{});
-            return d.message();
+            return true;
         }
         if (!std.mem.eql(u8, &snap.prov.image, &self.imageHash())) {
             d.set("the image differs from the one the snapshot was taken on ({s})", .{snap.prov.image_path});
-            return d.message();
+            return true;
         }
-        const mine = self.provenance(arena.allocator()) catch |e| switch (e) {
+        const mine = self.provenance(arena) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 d.set("cannot read this machine's plugins to compare them", .{});
-                return d.message();
+                return true;
             },
         };
         if (mine.plugins.len != snap.prov.plugins.len) {
             d.set("the machine loads {d} plugin(s), the snapshot {d}", .{ mine.plugins.len, snap.prov.plugins.len });
-            return d.message();
+            return true;
         }
         for (mine.plugins, snap.prov.plugins) |m, s| {
             if (!std.mem.eql(u8, &m.hash, &s.hash)) {
                 d.set("plugin {s} differs from the snapshot's {s}", .{ m.name, s.name });
-                return d.message();
+                return true;
             }
         }
+        return false;
+    }
+
+    fn structureMismatch(self: *Session, snap: *const Snapshot) ?Mismatch {
+        const d = &self.snap_diag;
         const schema, const layout = switch (self.core) {
             inline else => |c| comptime .{
                 emu.trace.schemaOf(@TypeOf(c).Frontend.State),
@@ -1319,27 +1343,27 @@ pub const Session = struct {
         };
         if (!same or layout != snap.core_layout) {
             d.set("the CPU state layout differs (a snapshot from another ladybug build: {s})", .{snap.prov.ladybug});
-            return d.message();
+            return .structure;
         }
         const sp = &self.sys.space;
         if (snap.regions.len != sp.regions.items.len) {
             d.set("the memory map differs ({d} regions, the snapshot {d})", .{ sp.regions.items.len, snap.regions.len });
-            return d.message();
+            return .structure;
         }
         for (snap.regions, sp.regions.items) |x, r| {
             if (x.base != r.base or x.size != r.size or !std.mem.eql(u8, x.name, r.name)) {
                 d.set("the memory map differs at region {s}", .{r.name});
-                return d.message();
+                return .structure;
             }
         }
         if (snap.devices.len != self.sys.peripherals.items.len or snap.natives.len != self.sys.natives.items.len) {
             d.set("the peripherals differ from the snapshot's", .{});
-            return d.message();
+            return .structure;
         }
         for (snap.devices, self.sys.peripherals.items) |x, p| {
             if (!std.mem.eql(u8, x.name, p.name)) {
                 d.set("the peripherals differ: {s} where the snapshot has {s}", .{ p.name, x.name });
-                return d.message();
+                return .structure;
             }
         }
         return null;
@@ -1354,14 +1378,14 @@ pub const Session = struct {
             self.snap_diag.set("restoring a snapshot{s}", .{threads_refused});
             return error.Refused;
         }
-        if (try self.checkSnapshot(snap)) |_| {
-            const d = self.snap_diag.message();
-            const structural = std.mem.indexOf(u8, d, "layout") != null or std.mem.indexOf(u8, d, "memory map") != null or
-                std.mem.indexOf(u8, d, "peripherals") != null or std.mem.indexOf(u8, d, "core,") != null;
-            if (!force or structural) {
-                self.snap_forcible = !structural;
+        if (try self.snapshotMismatch(snap, false)) |kind| {
+            if (!force or kind == .structure) {
+                self.snap_forcible = kind == .content;
                 return error.Refused;
             }
+            // Forced past other content: the structure, which was not
+            // looked at behind the first difference, must still match.
+            if (try self.snapshotMismatch(snap, true)) |_| return error.Refused;
         }
         const sp = &self.sys.space;
         // Console input under a timeline (a replay, a recording) must be

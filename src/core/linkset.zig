@@ -448,7 +448,11 @@ pub const Member = struct {
     /// scripted peer.
     s: ?*Session,
     clock: Clock,
-    /// What stopped it, and the set time of the boundary it stopped at.
+    /// What stopped it, and the set time of the boundary the set sees it
+    /// at: the first on the slice's grid at or after the slice it stopped
+    /// in (`Set.stopAt`). After set time when `--max-time` cut that slice
+    /// short: the stop rule does not hold yet (`seenStopped`), so a set
+    /// saved there and restored ends where the uncut one does.
     stop: ?Stop = null,
     stop_ns: u64 = 0,
     /// A scripted peer (linkpeer.zig; the caller's): its clock is set time.
@@ -1635,7 +1639,7 @@ pub const Set = struct {
                 // machine.
                 if (p.failure.message()) |msg| {
                     m.stop = .{ .plugin_error = msg };
-                    m.stop_ns = until;
+                    m.stop_ns = self.stopAt(until);
                 }
                 continue;
             }
@@ -1643,7 +1647,7 @@ pub const Set = struct {
             const st = try s.runUntil(m.clock.ticksFor(until));
             if (st != .max_insns) {
                 m.stop = st;
-                m.stop_ns = until;
+                m.stop_ns = self.stopAt(until);
             }
         }
         self.now_ns = until;
@@ -1656,6 +1660,20 @@ pub const Set = struct {
             if (l.failed) return error.OutOfMemory;
             try l.deliver(until);
         }
+    }
+
+    /// The boundary a stop in the slice ending at `until` is seen at:
+    /// `until` on the slice's grid, the next multiple of the slice when
+    /// `--max-time` (or a replay's end) cut the slice short of it -- where
+    /// the run not cut would have its boundary.
+    fn stopAt(self: *const Set, until: u64) u64 {
+        const q = self.quantum_ns;
+        return (std.math.divCeil(u64, until, q) catch unreachable) *| q;
+    }
+
+    /// Has the set seen `m` stop (its stop's boundary reached)?
+    fn seenStopped(self: *const Set, m: *const Member) bool {
+        return m.stop != null and m.stop_ns <= self.now_ns;
     }
 
     /// Why a set ended; the values are a link log's 'S' record's.
@@ -1715,13 +1733,15 @@ pub const Set = struct {
         var any = false;
         var all = true;
         var machines: usize = 0;
-        for (self.members) |m| {
+        for (self.members) |*m| {
             // A peer stops only by its script's error, which ends the set
             // whatever the rule; else it has no say in it.
-            if (m.peer != null and m.stop != null) return true;
+            if (m.peer != null and self.seenStopped(m)) return true;
             if (m.s == null) continue;
             machines += 1;
-            if (m.stop != null) any = true else all = false;
+            // A member replayed alone ends when it stops: its boundary is
+            // the set's recorded end, or none.
+            if (if (self.replaying) m.stop != null else self.seenStopped(m)) any = true else all = false;
         }
         // Replayed alone: the other members are not there, so no rule
         // about them can be judged; the member stopping ends it, and the
@@ -1731,7 +1751,7 @@ pub const Set = struct {
         return switch (self.file.stop) {
             .any => any,
             .all => all and machines > 0,
-            .member => |i| self.members[i].s == null or self.members[i].stop != null,
+            .member => |i| self.members[i].s == null or self.seenStopped(&self.members[i]),
         };
     }
 
@@ -2485,6 +2505,27 @@ test "a refused restore says whether --force would override it: another image ye
     try testing.expect(std.mem.indexOf(u8, s.snap_diag.message(), "image") != null);
     try s.apply(&snap, true);
     try testing.expect(!s.snap_forcible);
+    // The refusal is told apart by its kind, not by its words: an image
+    // whose path has every word a structural refusal uses is still only
+    // another image (M33 FT-12 proofreading, 8).
+    const path = snap.prov.image_path;
+    snap.prov.image_path = "layout/memory map/peripherals/core, x.elf";
+    try testing.expectError(error.Refused, s.apply(&snap, false));
+    try testing.expect(s.snap_forcible);
+    try testing.expect(std.mem.indexOf(u8, s.snap_diag.message(), "layout/memory map") != null);
+    try s.apply(&snap, true);
+    snap.prov.image_path = path;
+    // Forced past another image, the memory map must still be this
+    // machine's: the check does not end at the first difference.
+    const regions = snap.regions;
+    const other = try gpa.dupe(@TypeOf(regions[0]), regions);
+    defer gpa.free(other);
+    other[0].size += 0x1000;
+    snap.regions = other;
+    try testing.expectError(error.Refused, s.apply(&snap, true));
+    try testing.expect(!s.snap_forcible);
+    try testing.expect(std.mem.indexOf(u8, s.snap_diag.message(), "memory map") != null);
+    snap.regions = regions;
     snap.prov.image = image;
     // Another build's core: refused forced or not, so no hint.
     snap.core_layout ^= 1;

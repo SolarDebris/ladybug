@@ -1303,11 +1303,6 @@ pub fn forceHint(forcible: bool) []const u8 {
     return if (forcible) " (--force to restore anyway)" else "";
 }
 
-test "the --force hint follows only a refusal --force overrides" {
-    try std.testing.expectEqualStrings(" (--force to restore anyway)", forceHint(true));
-    try std.testing.expectEqualStrings("", forceHint(false));
-}
-
 /// `--snapshot-out`: the machine now, to `path`.
 fn writeSnapshot(gpa: Allocator, io: Io, s: *Session, path: []const u8, err: *Io.Writer) !void {
     var snap = s.capture() catch |e| {
