@@ -9256,7 +9256,16 @@ and are kept, so they have gaps.
   keeps bit 1 too but nothing raises EC 0x22 there) has no test; an
   exception return to such a PC is aligned by QEMU and by ladybug and is
   not in the test.
-  (6) The re-run on the final commit with a ReleaseFast build: below.
+  (6) The re-run on the final code with a ReleaseFast build: the four
+  kernel fingerprint checks (a64-secure, a64-smp, a32-smp,
+  a64-smp-gicv3) agree for 20,000,000 instructions each -- no
+  fingerprint moved -- the three SMP consoles, a64-aa32-linux, the two
+  a64-kvm checks and a64-boot-stub pass, snapboot 8 identical; unit,
+  fmt, corpus 127, trace, trace-opt1 and trace-defer 127 identical,
+  snapshot 127 exact; arch a32 6/6, v7a 25/25, v8a32 8/8, a64 32/32, r5
+  10/10, r52 21/21. (The first run of the arch group failed on a full
+  disk -- an oracle that writes no trace gives ladybug `--max-insns 0`
+  -- and on t_smp's race, (9); rerun clean.)
   (7) The "two Cortex-R52s" unit test now sends the SGI from core 0 to
   core 1 and reads both redistributor frames, as its title says.
   (8) t_tge.c's comments said stage 1 is off under TGE: corrected.
