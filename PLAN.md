@@ -10796,6 +10796,8 @@ and are kept, so they have gaps.
   460 without -echr). Under the same load: 0 of 48 failed. A
   deliberate model fault (uart.lua without FR.RXFF) still fails it, at
   57 (0x80 against QEMU's 0xc0).
+  *The console-input fix's merge gate (2026-12-11, b15d301; fmt, mcp,
+  bdiff, python, ci):* 0 failed, 0 skipped, python 167.
 **Order.** After M32's BUG items (FT-1's parsers start on BUG-3's cursor
 and mutation test, FT-5 needs BUG-5's sanitizer and netdev fixes). FT-1
 and FT-2 first, in parallel (src/analysis and src/arch/arm/m do not
