@@ -29,8 +29,8 @@
 //! the range, shifted), the Non-secure GICD_CTLR, GICC_CTLR, PMR, BPR and
 //! RPR are banked views of the Secure ones, a Non-secure acknowledge
 //! never takes a group 0 interrupt, and a Secure one takes group 1 only
-//! with AckCtl (1022 otherwise); AIAR, AEOIR and AHPPIR are the Non-secure
-//! ones' aliases for the Secure world.
+//! with AckCtl (1022 otherwise). QEMU has no AIAR, AEOIR or AHPPIR, so
+//! neither is here (PLAN.md M33 FT-2's proofreading).
 //!
 //! With several CPUs (PLAN.md M19, a GICv2 as QEMU's arm_gic.c has it for
 //! `-smp N`), each CPU has a `Gic` of its own (`createBanked`): what is
@@ -645,7 +645,7 @@ pub const Gic = struct {
         return get(&self.level, id);
     }
 
-    /// GICC_IAR (and AIAR): acknowledge the signalled interrupt.
+    /// GICC_IAR: acknowledge the signalled interrupt.
     fn acknowledge(self: *Gic) u32 {
         return self.acknowledgeAs(self.nsAccess());
     }
@@ -1160,11 +1160,16 @@ pub const Gic = struct {
         return @min(self.running(), 0xff);
     }
 
+    /// ICC_BPR0/1_EL1. Under ICC_CTLR.CBPR group 1's reads as BPR0 + 1,
+    /// at most 7, and ignores a write, its own value kept underneath
+    /// (QEMU's icc_bpr_read, icc_bpr_write).
     pub fn iccBpr(self: *const Gic, g1: bool) u64 {
+        if (g1 and self.icc_ctlr & 1 != 0) return @min(self.bpr + 1, 7);
         return if (g1) self.abpr else self.bpr;
     }
 
     pub fn iccSetBpr(self: *Gic, g1: bool, v: u64) void {
+        if (g1 and self.icc_ctlr & 1 != 0) return;
         const b: u32 = @truncate(v & 7);
         if (g1) self.abpr = @max(b, V3_MIN_BPR0 + 1) else self.bpr = @max(b, V3_MIN_BPR0);
         self.notify.func(self.notify.ctx);
@@ -1225,26 +1230,34 @@ pub const Gic = struct {
         self.notify.func(self.notify.ctx);
     }
 
+    /// The CPU interface's registers, each at its exact offset as QEMU's
+    /// gic_cpu_read has them: an access inside a register off its first
+    /// byte reads zero (and writes nothing), and QEMU has no GICC_AIAR,
+    /// GICC_AEOIR or GICC_AHPPIR (0x20, 0x24, 0x28: zero, ignored).
     fn cpuRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
         _ = size;
         const self = view(ctx);
-        const a: u32 = @truncate(offset & ~@as(u64, 3));
+        const a: u32 = @truncate(offset);
         const ns = self.nsAccess();
         return switch (a) {
             0x00 => if (ns) (self.cpu_ctlr & ((1 << 1) | (1 << 10))) >> 1 else self.cpu_ctlr,
             0x04 => if (!ns) self.pmr else if (self.pmr & 0x80 != 0) (self.pmr << 1) & 0xff else 0,
-            0x08 => if (ns) self.abpr else self.bpr,
-            0x0c, 0x20 => blk: {
-                // AIAR (0x20) is the Non-secure IAR, for the Secure world.
-                const id = self.acknowledgeAs(ns or (a == 0x20 and self.hasSecurity()));
+            // The Non-secure BPR is ABPR; under CBPR it reads as BPR + 1,
+            // at most 7, and ignores a write.
+            0x08 => if (!ns) self.bpr else if (self.cpu_ctlr & (1 << 4) != 0) @min(self.bpr + 1, 7) else self.abpr,
+            0x0c => blk: {
+                const id = self.acknowledgeAs(ns);
                 self.notify.func(self.notify.ctx);
                 break :blk id;
             },
             0x14 => blk: {
-                const r = @min(self.running(), 0xff); // idle reads as 0xff
+                // Idle reads as 0xff in either view (QEMU's
+                // gic_get_running_priority tests it first).
+                const r = self.running();
+                if (r > 0xff) break :blk 0xff;
                 break :blk if (!ns) r else if (r & 0x80 != 0) (r << 1) & 0xff else 0;
             },
-            0x18, 0x28 => self.hppir(ns or (a == 0x28 and self.hasSecurity())),
+            0x18 => self.hppir(ns),
             0x1c => if (ns) 0 else self.abpr,
             // GICC_APR0-3: group 0's active priorities, a bit per group
             // priority (128 of them); a Non-secure read's are the upper
@@ -1264,7 +1277,7 @@ pub const Gic = struct {
     fn cpuWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
         _ = size;
         const self = view(ctx);
-        const a: u32 = @truncate(offset & ~@as(u64, 3));
+        const a: u32 = @truncate(offset);
         const v: u32 = @truncate(value);
         const ns = self.nsAccess();
         const sec = self.hasSecurity();
@@ -1284,16 +1297,15 @@ pub const Gic = struct {
                     self.pmr = v & 0xff;
                 } else if (self.pmr & 0x80 != 0) self.pmr = 0x80 | ((v & 0xff) >> 1);
             },
-            0x08 => if (ns) {
-                self.abpr = @max(v & 7, 1);
-            } else {
+            0x08 => if (!ns) {
                 self.bpr = v & 7;
+            } else if (self.cpu_ctlr & (1 << 4) == 0) {
+                self.abpr = @max(v & 7, 1);
             },
-            0x10, 0x24 => {
+            0x10 => {
                 const id = v & 0x3ff;
-                // A Non-secure EOI (or AEOIR) of a group 0 interrupt is ignored.
-                const as_ns = ns or (a == 0x24 and sec);
-                if (!(sec and as_ns and id < N and !get(&self.group, id))) self.endOfInterrupt(id);
+                // A Non-secure EOI of a group 0 interrupt is ignored.
+                if (!(sec and ns and id < N and !get(&self.group, id))) self.endOfInterrupt(id);
             },
             0x1c => if (!ns) {
                 self.abpr = @max(v & 7, 1);
@@ -1547,7 +1559,7 @@ pub const Gic = struct {
         _ = size;
         const self = view(ctx);
         const v = &self.virt;
-        const a: u32 = @truncate(offset & ~@as(u64, 3));
+        const a: u32 = @truncate(offset); // exact, as `cpuRead`
         return switch (a) {
             0x00 => v.ctlr,
             0x04 => v.pmr,
@@ -1571,7 +1583,7 @@ pub const Gic = struct {
         _ = size;
         const self = view(ctx);
         const v = &self.virt;
-        const a: u32 = @truncate(offset & ~@as(u64, 3));
+        const a: u32 = @truncate(offset); // exact, as `cpuRead`
         const x: u32 = @truncate(value);
         switch (a) {
             0x00 => v.ctlr = x & (if (self.hasSecurity()) @as(u32, 0x61f) else 0x21f),
@@ -3336,4 +3348,43 @@ test "a GICv2 chooses as QEMU's gic_update: the best by priority whatever its gr
     // Neither group at the CPU interface: nothing.
     cw(g, 0x00, 0);
     try testing.expectEqual(@as(u32, SPURIOUS), cr(g, 0x18));
+}
+
+test "ICC_BPR1 under ICC_CTLR.CBPR reads BPR0 + 1 and ignores a write (icc_bpr_read, icc_bpr_write)" {
+    var gv = testGicV3();
+    const g = &gv;
+    g.iccSetBpr(false, 3);
+    g.iccSetBpr(true, 5);
+    g.iccSetCtlr(1);
+    try testing.expectEqual(@as(u64, 4), g.iccBpr(true));
+    g.iccSetBpr(true, 6);
+    try testing.expectEqual(@as(u64, 4), g.iccBpr(true));
+    g.iccSetBpr(false, 7);
+    try testing.expectEqual(@as(u64, 7), g.iccBpr(true));
+    g.iccSetCtlr(0);
+    try testing.expectEqual(@as(u64, 5), g.iccBpr(true));
+}
+
+test "a GICv2's CPU interface registers are their exact offsets, and there is no AIAR, AEOIR or AHPPIR (QEMU's gic_cpu_read)" {
+    var gv = testGic();
+    const g = &gv;
+    dw(g, 0x000, 1);
+    cw(g, 0x00, 1);
+    cw(g, 0x04, 0xa5);
+    try testing.expectEqual(@as(u32, 0xa5), cr(g, 0x04));
+    try testing.expectEqual(@as(u32, 0), cr(g, 0x05));
+    try testing.expectEqual(@as(u32, 0), cr(g, 0xfd));
+    cw(g, 0x05, 0x11);
+    try testing.expectEqual(@as(u32, 0xa5), cr(g, 0x04));
+    dw(g, 0x104, 1 << 1);
+    g.setLine(1, true);
+    try testing.expectEqual(@as(u32, 0), cr(g, 0x28));
+    try testing.expectEqual(@as(u32, 0), cr(g, 0x20));
+    try testing.expectEqual(@as(u32, 0), cr(g, 0x0d));
+    try testing.expect(g.irqOut()); // nothing acknowledged it
+    try testing.expectEqual(@as(u32, 33), cr(g, 0x0c));
+    cw(g, 0x24, 33);
+    try testing.expectEqual(@as(u32, 0), cr(g, 0x14)); // priority 0, still running
+    cw(g, 0x10, 33);
+    try testing.expectEqual(@as(u32, 0xff), cr(g, 0x14));
 }

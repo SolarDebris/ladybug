@@ -1,0 +1,158 @@
+t_gic2s: -- s idle
+t_gic2s: ctlr 0000000000000003
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000002
+t_gic2s: abpr 0000000000000004
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: -- ns idle
+t_gic2s: ctlr 0000000000000001
+t_gic2s: pmr 00000000000000fe
+t_gic2s: bpr 0000000000000004
+t_gic2s: abpr 0000000000000000
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: ns bpr after 6 0000000000000006
+t_gic2s: ns abpr after 2 0000000000000000
+t_gic2s: ns iar 00000000000003ff
+t_gic2s: ns rpr active 00000000000000ff
+t_gic2s: ns rpr done 00000000000000ff
+t_gic2s: -- s after idle
+t_gic2s: ctlr 0000000000000003
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000002
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: -- s cbpr
+t_gic2s: ctlr 0000000000000013
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000002
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: -- ns cbpr
+t_gic2s: ctlr 0000000000000001
+t_gic2s: pmr 00000000000000fe
+t_gic2s: bpr 0000000000000003
+t_gic2s: abpr 0000000000000000
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: ns bpr after 6 0000000000000003
+t_gic2s: ns abpr after 2 0000000000000000
+t_gic2s: ns iar 00000000000003ff
+t_gic2s: ns rpr active 00000000000000ff
+t_gic2s: ns rpr done 00000000000000ff
+t_gic2s: -- s after cbpr
+t_gic2s: ctlr 0000000000000013
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000002
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: -- s cbpr, bpr 7
+t_gic2s: ctlr 0000000000000013
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000007
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: -- ns cbpr, bpr 7
+t_gic2s: ctlr 0000000000000001
+t_gic2s: pmr 00000000000000fe
+t_gic2s: bpr 0000000000000007
+t_gic2s: abpr 0000000000000000
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: ns bpr after 6 0000000000000007
+t_gic2s: ns abpr after 2 0000000000000000
+t_gic2s: ns iar 00000000000003ff
+t_gic2s: ns rpr active 00000000000000ff
+t_gic2s: ns rpr done 00000000000000ff
+t_gic2s: -- s after cbpr, bpr 7
+t_gic2s: ctlr 0000000000000013
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000007
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: -- s 41 pending
+t_gic2s: ctlr 0000000000000003
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000002
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003fe
+t_gic2s: -- ns 41 pending
+t_gic2s: ctlr 0000000000000001
+t_gic2s: pmr 00000000000000fe
+t_gic2s: bpr 0000000000000006
+t_gic2s: abpr 0000000000000000
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 0000000000000029
+t_gic2s: ns bpr after 6 0000000000000006
+t_gic2s: ns abpr after 2 0000000000000000
+t_gic2s: ns iar 0000000000000029
+t_gic2s: ns rpr active 0000000000000080
+t_gic2s: ns rpr done 00000000000000ff
+t_gic2s: -- s after 41 pending
+t_gic2s: ctlr 0000000000000003
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000002
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: s iar 0000000000000028
+t_gic2s: -- s 40 active
+t_gic2s: ctlr 0000000000000003
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000002
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 0000000000000040
+t_gic2s: hppir 00000000000003ff
+t_gic2s: -- ns 40 active
+t_gic2s: ctlr 0000000000000001
+t_gic2s: pmr 00000000000000fe
+t_gic2s: bpr 0000000000000006
+t_gic2s: abpr 0000000000000000
+t_gic2s: rpr 0000000000000000
+t_gic2s: hppir 00000000000003ff
+t_gic2s: ns bpr after 6 0000000000000006
+t_gic2s: ns abpr after 2 0000000000000000
+t_gic2s: ns iar 00000000000003ff
+t_gic2s: ns rpr active 0000000000000000
+t_gic2s: ns rpr done 0000000000000000
+t_gic2s: -- s after 40 active
+t_gic2s: ctlr 0000000000000003
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000002
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 0000000000000040
+t_gic2s: hppir 00000000000003ff
+t_gic2s: -- s end
+t_gic2s: ctlr 0000000000000003
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000002
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: -- ns end
+t_gic2s: ctlr 0000000000000001
+t_gic2s: pmr 00000000000000fe
+t_gic2s: bpr 0000000000000006
+t_gic2s: abpr 0000000000000000
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+t_gic2s: ns bpr after 6 0000000000000006
+t_gic2s: ns abpr after 2 0000000000000000
+t_gic2s: ns iar 00000000000003ff
+t_gic2s: ns rpr active 00000000000000ff
+t_gic2s: ns rpr done 00000000000000ff
+t_gic2s: -- s after end
+t_gic2s: ctlr 0000000000000003
+t_gic2s: pmr 00000000000000ff
+t_gic2s: bpr 0000000000000002
+t_gic2s: abpr 0000000000000006
+t_gic2s: rpr 00000000000000ff
+t_gic2s: hppir 00000000000003ff
+DONE a12ce9f85c4f858c
