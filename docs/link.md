@@ -237,15 +237,16 @@ whitening itself, so these are the bits a sniffer would see.
 instruction that handed it over: a model's event is handled at the first
 block boundary at or after its time (a block is at most 64 instructions;
 a sleeping core is woken at the tick), and the model works out its
-START from the event's own time. The link believes the header up to 8 us
-before the hand-over and never after it. It waits for no line -- two
+START from the event's own time. The link believes the header within 8
+us of the hand-over, before it or after (the first bit is a chain delay
+after START); a member slower than 8 MHz, whose block can be longer than
+that, has its frames timed that much late. It waits for no line -- two
 ends may transmit at once -- and takes its bytes at the mode's rate (8
 us a byte at 1 Mb/s, 4 at 2). It arrives at every other end at its
 ADDRESS time, start plus the preamble and four address bytes (40 us at 1
 Mb/s, 24 at 2): the first moment a receiver can tell it is there. The
 link's latency for the slice is 16 us -- the shortest of those less the
-8 us -- so `"quantum": "auto"` is 16 us, and a member must run at 8 MHz
-or more (64 instructions in 8 us).
+8 us -- so `"quantum": "auto"` is 16 us.
 
 **Arrivals** are queued as an Ethernet end's, in the receiver's ticks,
 and the link arms the receiving device's timer 15 at the first queued

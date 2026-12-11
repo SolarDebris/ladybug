@@ -833,8 +833,11 @@ pub const EthLink = struct {
                 return;
             };
             // The model's own time for the first bit: at most `late_ns`
-            // before the access that hands it over, and not after it.
-            const leave = @max(@min(from.member.clock.ns(h.start), t), t -| radio.late_ns);
+            // before the access that hands it over (an event heard of a
+            // block late) and at most that after it (the transmitter's
+            // chain delay, START to the first bit, when the event woke a
+            // sleeping core at its own tick).
+            const leave = @max(@min(from.member.clock.ns(h.start), t + radio.late_ns), t -| radio.late_ns);
             const data = try self.gpa.dupe(u8, frame);
             errdefer self.gpa.free(data);
             try self.wire.append(self.gpa, .{ .leave = leave, .at = leave + radio.syncNs(h.mode), .from = from.index, .seq = from.frames, .data = data });
@@ -2315,7 +2318,7 @@ test "a radio link: a frame leaves at its header's tick, waits for no line and a
     try testing.expectEqualSlices(u8, logs[0], logs[1]);
 }
 
-test "a radio link: a header's tick is believed only up to 8 us before the hand-over and never after it; no header, no frame; loss by the seed (PLAN.md M33 FT-12)" {
+test "a radio link: a header's tick is believed only within 8 us of the hand-over; no header, no frame; loss by the seed (PLAN.md M33 FT-12)" {
     const gpa = testing.allocator;
     var h: TestHub = undefined;
     try h.init(gpa);
@@ -2327,10 +2330,14 @@ test "a radio link: a header's tick is believed only up to 8 us before the hand-
     try h.link.depart(&h.ends[0], 100_000, testRadioFrame(&b, 2402, 0, 0, "\xd6\xbe\x89\x8e"));
     try testing.expectEqual(@as(u64, 92_000), h.link.wire.items[0].leave);
     try testing.expectEqual(@as(u64, 132_000), h.link.wire.items[0].at);
-    // In the future: now.
+    // Far in the future: 8 us after at most. A chain delay after the
+    // hand-over (tick 2515 is 100600 ns): as it says.
     try h.link.depart(&h.ends[0], 100_000, testRadioFrame(&b, 2402, 1, 1 << 40, "\xd6\xbe\x89\x8e"));
-    try testing.expectEqual(@as(u64, 100_000), h.link.wire.items[1].leave);
-    try testing.expectEqual(@as(u64, 124_000), h.link.wire.items[1].at);
+    try testing.expectEqual(@as(u64, 108_000), h.link.wire.items[1].leave);
+    try testing.expectEqual(@as(u64, 132_000), h.link.wire.items[1].at);
+    try h.link.depart(&h.ends[0], 100_000, testRadioFrame(&b, 2402, 1, 2515, "\xd6\xbe\x89\x8e"));
+    try testing.expectEqual(@as(u64, 100_600), h.link.wire.items[2].leave);
+    gpa.free(h.link.wire.orderedRemove(2).data);
     try h.link.depart(&h.ends[0], 100_000, "short");
     try testing.expectEqual(@as(u64, 1), h.link.malformed);
     try testing.expectEqual(@as(usize, 2), h.link.wire.items.len);
