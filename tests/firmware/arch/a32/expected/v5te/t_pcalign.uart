@@ -1,0 +1,16 @@
+t_pcalign: aligned ran 00000001
+t_pcalign: +2 ran 00000000
+t_pcalign: n 00000001
+t_pcalign: ifsr 00000001
+t_pcalign: lr-a 00000006
+t_pcalign: aligned ran 00000001
+t_pcalign: +2 ran 00000000
+t_pcalign: n 00000002
+t_pcalign: ifsr 00000001
+t_pcalign: lr-a 00000006
+t_pcalign: aligned ran 00000001
+t_pcalign: +2 ran 00000001
+t_pcalign: n 00000002
+t_pcalign: ifsr 00000001
+t_pcalign: lr-a 00000006
+DONE 472a08af

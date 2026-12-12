@@ -10,7 +10,7 @@ FP := -mfpu=crypto-neon-fp-armv8 -mfloat-abi=softfp
 # t_v82: what QEMU's max adds (FP16, RDM, DotProd, FHM, FCMA, BF16, I8MM,
 # JSCVT, SB; PLAN.md M30 CV-3).
 FPX := -march=armv8.6-a+fp16+fp16fml+bf16+i8mm+dotprod
-TESTS := t_v8 t_v8_t t_v82 t_v82_t t_wfe t_wfe_t t_idregs
+TESTS := t_v8 t_v8_t t_v82 t_v82_t t_wfe t_wfe_t t_idregs t_pcalign
 all: $(TESTS:%=build/%.elf)
 build/start.o: $(RT)/start.S
 	@mkdir -p build
@@ -19,6 +19,10 @@ build/rt.o: $(RT)/rt.c $(RT)/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c -o $@ $<
 build/svc.o: $(RT)/svc.c $(RT)/rt.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c -o $@ $<
+# t_pcalign is the v7a suite's source, on the 32-bit max.
+build/t_pcalign.o: $(RT)/t_pcalign.c $(RT)/rt.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c -o $@ $<
 build/t_v8.o: src/t_v8.c $(RT)/rt.h

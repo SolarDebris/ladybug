@@ -1,0 +1,50 @@
+pcalign: -- bx aligned
+pcalign: ran 00000001
+pcalign: aborts 00000000
+pcalign: pc off 000000ee
+pcalign: ifsr 000000ee
+pcalign: ifar off 000000ee
+pcalign: spsr 000000ee
+pcalign: -- bx +2
+pcalign: ran 00000000
+pcalign: aborts 00000001
+pcalign: pc off 00000002
+pcalign: ifsr 00000001
+pcalign: ifar off 00000002
+pcalign: spsr 000001d3
+pcalign: -- blx +2
+pcalign: ran 00000000
+pcalign: aborts 00000002
+pcalign: pc off 00000002
+pcalign: ifsr 00000001
+pcalign: ifar off 00000002
+pcalign: spsr 000001d3
+pcalign: -- mov pc +2
+pcalign: ran 00000000
+pcalign: aborts 00000003
+pcalign: pc off 00000002
+pcalign: ifsr 00000001
+pcalign: ifar off 00000002
+pcalign: spsr 000001d3
+pcalign: -- ldr pc +2
+pcalign: ran 00000000
+pcalign: aborts 00000004
+pcalign: pc off 00000002
+pcalign: ifsr 00000001
+pcalign: ifar off 00000002
+pcalign: spsr 000001d3
+pcalign: -- pop pc +2
+pcalign: ran 00000000
+pcalign: aborts 00000005
+pcalign: pc off 00000002
+pcalign: ifsr 00000001
+pcalign: ifar off 00000002
+pcalign: spsr 000001d3
+pcalign: -- bx +6
+pcalign: ran 00000000
+pcalign: aborts 00000006
+pcalign: pc off 00000006
+pcalign: ifsr 00000001
+pcalign: ifar off 00000006
+pcalign: spsr 000001d3
+DONE 320218b5

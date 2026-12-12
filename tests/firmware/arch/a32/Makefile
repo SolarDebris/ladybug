@@ -14,6 +14,10 @@ CC := clang
 CFLAGS := --target=$(TARGET_$(ARCH)) -mcpu=$(CPU_$(ARCH)) -marm -O1 -g -ffreestanding \
           -fno-builtin -nostdlib -Wall -Wextra -Wno-unused-parameter -DUART_BASE=$(UART)u
 TESTS := t_hello t_alu t_irq t_ldst t_modes t_mul
+# t_pcalign reads CP15's IFSR: not on the ARM7TDMI.
+ifeq ($(ARCH),v5te)
+TESTS += t_pcalign
+endif
 OUT := build/$(ARCH)
 all: $(TESTS:%=$(OUT)/%.elf)
 $(OUT)/%.o: src/%.c src/rt.h

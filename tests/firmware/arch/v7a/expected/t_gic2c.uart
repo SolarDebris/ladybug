@@ -1,0 +1,40 @@
+gic2c: ahppir 00000000
+gic2c: aiar 00000000
+gic2c: ispendr1 00000100
+gic2c: isactiver1 00000000
+gic2c: hppir 00000028
+gic2c: iar 00000028
+gic2c: rpr after aeoir 00000080
+gic2c: isactiver1 after aeoir 00000100
+gic2c: rpr after eoir 000000ff
+gic2c: ahppir g1 00000000
+gic2c: aiar g1 00000000
+gic2c: hppir g1 00000029
+gic2c: iar g1 00000029
+gic2c: rpr after aeoir g1 00000040
+gic2c: rpr after eoir g1 000000ff
+gic2c: ctlr b0 00000007
+gic2c: ctlr b1 00000000
+gic2c: ctlr h0 00000007
+gic2c: ctlr h2 00000000
+gic2c: pmr b0 000000a5
+gic2c: pmr b1 00000000
+gic2c: pmr b3 00000000
+gic2c: bpr b0 00000003
+gic2c: bpr b2 00000000
+gic2c: iidr b0 0000003b
+gic2c: iidr b1 00000000
+gic2c: iidr h2 00000000
+gic2c: pmr after b1 write 000000a5
+gic2c: pmr after b0 write 00000033
+gic2c: pmr after h2 write 00000033
+gic2c: ctlr after b1 write 00000007
+gic2c: iar b1 00000000
+gic2c: hppir b1 00000000
+gic2c: iar b0 000000ff
+gic2c: isactiver1 00000000
+gic2c: rpr after eoir b1 000000ff
+gic2c: rpr after eoir b0 000000ff
+gic2c: apr2 b0 00000000
+gic2c: dir b1 00000000
+DONE 71550af4

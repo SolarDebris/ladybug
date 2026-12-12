@@ -219,6 +219,7 @@ pub const System = struct {
                     nat.destroy();
                     return error.OutOfMemory;
                 };
+                self.space.forCores(p.cores);
                 self.space.addMmio(p.name, p.base, p.size, nat.device()) catch |e| return mapError(e);
                 continue;
             }
@@ -273,6 +274,7 @@ pub const System = struct {
             };
             errdefer inst.destroy(gpa);
             diag.set(p.name);
+            self.space.forCores(p.cores);
             self.space.addMmio(p.name, p.base, p.size, inst.device()) catch |e| return mapError(e);
             inst.wake = .{ .ctx = self, .func = wake };
             inst.armed = .{ .ctx = self, .func = armed };

@@ -59,11 +59,53 @@ def fmt(pc, vals):
     return "pc=%08x " % pc + " ".join("%s=%08x" % (n, v) for n, v in zip(NAMES, vals))
 
 
+def _state(m):
+    g = [int(x, 16) & 0xFFFFFFFF for x in m.groups()]
+    # A TB at a PC that is not a multiple of four in ARM state holds no
+    # instruction: arm_tr_translate_insn makes it raise the PC
+    # alignment fault and nothing else. Not a line; the branch before
+    # it gets the state after the abort is taken, as a fetch that
+    # faults gives it (PLAN.md M33 FT-2's proofreading).
+    if g[15] & 3 and not g[16] & 0x20:
+        return None
+    return (g[15], g[0:13] + [g[13], g[14], g[16]])   # pc; r0..r12, sp, lr, cpsr
+
+
 def parse_states(text):
-    def state(m):
-        g = [int(x, 16) & 0xFFFFFFFF for x in m.groups()]
-        return (g[15], g[0:13] + [g[13], g[14], g[16]])   # pc; r0..r12, sp, lr, cpsr
-    return Q.states_of(text, STATE_RE, state, mask=0xFFFFFFFF)
+    return Q.states_of(text, STATE_RE, _state, mask=0xFFFFFFFF)
+
+
+TRACE_RE = re.compile(r"^Trace (\d+): ", re.M)
+
+
+def per_cpu_lines(text, max_insns):
+    """The trace of a run with several cores (-smp N): each core's own
+    lines, ` cpu=N` at the end of each as ladybug's --trace has it, core 0's
+    first. -d exec names the core of every block (`Trace N:`) before its
+    state, and of a block that stopped before it ran; a core's line is its
+    instruction's pc and that core's next state, as with one core. The
+    order of the cores' turns is not in the result."""
+    ev = [(m.start(), "t", m) for m in TRACE_RE.finditer(text)]
+    ev += [(m.start(), "s", m) for m in STATE_RE.finditer(text)]
+    ev += [(m.start(), "x", m) for m in Q.STOPPED_RE.finditer(text)]
+    ev.sort(key=lambda e: e[0])
+    states, cpu = {}, 0
+    for _, k, m in ev:
+        if k == "t":
+            cpu = int(m.group(1))
+        elif k == "x":
+            mine = states.get(cpu)
+            if mine and mine[-1][0] == int(m.group(1), 16) & 0xFFFFFFFF:
+                mine.pop()
+        else:
+            st = _state(m)
+            if st is not None:
+                states.setdefault(cpu, []).append(st)
+    out = []
+    for c in sorted(states):
+        Q.Tracer(out.append, lambda pc, s, c=c: fmt(pc, s[1]) + f" cpu={c}",
+                 max_insns=max_insns).feed_all(states[c])
+    return out
 
 
 def run_qemu(machine, image, timeout, done_regex, trace, workdir, mem="128", cpu=None,
@@ -178,6 +220,9 @@ def main(argv=None):
     # (PLAN.md M33 FT-2).
     ap.add_argument("--qemu", default="qemu-system-arm")
     ap.add_argument("--qemu-args", default="")
+    # Several cores (--qemu-args "-smp N"): each core's own lines
+    # (per_cpu_lines), --max-insns of each.
+    ap.add_argument("--per-cpu", action="store_true")
     ap.add_argument("image")
     a = ap.parse_args(argv)
     uart = a.uart if a.uart is not None else BOARD_UART.get(a.machine, 0x101F1000)
@@ -190,8 +235,14 @@ def main(argv=None):
     sys.stdout.write(text)
     if a.trace_file:
         with open(log, errors="replace") as f:
-            st = parse_states(f.read())
-        n = Q.write_trace(a.trace_file, st, lambda pc, s: fmt(pc, s[1]), a.max_insns)
+            text = f.read()
+        if a.per_cpu:
+            lines = per_cpu_lines(text, a.max_insns)
+            with open(a.trace_file, "w") as f:
+                f.write("".join(x + "\n" for x in lines))
+            n = len(lines)
+        else:
+            n = Q.write_trace(a.trace_file, parse_states(text), lambda pc, s: fmt(pc, s[1]), a.max_insns)
         print(f"oracle: {n} instructions traced", file=sys.stderr)
     print(f"stop: {reason}", file=sys.stderr)
     return 0

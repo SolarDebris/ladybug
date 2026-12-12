@@ -135,9 +135,13 @@ fn writeBootStub(b: *Setup, at: u32, dtb: u32, entry: u32) session.Error!void {
 }
 
 /// Core `index` of a machine with several (PLAN.md M25 MC-2): powered off
-/// until core 0 asks PSCI's CPU_ON for it, with its own banked GICv2.
+/// until core 0 asks PSCI's CPU_ON for it, with its own banked GICv2 --
+/// or, on cores with Hyp mode and no PSCI (the Cortex-R52s of QEMU's
+/// mps3-an536 -smp 2 booting a bare ELF; PLAN.md M33 FT-2), started at
+/// the entry with core 0, each with its redistributor frame.
 pub fn createSecondary(b: *Setup, primary: *Cpu, index: u8) session.Error!*Cpu {
-    if (!b.s.desc.psci or primary.gic == null) return b.fail("{s}: several A-profile cores need a GICv2 and PSCI (\"psci\": true)", .{b.opts.machine_path});
+    if (primary.gic == null or (!b.s.desc.psci and !primary.cfg.model.el2))
+        return b.fail("{s}: several A-profile cores need a GIC, and PSCI (\"psci\": true) unless the core has Hyp mode", .{b.opts.machine_path});
     return Cpu.createSecondary(b.gpa, primary, index) catch |e| {
         return b.fail("cannot create core {d}: {t}", .{ index, e });
     };

@@ -1,0 +1,52 @@
+t_bpr: -- reset
+t_bpr: bpr0 00000002
+t_bpr: bpr1 00000003
+t_bpr: ctlr 00008c00
+t_bpr: -- bpr0 3, bpr1 5, cbpr
+t_bpr: bpr0 00000003
+t_bpr: bpr1 00000004
+t_bpr: ctlr 00008c01
+t_bpr: -- bpr1 6 written
+t_bpr: bpr0 00000003
+t_bpr: bpr1 00000004
+t_bpr: ctlr 00008c01
+t_bpr: -- bpr0 7
+t_bpr: bpr0 00000007
+t_bpr: bpr1 00000007
+t_bpr: ctlr 00008c01
+t_bpr: -- bpr0 6
+t_bpr: bpr0 00000006
+t_bpr: bpr1 00000007
+t_bpr: ctlr 00008c01
+t_bpr: -- cbpr off
+t_bpr: bpr0 00000006
+t_bpr: bpr1 00000005
+t_bpr: ctlr 00008c00
+t_bpr: -- zeros
+t_bpr: bpr0 00000002
+t_bpr: bpr1 00000003
+t_bpr: ctlr 00008c00
+t_bpr: -- ones
+t_bpr: bpr0 00000007
+t_bpr: bpr1 00000007
+t_bpr: ctlr 00008c00
+t_bpr: iar1 40 00000028
+t_bpr: ap1r 00000100
+t_bpr: rpr 00000040
+t_bpr: iar1 cbpr 000003ff
+t_bpr: iar1 no cbpr 000003ff
+t_bpr: ap1r 00000100
+t_bpr: rpr end 000000ff
+t_bpr: -- el1 cbpr
+t_bpr: bpr0 00000002
+t_bpr: bpr1 00000003
+t_bpr: ctlr 00008c01
+t_bpr: -- el1 bpr1 7 written
+t_bpr: bpr0 00000002
+t_bpr: bpr1 00000003
+t_bpr: ctlr 00008c01
+t_bpr: -- el1 cbpr off
+t_bpr: bpr0 00000002
+t_bpr: bpr1 00000004
+t_bpr: ctlr 00008c00
+DONE fe5240ff

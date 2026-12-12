@@ -1553,6 +1553,13 @@ pub fn Engine(comptime Arch: type) type {
                     if (self.health) |h| if (h.func(h.ctx)) |m| return .{ .plugin_error = m };
                     const pc_before = self.arch.pc();
                     const before = self.arch.beforeBlock(self.space, self.clock, self.settler());
+                    // Time the boundary itself took (an A-profile PC
+                    // alignment fault: QEMU's icount has its block).
+                    if (comptime @hasDecl(Arch, "takeExtraTicks")) {
+                        const k = self.arch.takeExtraTicks();
+                        self.sleep_offset +%= k;
+                        self.clock +%= k;
+                    }
                     // An exception taken at this boundary means the block
                     // did not run into its successor: the pc is a
                     // handler's. Counting that as a chain would join a

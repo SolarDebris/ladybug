@@ -381,6 +381,9 @@ pub const HCR_VM: u32 = 1 << 0;
 pub const HCR_FMO: u32 = 1 << 3;
 pub const HCR_IMO: u32 = 1 << 4;
 pub const HCR_AMO: u32 = 1 << 5;
+pub const HCR_VF: u32 = 1 << 6;
+pub const HCR_VI: u32 = 1 << 7;
+pub const HCR_VA: u32 = 1 << 8;
 pub const HCR_DC: u32 = 1 << 12;
 pub const HCR_TGE: u32 = 1 << 27;
 pub const HCR_TWI: u32 = 1 << 13;
@@ -516,6 +519,8 @@ pub const Cpu = struct {
     unalign_trap: bool = false,
     exit_request: bool = false,
     last_retired: u64 = 0,
+    /// `takeExtraTicks`: zero between boundaries.
+    extra_ticks: u64 = 0,
 
     /// Everything that changes as the guest runs, with no pointers: what a
     /// snapshot captures (the M profile's `Core`).
@@ -567,6 +572,8 @@ pub const Cpu = struct {
             // Engine polls: set by a write inside a block, read at its end
             // (the session checks every block again after a restore).
             "tb_flush",
+            // Taken by the engine at the boundary that set it.
+            "extra_ticks",
             "remap",
             // The translation cache, flushed by `afterRestore`.
             "mmu_tlb",
@@ -826,7 +833,7 @@ pub const Cpu = struct {
                 if (self.sleeping == .wfe and self.event_reg) return true;
                 self.updateTimer(now);
                 const g = self.gic orelse return false;
-                return g.irqOut() or g.fiqOut();
+                return g.irqOut() or g.fiqOut() or self.virqLine() or self.vfiqLine() or self.vaLine();
             },
         }
     }
@@ -1257,6 +1264,7 @@ pub const Cpu = struct {
     const EC_SVC: u32 = 0x11;
     const EC_HVC: u32 = 0x12;
     const EC_IABORT: u32 = 0x20;
+    const EC_PC_ALIGNMENT: u32 = 0x22;
     const EC_DABORT: u32 = 0x24;
     const HSR_IL: u32 = 1 << 25;
 
@@ -1293,9 +1301,37 @@ pub const Cpu = struct {
         return self.cfg.model.el2 and self.curMode() == MODE_HYP;
     }
 
+    /// HCR.TGE below Hyp mode: what EL1 would take, Hyp mode's trap vector
+    /// takes, with the syndrome it had (QEMU's raise_exception). QEMU does
+    /// not stop SVC mode from running with TGE set, so "below" is EL1 too.
+    fn tge(self: *const Cpu) bool {
+        return self.cfg.model.el2 and self.cp15.hyp.hcr & HCR_TGE != 0 and self.curMode() != MODE_HYP;
+    }
+
     /// An exception raised inside a helper at the instruction `at`: taken,
     /// or a stop.
     fn raise(self: *Cpu, e: Exception, lr: u32, at: u32, why: Stop) interp.HelperError!u64 {
+        return self.raiseSyn(e, lr, at, why, (EC_UNCATEGORIZED << 26) | HSR_IL);
+    }
+
+    /// `raise`, with the syndrome Hyp mode reads if HCR.TGE sends the
+    /// exception there: uncategorized for an UNDEFINED instruction (a
+    /// trapped FP access too: raise_exception), its own for User mode's
+    /// WFI or WFE under SCTLR.nTWI/nTWE.
+    fn raiseSyn(self: *Cpu, e: Exception, lr: u32, at: u32, why: Stop, syn: u32) interp.HelperError!u64 {
+        if (e == .undef and self.tge()) {
+            if (why == .undefined_instruction and why.undefined_instruction.insn != 0) {
+                if (self.cfg.fault_log) |w| {
+                    w.print("fault: undef at pc=0x{x:0>8} (insn 0x{x:0>8})\n", .{ at, why.undefined_instruction.insn }) catch {};
+                    w.flush() catch {};
+                }
+            } else self.logFault(e, at);
+            if (self.cfg.stop_on_fault) return self.stopWith(why);
+            self.takeHyp(.trap, syn, at);
+            self.redirect = true;
+            self.exc_timed = true;
+            return interp.HelperError.Stop;
+        }
         if (e == .undef and self.atHyp()) {
             // UNDEFINED in Hyp mode: HVBAR + 4, the syndrome uncategorized
             // (IL set on ARMv8), ELR_hyp the instruction itself.
@@ -1336,11 +1372,18 @@ pub const Cpu = struct {
             return if (f.kind == .fetch) .{ .unmapped_fetch = f.va } else .{ .mem_fault = .{ .pc = f.pc, .addr = f.va, .kind = f.kind, .err = f.err } };
         }
         self.state.r[15] = at;
-        if (self.cfg.model.el2 and (self.stage2(f) or self.curMode() == MODE_HYP)) {
+        if (self.cfg.model.el2 and (self.stage2(f) or self.curMode() == MODE_HYP or self.tge())) {
             self.hypAbort(f);
             return null;
         }
-        if (self.cfg.model.arch.atLeast(.v7a)) self.setFaultRegs(f);
+        if (self.cfg.model.arch.atLeast(.v7a)) {
+            self.setFaultRegs(f);
+        } else if (f.kind == .fetch and at & 3 != 0 and self.state.ctl & CTL_T == 0) {
+            // Below ARMv7 no other abort writes its status here (a
+            // finding, PLAN.md M33 FT-2): QEMU's IFSR has the PC
+            // alignment fault's.
+            self.cp15.ifsr = mmu_mod.Fs.alignment & 0xf;
+        }
         if (f.kind == .fetch) {
             self.logFault(.pabt, at);
             self.takeException(.pabt, at +% 4);
@@ -1403,7 +1446,10 @@ pub const Cpu = struct {
         const at: u32 = @truncate(f.pc);
         const va: u32 = @truncate(f.va);
         const s2 = self.stage2(f);
-        const same: u32 = @intFromBool(self.curMode() == MODE_HYP);
+        // Stage 1's own fault from SVC mode under HCR.TGE: its syndrome was
+        // made for EL1 (arm_deliver_fault's same_el) before raise_exception
+        // sent it here, so it says "same EL"; DFSR and DFAR stay.
+        const same: u32 = @intFromBool(self.curMode() == MODE_HYP or (!s2 and self.curMode() != MODE_USR));
         const fsc: u32 = switch (f.err) {
             error.Translation => self.mmu_fault.fs,
             error.Unaligned => mmu_mod.LongFs.alignment,
@@ -1472,6 +1518,9 @@ pub const Cpu = struct {
             self.sleeping = .awake; // masked, but WFI still wakes
         }
         if (self.sleeping == .wfe and self.event_reg) self.sleeping = .awake;
+        // After the interrupts, as QEMU's (they are taken between blocks,
+        // the fault by the block itself).
+        if (s.r[15] & 3 != 0 and s.ctl & CTL_T == 0 and self.sleeping == .awake) return self.pcAlignment();
         return null;
     }
 
@@ -1480,7 +1529,11 @@ pub const Cpu = struct {
     /// VI, VF, the traps -- are not used through it.)
     fn hcrEff(self: *const Cpu) u32 {
         const h = self.cp15.hyp.hcr;
-        return if (h & HCR_TGE != 0) h | HCR_IMO | HCR_FMO | HCR_AMO else h;
+        if (h & HCR_TGE == 0) return h;
+        // SWIO, PTW, VF, VI, VA, FB, TID1, TID3, TSC, TACR, TSW, TTLB, TVM,
+        // HCD and TRVM read as clear.
+        const gone: u32 = (1 << 1) | (1 << 2) | HCR_VF | HCR_VI | (1 << 8) | (1 << 9) | (1 << 17) | (1 << 18) | (1 << 19) | (1 << 21) | (1 << 22) | (1 << 25) | (1 << 26) | HCR_HCD | (1 << 30);
+        return (h | HCR_IMO | HCR_FMO | HCR_AMO) & ~gone;
     }
 
     /// IRQ and FIQ on a core with Hyp mode (QEMU's arm_excp_unmasked for
@@ -1511,9 +1564,60 @@ pub const Cpu = struct {
             if (target == 2) self.takeHyp(l.hyp, 0, s.r[15]) else self.takeException(l.el1, s.r[15] +% 4);
             return;
         }
-        if ((self.sleeping == .wfi or self.sleeping == .idle or self.sleeping == .wfe) and (irq or fiq)) {
+        // The virtual interrupts, after the physical ones (QEMU's
+        // arm_cpu_exec_interrupt: FIQ, IRQ, VIRQ, VFIQ): EL1's and EL0's
+        // alone, under HCR.IMO/FMO and not TGE, masked by CPSR, taken as
+        // an IRQ or FIQ at EL1 (PLAN.md M33 FT-2, virtual interrupts).
+        const virq = self.virqLine();
+        const vfiq = self.vfiqLine();
+        if (el < 2 and self.cp15.hyp.hcr & HCR_TGE == 0) {
+            if (virq and hcr & HCR_IMO != 0 and s.ctl & CTL_I == 0) {
+                settle.run();
+                return self.takeException(.irq, s.r[15] +% 4);
+            }
+            if (vfiq and hcr & HCR_FMO != 0 and s.ctl & CTL_F == 0) {
+                settle.run();
+                return self.takeException(.fiq, s.r[15] +% 4);
+            }
+        }
+        // The virtual abort, last (EXCP_VSERR): HCR.VA under AMO and not
+        // TGE, masked by CPSR.A, is EL1's data abort -- an asynchronous
+        // external abort in DFSR, LR the next instruction + 8 -- and being
+        // taken clears HCR.VA (PLAN.md M33 FT-2's proofreading).
+        const va = self.vaLine();
+        if (va and el < 2 and hcr & HCR_AMO != 0 and self.cp15.hyp.hcr & HCR_TGE == 0 and s.ctl & CTL_A == 0) {
+            settle.run();
+            self.cp15.hyp.hcr &= ~HCR_VA;
+            self.cp15.dfsr = (1 << 9) | 0x11;
+            self.logFault(.dabt, s.r[15]);
+            return self.takeException(.dabt, s.r[15] +% 8);
+        }
+        // arm_cpu_has_work: any of the five lines wakes WFI, in any mode.
+        if ((self.sleeping == .wfi or self.sleeping == .idle or self.sleeping == .wfe) and (irq or fiq or virq or vfiq or va)) {
             self.sleeping = .awake;
         }
+    }
+
+    /// The core's virtual SError input (arm_cpu_update_vserr): HCR.VA as
+    /// written, whatever TGE.
+    fn vaLine(self: *const Cpu) bool {
+        return self.cfg.model.el2 and self.cp15.hyp.hcr & HCR_VA != 0;
+    }
+
+    /// The core's virtual IRQ and FIQ inputs (QEMU's arm_cpu_update_virq
+    /// and _vfiq): the GIC's virtual CPU interface's output, or HCR.VI /
+    /// HCR.VF -- which TGE takes away (arm_hcr_el2_eff).
+    fn virqLine(self: *const Cpu) bool {
+        if (!self.cfg.model.el2) return false;
+        const h = self.cp15.hyp.hcr;
+        if (h & HCR_VI != 0 and h & HCR_TGE == 0) return true;
+        return if (self.gic) |g| g.virqOut() else false;
+    }
+    fn vfiqLine(self: *const Cpu) bool {
+        if (!self.cfg.model.el2) return false;
+        const h = self.cp15.hyp.hcr;
+        if (h & HCR_VF != 0 and h & HCR_TGE == 0) return true;
+        return if (self.gic) |g| g.vfiqOut() else false;
     }
 
     /// Would `beforeBlock` at `now` do anything but note the time? Not if
@@ -1603,15 +1707,51 @@ pub const Cpu = struct {
 
     // -- helpers -------------------------------------------------------------
 
-    /// BXWritePC: bit 0 picks the instruction set.
+    /// BXWritePC: bit 0 picks the instruction set and is all that is
+    /// cleared (QEMU's gen_bx): bit 1 set in ARM state is a PC alignment
+    /// fault where the next instruction would be (`pcAlignment`).
     fn bxWritePc(self: *Cpu, target: u32) void {
+        self.state.r[15] = target & ~@as(u32, 1);
         if (target & 1 != 0) {
             self.state.ctl |= CTL_T;
-            self.state.r[15] = target & ~@as(u32, 1);
         } else {
             self.state.ctl &= ~CTL_T;
-            self.state.r[15] = target & ~@as(u32, 3);
+            if (target & 2 != 0) self.exit_request = true;
         }
+    }
+
+    /// The instruction about to run is at a PC that is not a multiple of
+    /// four, in ARM state (QEMU's arm_tr_translate_insn and
+    /// helper_exception_pc_alignment, on every core): a prefetch abort
+    /// before any fetch -- at EL1 with IFSR an alignment fault and IFAR
+    /// the PC; in Hyp mode, or below it under HCR.TGE, Hyp mode's with
+    /// EC 0x22 and HIFAR the PC.
+    fn pcAlignment(self: *Cpu) ?Stop {
+        const at = self.state.r[15];
+        if (self.cfg.stop_on_fault) return .{ .unmapped_fetch = at };
+        // QEMU's block for it holds one instruction and the helper raises
+        // without rewinding: icount has it, though no instruction ran and
+        // the trace has no line (`takeExtraTicks`).
+        if (self.cfg.exact_time) {
+            self.extra_ticks += 1;
+            self.last_retired +%= 1;
+        }
+        if (self.atHyp() or self.tge()) {
+            self.logFault(.pabt, at);
+            self.cp15.hyp.hifar = at;
+            self.takeHyp(.pabt, (EC_PC_ALIGNMENT << 26) | HSR_IL, at);
+            return null;
+        }
+        return self.onMemFault(.{ .kind = .fetch, .va = at, .pa = null, .pc = at, .err = error.Unaligned });
+    }
+
+    /// Time QEMU counts for an instruction that did not run (the PC
+    /// alignment fault's): the engine adds it to the clock at the boundary
+    /// that took the fault.
+    pub fn takeExtraTicks(self: *Cpu) u64 {
+        const k = self.extra_ticks;
+        self.extra_ticks = 0;
+        return k;
     }
 
     fn hBxWritePc(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
@@ -1724,7 +1864,7 @@ pub const Cpu = struct {
             // and with HCR.HCD; else the hypervisor call, after the
             // instruction -- HVBAR + 8 from Hyp mode, the Hyp trap from
             // below -- with ELR_hyp the next instruction.
-            if (self.curMode() == MODE_USR or self.cp15.hyp.hcr & HCR_HCD != 0) {
+            if (self.curMode() == MODE_USR or self.hcrEff() & HCR_HCD != 0) {
                 self.state.r[15] = at;
                 return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
             }
@@ -1831,6 +1971,13 @@ pub const Cpu = struct {
             self.takeHyp(.svc, (EC_SVC << 26) | il | (imm & 0xffff), self.state.r[15]);
             return 0;
         }
+        if (self.tge()) {
+            // HCR.TGE: Hyp mode's trap vector, syn_aa32_svc.
+            const imm: u32 = @truncate(args[1]);
+            const il: u32 = if (self.thumb()) 0 else HSR_IL;
+            self.takeHyp(.trap, (EC_SVC << 26) | il | (imm & 0xffff), self.state.r[15]);
+            return 0;
+        }
         // r15 already holds the next instruction: the return address.
         self.takeException(.svc, self.state.r[15]);
         return 0;
@@ -1845,16 +1992,17 @@ pub const Cpu = struct {
         if (!self.cfg.model.el2) return null;
         // helper_wfi: an interrupt already there (cpu_has_work) ends it
         // before any trap.
-        if (!is_wfe) if (self.gic) |g| if (g.irqOut() or g.fiqOut()) return null;
+        if (!is_wfe) if (self.gic) |g| if (g.irqOut() or g.fiqOut() or self.virqLine() or self.vfiqLine() or self.vaLine()) return null;
         const el = self.curEl();
+        const il: u32 = if (self.thumb() and !self.thumb32At(at)) 0 else HSR_IL;
+        const syn: u32 = (EC_WFX << 26) | il | (1 << 24) | (0xe << 20) | @intFromBool(is_wfe);
         if (el == 0 and self.sctlr & (@as(u32, 1) << if (is_wfe) 18 else 16) == 0) {
             self.state.r[15] = at;
-            return self.raise(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } });
+            return self.raiseSyn(.undef, self.undefLr(at), at, .{ .undefined_instruction = .{ .pc = at, .insn = 0 } }, syn);
         }
         if (el < 2 and self.cp15.hyp.hcr & (if (is_wfe) HCR_TWE else HCR_TWI) != 0) {
             self.state.r[15] = at;
-            const il: u32 = if (self.thumb() and !self.thumb32At(at)) 0 else HSR_IL;
-            self.takeHyp(.trap, (EC_WFX << 26) | il | (1 << 24) | (0xe << 20) | @intFromBool(is_wfe), at);
+            self.takeHyp(.trap, syn, at);
             self.redirect = true;
             self.exc_timed = true;
             return interp.HelperError.Stop;
@@ -2070,6 +2218,9 @@ pub const Cpu = struct {
                 else => if (crm == 0) self.cfg.model.midr else 0,
             },
             1 => self.sctlr,
+            // IFSR: the PC alignment fault's status (`onMemFault`); the
+            // other fault registers are not kept below ARMv7.
+            5 => if (crm == 0 and op2 == 1) self.cp15.ifsr else 0,
             // Test-and-clean the data cache: always clean (Z set in APSR).
             7 => if (crm == 10 or crm == 14) @as(u64, 1 << 30) else 0,
             else => 0,
@@ -2182,7 +2333,8 @@ pub const Cpu = struct {
                 3 => if (op2 == 0) c.mair0 else c.mair1, // AMAIR
                 else => 0,
             },
-            12 => if (crm == 0 and op2 == 0) c.vbar else 0,
+            // VBAR; ISR, the GIC's two lines (QEMU's isr_read).
+            12 => if (crm == 0 and op2 == 0) c.vbar else if (crm == 1 and op2 == 0 and op1 == 0 and self.cfg.model.arch.atLeast(.v7a)) self.r52Isr() else 0,
             14 => self.timerRead(op1, crm, op2),
             13 => switch (op2) {
                 0 => 0, // FCSEIDR: not implemented (reads as zero)
@@ -2422,6 +2574,9 @@ pub const Cpu = struct {
                 // ARM926: V (13), I (12), R/S (9:8), B (7), C (2), A (1), M (0).
                 self.sctlr = v & 0x0000_3387;
                 self.syncUnalign();
+            },
+            5 => if (crm == 0 and op2 == 1) {
+                self.cp15.ifsr = v;
             },
             7 => if (crm == 0 and op2 == 4) {
                 self.sleeping = .wfi; // wait for interrupt
@@ -3042,15 +3197,14 @@ pub const Cpu = struct {
             const v: u64 = w;
             switch (k) {
                 0x0460 => if (both) g.icvSetPmr(v) else g.iccSetPmr(v),
-                0x0c81 => if (v0) g.icvEoi(false, v) else g.iccEoi(v),
-                0x0cc1 => if (v1) g.icvEoi(true, v) else g.iccEoi(v),
+                0x0c81 => if (v0) g.icvEoi(false, v) else g.iccEoi(false, v),
+                0x0cc1 => if (v1) g.icvEoi(true, v) else g.iccEoi(true, v),
                 0x0c83 => if (v0) g.icvSetBpr(false, v) else g.iccSetBpr(false, v),
                 0x0cc3 => if (v1) g.icvSetBpr(true, v) else g.iccSetBpr(true, v),
-                // The physical active priorities follow the acknowledged
-                // interrupts (gic.zig); a write is not kept (PLAN.md M33
-                // FT-2's notes). The virtual ones are ICH_AP0R0/AP1R0.
-                0x0c84 => if (v0) g.ichSetApr(false, v),
-                0x0c90 => if (v1) g.ichSetApr(true, v),
+                // The active priorities are the guest's to write; the
+                // virtual ones are ICH_AP0R0/AP1R0.
+                0x0c84 => if (v0) g.ichSetApr(false, v) else g.iccSetApr(false, v),
+                0x0c90 => if (v1) g.ichSetApr(true, v) else g.iccSetApr(true, v),
                 0x0cb1 => if (both) g.icvDir(v) else g.iccDir(v),
                 0x0cc4 => if (both) g.icvSetCtlr(v) else g.iccSetCtlr(v),
                 0x0cc5 => {}, // SRE: RAO/WI
@@ -3353,14 +3507,16 @@ pub const Cpu = struct {
     }
 
     /// ISR (isr_read): I and F from the GIC's IRQ and FIQ -- at EL1 under
-    /// HCR.IMO/FMO from its virtual interface's -- A never (no SError
+    /// HCR.IMO/FMO from its virtual interface's -- and A at EL1 under
+    /// HCR.AMO for a pending virtual abort (there is no physical SError
     /// source).
     fn r52Isr(self: *const Cpu) u32 {
         const g = self.gic orelse return 0;
         const hcr = if (self.curEl() == 1) self.hcrEff() else 0;
         var v: u32 = 0;
-        if (if (hcr & HCR_IMO != 0) g.virqOut() else g.irqOut()) v |= CTL_I;
-        if (if (hcr & HCR_FMO != 0) g.vfiqOut() else g.fiqOut()) v |= CTL_F;
+        if (if (hcr & HCR_IMO != 0) self.virqLine() else g.irqOut()) v |= CTL_I;
+        if (if (hcr & HCR_FMO != 0) self.vfiqLine() else g.fiqOut()) v |= CTL_F;
+        if (hcr & HCR_AMO != 0 and self.vaLine()) v |= CTL_A;
         return v;
     }
 
@@ -3466,6 +3622,8 @@ pub const Cpu = struct {
             0x4110 => {
                 if ((h.hcr ^ v) & (HCR_VM | HCR_DC) != 0) self.pmsaChanged();
                 h.hcr = v & 0xfff7_ffff;
+                // VI and VF are interrupt lines; IMO, FMO and TGE route.
+                self.exit_request = true;
             },
             0x4111 => h.hdcr = v,
             0x4112 => h.hcptr = v,
@@ -4127,6 +4285,280 @@ test "the Cortex-R52's HCR.TGE routes IRQ and FIQ as IMO and FMO do (QEMU's arm_
     try std.testing.expectEqual(MODE_HYP, c.curMode());
     try std.testing.expectEqual(@as(u32, 0x2000_101c), c.state.r[15]);
 }
+
+test "the Cortex-R52's virtual interrupts (QEMU's arm_cpu_exec_interrupt): HCR.VI under IMO is EL1's IRQ, masked by CPSR.I, never Hyp mode's, gone under TGE; ISR and WFI see it (PLAN.md M33 FT-2, virtual interrupts)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 } });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    const Nop = struct {
+        fn f(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const settle: emu.engine.Settle = .{ .ctx = &dummy, .func = Nop.f };
+    c.cp15.hyp.hvbar = 0x2000_1000;
+    c.cp15.vbar = 0x2000_2000;
+    c.cp15.hyp.hcr = HCR_IMO | HCR_FMO | HCR_VI;
+    // Hyp mode, unmasked: a virtual interrupt is not Hyp mode's.
+    c.state.ctl &= ~(CTL_I | CTL_F);
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_0000), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0), c.r52Isr());
+    // SVC mode: masked by CPSR.I (ISR shows it), then EL1's IRQ vector.
+    c.setMode(MODE_SVC);
+    c.state.ctl |= CTL_I;
+    c.state.r[15] = 0x2000_0100;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    try std.testing.expectEqual(CTL_I, c.r52Isr());
+    c.sleeping = .wfi;
+    try std.testing.expect(c.hasWork(0));
+    c.sleeping = .awake;
+    c.state.ctl &= ~CTL_I;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_IRQ, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_2018), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x2000_0104), c.state.r[14]);
+    // HCR.VF, the FIQ; without FMO it is not taken.
+    c.setMode(MODE_SVC);
+    c.state.ctl &= ~(CTL_I | CTL_F);
+    c.state.r[15] = 0x2000_0100;
+    c.cp15.hyp.hcr = HCR_IMO | HCR_VF;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    c.cp15.hyp.hcr = HCR_FMO | HCR_VF;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_FIQ, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_201c), c.state.r[15]);
+    // TGE takes VI and VF away.
+    c.setMode(MODE_USR);
+    c.state.ctl &= ~(CTL_I | CTL_F);
+    c.state.r[15] = 0x2000_0100;
+    c.cp15.hyp.hcr = HCR_TGE | HCR_VI | HCR_VF;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_USR, c.curMode());
+    try std.testing.expect(!c.virqLine() and !c.vfiqLine());
+}
+
+test "the Cortex-R52's virtual abort (QEMU's EXCP_VSERR): HCR.VA under AMO is EL1's data abort, masked by CPSR.A, cleared by being taken, never Hyp mode's or under TGE; ISR.A and WFI see it (PLAN.md M33 FT-2's proofreading)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 } });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    const Nop = struct {
+        fn f(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const settle: emu.engine.Settle = .{ .ctx = &dummy, .func = Nop.f };
+    c.cp15.vbar = 0x2000_2000;
+    c.cp15.hyp.hcr = HCR_AMO | HCR_VA;
+    // Hyp mode, A open: not taken, not in ISR.
+    c.state.ctl &= ~CTL_A;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0), c.r52Isr());
+    // SVC mode, masked: pending in ISR, wakes WFI.
+    c.setMode(MODE_SVC);
+    c.state.ctl |= CTL_A;
+    c.state.r[15] = 0x2000_0100;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    try std.testing.expectEqual(CTL_A, c.r52Isr());
+    c.sleeping = .wfi;
+    try std.testing.expect(c.hasWork(0));
+    c.sleeping = .awake;
+    // Under TGE: never.
+    c.cp15.hyp.hcr |= HCR_TGE;
+    c.state.ctl &= ~CTL_A;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    c.cp15.hyp.hcr &= ~HCR_TGE;
+    // Open: the data abort vector, DFSR an asynchronous external abort
+    // in the long format, LR the next instruction + 8, VA gone.
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_ABT, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_2010), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x2000_0108), c.state.r[14]);
+    try std.testing.expectEqual(@as(u32, 0x211), c.cp15.dfsr);
+    try std.testing.expectEqual(HCR_AMO, c.cp15.hyp.hcr);
+    // Without AMO: never, and not in ISR.
+    c.setMode(MODE_SVC);
+    c.state.ctl &= ~CTL_A;
+    c.cp15.hyp.hcr = HCR_VA;
+    c.hypInterrupts(false, false, settle);
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0), c.r52Isr());
+}
+
+test "a PC that is not a multiple of four in ARM state is a PC alignment fault (QEMU's arm_tr_translate_insn): EL1's prefetch abort with IFSR alignment, Hyp mode's with EC 0x22 (PLAN.md M33 FT-2's proofreading)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 } });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    const Nop = struct {
+        fn f(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const settle: emu.engine.Settle = .{ .ctx = &dummy, .func = Nop.f };
+    c.cp15.hyp.hvbar = 0x2000_1000;
+    c.cp15.vbar = 0x2000_2000;
+    // BX keeps bit 1 and asks for the boundary; bit 0 is Thumb, no fault.
+    c.exit_request = false;
+    c.bxWritePc(0x2800_0002);
+    try std.testing.expectEqual(@as(u32, 0x2800_0002), c.state.r[15]);
+    try std.testing.expect(c.exit_request);
+    // Hyp mode: HVBAR + 0x0c, HSR EC 0x22 with IL, HIFAR and ELR the PC.
+    try std.testing.expect(c.beforeBlock(&space, 0, settle) == null);
+    try std.testing.expectEqual(@as(u32, 0x2000_100c), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x8a00_0000), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u32, 0x2800_0002), c.cp15.hyp.hifar);
+    try std.testing.expectEqual(@as(u32, 0x2800_0002), c.cp15.hyp.elr);
+    // SVC mode: EL1's prefetch abort, IFSR the long format's alignment
+    // fault, IFAR the PC, LR the PC + 4.
+    c.setMode(MODE_SVC);
+    c.bxWritePc(0x2800_0006);
+    try std.testing.expect(c.beforeBlock(&space, 0, settle) == null);
+    try std.testing.expectEqual(MODE_ABT, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_200c), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x221), c.cp15.ifsr);
+    try std.testing.expectEqual(@as(u32, 0x2800_0006), c.cp15.ifar);
+    try std.testing.expectEqual(@as(u32, 0x2800_000a), c.state.r[14]);
+    // Under HCR.TGE: Hyp mode's trap vector. With exact time the fault
+    // takes one instruction's (QEMU's icount has its block), which the
+    // engine collects; without, none.
+    try std.testing.expectEqual(@as(u64, 0), c.takeExtraTicks());
+    c.cfg.exact_time = true;
+    c.setMode(MODE_SVC);
+    c.cp15.hyp.hcr = HCR_TGE;
+    c.bxWritePc(0x2800_0002);
+    try std.testing.expect(c.beforeBlock(&space, 100, settle) == null);
+    try std.testing.expectEqual(@as(u32, 0x2000_1014), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x8a00_0000), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u64, 101), c.last_retired);
+    try std.testing.expectEqual(@as(u64, 1), c.takeExtraTicks());
+    try std.testing.expectEqual(@as(u64, 0), c.takeExtraTicks());
+    // Thumb: bit 1 is an address.
+    c.bxWritePc(0x2800_0003);
+    try std.testing.expectEqual(@as(u32, 0x2800_0002), c.state.r[15]);
+    try std.testing.expect(c.state.ctl & CTL_T != 0);
+}
+
+test "the Cortex-R52's HCR.TGE (QEMU's raise_exception): what EL1 would take -- SVC, UNDEFINED, an abort -- goes to Hyp mode's trap vector with its syndrome, from SVC mode and from User mode (PLAN.md M33 FT-2)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 } });
+    defer c.destroy(gpa);
+    _ = c.resetAt(0x2000_0000);
+    c.cp15.hyp.hvbar = 0x2000_1000;
+    c.cp15.vbar = 0x2000_2000;
+    c.cp15.hyp.hcr = HCR_TGE | HCR_HCD | HCR_VI;
+    try std.testing.expectEqual(HCR_TGE | HCR_IMO | HCR_FMO | HCR_AMO, c.hcrEff());
+    // SVC #5 in User mode: the trap vector, syn_aa32_svc, ELR_hyp the
+    // next instruction.
+    c.setMode(MODE_USR);
+    c.state.r[15] = 0x2000_0104;
+    _ = try Cpu.hSvc(c, &.{ 0x2000_0100, 5 });
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_1014), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x4600_0005), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u32, 0x2000_0104), c.cp15.hyp.elr);
+    try std.testing.expectEqual(MODE_USR, @as(u5, @truncate(c.state.spsr)));
+    // UNDEFINED in SVC mode: uncategorized, ELR_hyp the instruction.
+    c.setMode(MODE_SVC);
+    c.state.r[15] = 0x2000_0200;
+    try std.testing.expectError(interp.HelperError.Stop, Cpu.hUndefined(c, &.{ 0x2000_0200, 0xe7f0_00f0 }));
+    try std.testing.expectEqual(MODE_HYP, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_1014), c.state.r[15]);
+    try std.testing.expectEqual(@as(u32, 0x0200_0000), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u32, 0x2000_0200), c.cp15.hyp.elr);
+    // An alignment fault: a data abort's syndrome as EL1 would have had
+    // it -- "same EL" from SVC mode, "lower EL" from User mode -- HDFAR
+    // set, DFSR and DFAR left.
+    c.setMode(MODE_SVC);
+    try std.testing.expect(c.onMemFault(.{ .kind = .read, .va = 0x2800_0101, .pa = null, .pc = 0x2000_0300, .err = error.Unaligned }) == null);
+    try std.testing.expectEqual(@as(u32, 0x9600_0021), c.cp15.hyp.hsr);
+    try std.testing.expectEqual(@as(u32, 0x2800_0101), c.cp15.hyp.hdfar);
+    try std.testing.expectEqual(@as(u32, 0), c.cp15.dfsr);
+    c.setMode(MODE_USR);
+    try std.testing.expect(c.onMemFault(.{ .kind = .write, .va = 0x2800_0101, .pa = null, .pc = 0x2000_0300, .err = error.Unaligned }) == null);
+    try std.testing.expectEqual(@as(u32, 0x9200_0061), c.cp15.hyp.hsr);
+    // Without TGE they are EL1's.
+    c.cp15.hyp.hcr = 0;
+    c.setMode(MODE_USR);
+    c.state.r[15] = 0x2000_0104;
+    _ = try Cpu.hSvc(c, &.{ 0x2000_0100, 5 });
+    try std.testing.expectEqual(MODE_SVC, c.curMode());
+    try std.testing.expectEqual(@as(u32, 0x2000_2008), c.state.r[15]);
+}
+
+test "two Cortex-R52s (QEMU's mps3-an536 -smp 2): both start at the entry in Hyp mode with no PSCI, each with its MPIDR, VMPIDR, MPU registers and redistributor frame (PLAN.md M33 FT-2)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    space.schedule = .qemu_rr_icount;
+    const cfg = Config{ .model = Model.named("cortex-r52").?, .gic = .{ .v3 = true, .dist = 0xf000_0000, .cpu = 0xf010_0000, .irqs = 128 }, .cpus = 2 };
+    const c0 = try Cpu.create(gpa, &space, cfg);
+    defer c0.destroy(gpa);
+    const c1 = try Cpu.createSecondary(gpa, c0, 1);
+    defer c1.destroy(gpa);
+    _ = c0.resetAt(0x2000_0000);
+    _ = c1.resetAt(0x2000_0000);
+    for ([_]*Cpu{ c0, c1 }, 0..) |c, i| {
+        try std.testing.expect(c.sleeping == .awake);
+        try std.testing.expectEqual(MODE_HYP, c.curMode());
+        try std.testing.expectEqual(@as(u32, 0x2000_0000), c.state.r[15]);
+        try std.testing.expectEqual(@as(u32, 0x8000_0000 | @as(u32, @intCast(i))), c.mpidr());
+        try std.testing.expectEqual(@as(u32, 0x8000_0000 | @as(u32, @intCast(i))), c.cp15.hyp.vmpidr);
+    }
+    // Each core's MPU is its own.
+    c1.setMode(MODE_HYP);
+    _ = c1.r52CpWrite(0, 6, 2, 1, 3);
+    _ = c1.r52CpWrite(0, 6, 3, 0, 0x3100_0000);
+    _ = c0.r52CpWrite(0, 6, 2, 1, 3);
+    try std.testing.expectEqual(@as(?u32, 0), c0.r52CpRead(0, 6, 3, 0));
+    try std.testing.expectEqual(@as(?u32, 0x3100_0000), c1.r52CpRead(0, 6, 3, 0));
+    // An SGI from core 0's ICC_SGI1R to core 1 (target list bit 1).
+    const g0 = c0.gic.?;
+    const g1 = c1.gic.?;
+    try std.testing.expect(g0 != g1);
+    // Each core's redistributor frame: GICR_TYPER's processor number and
+    // affinity, Last on the second (QEMU's 0xf0100000 + 0x20000 n).
+    try std.testing.expectEqual(@as(u64, 0x0100_0000), try space.load(0xf010_0008, 4, .little));
+    try std.testing.expectEqual(@as(u64, 0), try space.load(0xf010_000c, 4, .little));
+    try std.testing.expectEqual(@as(u64, 0x0100_0110), try space.load(0xf012_0008, 4, .little));
+    try std.testing.expectEqual(@as(u64, 1), try space.load(0xf012_000c, 4, .little));
+    try space.store(0xf000_0000, 4, .little, 2); // GICD_CTLR: EnableGrp1
+    // SGI 5 group 1 and enabled in core 1's frame only.
+    try space.store(0xf013_0080, 4, .little, 1 << 5); // GICR_IGROUPR0
+    try space.store(0xf013_0100, 4, .little, 1 << 5); // GICR_ISENABLER0
+    try std.testing.expectEqual(@as(u64, 0), try space.load(0xf011_0100, 4, .little) & (1 << 5));
+    g0.iccSetPmr(0xff);
+    g1.iccSetPmr(0xff);
+    g0.iccSetIgrpen(true, 1);
+    g1.iccSetIgrpen(true, 1);
+    // ICC_SGI1R from core 0: INTID 5, target list bit 1.
+    g0.iccSgi((5 << 24) | (1 << 1), true);
+    try std.testing.expect(!g0.irqOut());
+    try std.testing.expect(g1.irqOut());
+    try std.testing.expectEqual(@as(u64, 1 << 5), try space.load(0xf013_0200, 4, .little) & (1 << 5)); // GICR_ISPENDR0
+    try std.testing.expectEqual(@as(u64, SPURIOUS_ID), g0.iccAck(true));
+    try std.testing.expectEqual(@as(u64, 5), g1.iccAck(true));
+    g1.iccEoi(true, 5);
+    try std.testing.expect(!g1.irqOut());
+    // To itself (target list bit 0) it is core 0's own frame's.
+    g0.iccSgi((5 << 24) | (1 << 0), true);
+    try std.testing.expect(!g1.irqOut());
+}
+
+const SPURIOUS_ID: u32 = 1023;
 
 test "Core: every Cpu field is in the snapshot or named as not state (PLAN.md M32 ST-9)" {
     Cpu.snap.check();

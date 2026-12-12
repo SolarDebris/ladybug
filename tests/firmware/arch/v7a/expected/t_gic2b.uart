@@ -1,0 +1,490 @@
+gic2b: gicd_ctlr 00000003
+gic2b: gicc_ctlr ones 0000021f
+gic2b: pmr ones 000000ff
+gic2b: bpr 00000000
+gic2b: abpr 00000001
+gic2b: igroupr1 0000cc00
+gic2b: -- idle
+gic2b: hppir 000003ff
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: -- 40, 41 at 0x80
+gic2b: hppir 00000028
+gic2b: rpr 000000ff
+gic2b: isr 00000080
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 00000028
+gic2b: -- one active
+gic2b: hppir 00000029
+gic2b: rpr 00000080
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000001
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000100
+gic2b: iar again 000003ff
+gic2b: iar 00000029
+gic2b: -- done
+gic2b: hppir 000003ff
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: -- 41 at 0x40
+gic2b: hppir 00000029
+gic2b: rpr 000000ff
+gic2b: isr 00000080
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 00000029
+gic2b: iar 00000028
+gic2b: -- g1 best, cpu g1 off
+gic2b: hppir 000003fe
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 000003fe
+gic2b: -- ackctl
+gic2b: hppir 0000002a
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 0000002a
+gic2b: -- 42 active
+gic2b: hppir 00000028
+gic2b: rpr 00000040
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000001
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000400
+gic2b: -- 42 done
+gic2b: hppir 00000028
+gic2b: rpr 000000ff
+gic2b: isr 00000080
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 00000028
+gic2b: -- dist g0, cpu g1
+gic2b: hppir 000003fe
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 000003fe
+gic2b: -- acked
+gic2b: hppir 000003fe
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 000003fe
+gic2b: -- acked 2
+gic2b: hppir 000003fe
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: -- dist off
+gic2b: hppir 000003ff
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 000003ff
+gic2b: -- cpu off
+gic2b: hppir 000003ff
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 000003ff
+gic2b: -- on
+gic2b: hppir 00000028
+gic2b: rpr 000000ff
+gic2b: isr 00000080
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: -- pmr 0x80
+gic2b: hppir 000003ff
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 000003ff
+gic2b: pmr 0x81 00000081
+gic2b: -- pmr 0x81
+gic2b: hppir 00000028
+gic2b: rpr 000000ff
+gic2b: isr 00000080
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: -- fiqen, 40
+gic2b: hppir 00000028
+gic2b: rpr 000000ff
+gic2b: isr 00000040
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 00000028
+gic2b: -- fiqen, 42
+gic2b: hppir 000003fe
+gic2b: rpr 000000ff
+gic2b: isr 00000080
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 000003fe
+gic2b: bpr 3 00000003
+gic2b: iar 40 00000028
+gic2b: -- 40 at 0x48, bpr 3
+gic2b: hppir 000003ff
+gic2b: rpr 00000040
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000001
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000100
+gic2b: -- 41 at 0x44
+gic2b: hppir 00000029
+gic2b: rpr 00000040
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000001
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000100
+gic2b: iar 000003ff
+gic2b: -- 41 at 0x3c
+gic2b: hppir 00000029
+gic2b: rpr 00000040
+gic2b: isr 00000080
+gic2b: apr0 00000000
+gic2b: apr1 00000001
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000100
+gic2b: iar 00000029
+gic2b: -- both
+gic2b: hppir 000003ff
+gic2b: rpr 00000030
+gic2b: isr 00000000
+gic2b: apr0 01000000
+gic2b: apr1 00000001
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000300
+gic2b: -- done
+gic2b: hppir 000003ff
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: abpr 5 00000005
+gic2b: iar 42 0000002a
+gic2b: -- 42 at 0x58, abpr 5
+gic2b: hppir 000003ff
+gic2b: rpr 00000040
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000001
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000400
+gic2b: abpr cbpr 00000005
+gic2b: iar 42 0000002a
+gic2b: -- cbpr
+gic2b: hppir 000003ff
+gic2b: rpr 00000050
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000100
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000400
+gic2b: bpr 0 00000000
+gic2b: abpr 0 00000001
+gic2b: iar 40 00000028
+gic2b: iar 42 0000002a
+gic2b: -- 40, 42
+gic2b: hppir 000003ff
+gic2b: rpr 00000060
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00010000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00010000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000500
+gic2b: iar 44 0000002c
+gic2b: -- 40, 42, 44
+gic2b: hppir 000003ff
+gic2b: rpr 00000020
+gic2b: isr 00000000
+gic2b: apr0 00010000
+gic2b: apr1 00000000
+gic2b: apr2 00010000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00010000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00001500
+gic2b: -- eoi 40
+gic2b: hppir 000003ff
+gic2b: rpr 00000060
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00010000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00010000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00001400
+gic2b: -- eoi 44
+gic2b: hppir 000003ff
+gic2b: rpr 00000060
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00010000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000400
+gic2b: -- eoi 42
+gic2b: hppir 000003ff
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 40 00000028
+gic2b: -- 40 now 0x10
+gic2b: hppir 00000029
+gic2b: rpr 000000a0
+gic2b: isr 00000080
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00010000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000100
+gic2b: iar 00000029
+gic2b: -- 41 too
+gic2b: hppir 000003ff
+gic2b: rpr 00000080
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00010001
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000300
+gic2b: -- done
+gic2b: hppir 000003ff
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: -- apr0 bit 8, 40 at 0x20
+gic2b: hppir 00000028
+gic2b: rpr 00000010
+gic2b: isr 00000000
+gic2b: apr0 00000100
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 000003ff
+gic2b: -- 41 at 0x08
+gic2b: hppir 00000029
+gic2b: rpr 00000010
+gic2b: isr 00000080
+gic2b: apr0 00000100
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 00000029
+gic2b: -- eoi 41
+gic2b: hppir 00000028
+gic2b: rpr 00000010
+gic2b: isr 00000000
+gic2b: apr0 00000100
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: -- eoi 45
+gic2b: hppir 00000028
+gic2b: rpr 000000ff
+gic2b: isr 00000080
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+gic2b: iar 00000028
+gic2b: nsapr3 80000000
+gic2b: rpr nsapr3 000000fe
+gic2b: nsapr3 eoi g0 80000000
+gic2b: nsapr3 eoi g1 00000000
+gic2b: apr3 ffffffff
+gic2b: isactiver1 eoi idle 00002000
+gic2b: isactiver1 dir 00002000
+gic2b: isactiver1 dir eoimode 00000000
+gic2b: iar 40 00000028
+gic2b: -- eoimode eoi
+gic2b: hppir 000003ff
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000100
+gic2b: -- eoimode dir
+gic2b: hppir 000003ff
+gic2b: rpr 000000ff
+gic2b: isr 00000000
+gic2b: apr0 00000000
+gic2b: apr1 00000000
+gic2b: apr2 00000000
+gic2b: nsapr0 00000000
+gic2b: nsapr1 00000000
+gic2b: nsapr2 00000000
+gic2b: isactiver1 00000000
+DONE b28ed1e3

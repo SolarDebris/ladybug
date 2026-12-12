@@ -9318,6 +9318,264 @@ and are kept, so they have gaps.
   allow; QEMU's arm_gic.c (gic_update) appears to choose by priority
   alone and only then check the winner's group enables -- to compare
   against QEMU before changing (no v2 suite case covers it).
+
+  *Design, the R52's leftovers (2026-12-11).* Five pieces, each its own
+  commit, each a test program first whose UART and trace are QEMU
+  11.1.1's (`arch-r52`; the GICv2 one in `arch-v7a`/`arch-a64`).
+  (1) *The second core.* QEMU's mps3-an536 takes `-smp 2`; for a bare
+  ELF (not Linux) hw/arm/boot.c's do_cpu_reset puts every core at the
+  entry, in Hyp mode, at once -- no PSCI, no power-off (mps3r.c's
+  write_secondary_boot is the Linux path's). Each core has its own view
+  of 0xe7c00000 (its CMSDK UART: core 1's is QEMU's serial 1) and of
+  0xe7c01000 (its RAM page), its own MPUs and its redistributor frame
+  (0xf0100000 + 0x20000 n). So: tests/firmware/machines/
+  mps3-an536-smp2.json (`"cpus": 2`, `"schedule": "qemu-rr-icount"`,
+  the timebase, the per-core RAM by `"cores"`); a peripheral takes
+  `"cores"` as a memory region does, so core 1 gets a UART of its own
+  that prints nowhere; a/frontend.zig lets several A-profile cores start
+  together without PSCI when the core has Hyp mode (as a64's do at EL3),
+  with `Gic.createBanked` for the GICv3 as a64 uses it. The test, t_smp
+  (QEMU `-smp 2`): each core's MPIDR and mode, an SGI each way by
+  ICC_SGI1R (target list and IRM), an SPI routed by GICD_IROUTER to core
+  1, each core's MPU and per-core RAM its own, GICR_TYPER of both
+  frames, WFE/SEV across the cores. Its UART prints only what the
+  schedule cannot change, as v7a's t_smp; the trace of two cores is
+  compared if the qemu-rr-icount schedule reproduces QEMU's turns from
+  reset, and otherwise skipped by name with the reason (as v7a's and
+  a64's SMP tests are), which this paragraph's Done says.
+  (2) *Virtual interrupts.* gic.zig's GICv3 virtual CPU interface (the
+  list registers, ICH_*, the ICV views, the maintenance PPI 25: M29
+  CV-1, a64's t_vgic3) is already what the R52's ICH/ICV encodings
+  reach; what is missing is the core taking them: `hypInterrupts` gains
+  VIRQ and VFIQ after the physical two (arm_cpu_exec_interrupt's order),
+  below Hyp mode, under HCR.IMO/FMO and not TGE, masked by CPSR.I/F,
+  taken as EL1's IRQ/FIQ; the line is the GIC's or HCR.VI/VF
+  (arm_cpu_update_virq); ISR, WFI's wake and the WFI trap's "already
+  pending" read the same lines. Test t_vgic (and as Thumb): a hypervisor
+  injecting through four list registers, acknowledge/EOI/DIR, EOIcount,
+  a hardware list register's deactivation, nested preemption and the
+  virtual binary point, HCR.VI/VF, IMO clear, Hyp mode itself, the
+  virtual group enables, every maintenance condition taken as PPI 25 in
+  Hyp mode, a WFI woken by a virtual IRQ.
+  (3)+(4) *The active priorities as QEMU keeps them.* QEMU's two GICs
+  hold the running priority in the active-priority registers (v2:
+  gic_activate_irq / gic_drop_prio / gic_get_prio_from_apr_bits; v3:
+  icc_activate_irq / icc_drop_prio / icc_highest_active_prio): a bit per
+  group priority set at the acknowledge, the *lowest set bit* cleared at
+  the EOI whatever interrupt it names, the registers the guest's to
+  write. ladybug keeps a stack of acknowledged INTIDs and derives the
+  registers. gic.zig's stack goes; `apr` (group 0, group 1) is the
+  state, for both versions, and the running priority is read from it.
+  They agree for every LIFO acknowledge/EOI at unchanged priorities
+  (Linux: the kernel fingerprints must not move); they differ for an EOI
+  out of order, a priority rewritten while active, a written APR. The
+  GICv2's selection (gic_update): the best pending by priority alone
+  (ties to the lower INTID), nothing while neither group is enabled at
+  the distributor or at the CPU interface; under PMR it is HPPIR's and
+  IAR's interrupt even when its own group is disabled, and only the IRQ/
+  FIQ line needs that group's two enables. Tests: r52 t_apr (reading
+  AP0R/AP1R in a handler and nested, a written APR raising the running
+  priority, an out-of-order EOI, a priority rewritten while active) and
+  the same through a64's ICC registers (t_gicv3c); v7a t_gic2b on
+  virt's GICv2 (equal and different priorities, the two groups and
+  their enables, PMR, the running priority and the binary point, APR).
+  The GIC's snapshot bytes change (a `Core` layout change, documented).
+  (5) *HCR.TGE* as QEMU's AArch32 EL2 has it: every exception EL1 would
+  take goes to Hyp mode's trap vector with its own syndrome
+  (raise_exception; a trapped FP access as uncategorized), stage 1 is
+  off for EL1&0 (regime_translation_disabled), HCR's VI, VF, HCD, TSC
+  and the ID/TVM traps read as clear (arm_hcr_el2_eff), no virtual
+  interrupt is taken. Test t_tge: User mode under TGE -- SVC, UNDEF, a
+  CP15 access, WFI, an alignment and an MPU fault, HVC -- each to Hyp
+  mode with QEMU's HSR.
+  Out of scope: a third core (QEMU's board stops at two), the GICv2's
+  virtual interface beyond what t_vgic has, NMIs, GICv4.
+  *Done (2026-12-11), (2) virtual interrupts.* a/cpu.zig: `hypInterrupts`
+  takes VIRQ and VFIQ as the design says (`virqLine`/`vfiqLine`: HCR.VI/
+  VF unless TGE, or the GIC's virtual CPU interface), ISR, `hasWork` and
+  the WFI trap read the same lines, an HCR write ends the block so a VI
+  set is taken at the next instruction as QEMU's. Nothing in gic.zig
+  changed: the ICH/ICV side was a64's already. Covered by r52's t_vgic
+  and t_vgic_t (UART and 72,148 / 61,809 instructions of trace equal
+  QEMU's) and a unit test in a/cpu.zig. One thing the test found and
+  shows rather than hides: QEMU's maintenance_interrupt_state tests
+  ICH_VMCR.VENG1 for VGrp0D (gic.zig already had it). Not done: a64 has
+  no port of t_vgic's later phases (its t_vgic3 covers the shared code).
+  *Done (2026-12-11), (1) the second core.* a/frontend.zig starts every
+  core of an EL2 model without `psci` at the entry (`createSecondary`);
+  a peripheral takes `"cores"` (machine_file.zig `coresMask`, system.zig
+  `forCores`), cmsdk_uart.lua takes `"tx": "none"` for core 1's UART
+  (QEMU's serial 1, which no test reads); tests/firmware/machines/
+  mps3-an536-smp2.json. Covered by r52's t_smp (51 lines of UART equal
+  QEMU's `-smp 2`) and unit tests in a/cpu.zig and machine_file.zig.
+  The trace is *not* compared, skipped by name (`trace_skip` in
+  run_arch.py): ladybug's turns equal QEMU's exactly when QEMU gives
+  core 0 the first turn ([0,7678],[1,211],[0,2204],[1,25],... the same
+  for all 40,131 instructions QEMU logged), but QEMU sometimes gives
+  core 0 an empty first turn ("Stopped execution of TB chain before
+  [20000020]", then core 1's twelve instructions to its WFE) -- one of
+  twelve direct runs here, every run for a while through the oracle, with
+  the same command line: a race at QEMU's start-up, not something a
+  schedule can reproduce; and oracle_a32.py reads one core's states
+  (a line's state after is the next line's, which at a turn's end is the
+  other core's). An oracle that splits by `Trace N:` and tolerates the
+  first turn would make the trace comparable: done in the proofreading
+  below (the skip is gone).
+  *Done (2026-12-11), (3)+(4) the active priorities and the GICv2's
+  choice.* gic.zig: the list of acknowledged interrupts is gone; `apr`
+  (two groups, four words: a GICv2's 128 group priorities, a GICv3's 32)
+  is the state, `running` its lowest bit, `activate`/`dropPrio`/
+  `preempts` QEMU's three functions. The tests were written first and
+  differed in every case the design names. What changed for a guest, all
+  of it towards QEMU: an EOI drops the lowest active priority of its
+  group whatever INTID it names (a GICv3: only if ICC_EOIRn is the
+  register of the highest active group, else it is ignored; either:
+  ignored with nothing active, the interrupt then staying active); a
+  priority or binary point rewritten while active leaves the running
+  priority; ICC_AP0R0/AP1R0 and GICC_APR0-3/NSAPR0-3 (new: only APR0
+  read, as zero past 32 priorities) are written and are the running
+  priority; ICC_DIR and GICC_DIR do nothing without EOImode. The GICv2
+  chooses as gic_update: the best pending by priority whatever its group
+  and that group's enables (`bestV2`), nothing while the distributor or
+  the CPU interface enables neither group; HPPIR and IAR name it under
+  PMR -- 1022 for a group 1 interrupt without AckCtl *with or without*
+  the Security Extensions (gic_has_groups) -- and the line needs its
+  group's two enables; group 1's binary point is ABPR without the
+  Security Extensions too; GICC_CTLR keeps 0x21f (was 0x3ff). Found by
+  t_gic2b and fixed with it, since its ISR lines needed it: ISR read as
+  zero on every A-profile core but the R52 (cp15Read now has QEMU's
+  isr_read for ARMv7-A on). Nothing a LIFO acknowledge/EOI at unchanged
+  priorities with group 0 (a GICv2 Linux) or group 1 (a GICv3 Linux)
+  sees: the kernel fingerprints did not move (the gate's kernel checks,
+  below). Covered by r52 t_apr (355 lines: polled in Hyp mode, then in an
+  IRQ handler, the FIQ preempting it and a third acknowledge inside
+  that), a64 t_gicv3c (t_apr's polled part through the AArch64
+  registers), v7a t_gic2b (490 lines on virt's GICv2), each UART and
+  trace equal to QEMU's, and two unit tests in gic.zig. The GIC's bytes
+  in a snapshot changed (docs/snapshot-format.md). Not done, a finding:
+  AArch64's ICC_AP0R1-3/AP1R1-3_EL1 read zero and ignore writes where
+  QEMU, with five priority bits, has no such registers (UNDEFINED); the
+  a64 suite has no test that takes that exception at EL1 by name yet.
+  *Done (2026-12-11), (5) HCR.TGE.* a/cpu.zig: below Hyp mode with TGE
+  set (`tge`; QEMU lets SVC mode run so, and the test does) an SVC, an
+  UNDEFINED instruction and an abort go to Hyp mode's trap vector with
+  the syndrome EL1's exception had -- syn_aa32_svc, uncategorized (a
+  CPACR-denied FP access too), a data abort's as arm_deliver_fault made
+  it for EL1 (EC 0x25 from SVC mode, 0x24 from User mode, no ISV), HDFAR
+  set and DFSR/DFAR left; User mode's WFI under SCTLR.nTWI keeps its WFx
+  syndrome (`raiseSyn`); `hcrEff` clears what arm_hcr_el2_eff clears
+  (HCD's HVC among them). The design above was wrong in one thing and the
+  test, written first, said so: QEMU does *not* turn the EL1 MPU off
+  under TGE on this core -- an access no region covers is still a
+  permission fault (0x9600000c), taken to Hyp mode -- so nothing changed
+  in the PMSAv8 lookup. Covered by r52's t_tge (163 lines, each case in
+  SVC mode and in User mode; UART and trace equal QEMU's) and a unit
+  test. Not done: BKPT and the debug exceptions under TGE (no test), and
+  nothing in Thumb.
+  *Proofreading (2026-12-11).* Nine findings; each divergence got its
+  test program first, seen to differ, then the fix.
+  (1) HCR.VA was not implemented: **fixed**. As QEMU's EXCP_VSERR
+  (`hypInterrupts`, `vaLine`): below Hyp mode with HCR.AMO, not TGE and
+  CPSR.A clear a set VA is taken as EL1's data abort (DFSR 0x211, LR the
+  next instruction + 8) and is cleared by being taken; ISR.A shows it at
+  EL1 under AMO; it wakes WFI. r52 t_vabt, a unit test. Not done: the
+  AArch64 frontend's HCR_EL2.VSE -- a64/cpu.zig is separate code and
+  delivers no virtual SError at all (the bit is stored); a finding for
+  the a64 item, with no a64 test here. VDFSR's bits are not modelled (the
+  R52 in QEMU reports 0x211 whatever it holds).
+  (2) ICC_BPR1 under ICC_CTLR.CBPR: **fixed** (reads BPR0 + 1 capped at
+  7, a write ignored and BPR1's own value kept). r52 t_bpr.
+  (3) A GICv2 with the Security Extensions, Non-secure view: **fixed**
+  -- GICC_RPR idle is 0xff, GICC_BPR under CBPR reads BPR + 1 and ignores
+  a write. a64 t_gic2s (virt,secure=on, from Non-secure EL2).
+  (4) GICC_AIAR/AEOIR/AHPPIR do not exist in QEMU and GICC/GICV offsets
+  are exact (an access off a register's first byte reads zero and writes
+  nothing): **fixed**. v7a t_gic2c. GICH's offsets (`hypRead`/`hypWrite`)
+  are still rounded down: not tested, left.
+  (5) ARM state's PC alignment fault: **fixed**, for every A-profile
+  core since QEMU has it on every one (arm_tr_translate_insn, before any
+  fetch; the Cortex-A15 as the 32-bit max): BX, BLX, MOV pc, LDR pc and
+  POP {pc} keep bit 1 and the instruction there is a prefetch abort -- at
+  EL1 IFSR alignment (0x001 short, 0x221 long) with IFAR and the return
+  address the PC as it was; in Hyp mode or under TGE HSR 0x8a000000 with
+  HIFAR. `bxWritePc` asks for the block boundary and `beforeBlock` takes
+  it (`pcAlignment`); the oracle drops QEMU's state dump of the block
+  that only faults. t_pcalign on r52, v7a and v8a32, a unit test. Not
+  done, findings: AArch32 under the AArch64 frontend (`h32BxWritePc`
+  keeps bit 1 too but nothing raises EC 0x22 there) has no test; an
+  exception return to such a PC is aligned by QEMU and by ladybug and is
+  not in the test.
+  (6) The re-run on the final code with a ReleaseFast build: the four
+  kernel fingerprint checks (a64-secure, a64-smp, a32-smp,
+  a64-smp-gicv3) agree for 20,000,000 instructions each -- no
+  fingerprint moved -- the three SMP consoles, a64-aa32-linux, the two
+  a64-kvm checks and a64-boot-stub pass, snapboot 8 identical; unit,
+  fmt, corpus 127, trace, trace-opt1 and trace-defer 127 identical,
+  snapshot 127 exact; arch a32 6/6, v7a 25/25, v8a32 8/8, a64 32/32, r5
+  10/10, r52 21/21. (The first run of the arch group failed on a full
+  disk -- an oracle that writes no trace gives ladybug `--max-insns 0`
+  -- and on t_smp's race, (9); rerun clean.)
+  (7) The "two Cortex-R52s" unit test now sends the SGI from core 0 to
+  core 1 and reads both redistributor frames, as its title says.
+  (8) t_tge.c's comments said stage 1 is off under TGE: corrected.
+  (9) t_smp's trace is compared; `trace_skip` is gone. oracle_a32.py
+  `--per-cpu` splits QEMU's log by `Trace N:` (a block that stopped
+  before running is dropped from its own core) and writes each core's
+  lines; run_arch.py `per_core_diff` compares each core's sequence of
+  instructions and register states with ladybug's ` cpu=N` lines. Not
+  compared, and the result line says so with the counts: the order of
+  the cores' turns (QEMU's first turn is the start-up race; what the
+  cores do to each other in order is on the UART) and how often a wait
+  loop goes round -- an immediate repeat of up to 16 lines with every
+  register the same (`collapse_waits`): t_smp's waits (`while (step !=
+  n) WFE()`, the IAR poll) hold no count. The program had one real race
+  and the comparison found it in the gate's run: core 1's first wait
+  loaded a flag core 0 sets, 0 then 1 when QEMU ran core 1 first and 1 at
+  once otherwise -- a register that differs. Core 1 now waits with one
+  WFE and no load: the event register holds core 0's SEV if it came
+  first (QEMU's helper_wfe; ladybug's the same), so core 1 runs the same
+  instructions either way (its expected UART changed in one line, core
+  1's CPSR flags without the compare). Each core's QEMU sequence must be
+  covered to its end (less a last loop's part). `--self-test` checks what
+  it must and must not let through. Result: core 0 13,603 and core 1 565
+  instructions equal in eleven runs of eleven; QEMU ran core 1 first in
+  three of six counted.
+  *Second proofreading (2026-12-11).* Two divergences, both fixed with
+  their tests, and three smaller ones.
+  (1) The PC alignment fault took no time; QEMU's icount has the block
+  that only faults as one instruction (the helper raises without
+  rewinding). `pcAlignment` now gives the engine one tick with exact time
+  (`takeExtraTicks`, taken right after `beforeBlock`; the trace still has
+  no line for it). r52's t_pcalign prints CNTPCT across each case (QEMU
+  0x763, 0x750, 0x78c, 0x787; ladybug was one less in each); a unit test.
+  (2) Below ARMv7 IFSR read zero after the fault (QEMU's ARM926: 1).
+  The cause is wider than the fault: a/cpu.zig's CP15 below ARMv7 is a
+  stub -- ID, SCTLR and the cache operations only; DFSR, FAR, TTBR and
+  DACR read zero and writes are dropped, and `onMemFault` sets no fault
+  status there. Fixed for this fault only: IFSR is kept, read and written
+  on those cores and the PC alignment fault sets it. a32 t_pcalign (v5te;
+  BX, POP {pc}, and MOV pc, which aligns and runs). **Finding, not
+  fixed:** the rest of the pre-v7 fault registers -- not cheap, and a
+  guest that reads DFSR/FAR on versatilepb sees zeros where QEMU has the
+  fault; with it the "every A-profile core" of (5) above holds for the
+  exception and IFSR, not for a pre-v7 IFAR (the ARM926 has none).
+  (3) GICV's exact offsets: a unit test in gic.zig; no bare-metal test
+  against QEMU (the suites' GICv2 guests do not read GICV off a
+  register's first byte).
+  (4) `per_core_diff`: with a whole run each core's two sequences must
+  now agree to the end of both -- what one has past the other must be
+  lines of its own last sixteen (stopped elsewhere in the same last
+  loop), plus ladybug's one line for the core's last instruction, which
+  QEMU's log cannot have (a line is the next state's); a ladybug core
+  ending a few lines early, or going on past QEMU's end, is a difference
+  (self-tested). `collapse_waits` collapses *any* immediate repeat of up
+  to 16 lines with equal registers, on both sides -- a wait on the other
+  core, a device poll, the idle loop -- not only "the other core's
+  timing": the wording here and in the result line now says so. The
+  self-test's failure line no longer says "fold".
+  (5) `trace_lines`: a logged prefetch abort with no trace line of its
+  own (the PC alignment fault) no longer stays pending for a later visit
+  to that address: it is dropped after the two lines that can be its.
 - **FT-5. Fuzzing through the peripherals, typed** (M). What the user
   put off in September ("eventually fuzz peripherals"). There is
   `"unmapped": "fuzz"`, `"net"` and `"usb"` with `"fuzz": true`, console

@@ -22,7 +22,12 @@
 -- Machine file:
 --   { "name": "uart0", "plugin": "cmsdk_uart.lua", "model": "cmsdk-uart",
 --     "base": "0x40200000", "size": "0x1000", "irqs": [32, 33, 42],
---     "args": { "rx": "none" | "fuzz" | "console", "poll": 10000 } }
+--     "args": { "rx": "none" | "fuzz" | "console", "poll": 10000,
+--               "tx": "console" | "none" } }
+--
+-- "tx": "none" is a UART whose transmitter is wired to nothing (a QEMU
+-- serial port with no backend, as mps3-an536's second core's own UART
+-- under one -serial): everything but the output is the same.
 
 local crx = require("console_rx")
 
@@ -70,7 +75,8 @@ local function rx_keep(self, dev)
 end
 
 function uart.create(dev, args)
-  local self = { rx = args.rx or "none", poll = math.tointeger(args.poll) or 10000 }
+  local self = { rx = args.rx or "none", poll = math.tointeger(args.poll) or 10000,
+                 tx = args.tx or "console" }
   if self.poll < 1 then self.poll = 1 end
   power_on(self)
   update(self, dev)
@@ -116,7 +122,7 @@ function uart.write(self, dev, offset, size, value)
   local w = offset & ~3
   if w == DATA then
     if (self.ctrl & 1) ~= 0 and (offset & 3) == 0 then
-      dev:console_write(string.char(value & 0xff))
+      if self.tx ~= "none" then dev:console_write(string.char(value & 0xff)) end
       self.intstatus = self.intstatus | 1
     end
   elseif w == STATE then

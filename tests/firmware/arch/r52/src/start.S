@@ -8,6 +8,11 @@
     .section .text.boot, "ax"
     .global _start
 _start:
+#ifdef SMP
+    mrc p15, 0, r0, c0, c0, 5      @ MPIDR: QEMU starts every core here
+    ands r0, r0, #0xff
+    bne sec_start                  @ core 1: the test's own entry
+#endif
     ldr r0, =_hvectors
     mcr p15, 4, r0, c12, c0, 0     @ HVBAR
     ldr r0, =_vectors

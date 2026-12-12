@@ -208,6 +208,11 @@ pub const Peripheral = struct {
     /// A CAN port (`"can": {}`, src/emu/io/candev.zig): its frames come
     /// from a linked set's CAN link.
     can: bool = false,
+    /// The cores that see the device (`"cores": [1]`, as a memory
+    /// region's; all by default): a per-CPU peripheral, which another at
+    /// the same address may give the other cores (mps3-an536's per-core
+    /// UART; PLAN.md M33 FT-2).
+    cores: u8 = 0xff,
 };
 
 pub const Machine = struct {
@@ -803,28 +808,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             }
             regions[i].fill = @intCast(f);
         }
-        if (r.get("cores")) |cv| {
-            const arr = switch (cv) {
-                .array => |x| x.items,
-                else => {
-                    diag.set("memory[{d}].cores (a list of core numbers)", .{i});
-                    return Error.BadValue;
-                },
-            };
-            var mask: u8 = 0;
-            for (arr) |e| {
-                const n: i64 = switch (e) {
-                    .integer => |x| x,
-                    else => -1,
-                };
-                if (n < 0 or n >= max_cpus) {
-                    diag.set("memory[{d}].cores (core numbers 0 to {d})", .{ i, max_cpus - 1 });
-                    return Error.BadValue;
-                }
-                mask |= @as(u8, 1) << @intCast(n);
-            }
-            regions[i].cores = mask;
-        }
+        if (r.get("cores")) |cv| regions[i].cores = try coresMask(cv, "memory", i, diag);
         if (try optString(r, "writes", diag)) |w| {
             if (regions[i].kind != .rom) {
                 diag.set("memory[{d}].writes (only a rom region has a flash controller)", .{i});
@@ -910,6 +894,7 @@ pub fn parse(gpa: Allocator, text: []const u8, diag: *Diagnostic) Error!Machine 
             .args_json = args_json,
             .memory_limit = try optNumber(p, "memory_limit", diag),
         };
+        if (p.get("cores")) |cv| out[i].cores = try coresMask(cv, "peripherals", i, diag);
         if (p.get("files")) |fv| {
             var why: []const u8 = "";
             out[i].files = hostio.parseSpecs(a, fv, &why) catch |e| switch (e) {
@@ -1201,6 +1186,31 @@ fn optString(obj: std.json.ObjectMap, key: []const u8, diag: *Diagnostic) Error!
     };
 }
 
+/// A `"cores"` list (`[0]`, `[1, 2]`) of a memory region or a peripheral
+/// (`what`, entry `i`) as a mask, bit n core n.
+fn coresMask(cv: std.json.Value, comptime what: []const u8, i: usize, diag: *Diagnostic) Error!u8 {
+    const arr = switch (cv) {
+        .array => |x| x.items,
+        else => {
+            diag.set(what ++ "[{d}].cores (a list of core numbers)", .{i});
+            return Error.BadValue;
+        },
+    };
+    var mask: u8 = 0;
+    for (arr) |e| {
+        const n: i64 = switch (e) {
+            .integer => |x| x,
+            else => -1,
+        };
+        if (n < 0 or n >= max_cpus) {
+            diag.set(what ++ "[{d}].cores (core numbers 0 to {d})", .{ i, max_cpus - 1 });
+            return Error.BadValue;
+        }
+        mask |= @as(u8, 1) << @intCast(n);
+    }
+    return mask;
+}
+
 fn optNumber(obj: std.json.ObjectMap, key: []const u8, diag: *Diagnostic) Error!?u64 {
     const v = obj.get(key) orelse return null;
     return try number(v) orelse {
@@ -1470,6 +1480,25 @@ test "an x86 device on a port, and the entry state" {
         \\{ "arch": "x86_64", "memory": [],
         \\  "peripherals": [ { "name": "u", "plugin": "p", "model": "m", "io": "0x10000", "size": 8 } ] }
     , &diag));
+}
+
+test "a peripheral's \"cores\": the cores that see it, as a memory region's (PLAN.md M33 FT-2)" {
+    var diag = Diagnostic{};
+    var m = try parse(testing.allocator,
+        \\{ "arch": "armv7a", "cpus": 2, "memory": [],
+        \\  "peripherals": [ { "name": "u0", "plugin": "p", "model": "m", "base": 0, "size": 4, "cores": [0] },
+        \\                   { "name": "u1", "plugin": "p", "model": "m", "base": 0, "size": 4, "cores": [1] },
+        \\                   { "name": "t", "plugin": "p", "model": "m", "base": 8, "size": 4 } ] }
+    , &diag);
+    defer m.deinit();
+    try testing.expectEqual(@as(u8, 1), m.peripherals[0].cores);
+    try testing.expectEqual(@as(u8, 2), m.peripherals[1].cores);
+    try testing.expectEqual(@as(u8, 0xff), m.peripherals[2].cores);
+    try testing.expectError(Error.BadValue, parse(testing.allocator,
+        \\{ "arch": "armv7a", "memory": [],
+        \\  "peripherals": [ { "name": "u", "plugin": "p", "model": "m", "base": 0, "size": 4, "cores": [8] } ] }
+    , &diag));
+    try testing.expectEqualStrings("peripherals[0].cores (core numbers 0 to 7)", diag.fieldName());
 }
 
 test "several interrupt lines map in order" {

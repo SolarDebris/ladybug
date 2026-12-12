@@ -1,0 +1,27 @@
+{
+  "name": "mps3-an536-smp2",
+  "description": "mps3-an536 with both Cortex-R52s, as qemu-system-arm -M mps3-an536 -smp 2 -icount shift=4,sleep=off has them for a bare -kernel ELF (tests/firmware/arch/r52 t_smp; PLAN.md M33 FT-2): QEMU's boot code puts every core at the entry in Hyp mode at once -- no PSCI, nothing powered off. Each core has its own CMSDK UART at 0xe7c00000 (core 1's is QEMU's second serial port, which the suite's one -serial leaves unconnected: it prints nowhere) and its own 4 KiB of RAM at 0xe7c01000; its own MPUs; its own redistributor frame (0xf0100000, 0xf0120000). The cores take turns as QEMU's round-robin TCG does under -icount. The rest as mps3-an536.",
+  "arch": "armv7a",
+  "cpu": "cortex-r52",
+  "cpus": 2,
+  "schedule": "qemu-rr-icount",
+  "timebase": { "tick_ns": 16, "count_hz": 62500000 },
+  "memory": [
+    { "name": "atcm", "kind": "ram", "base": "0x00000000", "size": "32K" },
+    { "name": "qspi", "kind": "ram", "base": "0x08000000", "size": "8M" },
+    { "name": "bram", "kind": "ram", "base": "0x10000000", "size": "512K" },
+    { "name": "ddr", "kind": "ram", "base": "0x20000000", "size": "256M" },
+    { "name": "cpu0_ram", "kind": "ram", "base": "0xe7c01000", "size": "4K", "cores": [0] },
+    { "name": "cpu1_ram", "kind": "ram", "base": "0xe7c01000", "size": "4K", "cores": [1] },
+    { "name": "atcm0", "kind": "ram", "base": "0xee000000", "size": "32K" },
+    { "name": "btcm0", "kind": "ram", "base": "0xee100000", "size": "32K" },
+    { "name": "ctcm0", "kind": "ram", "base": "0xee200000", "size": "32K" }
+  ],
+  "flash": "ddr",
+  "interrupt_controller": { "kind": "gicv3", "base": "0xf0000000", "redist_base": "0xf0100000", "irqs": 128 },
+  "peripherals": [
+    { "name": "uart0", "plugin": "../../../plugins/cmsdk_uart.lua", "model": "cmsdk-uart", "base": "0xe7c00000", "size": "0x1000", "cores": [0] },
+    { "name": "uart1", "plugin": "../../../plugins/cmsdk_uart.lua", "model": "cmsdk-uart", "base": "0xe7c00000", "size": "0x1000", "cores": [1], "args": { "tx": "none" } }
+  ],
+  "unmapped": "log"
+}
