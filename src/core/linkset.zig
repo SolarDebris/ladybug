@@ -123,6 +123,9 @@ pub const LinkFile = struct {
         /// Ethernet, CAN, radio: a pcap of every frame as it left, in set
         /// time.
         pcap: ?[]const u8 = null,
+        /// Radio: `pcap` was named by "pcap_154" and holds the IEEE
+        /// 802.15.4 frames (LINKTYPE_IEEE802_15_4_WITHFCS), not the BLE ones.
+        pcap_154: bool = false,
         /// Radio: how many frames in a million a receiver loses, and the
         /// seed of which.
         loss_ppm: u32 = 0,
@@ -306,7 +309,7 @@ pub const LinkFile = struct {
                 };
                 var lk = lo.iterator();
                 while (lk.next()) |e| {
-                    const known = [_][]const u8{ "kind", "ends", "baud", "rate", "bitrate", "delay_ns", "pcap", "loss", "seed" };
+                    const known = [_][]const u8{ "kind", "ends", "baud", "rate", "bitrate", "delay_ns", "pcap", "pcap_154", "loss", "seed" };
                     for (known) |k| {
                         if (std.mem.eql(u8, k, e.key_ptr.*)) break;
                     } else return bad(diag, "link {d}: unknown key \"{s}\"", .{ li, e.key_ptr.* });
@@ -341,7 +344,7 @@ pub const LinkFile = struct {
                             return bad(diag, "link {d}: a radio link has no \"{s}\": a frame's time on air is its mode's, from the radio that sends it", .{ li, k });
                     },
                 }
-                if (kind != .radio) for ([_][]const u8{ "loss", "seed" }) |k| if (lo.get(k) != null)
+                if (kind != .radio) for ([_][]const u8{ "loss", "seed", "pcap_154" }) |k| if (lo.get(k) != null)
                     return bad(diag, "link {d}: \"{s}\" is a radio link's", .{ li, k });
                 if (kind != .can and lo.get("bitrate") != null) return bad(diag, "link {d}: \"bitrate\" is a CAN link's", .{li});
                 const ends = try a.alloc(EndSpec, ends_v.len);
@@ -393,6 +396,17 @@ pub const LinkFile = struct {
                         else => return bad(diag, "link {d}: \"pcap\" is a path", .{li}),
                     };
                     l.pcap = try join(a, dir, s);
+                }
+                if (lo.get("pcap_154")) |p| {
+                    // One capture a link: a pcap has one link type, and a
+                    // snapshot of the set holds one file a link.
+                    if (l.pcap != null) return bad(diag, "link {d}: \"pcap\" (the BLE frames) or \"pcap_154\" (the IEEE 802.15.4 frames), not both: a link writes one capture", .{li});
+                    const s = switch (p) {
+                        .string => |x| x,
+                        else => return bad(diag, "link {d}: \"pcap_154\" is a path", .{li}),
+                    };
+                    l.pcap = try join(a, dir, s);
+                    l.pcap_154 = true;
                 }
                 if (lo.get("delay_ns")) |d| {
                     if (d != .integer or d.integer < 0) return bad(diag, "link {d}: \"delay_ns\" is a number of ns", .{li});
@@ -469,12 +483,15 @@ pub const radio = struct {
     /// arrives this long after its first bit all the same.
     pub const min_sync_ns: u64 = slice_ns + late_ns;
 
-    /// Bluetooth LE at 1 and 2 Mb/s; Nordic's own modes at those rates.
+    /// Bluetooth LE at 1 and 2 Mb/s; Nordic's own modes at those rates;
+    /// IEEE 802.15.4's O-QPSK at 250 kb/s (the address byte is the SFD,
+    /// then the PHR and the PSDU with its FCS).
     pub const Mode = enum(u8) {
         ble_1m = 0,
         ble_2m = 1,
         nrf_1m = 2,
         nrf_2m = 3,
+        ieee802154 = 4,
         _,
 
         pub fn ble(m: Mode) bool {
@@ -484,7 +501,8 @@ pub const radio = struct {
 
     /// `whitened`: S0 to the CRC were whitened by the sender (flags bit
     /// 0). `address`, `preamble`: their bytes on air (flags bits 1-3 and
-    /// 4-7; 0: the mode's BLE lengths, 4 and 1 or 2).
+    /// 4-7; 0: the mode's own lengths -- BLE's 4 and 1 or 2, IEEE
+    /// 802.15.4's SFD and four bytes of preamble).
     pub const Header = struct {
         mhz: u16,
         mode: Mode,
@@ -508,14 +526,25 @@ pub const radio = struct {
 
     /// ns a byte takes on air (an unknown mode as 1 Mb/s).
     pub fn byteNs(mode: Mode) u64 {
-        return if (mode == .ble_2m or mode == .nrf_2m) 4_000 else 8_000;
+        return if (mode == .ieee802154) 32_000 else if (mode == .ble_2m or mode == .nrf_2m) 4_000 else 8_000;
+    }
+
+    /// From a frame's first bit to its arrival at the other ends: at its
+    /// ADDRESS -- but an IEEE 802.15.4 frame as soon as the slice allows
+    /// (`min_sync_ns`), 136 us before its SFD ends: a receiver's clear
+    /// channel assessment must know of the energy from the preamble on,
+    /// and works the frame's own times out from the arrival.
+    pub fn arriveNs(h: Header) u64 {
+        if (h.mode == .ieee802154) return min_sync_ns;
+        return @max(syncNs(h), min_sync_ns);
     }
 
     /// From the first preamble bit to the last address bit: when a
     /// receiver's ADDRESS can first be.
     pub fn syncNs(h: Header) u64 {
-        const pre: u64 = if (h.preamble != 0) h.preamble else if (byteNs(h.mode) == 4_000) 2 else 1;
-        const addr: u64 = if (h.address != 0) h.address else 4;
+        const ieee = h.mode == .ieee802154;
+        const pre: u64 = if (h.preamble != 0) h.preamble else if (ieee) 4 else if (byteNs(h.mode) == 4_000) 2 else 1;
+        const addr: u64 = if (h.address != 0) h.address else if (ieee) 1 else 4;
         return (pre + addr) * byteNs(h.mode);
     }
 
@@ -883,7 +912,7 @@ pub const EthLink = struct {
             if (said > leave) self.early += 1;
             const data = try self.gpa.dupe(u8, frame);
             errdefer self.gpa.free(data);
-            try self.wire.append(self.gpa, .{ .leave = leave, .at = leave + @max(radio.syncNs(h), radio.min_sync_ns), .from = from.index, .seq = from.frames, .data = data });
+            try self.wire.append(self.gpa, .{ .leave = leave, .at = leave + radio.arriveNs(h), .from = from.index, .seq = from.frames, .data = data });
             from.frames += 1;
             from.bytes += frame.len - radio.header_len;
             return;
@@ -942,7 +971,7 @@ pub const EthLink = struct {
         for (self.unwritten.items) |f| {
             if (final_ns) |fin| if (f.leave >= fin) break;
             n += 1;
-            if (!self.pcap_failed) (if (self.spec.kind == .radio) writeRadioPcapRecord(w, f.leave, f.data) else writePcapRecord(w, f.leave, f.data)) catch {
+            if (!self.pcap_failed) (if (self.spec.kind == .radio) writeRadioPcapRecord(w, self.spec.pcap_154, f.leave, f.data) else writePcapRecord(w, f.leave, f.data)) catch {
                 self.pcap_failed = true;
             };
             self.gpa.free(f.data);
@@ -951,7 +980,8 @@ pub const EthLink = struct {
     }
 
     /// Start the link's pcap on `w`: nanosecond timestamps, Ethernet (a
-    /// radio link's: LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR).
+    /// radio link's: LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR, or with
+    /// "pcap_154" LINKTYPE_IEEE802_15_4_WITHFCS).
     pub fn pcapTo(self: *EthLink, w: *Io.Writer) Io.Writer.Error!void {
         try w.writeInt(u32, 0xa1b23c4d, .little);
         try w.writeInt(u16, 2, .little);
@@ -959,7 +989,7 @@ pub const EthLink = struct {
         try w.writeInt(u32, 0, .little);
         try w.writeInt(u32, 0, .little);
         try w.writeInt(u32, 65535, .little);
-        try w.writeInt(u32, if (self.spec.kind == .radio) 256 else 1, .little);
+        try w.writeInt(u32, if (self.spec.kind != .radio) 1 else if (self.spec.pcap_154) 195 else 256, .little);
         self.pcap = w;
     }
 
@@ -974,8 +1004,17 @@ pub const EthLink = struct {
     /// them, or whitened them on a BLE channel's frequency -- with that
     /// channel's sequence, as BLE does; whitened off the grid they are
     /// written as sent, the flag clear.
-    fn writeRadioPcapRecord(w: *Io.Writer, ns: u64, frame: []const u8) Io.Writer.Error!void {
+    /// With `ieee` (the link file's "pcap_154") the file is
+    /// LINKTYPE_IEEE802_15_4_WITHFCS instead: an 802.15.4 frame's PSDU
+    /// with its FCS, as many bytes as its PHR says and were sent, at its
+    /// first preamble bit; a frame in another mode is left out.
+    fn writeRadioPcapRecord(w: *Io.Writer, ieee: bool, ns: u64, frame: []const u8) Io.Writer.Error!void {
         const h = radio.header(frame) orelse return;
+        if (ieee) {
+            if (h.mode != .ieee802154 or frame.len < radio.header_len + 2) return;
+            const rest = frame[radio.header_len + 2 ..];
+            return writePcapRecord(w, ns, rest[0..@min(rest.len, frame[radio.header_len + 1] & 0x7f)]);
+        }
         if (!h.mode.ble()) return;
         const air = frame[radio.header_len..];
         const len: u32 = @intCast(10 + air.len);
@@ -2464,6 +2503,65 @@ test "a radio link's pcap: LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR, the channel of th
     try testing.expectEqualSlices(u8, &.{ 0xd6, 0xbe, 0x89, 0x8e }, rec[4..8]);
     try testing.expectEqual(@as(u16, 0x0011), std.mem.readInt(u16, rec[8..10], .little));
     try testing.expectEqualSlices(u8, &.{ 0xd6, 0xbe, 0x89, 0x8e, 0x42, 0x02, 0xaa, 0xbb, 0x11, 0x22, 0x33 }, rec[10..]);
+}
+
+test "a radio link's IEEE 802.15.4 frame arrives 24 us after its first bit; \"pcap_154\" is LINKTYPE_IEEE802_15_4_WITHFCS with the PSDU (PLAN.md M33 FT-12 stage 5)" {
+    const gpa = testing.allocator;
+    var h: TestHub = undefined;
+    try h.init(gpa);
+    defer h.deinit(gpa);
+    h.link.spec.kind = .radio;
+    h.link.spec.pcap_154 = true;
+    var pcap: Io.Writer.Allocating = .init(gpa);
+    defer pcap.deinit();
+    try h.link.pcapTo(&pcap.writer);
+    // An ACK: SFD, PHR 5, frame control 0x0002, sequence number 0x3a, FCS.
+    const air = [_]u8{ 0xa7, 0x05, 0x02, 0x00, 0x3a, 0x12, 0x34 };
+    var b: [64]u8 = undefined;
+    // Mode 4, not whitened, one address byte, four of preamble; first bit
+    // at tick 2500 of 25 MHz, 100 us.
+    const flags: u16 = ((4 << 4) | (1 << 1)) << 8;
+    const f = testRadioFrame(&b, 2480, 4 | flags, 2500, &air);
+    try testing.expectEqual(@as(u64, 32_000), radio.byteNs(.ieee802154));
+    try testing.expectEqual(@as(u64, 160_000), radio.syncNs(radio.header(f).?));
+    // Flags 0 are the mode's own lengths: the same frame.
+    var b0: [64]u8 = undefined;
+    try testing.expectEqual(@as(u64, 160_000), radio.syncNs(radio.header(testRadioFrame(&b0, 2480, 4, 2500, &air)).?));
+    try h.link.depart(&h.ends[0], 100_000, f);
+    try testing.expectEqual(@as(u64, 100_000), h.link.wire.items[0].leave);
+    // Not at the SFD's end, 260 us: at the first bit and 24 us.
+    try testing.expectEqual(@as(u64, 124_000), h.link.wire.items[0].at);
+    // A BLE frame on the same frequency is not in this capture.
+    var b2: [64]u8 = undefined;
+    try h.link.depart(&h.ends[0], 500_000, testRadioFrame(&b2, 2480, 0, 12_500, "\xd6\xbe\x89\x8e\x00\x00"));
+    try testing.expectEqual(@as(u64, 540_000), h.link.wire.items[1].at);
+    try h.link.deliver(600_000);
+    try testing.expectEqual(@as(usize, 2), h.ports[1].timed.items.len);
+    try testing.expectEqual(@as(u64, 124_000), h.ports[1].timed.items[0].ns);
+    h.link.flush(null);
+    const all = pcap.written();
+    try testing.expectEqual(@as(usize, 24 + 16 + 5), all.len);
+    try testing.expectEqual(@as(u32, 195), std.mem.readInt(u32, all[20..24], .little));
+    try testing.expectEqual(@as(u32, 100_000), std.mem.readInt(u32, all[28..32], .little));
+    try testing.expectEqual(@as(u32, 5), std.mem.readInt(u32, all[32..36], .little));
+    try testing.expectEqualSlices(u8, air[2..], all[40..]);
+    // The link file: one capture a link, a radio link's key.
+    var d: Diagnostic = .{};
+    var lf = try LinkFile.parse(gpa,
+        \\{"link": 1, "members": {"a": {"machine": "m", "image": "i", "hz": 64000000}, "b": {"machine": "m", "image": "j", "hz": 64000000}},
+        \\ "links": [{"kind": "radio", "ends": ["a:radio", "b:radio"], "pcap_154": "air.pcap"}]}
+    , "/d", &d);
+    defer lf.deinit();
+    try testing.expect(lf.links[0].pcap_154);
+    try testing.expectEqualStrings("/d/air.pcap", lf.links[0].pcap.?);
+    try testing.expectError(error.BadLinkFile, LinkFile.parse(gpa,
+        \\{"link": 1, "members": {"a": {"machine": "m", "image": "i", "hz": 64000000}, "b": {"machine": "m", "image": "j", "hz": 64000000}},
+        \\ "links": [{"kind": "radio", "ends": ["a:radio", "b:radio"], "pcap": "b.pcap", "pcap_154": "air.pcap"}]}
+    , "/d", &d));
+    try testing.expectError(error.BadLinkFile, LinkFile.parse(gpa,
+        \\{"link": 1, "members": {"a": {"machine": "m", "image": "i"}, "b": {"machine": "m", "image": "j"}},
+        \\ "links": [{"kind": "ethernet", "ends": ["a:eth", "b:eth"], "pcap_154": "air.pcap"}]}
+    , "/d", &d));
 }
 
 test "a CAN link file: ends on a bus, the bit rate, the latency of the shortest frame (PLAN.md M33 FT-12)" {

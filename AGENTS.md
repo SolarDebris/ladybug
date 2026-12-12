@@ -114,7 +114,8 @@ worktree needs, before its first run:
   Wi-Fi station from `build_esp32c3.sh wifi` (it fetches Espressif's
   Wi-Fi, PHY and coexistence libraries into the ESP-IDF tree, and needs
   the openeth app beside it), the `link-radio`
-  check's Zephyr Bluetooth samples from `build_radio.sh`, the `fuzz-bus`
+  check's Zephyr Bluetooth samples and the `link-154` check's Zephyr
+  802.15.4 echo pair from `build_radio.sh`, the `fuzz-bus`
   and `fuzz-solve` checks' bus firmware from `build_io.sh g474busfuzz`);
 - the C test plugins: `python3 -c "import sys; sys.path.insert(0,'tests/firmware'); import bench; bench.build_plugins('include')"`
   (reference traces recorded without them differ);

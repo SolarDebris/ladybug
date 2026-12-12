@@ -285,9 +285,11 @@ order.
 radios share. An end is a peripheral with a packet port (`"net": {}`, as
 an Ethernet end's) whose model speaks radio frames through it --
 plugins/lib/nrf.lua's `radio`, the nRF52 RADIO in its BLE and Nordic
-modes at 1 Mb/s and 2 Mb/s (tests/firmware/link/nrf52840-radio-a.json and
--b.json are two nRF52840 DKs for Zephyr's Bluetooth samples; `ladybug
-scaffold` on an nRF52 image wires the same models).
+modes at 1 Mb/s and 2 Mb/s and in IEEE 802.15.4 at 250 kb/s
+(tests/firmware/link/nrf52840-radio-a.json and -b.json are two nRF52840
+DKs for Zephyr's Bluetooth samples, nrf52840-154-a.json and -b.json the
+same two for its 802.15.4 samples; `ladybug scaffold` on an nRF52 image
+wires the same models).
 
 **A frame** is what the model hands `dev:net_send` when it starts to
 transmit: a 12-byte header, little endian, then the bits on air after
@@ -299,8 +301,8 @@ CRC and the whitening itself, so these are the bits a sniffer would see.
 | header | |
 |---|---|
 | u16 | the frequency in MHz |
-| u8 | the mode: 0 BLE 1 Mb/s, 1 BLE 2 Mb/s, 2 Nordic 1 Mb/s, 3 Nordic 2 Mb/s |
-| u8 | flags. Bit 0: the sender whitened what follows the address. Bits 1-3: the address's bytes on air; bits 4-7: the preamble's (0 in either: the mode's BLE lengths, four address bytes and a preamble of one byte at 1 Mb/s, two at 2) |
+| u8 | the mode: 0 BLE 1 Mb/s, 1 BLE 2 Mb/s, 2 Nordic 1 Mb/s, 3 Nordic 2 Mb/s, 4 IEEE 802.15.4 (250 kb/s; the "address" is the SFD, one byte, the preamble four) |
+| u8 | flags. Bit 0: the sender whitened what follows the address. Bits 1-3: the address's bytes on air; bits 4-7: the preamble's (0 in either: the mode's own lengths -- for BLE and Nordic's modes four address bytes and a preamble of one byte at 1 Mb/s, two at 2; for IEEE 802.15.4, mode 4, one "address" byte, the SFD, and a preamble of four) |
 | u64 | the tick of the sender's clock at which the first preamble bit is on air |
 
 **Its time.** The frame leaves at the header's tick, not at the
@@ -319,11 +321,16 @@ time on a 64 MHz machine, and the gate's `link-radio` check holds its
 pairs to that; a count that is not 0 says the air's times are not the
 model's. The counts are of this run (a restored run counts from the
 restore). The link waits for no line -- two ends may transmit at once --
-and takes its bytes at the mode's rate (8 us a byte at 1 Mb/s, 4 at 2).
+and takes its bytes at the mode's rate (8 us a byte at 1 Mb/s, 4 at 2,
+32 in IEEE 802.15.4).
 A frame arrives at every other end at its ADDRESS time, start plus the
 preamble and the address as the header gives them (40 us for BLE at 1
 Mb/s, 24 at 2), and never sooner than 24 us after its start: the first
-moment a receiver can tell it is there. The link's latency for the slice
+moment a receiver can tell it is there. An IEEE 802.15.4 frame arrives
+24 us after its start, not at its SFD 160 us in: its energy is on the
+channel from its first symbols, and a clear channel assessment under way
+at another radio must find it (the receiving model works out the SFD's
+time, where it takes the frame or does not). The link's latency for the slice
 is 16 us -- those 24 less the 8 us -- so `"quantum": "auto"` is 16 us.
 That floor is BLE's shortest: a frame whose preamble and address are
 shorter still -- a Nordic 2 Mb/s frame with one preamble byte and a
@@ -349,7 +356,8 @@ for a receiver there (the one it takes ends with CRCERROR), whichever
 began first and whether or not the other was one it would have taken --
 a third radio's frame for somebody else jams as well as any, and one
 that was on air before the receiver's own frame began as well as one
-that begins inside it. Every frame is remembered with its frequency
+that begins inside it -- frames of different modes too: a BLE frame over
+an 802.15.4 one corrupts it, and the other way. Every frame is remembered with its frequency
 while it is on air, whatever the radio was tuned to when it arrived: a
 radio that retunes meets the frames already on the frequency it comes
 to, and leaves behind those on the one it left. (One exception: a frame
@@ -376,17 +384,50 @@ receiver would; whitened off the BLE channel grid they are written as
 sent, the flag clear. A frame in a Nordic mode is not Bluetooth and has
 no record.
 
+`"pcap_154"` in its place writes the IEEE 802.15.4 frames, each at its
+first bit, as LINKTYPE_IEEE802_15_4_WITHFCS (195; nanosecond pcap): the
+PSDU, as many bytes as the PHR says, the FCS its last two. A link writes
+one capture: `"pcap"` and `"pcap_154"` together are refused, and each
+leaves the other mode's frames out (a snapshot of the set holds one
+capture's position per link).
+
+**IEEE 802.15.4.** nrf.lua's RADIO in MODE 15 (docs/model-library.md)
+puts the frame on the link as above: the SFD in the address's place,
+then the PHR and the PSDU with its FCS, not whitened. A receiver takes
+it if it was in RX on the frequency by 104 us after the first bit and
+its SFD register is the frame's. What every end does with the same
+arrivals: a clear channel assessment (CCASTART: 128 us, a sample every
+32) finds a frame that is on its frequency at one of its samples --
+energy whatever the frame's mode, a carrier only for an 802.15.4 one --
+so two radios whose assessments end before either's frame begins both
+transmit and the frames collide, as on air; energy detection (EDSTART)
+reads `args.rssi` while a frame is there (as the nRF52840 scales it:
+dBm + 92), and energy under CCACTRL's threshold is not found: a RADIO
+without `args.rssi` hears at -50 dBm, under the -47 Zephyr's driver
+sets. `args.log` puts every assessment, TXEN and frame that came on the
+machine's log. An acknowledgement is the
+guest's own work: Zephyr's nrf_802154 driver times it with a TIMER, the
+PPI and an EGU from the frame's end, and its first bit is on the link
+192 us after the frame's last (aTurnaroundTime), to the tick. The gate's
+`link-154` check runs Zephyr's echo_server and echo_client over 6LoWPAN
+so, against BabbleSim's run of the same sources.
+
 A scripted peer ("A scripted peer" below) can be an end: it gets every
 frame and sends its own, header and all (a peer's ticks are ns).
 tests/firmware/link/peer_radio_jam.lua is a jammer the gate runs beside
 a beacon and an observer: one that transmits over each frame it hears,
 and one that is on the advertiser's next channels before the advertiser
-is.
+is. tests/firmware/link/peer_154.lua is one beside the 802.15.4 pair:
+it transmits over a frame (the frame is not acknowledged), it holds
+the channel (the members' assessments find it busy and they back off),
+and it sends frames of its own with the FCS right -- to a member, which
+acknowledges, and to an address or a PAN nobody has, which nobody does.
 
 Not modelled: propagation delay, fading and capture (who wins a
 collision is the rule above, not power), a transmission cut short by its
-sender (it is on the link whole from its START), the Coded PHY, IEEE
-802.15.4 and Nrf_250Kbit (nrf.lua's RADIO stops the machine with a
+sender (it is on the link whole from its START), 802.15.4 levels by
+distance (every frame is at `args.rssi` for CCA, ED and the LQI), the
+Coded PHY and Nrf_250Kbit (nrf.lua's RADIO stops the machine with a
 plugin error naming the mode at TXEN or RXEN in one -- but in a run that
 has a fuzz input, where the mode may be the input's doing and an error
 would end the campaign: there the enable is ignored, logged once, and

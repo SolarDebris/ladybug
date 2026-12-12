@@ -1728,7 +1728,9 @@ class LinkSets:
         try:
             with open(s["file"]) as f:
                 base = os.path.dirname(s["file"])
-                return [os.path.join(base, l["pcap"]) for l in json.load(f).get("links", []) if l.get("pcap")]
+                # A radio link's capture is under "pcap" or "pcap_154" (one of them).
+                return [os.path.join(base, l.get("pcap") or l["pcap_154"]) for l in json.load(f).get("links", [])
+                        if l.get("pcap") or l.get("pcap_154")]
         except (OSError, ValueError, AttributeError, TypeError):
             return []
 
@@ -1843,8 +1845,9 @@ class LinkSets:
                     if not isinstance(l, dict):
                         raise ToolError("a link is an object ({kind, ends, ...})")
                     l = dict(l)
-                    if isinstance(l.get("pcap"), str):
-                        l["pcap"] = os.path.abspath(l["pcap"])
+                    for k in ("pcap", "pcap_154"):
+                        if isinstance(l.get(k), str):
+                            l[k] = os.path.abspath(l[k])
                     spec["links"].append(l)
                 for key in ("stop", "quantum"):
                     if a.get(key) is not None:
