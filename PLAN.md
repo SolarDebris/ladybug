@@ -10645,6 +10645,11 @@ and are kept, so they have gaps.
   stub, 2026-12-12): 172 jobs, 0 failed, 0 skipped, wall 5684 s,
   against fc5ec40's ReleaseFast; trace 128 identical, hle 19,
   link-openeth, link-wifi and esp32c3-openeth-kernel passed, every
+  kernel fingerprint agreeing. The full gate on 91f950c (the
+  determinism fixes merged, 2026-12-12): 172 jobs, 0 failed, 0
+  skipped, wall 5812 s, against fc5ec40's ReleaseFast; trace 128
+  identical, snapshot 128 restore exactly, tracejoin 156 identical
+  (27 of them the new clock runs), link-radio passed (347 s), every
   kernel fingerprint agreeing.
 
   *Design (2026-12-10, for review).* **A linked set.** One process, one
