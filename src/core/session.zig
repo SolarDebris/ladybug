@@ -1470,7 +1470,7 @@ pub const Session = struct {
                 break;
             };
         }
-        self.sys.next_due = 0;
+        self.sys.timersReplaced();
         if (snap.natives.len == self.sys.natives.items.len) {
             for (self.sys.natives.items, snap.natives) |m, nb| m.restore(nb);
         }

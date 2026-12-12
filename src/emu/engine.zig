@@ -506,6 +506,12 @@ pub fn Engine(comptime Arch: type) type {
         /// IR a join can build, and on how far past a stop the engine can
         /// be carried before it looks at the world again.
         trace_max_insns: u64 = 128,
+        /// With exact time, the clock the trace now running ends at
+        /// (`traceUsable` sets it as the loop takes a trace): a deadline
+        /// armed inside the trace at or before it ends the trace at its
+        /// next boundary (`boundaryClockCb`). 0 without exact time, where
+        /// a deadline is acted on at the first boundary at or after it.
+        trace_horizon: u64 = 0,
         /// The most traces to build: each is another block's worth of IR,
         /// its optimised form and its compact form.
         trace_max: u32 = 4096,
@@ -918,19 +924,24 @@ pub fn Engine(comptime Arch: type) type {
             // or after it -- with exact time, stop the block it falls
             // inside on its instruction (`deadlineInside`). So the trace
             // ends here, at the boundary, when one is due, or with exact
-            // time could fall inside what is left of the trace; the loop
-            // then does what it does at any boundary, and takes the trace
-            // up again or not by the same rule as ever. (A trace calls
-            // this at every boundary after its first access or helper:
-            // `ir.trace.concat`.)
-            var due: u64 = std.math.maxInt(u64);
-            if (comptime @hasDecl(Arch, "nextDue")) due = self.arch.nextDue();
-            if (self.timer) |t| due = @min(due, t.dueNow());
-            var horizon = self.clock;
-            if (comptime @hasDecl(Arch, "exactTime")) {
-                if (self.arch.exactTime()) horizon +|= self.trace_max_insns;
-            }
-            if (due <= horizon) {
+            // time falls inside what is left of the trace
+            // (`trace_horizon`, the clock the trace ends at: the very
+            // window `traceUsable` looked at, so a deadline it knew of
+            // never ends the trace here -- a wider one did, and no trace
+            // ran to its end near a deadline, which the chain out of a
+            // trace's end is made from); the loop then does what it does
+            // at any boundary, and takes the trace up again or not by the
+            // same rule as ever. (A trace calls this at every boundary
+            // after its first access or helper: `ir.trace.concat`.)
+            //
+            // The devices' deadlines only, one load and a compare (this
+            // runs at every synced boundary of every trace). The core's
+            // own timers are not asked: a guest's write that arms one
+            // ends its block and so the trace (a system register's, the
+            // CLINT's), and Cortex-M's SysTick is aged where a trace can
+            // see it (`ageToClock`).
+            const t = self.timer orelse return;
+            if (t.dueNow() <= @max(self.clock, self.trace_horizon)) {
                 if (self.env.exit_request) |p| p.* = true;
             }
         }
@@ -2701,7 +2712,7 @@ const ClockLog = struct {
 ///   A (0x1000): r0 += 1 ; r0 += 1 ; jump B
 ///   B (0x1006): store ; r0 += 2 ; store ; jump A
 /// with the engine as `tune` leaves it. `traces`: how many were built.
-const ToyClockRan = struct { traces: u64 = 0, trace_runs: u64 = 0, compiled: u64 = 0 };
+const ToyClockRan = struct { traces: u64 = 0, trace_runs: u64 = 0, blocks_run: u64 = 0, compiled: u64 = 0 };
 
 fn toyClockRun(tune: *const fn (*Engine(ToyClock)) void, seen: *[200]u64, ran: *ToyClockRan) !void {
     var s = AddressSpace.init(testing.allocator);
@@ -2718,7 +2729,7 @@ fn toyClockRun(tune: *const fn (*Engine(ToyClock)) void, seen: *[200]u64, ran: *
     _ = try e.run(700);
     try testing.expectEqual(200, log.n);
     seen.* = log.seen[0..200].*;
-    ran.* = .{ .traces = e.stats.traces, .trace_runs = e.stats.trace_runs, .compiled = if (e.jit) |j| j.blocks else 0 };
+    ran.* = .{ .traces = e.stats.traces, .trace_runs = e.stats.trace_runs, .blocks_run = e.stats.blocks_run, .compiled = if (e.jit) |j| j.blocks else 0 };
 }
 
 test "a device in a joined trace sees the clock its block began with, as the blocks run one by one do (PLAN.md M33 FT-12)" {
@@ -2744,6 +2755,7 @@ test "a device in a joined trace sees the clock its block began with, as the blo
     var ran: ToyClockRan = .{};
     try toyClockRun(Tune.blocks, &want, &ran);
     try testing.expectEqual(0, ran.traces);
+    const dispatches = ran.blocks_run;
     // B begins after A's three instructions, in every turn of seven; a
     // machine without exact time has one clock a block.
     for (want, 0..) |c, i| try testing.expectEqual(7 * (i / 2) + 3, c);
@@ -2753,11 +2765,13 @@ test "a device in a joined trace sees the clock its block began with, as the blo
     for ([_]*const fn (*Engine(ToyClock)) void{ Tune.joined, Tune.joinedPlain, Tune.joinedJit }) |tune| {
         var got: [200]u64 = undefined;
         try toyClockRun(tune, &got, &ran);
-        // The traces were not only built: half and more of the hundred
-        // turns ran in one, and where machine code is asked for (and this
-        // host has it) code was compiled -- after one run, so the trace's.
+        // The traces were not only built: they ran, each run of one in
+        // place of two block runs or more (whatever the thresholds they
+        // form at), and where machine code is asked for (and this host
+        // has it) code was compiled -- after one run, so the trace's.
         try testing.expect(ran.traces > 0);
-        try testing.expect(ran.trace_runs >= 50);
+        try testing.expect(ran.trace_runs > 0);
+        try testing.expect(ran.blocks_run + ran.trace_runs <= dispatches);
         if (tune == &Tune.joinedJit and ir.jit.supported) try testing.expect(ran.compiled > 0);
         try testing.expectEqualSlices(u64, &want, &got);
     }

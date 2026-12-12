@@ -470,7 +470,7 @@ def part_replay(lb, work, p: ls.Pair, first, traces: bool):
         diff = ["the run"] if x is None else \
             [k for k, ok in (("state", x["state_hash"] == mem[m]["state_hash"]), ("clock", x["clock"] == mem[m]["clock"]),
                              ("console", x["emu"]["console"] == mem[m]["emu"]["console"]),
-                             ("instructions", x["emu"].get("instructions") == mem[m]["emu"].get("instructions")),
+                             ("instructions", x["emu"]["retired"] == mem[m]["emu"]["retired"]),
                              ("trace", not traces or same_trace(read(os.path.join(fd, "trace", f"{m}.trace")),
                                                                 read(os.path.join(d, "trace", f"{m}.trace"))))) if not ok]
         check(not diff, f"{m} alone from its link log: its {'trace, ' if traces else ''}console, clock, instruction count and "
@@ -858,7 +858,7 @@ def part_hr(lb, work):
         r4, js4, _ = run_light(p, lb, work, "busyback", end=HR_BUSY - HR_BUSY_BACK)
         if check(r4.returncode in (0, 1) and js4 is not None and busy is not None, f"busyback: runs to {HR_BUSY - HR_BUSY_BACK} ns"):
             def retired(js):
-                return next(m["emu"].get("retired") for m in js["members"] if m["name"] == "a")
+                return next(m["emu"]["retired"] for m in js["members"] if m["name"] == "a")
 
             now, back = retired(busy), retired(js4)
             check(now is not None and back is not None and now > back,

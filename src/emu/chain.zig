@@ -82,6 +82,10 @@ pub fn Ops(comptime Self: type, comptime Arch: type) type {
             if (comptime @hasDecl(Arch, "nextDue")) {
                 if (self.arch.nextDue() <= until) return false;
             }
+            self.trace_horizon = 0;
+            if (comptime @hasDecl(Arch, "exactTime")) {
+                if (self.arch.exactTime()) self.trace_horizon = until;
+            }
             return true;
         }
 

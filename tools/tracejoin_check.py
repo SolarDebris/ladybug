@@ -412,10 +412,7 @@ def timer_runs(d):
             name = f"clock/timer-rv32{'-icount' if timed else ''}-{k}"
             out.append(dict(name=name, machine=machine("riscv-virt-bare.json", name.replace("/", "-"), k, timed), image=image,
                             max_insns=None, clock=True, min_runs=1000, extra=["--base", "0x80000000"],
-                            # Not at CLOCK_N * 3: with a timebase, a snapshot taken one instruction before a
-                            # deadline restores to another end, block by block as well (PLAN.md M33 FT-12,
-                            # found by these runs; it is not the traces').
-                            snap_at=CLOCK_N * 3 + 1, expect_stop="stop: wfi at pc=0x8000002c"))
+                            expect_stop="stop: wfi at pc=0x8000002c"))
     return out
 
 
@@ -538,7 +535,15 @@ def clock_check(lb, run, timeout) -> list[str]:
     built = re.search(r"(\d+) trace\(s\) built, (\d+) trace run\(s\)", stats)
     if built is None or int(built.group(1)) == 0 or int(built.group(2)) < run.get("min_runs", CLOCK_N // 2):
         bad.append(f"no trace was built: the run checks nothing ({[l for l in stats.splitlines() if 'trace' in l]})")
-    one(lb, run, warm + ["--snapshot-at", f"insn={run.get('snap_at', CLOCK_N * 3)}", "--snapshot-out", snap], timeout)
+    # The snapshot at CLOCK_N * 3 instructions: in `clock/timer-rv32-icount-5`
+    # one instruction before a deadline, inside a block -- a restore left
+    # the engine's cached deadline at "none" there, and the block ran
+    # whole (PLAN.md M33 FT-12).
+    if os.path.exists(snap):
+        os.remove(snap)
+    one(lb, run, warm + ["--snapshot-at", f"insn={CLOCK_N * 3}", "--snapshot-out", snap], timeout)
+    if not os.path.exists(snap) or os.path.getsize(snap) == 0:
+        return bad + [f"the run to {CLOCK_N * 3} instructions wrote no snapshot"]
     for label, extra in (("joined traces", warm), ("a run that writes its trace", warm + ["--trace-out", os.path.join(d, "clock.trace")]),
                          ("restored half way", warm + ["--restore", snap])):
         got = one(lb, run, extra, timeout)

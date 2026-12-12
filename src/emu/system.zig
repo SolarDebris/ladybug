@@ -520,10 +520,24 @@ pub const System = struct {
             try p.instance.restore(b);
             p.instance.timers = d;
         }
-        self.next_due = 0;
+        self.timersReplaced();
         for (self.natives.items, state.natives) |m, b| m.restore(b);
         self.irq_high.clearRetainingCapacity();
         self.irq_high.appendSlice(self.gpa, state.irq_high) catch {};
+    }
+
+    /// The peripherals' timers were set from outside (a restore): the
+    /// cached soonest deadline is worked out again. Not left at 0 for
+    /// `serviceTimers` to do: a run restored inside a boundary's work
+    /// (`resume_at` after the timers' service: a cut at an instruction
+    /// count or a pc) goes on without that call, and the engine read the 0
+    /// as "nothing is due inside this block" -- the block the cut fell in
+    /// ran whole, and under exact time a deadline inside it was ticked at
+    /// the block's end, not on its instruction (PLAN.md M33 FT-12).
+    pub fn timersReplaced(self: *System) void {
+        var soonest: u64 = std.math.maxInt(u64);
+        for (self.peripherals.items) |p| soonest = @min(soonest, p.instance.timers.due);
+        self.next_due = soonest;
     }
 
     /// Tick every peripheral whose timer deadline has arrived (<= now). Called
@@ -919,6 +933,11 @@ test "a timer plugin schedules, ticks, raises its IRQ, and snapshots its deadlin
     sys.peripherals.items[0].instance.timers = .{};
     try sys.restoreDevices(&saved);
     try testing.expectEqual(200, sys.nextDeadline().?);
+    // And is what the engine reads as the soonest at once, without a
+    // `serviceTimers` in between (a run restored past a boundary's
+    // service makes none before its first block: PLAN.md M33 FT-12).
+    try testing.expectEqual(200, sys.next_due);
+    try testing.expectEqual(200, sys.timerSource().dueNow());
 
     // wakeSoonest ticks the soonest pending timer regardless of `now` (the
     // WFI path); the plugin reschedules relative to the current clock.

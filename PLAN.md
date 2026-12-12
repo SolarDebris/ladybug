@@ -12074,10 +12074,11 @@ and are kept, so they have gaps.
   one tick it at the first boundary at or after it. Guest-visible, in
   warm untraced runs, on every frontend, with a timebase and without.
   Fixed in two places. The boundary's call (`boundaryClockCb`) asks the
-  trace to end there when a deadline -- the devices' or the core's own
-  (`nextDue`) -- is due at the boundary's clock, or with exact time
-  could fall inside what is left of the trace (the clock plus
-  `trace_max_insns`): the loop then services it, or stops the next
+  trace to end there when a device's deadline is due at the boundary's
+  clock, or with exact time falls inside what is left of the trace (as
+  first written: the devices' or the core's own, within
+  `trace_max_insns` of the clock -- too wide and too dear, the fourth
+  proofreading below): the loop then services it, or stops the next
   block on its instruction, as it does without traces. And
   `ir.trace.concat` makes the call at every boundary once the trace has
   had an access or a helper anywhere before it (it made it only when
@@ -12110,7 +12111,7 @@ and are kept, so they have gaps.
   that wraps at every place in the loop, COUNTFLAG read back, and
   TICKINT with a handler that folds the stacked pc and the count (all
   agreed already on a83856a; `-irq` and `-wrap` differ on 97f4f42). engine.zig's
-  test asserts that the traces ran (50 of the 100 turns and more) and
+  test asserts that the traces ran (see the fourth proofreading, 6) and
   that the machine-code variant compiled code. link_radio_check.py's
   HR_BUSY comparison first shows member a at work there (a run ending
   2 us sooner has retired fewer instructions in a), so a rebuilt image
@@ -12121,7 +12122,8 @@ and are kept, so they have gaps.
   Non-secure SysTick of a core with the Security Extension lost it (an
   older finding, M32 RE-6's code). It calls `ageSysTick` now; test in
   arm/m/cpu.zig.
-  5. *Found by the new runs, not fixed:* on RV32 **with** the timebase,
+  5. *Found by the new runs, not fixed* (fixed since: the fourth
+  proofreading, 3)*:* on RV32 **with** the timebase,
   `clock/timer-rv32-icount-5` restored from `--snapshot-at insn=61440`
   (and 61446: one instruction before the deadline, every round) ends in
   another state than the uncut run -- block by block as well, snapshot
@@ -12130,7 +12132,8 @@ and are kept, so they have gaps.
   inside the block the cut falls in, not the traces'. At 61441..61445
   it restores exactly. The runs snapshot at 61441 and say why; nobody
   has looked further.
-  6. *Found writing the HR_BUSY assertion, not fixed:*
+  6. *Found writing the HR_BUSY assertion, not fixed* (fixed since:
+  the fourth proofreading, 4)*:*
   link_snap_check.py's `summary` (which link-radio's comparisons use
   too) takes a member's instruction count from `emu["instructions"]`;
   the key is `retired`, so that field is None on both sides of every
@@ -12148,6 +12151,98 @@ and are kept, so they have gaps.
   fingerprints malta, malta-le, riscv, riscv64, x86, xtensa, rv32-smp,
   a64-smp and a32-smp (20000000 instructions agree, each): 0 failed, 0
   skipped. No trace and no fingerprint moved.
+  *The fourth proofreading (2026-12-12)*, of b1ffe6b, c679051 and
+  4a35d3a: right wherever it looked (4072 configurations of a device or
+  core timer armed, or a counter read, in each block of a trace, joined
+  against block by block: 0 differ), and slower.
+  1. *The exact-time window was the clock plus `trace_max_insns`*, not
+  what is left of the trace: a deadline the engine knew of, further off
+  than the trace's end and nearer than 128 instructions, ended the
+  trace at its first synced boundary. No trace ran to its end near a
+  deadline, and the link from a trace's end to the plain block after
+  it, which machine code's chain goes on from, never formed: RV32 with
+  the timebase under a periodic device timer ran its traces one by one
+  through the loop (25.1M chained block runs became 0.5M, 8174 trace
+  runs 3.2M; 1.26 to 1.88 times the CPU time). `traceUsable` now leaves
+  the clock the trace ends at (`trace_horizon`, with exact time), and
+  the boundary compares with that: exactly the window the engine
+  looked at as it took the trace, so only a deadline armed since can
+  end it.
+  2. *The boundary's call cost 3 to 11% on Cortex-M* (cnc-long 400M
+  3.00 to 3.26 s) and 3% elsewhere without exact time: it asked the
+  core for its next deadline (`nextDue`) at every synced boundary of
+  every trace, and Cortex-M's helper aged both SysTicks there. Neither
+  is needed there. The core's own timers: a guest's write that arms
+  one ends its block and so the trace (the proofreading's harness arms
+  the CLINT's, the generic timer's and CP0 Compare in every block of a
+  trace: 0 differ without the question), so the boundary reads the
+  devices' cached deadline alone, one load and a compare. SysTick: the
+  engine takes no trace one would fire in, so inside a trace it matters
+  only to a guest that looks; it is aged to the engine's clock before
+  any access to the SCS (`ageToClock`: nothing to do between blocks,
+  where `beforeBlock` has done it) and no longer at the helper.
+  3. *A restore left the devices' cached deadline at 0* ("work it out
+  at the next service": `System.restoreDevices`, `Session`'s restore)
+  and restored `resume_at`; from a cut at an instruction count or a pc
+  that is past the boundary's service, so the loop went on without
+  one, `deadlineInside` read the 0 as nothing due inside the block, and
+  the block the cut fell in ran whole: with exact time a deadline
+  strictly inside it was ticked at the block's end (finding 5 above;
+  root cause and fix the proofreader's). Both sites work the cache out
+  (`System.timersReplaced`). Tests: system.zig's timer snapshot test
+  reads the cache after a restore; tracejoin's snapshots are back at
+  CLOCK_N * 3 (the point that failed) and the check fails if the
+  snapshot was not written; python/tests' "a restore keeps a device
+  deadline inside the block it cuts" steps a machine to each of seven
+  cuts, and goes back by a snapshot in memory, a file, and into another
+  machine (what the MCP server's forks and keyframes are made of): on
+  97f4f42 it fails at the first cut. The fuzzer's snapshot starts go
+  through `restoreDevices`, covered by the unit test alone. *The
+  ESP32-C3 finding beside it* (machines/esp32c3-openeth.json to "link
+  up": 6700326 instructions uncut, 6700324 restored from a cut at 6M):
+  with this branch the uncut run, the run with `--no-trace-opt` and the
+  runs restored from cuts at 5M, 6M and 6.5M all end at 6700324 with
+  one state hash. The restored runs were right and the uncut one was
+  off, so not this fix but the joined traces' (their build had none of
+  FT-12's second round); which of those fixes was not separated.
+  4. link_snap_check.py's `summary` and link_radio_check.py's
+  one-member replay read `emu["retired"]` now, and fail on a missing
+  key: the "counts" the messages speak of are compared.
+  5. docs/frontends.md and contract.zig state what a frontend's own
+  `clock_sync` helper must do.
+  6. engine.zig's test no longer counts trace runs against a number:
+  the traces ran, and each run of one stood for two block runs or more
+  (dispatches joined plus trace runs are no more than the dispatches
+  block by block).
+  *What it costs now*, ReleaseFast against the 97f4f42 reference build,
+  the least CPU time of 5 runs taken in turn (the machine was not idle:
+  the reference against itself moved by 1 to 3%), s and ratio:
+  upy-lua 100M 4.14, 4.11, 0.992; upy-c 100M 1.92, 1.93, 1.002;
+  cnc-long 400M 3.04, 2.99, 0.985; zephyr nrf52840-bus 300M 0.81, 0.81,
+  0.999; rv32 Linux 300M 2.32, 2.37, 1.021; malta-be Linux 300M 3.92,
+  3.90, 0.993; armv7 Linux 300M 1.13, 1.17, 1.035 (three more
+  measurements: 1.017, 1.022, 1.022); armv8 Linux 300M 5.02, 5.06,
+  1.010; xtensa Linux 300M 8.55, 8.60, 1.006; esp32c3 hello 200M 14.99,
+  14.88, 0.992. The dispatch counts are the reference's in every row.
+  The proofreader's loop under a periodic device timer, RV32 with the
+  timebase: period 20000 0.39, 0.39 (0.994); 2000 0.41, 0.41 (1.000);
+  300 0.52, 0.52 (1.009); 150 0.63, 0.62 (0.997); 100 within the
+  noise; block and trace runs the reference's again (25111608 and 8174
+  at 20000). Its Thumb loop that reads SYST_CVR every round: 0.98 to
+  1.01 with SysTick off or slow, 1.04 to 1.05 with a reload of 996, 300
+  or 100 -- there the reference is the build that read a stale count
+  (its end state differs), and the count is now brought up at each
+  read.
+  *Tried and dropped:* the call only where there was an access since
+  the last one (the rule before b1ffe6b), the engine ending the trace
+  at that one look if the deadline falls anywhere in what is left of
+  it. Right (tracejoin's 27 `clock/` runs agree), and fewer calls:
+  armv7 Linux 0.995 for 1.022 -- but cnc-long 1.03 and 1.06 for 0.98,
+  twice, the dispatch counts the same; the proofreader measured the
+  same thing. Why a Cortex-M trace with fewer calls runs slower is not
+  understood (what the machine code keeps in registers across a call
+  is the first place to look). The call at every boundary after the
+  first access stays.
   *Their gate (2026-12-11).* Debug and ReleaseFast of this code against
   the g34 reference, `--only`, scratch on a tmpfs, no other gate
   running: unit, fmt, corpus (127), trace, trace-opt1 and trace-defer

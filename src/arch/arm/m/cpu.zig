@@ -1393,22 +1393,34 @@ pub const Cpu = struct {
     }
 
     /// The `clock_sync` helper a joined trace calls where a block
-    /// boundary was: the engine's clock brought up to it, and SysTick
-    /// with it as `beforeBlock` ages it at a boundary the loop sees -- or
-    /// a guest that reads SYST_CVR in the tail of a trace would read the
-    /// count as the trace's head began, not as its own block did, and a
-    /// run with warm traces differ from the same run traced (PLAN.md M33
-    /// FT-12). The engine does not use a trace a SysTick would fire in
-    /// (`nextDue`), and a write that changes one ends the trace
-    /// (`scsWriteView`); one that fires here all the same ends it too.
+    /// boundary was: the engine's clock brought up to it. SysTick is not
+    /// aged here (it was, at every such call of every trace: a cost per
+    /// boundary for the few traces that look at it) but where a trace
+    /// can see it: `ageToClock`, before any access to the SCS.
     fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         _ = args;
         const self = from(ctx);
-        if (self.clock_hook) |h| {
-            h.boundary(h.ctx);
-            if (self.ageSysTick(h.now.*)) self.exit_request = true;
-        }
+        if (self.clock_hook) |h| h.boundary(h.ctx);
         return 0;
+    }
+
+    /// SysTick brought up to the engine's clock, before the guest reads
+    /// or writes the SCS. Between blocks `beforeBlock` has done it and
+    /// this finds nothing to do; in the tail of a joined trace the clock
+    /// has moved on at the boundaries the trace swallowed (`hClockSync`)
+    /// and SysTick has not -- a guest that reads SYST_CVR there would
+    /// read the count as the trace's head began, not as its own block
+    /// did, and a run with warm traces differ from the same run traced
+    /// (PLAN.md M33 FT-12). Ageing in two steps is ageing in one, so the
+    /// next boundary's finds the rest. The engine does not use a trace a
+    /// SysTick would fire in (`nextDue`), and a write that changes one
+    /// ends the trace (`scsWriteView`); one that fires here all the same
+    /// ends it too.
+    fn ageToClock(self: *Cpu) void {
+        const h = self.clock_hook orelse return;
+        const now = h.now.*;
+        if (now <= self.last_retired) return;
+        if (self.ageSysTick(now)) self.exit_request = true;
     }
 
     /// Between blocks: advance SysTick, take any exception that should
@@ -2873,11 +2885,13 @@ pub const Cpu = struct {
 
     fn scsRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
         const self = @as(*Cpu, @ptrCast(@alignCast(ctx))).view();
+        self.ageToClock();
         return self.nvic.readView(@truncate(offset), size, self.state.ipsr, self.isSecure());
     }
 
     fn scsWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
         const self = @as(*Cpu, @ptrCast(@alignCast(ctx))).view();
+        self.ageToClock();
         self.scsWriteView(offset, size, value, self.isSecure());
     }
 
@@ -2904,12 +2918,14 @@ pub const Cpu = struct {
     fn scsNsRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
         if (!self.isSecure()) return 0;
+        self.ageToClock();
         return self.nvic.readView(@truncate(offset), size, self.state.ipsr, false);
     }
 
     fn scsNsWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
         if (!self.isSecure()) return;
+        self.ageToClock();
         self.scsWriteView(offset, size, value, false);
     }
 
