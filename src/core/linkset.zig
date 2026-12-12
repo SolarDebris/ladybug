@@ -767,8 +767,9 @@ pub const EthEnd = struct {
     member: *Member,
     device: []const u8,
     port: ?*netdev.Port = null,
-    /// A radio end's device on a machine: an arrival arms its timer
-    /// `wake_key` at the head of the port's queue.
+    /// A radio end's device on a machine, or an Ethernet end's whose port
+    /// asks (`"net": {"wake": true}`): an arrival arms its timer `wake_key`
+    /// at the head of the port's queue.
     inst: ?*Instance = null,
     /// When its transmit line is next free (set time).
     free_at: u64 = 0,
@@ -816,7 +817,8 @@ pub const EthEnd = struct {
         self.unlogged.replaceRangeAssumeCapacity(0, n, &.{});
     }
 
-    /// The timer key a radio end's device is told of arrivals by: `tick`
+    /// The timer key a radio end's device (and an Ethernet end's with
+    /// `wake`) is told of arrivals by: `tick`
     /// with it at the first queued frame's tick (the key a scripted peer
     /// hears of its arrivals by).
     pub const wake_key = 15;
@@ -911,7 +913,8 @@ pub const EthLink = struct {
                 const t: netdev.Timed = .{ .at = to.member.clock.ticksFor(f.at), .ns = f.at, .ord = f.ord(), .data = f.data };
                 try port.arrive(t);
                 if (to.member.peer) |p| try p.wake(t.at);
-                if (is_radio) to.wake();
+                // No-op without `inst`: an Ethernet end that polls.
+                to.wake();
                 if (to.log != null) {
                     const copy = try self.gpa.dupe(u8, f.data);
                     errdefer self.gpa.free(copy);
@@ -1628,7 +1631,7 @@ pub const Set = struct {
             }
             port.linkTo(.{ .ctx = e, .send = EthEnd.hookSend });
             e.port = port;
-            if (spec.kind == .radio) e.inst = p.instance;
+            if (spec.kind == .radio or port.wake) e.inst = p.instance;
         }
     }
 
