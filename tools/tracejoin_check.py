@@ -162,6 +162,47 @@ def clock_runs(d):
     out.append(dict(name="clock/thumb", machine=machine, image=image, max_insns=None, clock=True,
                     expect_stop="stop: bkpt 0x00 at pc=0x00000052"))
 
+    # The core's own clock: the same loop with SysTick running (no
+    # interrupt), the callee reading SYST_CVR and the loop summing it. A
+    # joined tail read the count as the trace's head began.
+    def lit(rt, at, k):
+        return 0x4800 | rt << 8 | (pool + 4 * k - ((at + 4) & ~3)) // 4
+
+    off = (f - (0x4e + 4)) >> 1  # bl f, at 0x4e
+    prog = [
+        (0x40, lit(4, 0x40, 0)),                               # ldr r4, =n
+        (0x42, lit(6, 0x42, 1)),                               # ldr r6, =SYST_CSR
+        (0x44, lit(1, 0x44, 2)),                               # ldr r1, =0xffffff
+        (0x46, 0x6071),                                        # str r1, [r6, #4]   SYST_RVR
+        (0x48, 0x2105),                                        # movs r1, #5        ENABLE | CLKSOURCE
+        (0x4a, 0x6031),                                        # str r1, [r6]
+        (0x4c, 0x2000),                                        # loop: movs r0, #0
+        (0x4e, 0xF000 | (off >> 11) & 0x3ff),                  # bl f
+        (0x50, 0xF800 | off & 0x7ff),
+        (0x52, 0x182D),                                        # adds r5, r5, r0
+        (0x54, 0x3C01),                                        # subs r4, #1
+        (0x56, 0xD100 | ((0x4c - (0x56 + 4)) // 2) & 0xff),    # bne loop
+        (0x58, 0xBE00),                                        # bkpt 0
+        (f, 0x68B0),                                           # f: ldr r0, [r6, #8]  SYST_CVR
+        (f + 2, 0x4770),                                       # bx lr
+    ]
+    img = bytearray(pool + 12)
+    struct.pack_into("<II", img, 0, 0x20004000, code | 1)
+    for at, hw in prog:
+        struct.pack_into("<H", img, at, hw)
+    struct.pack_into("<III", img, pool, CLOCK_N, 0xE000E010, 0xffffff)
+    image = os.path.join(d, "clock-systick.bin")
+    with open(image, "wb") as fh:
+        fh.write(img)
+    with open(os.path.join(REPO, "machines", "cortex-m-generic.json")) as fh:
+        m = json.load(fh)
+    m["unmapped"] = "fault"
+    machine = os.path.join(d, "clock-systick.json")
+    with open(machine, "w") as fh:
+        json.dump(m, fh)
+    out.append(dict(name="clock/systick", machine=machine, image=image, max_insns=None, clock=True,
+                    expect_stop="stop: bkpt 0x00 at pc=0x00000058"))
+
     # RV32I, on the virt board's RAM.
     def i(op, rd, f3, rs1, imm):
         return (imm & 0xfff) << 20 | rs1 << 15 | f3 << 12 | rd << 7 | op

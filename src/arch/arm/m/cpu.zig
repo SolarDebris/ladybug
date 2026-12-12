@@ -537,7 +537,6 @@ pub const Cpu = struct {
     pub const isSleeping = mix.isSleeping;
     pub const traceFlags = mix.traceFlags;
     pub const writeTrace = mix.writeTrace;
-    const hClockSync = mix.hClockSync;
     const from = mix.from;
     const stopWith = mix.stopWith;
 
@@ -1365,6 +1364,42 @@ pub const Cpu = struct {
         });
     }
 
+    /// SysTick brought up to the block boundary at clock `now`; whether
+    /// it reached zero on the way (its exception is pended).
+    fn ageSysTick(self: *Cpu, now: u64) bool {
+        const delta = now -| self.last_retired;
+        self.last_retired = now;
+        var fired = false;
+        if (self.nvic.systick.advance(delta)) {
+            self.nvic.pend(nvic_mod.SYSTICK);
+            fired = true;
+        }
+        if (self.nvic.security and self.nvic.systick_ns.advance(delta)) {
+            self.nvic.pend(nvic_mod.NS_BASE + nvic_mod.SYSTICK);
+            fired = true;
+        }
+        return fired;
+    }
+
+    /// The `clock_sync` helper a joined trace calls where a block
+    /// boundary was: the engine's clock brought up to it, and SysTick
+    /// with it as `beforeBlock` ages it at a boundary the loop sees -- or
+    /// a guest that reads SYST_CVR in the tail of a trace would read the
+    /// count as the trace's head began, not as its own block did, and a
+    /// run with warm traces differ from the same run traced (PLAN.md M33
+    /// FT-12). The engine does not use a trace a SysTick would fire in
+    /// (`nextDue`), and a write that changes one ends the trace
+    /// (`scsWriteView`); one that fires here all the same ends it too.
+    fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        if (self.clock_hook) |h| {
+            h.boundary(h.ctx);
+            if (self.ageSysTick(h.now.*)) self.exit_request = true;
+        }
+        return 0;
+    }
+
     /// Between blocks: advance SysTick, take any exception that should
     /// preempt, and deal with a sleeping core.
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
@@ -1377,10 +1412,7 @@ pub const Cpu = struct {
         // clock delta, which the engine moves forward both when instructions
         // retire and when it skips a sleep ahead. So a WFI skipped to a
         // plugin deadline still ages SysTick by the right amount.
-        const delta = now -| self.last_retired;
-        self.last_retired = now;
-        if (self.nvic.systick.advance(delta)) self.nvic.pend(nvic_mod.SYSTICK);
-        if (self.nvic.security and self.nvic.systick_ns.advance(delta)) self.nvic.pend(nvic_mod.NS_BASE + nvic_mod.SYSTICK);
+        _ = self.ageSysTick(now);
 
         // Periodic interrupt trigger: pend an IRQ every `every` instructions,
         // to keep interrupt-driven firmware moving.
