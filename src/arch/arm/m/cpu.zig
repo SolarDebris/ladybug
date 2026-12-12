@@ -537,7 +537,6 @@ pub const Cpu = struct {
     pub const isSleeping = mix.isSleeping;
     pub const traceFlags = mix.traceFlags;
     pub const writeTrace = mix.writeTrace;
-    const hClockSync = mix.hClockSync;
     const from = mix.from;
     const stopWith = mix.stopWith;
 
@@ -1365,6 +1364,65 @@ pub const Cpu = struct {
         });
     }
 
+    /// SysTick brought up to the block boundary at clock `now`; whether
+    /// it reached zero on the way (its exception is pended).
+    fn ageSysTick(self: *Cpu, now: u64) bool {
+        const delta = now -| self.last_retired;
+        self.last_retired = now;
+        var fired = false;
+        if (self.nvic.systick.advance(delta)) {
+            self.nvic.pend(nvic_mod.SYSTICK);
+            fired = true;
+        }
+        if (self.nvic.security and self.nvic.systick_ns.advance(delta)) {
+            self.nvic.pend(nvic_mod.NS_BASE + nvic_mod.SYSTICK);
+            fired = true;
+        }
+        return fired;
+    }
+
+    /// A run bounded by time has ended at the block boundary at clock
+    /// `now` (a linked set's slice): what `beforeBlock` does to the
+    /// core's clock first when the next run begins there, done now. The
+    /// run is the same either way; a snapshot taken in between holds the
+    /// core as of this boundary, not as of whichever earlier one the loop
+    /// or a trace last noted -- so a run cut and restored ends in the
+    /// bytes the uncut run ends in (PLAN.md M33 FT-12).
+    pub fn noteClock(self: *Cpu, now: u64) void {
+        _ = self.ageSysTick(now);
+    }
+
+    /// The `clock_sync` helper a joined trace calls where a block
+    /// boundary was: the engine's clock brought up to it. SysTick is not
+    /// aged here (it was, at every such call of every trace: a cost per
+    /// boundary for the few traces that look at it) but where a trace
+    /// can see it: `ageToClock`, before any access to the SCS.
+    fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
+        _ = args;
+        const self = from(ctx);
+        if (self.clock_hook) |h| h.boundary(h.ctx);
+        return 0;
+    }
+
+    /// SysTick brought up to the engine's clock, before the guest reads
+    /// or writes the SCS. Between blocks `beforeBlock` has done it and
+    /// this finds nothing to do; in the tail of a joined trace the clock
+    /// has moved on at the boundaries the trace swallowed (`hClockSync`)
+    /// and SysTick has not -- a guest that reads SYST_CVR there would
+    /// read the count as the trace's head began, not as its own block
+    /// did, and a run with warm traces differ from the same run traced
+    /// (PLAN.md M33 FT-12). Ageing in two steps is ageing in one, so the
+    /// next boundary's finds the rest. The engine does not use a trace a
+    /// SysTick would fire in (`nextDue`), and a write that changes one
+    /// ends the trace (`scsWriteView`); one that fires here all the same
+    /// ends it too.
+    fn ageToClock(self: *Cpu) void {
+        const h = self.clock_hook orelse return;
+        const now = h.now.*;
+        if (now <= self.last_retired) return;
+        if (self.ageSysTick(now)) self.exit_request = true;
+    }
+
     /// Between blocks: advance SysTick, take any exception that should
     /// preempt, and deal with a sleeping core.
     pub fn beforeBlock(self: *Cpu, space: *AddressSpace, now: u64, settle: emu.engine.Settle) ?Stop {
@@ -1377,10 +1435,7 @@ pub const Cpu = struct {
         // clock delta, which the engine moves forward both when instructions
         // retire and when it skips a sleep ahead. So a WFI skipped to a
         // plugin deadline still ages SysTick by the right amount.
-        const delta = now -| self.last_retired;
-        self.last_retired = now;
-        if (self.nvic.systick.advance(delta)) self.nvic.pend(nvic_mod.SYSTICK);
-        if (self.nvic.security and self.nvic.systick_ns.advance(delta)) self.nvic.pend(nvic_mod.NS_BASE + nvic_mod.SYSTICK);
+        _ = self.ageSysTick(now);
 
         // Periodic interrupt trigger: pend an IRQ every `every` instructions,
         // to keep interrupt-driven firmware moving.
@@ -1426,9 +1481,10 @@ pub const Cpu = struct {
     /// next, as `beforeBlock` does it.
     pub fn fireTimers(self: *Cpu, now: u64) void {
         if (now <= self.last_retired) return;
-        const delta = now - self.last_retired;
-        self.last_retired = now;
-        if (self.nvic.systick.advance(delta)) self.nvic.pend(nvic_mod.SYSTICK);
+        // Both SysTicks: this had its own copy of the ageing, of the
+        // Secure (or only) one alone, and took the time from the
+        // Non-secure one with it (PLAN.md M33 FT-12).
+        _ = self.ageSysTick(now);
     }
 
     /// Several cores: a YIELD (or WFE, which sleeps) ends the turn.
@@ -2829,11 +2885,13 @@ pub const Cpu = struct {
 
     fn scsRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
         const self = @as(*Cpu, @ptrCast(@alignCast(ctx))).view();
+        self.ageToClock();
         return self.nvic.readView(@truncate(offset), size, self.state.ipsr, self.isSecure());
     }
 
     fn scsWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
         const self = @as(*Cpu, @ptrCast(@alignCast(ctx))).view();
+        self.ageToClock();
         self.scsWriteView(offset, size, value, self.isSecure());
     }
 
@@ -2860,12 +2918,14 @@ pub const Cpu = struct {
     fn scsNsRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
         if (!self.isSecure()) return 0;
+        self.ageToClock();
         return self.nvic.readView(@truncate(offset), size, self.state.ipsr, false);
     }
 
     fn scsNsWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
         const self: *Cpu = @ptrCast(@alignCast(ctx));
         if (!self.isSecure()) return;
+        self.ageToClock();
         self.scsWriteView(offset, size, value, false);
     }
 
@@ -2997,6 +3057,33 @@ test "two M-profile cores: exception entry and return set the event register, a 
     _ = try Cpu.hYield(c1, &.{ 0x100, 2 });
     try std.testing.expect(c1.sleeping == .wfe);
     try std.testing.expectEqual(@as(u64, 0x100), c1.sleepStop().halt);
+}
+
+test "several cores: the Non-secure SysTick ages with the Secure one when the clock moves on a core that is not running (PLAN.md M33 FT-12)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    try space.addRom("flash", 0, 0x1000);
+    try space.addRam("sram", 0x2000_0000, 0x1000);
+    try space.writeBytes(0, &.{ 0x00, 0x10, 0x00, 0x20, 0x01, 0x01, 0x00, 0x00 });
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-m33").?, .num_irq = 32, .prio_bits = 3 });
+    defer c.destroy(gpa);
+    try std.testing.expect(c.nvic.security);
+    for ([_]*nvic_mod.SysTick{ &c.nvic.systick, &c.nvic.systick_ns }) |st| st.* = .{ .csr = 7, .rvr = 99, .cvr = 50 };
+    c.last_retired = 1000;
+    c.fireTimers(1030);
+    try std.testing.expectEqual(@as(u64, 1030), c.last_retired);
+    try std.testing.expectEqual(@as(u32, 20), c.nvic.systick.cvr);
+    try std.testing.expectEqual(@as(u32, 20), c.nvic.systick_ns.cvr);
+    // Past zero: both reload, and both exceptions are pending.
+    c.fireTimers(1060);
+    try std.testing.expectEqual(@as(u32, 90), c.nvic.systick.cvr);
+    try std.testing.expectEqual(@as(u32, 90), c.nvic.systick_ns.cvr);
+    try std.testing.expect(c.nvic.pending.isSet(nvic_mod.SYSTICK));
+    try std.testing.expect(c.nvic.pending.isSet(nvic_mod.NS_BASE + nvic_mod.SYSTICK));
+    // A clock that has not moved on changes nothing.
+    c.fireTimers(1060);
+    try std.testing.expectEqual(@as(u32, 90), c.nvic.systick_ns.cvr);
 }
 
 test "a core restore drops the block cache only when the MPU it restores is on (PLAN.md M33 FT-2)" {

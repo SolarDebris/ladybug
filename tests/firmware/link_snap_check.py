@@ -148,7 +148,7 @@ def summary(js: dict) -> dict:
     return {
         "ended": js["ended"], "time_ns": js["time_ns"], "exit_code": js["exit_code"], "links": js["links"],
         "members": [{k: m.get(k) for k in ("name", "stopped", "stop_ns", "clock", "member_time_ns", "state_hash")} |
-                    {"console": m["emu"]["console"], "stop": m["emu"]["stop"], "retired": m["emu"].get("instructions")}
+                    {"console": m["emu"]["console"], "stop": m["emu"]["stop"], "retired": m["emu"]["retired"]}
                     for m in js["members"]],
     }
 

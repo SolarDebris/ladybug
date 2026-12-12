@@ -307,7 +307,13 @@ pub const Settle = struct {
 /// which calls it from the `clock_sync` helper.
 pub const ClockHook = struct {
     ctx: *anyopaque,
+    /// The clock at the instruction now running: what retired before it
+    /// (a timer register read, a device on a machine with exact time).
     func: *const fn (ctx: *anyopaque) void,
+    /// The clock at a block boundary a trace swallowed: the `clock_sync`
+    /// helper's. The instruction before the boundary is still the one
+    /// running there, and counts as it does once its block has ended.
+    boundary: *const fn (ctx: *anyopaque) void,
     /// The engine's machine clock, which `func` brings up to date: for a
     /// core that reads the time to the instruction (an arch with
     /// `exactTime`).
@@ -500,6 +506,12 @@ pub fn Engine(comptime Arch: type) type {
         /// IR a join can build, and on how far past a stop the engine can
         /// be carried before it looks at the world again.
         trace_max_insns: u64 = 128,
+        /// With exact time, the clock the trace now running ends at
+        /// (`traceUsable` sets it as the loop takes a trace): a deadline
+        /// armed inside the trace at or before it ends the trace at its
+        /// next boundary (`boundaryClockCb`). 0 without exact time, where
+        /// a deadline is acted on at the first boundary at or after it.
+        trace_horizon: u64 = 0,
         /// The most traces to build: each is another block's worth of IR,
         /// its optimised form and its compact form.
         trace_max: u32 = 4096,
@@ -879,17 +891,63 @@ pub fn Engine(comptime Arch: type) type {
         /// now running: for the core (`setClockHook`), and for devices on
         /// a machine with exact time (`System.setClockSync`).
         pub fn clockHook(self: *Self) ClockHook {
-            return .{ .ctx = self, .func = syncClockCb, .now = &self.clock };
+            return .{ .ctx = self, .func = syncClockCb, .boundary = boundaryClockCb, .now = &self.clock };
         }
 
-        /// The machine clock at a block boundary: instructions retired
-        /// plus the time skipped while asleep. Called from inside a trace
-        /// at each boundary it swallowed, so a device read in the second
-        /// block of a trace sees the clock it would have seen as its own
-        /// block (the engine does exactly this once per block).
+        /// The machine clock at the instruction now running: instructions
+        /// retired before it plus the time skipped while asleep.
         fn syncClockCb(ctx: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            self.clock = self.env.retired +% self.sleep_offset;
+            self.syncClockAt(0);
+        }
+
+        /// The machine clock at a block boundary: called from inside a
+        /// trace at each boundary it swallowed, so a device read in the
+        /// second block of a trace sees the clock it would have seen as
+        /// its own block (the engine does exactly this once per block).
+        /// The call sits where the head's exit was, before the tail's
+        /// first `insn_start`: the head's last instruction is still the
+        /// one running and not yet counted, which the exit of a block run
+        /// on its own has done. Without that one, a device in a joined
+        /// tail saw the clock an instruction early, and a run with warm
+        /// traces differed from the same run traced or restored (PLAN.md
+        /// M33 FT-12, the second proofreading, b).
+        fn boundaryClockCb(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.syncClockAt(1);
+            // A deadline the loop would act on at this boundary. The
+            // engine does not enter a trace one falls inside
+            // (`traceUsable`), but that is what is armed as the trace
+            // begins: a device written in the trace may arm one since (a
+            // model's `dev:schedule(dev:icount() + n)` from a write), and
+            // the blocks one by one service it at the first boundary at
+            // or after it -- with exact time, stop the block it falls
+            // inside on its instruction (`deadlineInside`). So the trace
+            // ends here, at the boundary, when one is due, or with exact
+            // time falls inside what is left of the trace
+            // (`trace_horizon`, the clock the trace ends at: the very
+            // window `traceUsable` looked at, so a deadline it knew of
+            // never ends the trace here -- a wider one did, and no trace
+            // ran to its end near a deadline, which the chain out of a
+            // trace's end is made from); the loop then does what it does
+            // at any boundary, and takes the trace up again or not by the
+            // same rule as ever. (A trace calls this at every boundary
+            // after its first access or helper: `ir.trace.concat`.)
+            //
+            // The devices' deadlines only, one load and a compare (this
+            // runs at every synced boundary of every trace). The core's
+            // own timers are not asked: a guest's write that arms one
+            // ends its block and so the trace (a system register's, the
+            // CLINT's), and Cortex-M's SysTick is aged where a trace can
+            // see it (`ageToClock`).
+            const t = self.timer orelse return;
+            if (t.dueNow() <= @max(self.clock, self.trace_horizon)) {
+                if (self.env.exit_request) |p| p.* = true;
+            }
+        }
+
+        fn syncClockAt(self: *Self, running: u64) void {
+            self.clock = self.env.retired +% running +% self.sleep_offset;
             // Two things the loop checks at a block boundary and a trace
             // would otherwise swallow: code the guest has just written
             // (the rest of the trace may *be* that code), and a stop asked
@@ -2559,6 +2617,164 @@ test "a pc hook inside a trace still runs at every entry of its block (PLAN.md M
     _ = try e.run(40);
     try testing.expectEqual(10, Inject.n);
     try testing.expectEqual(102, toy.state.r0);
+}
+
+/// `Toy` with what a frontend gives a joined trace: the `clock_sync`
+/// helper at the boundaries it swallows, calling the engine's hook as
+/// `cpumixin`'s does.
+const ToyClock = struct {
+    toy: Toy = .{},
+    clock_hook: ?ClockHook = null,
+    pub const engine_state = Toy.engine_state;
+
+    fn unused(_: ?*anyopaque, _: []const u64) interp.HelperError!u64 {
+        return interp.HelperError.Stop;
+    }
+    fn hClockSync(ctx: ?*anyopaque, _: []const u64) interp.HelperError!u64 {
+        const self: *ToyClock = @ptrCast(@alignCast(ctx.?));
+        if (self.clock_hook) |h| h.boundary(h.ctx);
+        return 0;
+    }
+    const helper_table = [_]interp.Helper{ unused, unused, hClockSync };
+    pub fn clockSyncHelper() u64 {
+        return 2;
+    }
+    pub fn setClockHook(self: *ToyClock, h: ClockHook) void {
+        self.clock_hook = h;
+    }
+    pub fn helpers(self: *ToyClock) []const interp.Helper {
+        _ = self;
+        return &helper_table;
+    }
+    pub fn stateBytes(self: *ToyClock) []u8 {
+        return self.toy.stateBytes();
+    }
+    pub fn pc(self: *ToyClock) u64 {
+        return self.toy.pc();
+    }
+    pub fn restoreState(self: *ToyClock, v: u64, extra: u64) void {
+        self.toy.restoreState(v, extra);
+    }
+    pub fn mode(self: *ToyClock) u64 {
+        return self.toy.mode();
+    }
+    pub fn takeStop(self: *ToyClock) ?Stop {
+        return self.toy.takeStop();
+    }
+    pub fn redirected(self: *ToyClock) bool {
+        return self.toy.redirected();
+    }
+    pub fn trapUnalignedPtr(self: *ToyClock) *const bool {
+        return self.toy.trapUnalignedPtr();
+    }
+    pub fn onMemFault(self: *ToyClock, f: MemFault) ?Stop {
+        return self.toy.onMemFault(f);
+    }
+    pub fn beforeBlock(self: *ToyClock, space: *AddressSpace, now: u64, settle: Settle) ?Stop {
+        return self.toy.beforeBlock(space, now, settle);
+    }
+    pub fn isSleeping(self: *ToyClock) bool {
+        return self.toy.isSleeping();
+    }
+    pub fn wakeDeadline(self: *ToyClock, now: u64) ?u64 {
+        return self.toy.wakeDeadline(now);
+    }
+    pub fn sleepStop(self: *ToyClock) Stop {
+        return self.toy.sleepStop();
+    }
+    pub fn writeTrace(self: *ToyClock, w: *std.Io.Writer, at: u64) !void {
+        return self.toy.writeTrace(w, at);
+    }
+    pub fn translate(self: *ToyClock, space: *AddressSpace, start: u64, m: u64, max: u32, b: *ir.Block) TranslateError!void {
+        return self.toy.translate(space, start, m, max, b);
+    }
+};
+
+/// A device that notes the machine clock at every write, as a model's
+/// `icount()` reads it on a machine without exact time: the engine's
+/// clock as it stands.
+const ClockLog = struct {
+    clock: *const u64,
+    seen: [256]u64 = undefined,
+    n: usize = 0,
+
+    fn read(_: *anyopaque, _: u64, _: u8) u64 {
+        return 0;
+    }
+    fn write(ctx: *anyopaque, _: u64, _: u8, _: u64) void {
+        const self: *ClockLog = @ptrCast(@alignCast(ctx));
+        if (self.n < self.seen.len) self.seen[self.n] = self.clock.*;
+        self.n += 1;
+    }
+};
+
+/// The clocks a device sees at the writes of 100 turns of
+///   A (0x1000): r0 += 1 ; r0 += 1 ; jump B
+///   B (0x1006): store ; r0 += 2 ; store ; jump A
+/// with the engine as `tune` leaves it. `traces`: how many were built.
+const ToyClockRan = struct { traces: u64 = 0, trace_runs: u64 = 0, blocks_run: u64 = 0, compiled: u64 = 0 };
+
+fn toyClockRun(tune: *const fn (*Engine(ToyClock)) void, seen: *[200]u64, ran: *ToyClockRan) !void {
+    var s = AddressSpace.init(testing.allocator);
+    defer s.deinit();
+    try s.addRam("ram", 0x1000, 0x1000);
+    try toyProgramAt(&s, 0x1000, &.{ 0x0101, 0x0101, 0x0803, 0x0400, 0x0102, 0x0404, 0x0800 });
+    var toy = ToyClock{};
+    toy.toy.state.pc = 0x1000;
+    var e = Engine(ToyClock).init(testing.allocator, &toy, &s);
+    defer e.deinit();
+    var log = ClockLog{ .clock = &e.clock };
+    try s.addMmio("log", 0, 0x1000, .{ .ctx = &log, .read = ClockLog.read, .write = ClockLog.write });
+    tune(&e);
+    _ = try e.run(700);
+    try testing.expectEqual(200, log.n);
+    seen.* = log.seen[0..200].*;
+    ran.* = .{ .traces = e.stats.traces, .trace_runs = e.stats.trace_runs, .blocks_run = e.stats.blocks_run, .compiled = if (e.jit) |j| j.blocks else 0 };
+}
+
+test "a device in a joined trace sees the clock its block began with, as the blocks run one by one do (PLAN.md M33 FT-12)" {
+    const Tune = struct {
+        fn blocks(e: *Engine(ToyClock)) void {
+            e.trace_opt = false;
+        }
+        fn joined(e: *Engine(ToyClock)) void {
+            e.hot = 2;
+            e.trace_warmup = 0;
+        }
+        fn joinedPlain(e: *Engine(ToyClock)) void {
+            joined(e);
+            e.compact = false;
+        }
+        fn joinedJit(e: *Engine(ToyClock)) void {
+            joined(e);
+            e.defer_after = 2;
+            e.jit_after = 1;
+        }
+    };
+    var want: [200]u64 = undefined;
+    var ran: ToyClockRan = .{};
+    try toyClockRun(Tune.blocks, &want, &ran);
+    try testing.expectEqual(0, ran.traces);
+    const dispatches = ran.blocks_run;
+    // B begins after A's three instructions, in every turn of seven; a
+    // machine without exact time has one clock a block.
+    for (want, 0..) |c, i| try testing.expectEqual(7 * (i / 2) + 3, c);
+    // Joined -- interpreted, compact, machine code -- the swallowed
+    // boundary before B tells the engine the same clock: A's jump, still
+    // running at the call, counted. It was one less.
+    for ([_]*const fn (*Engine(ToyClock)) void{ Tune.joined, Tune.joinedPlain, Tune.joinedJit }) |tune| {
+        var got: [200]u64 = undefined;
+        try toyClockRun(tune, &got, &ran);
+        // The traces were not only built: they ran, each run of one in
+        // place of two block runs or more (whatever the thresholds they
+        // form at), and where machine code is asked for (and this host
+        // has it) code was compiled -- after one run, so the trace's.
+        try testing.expect(ran.traces > 0);
+        try testing.expect(ran.trace_runs > 0);
+        try testing.expect(ran.blocks_run + ran.trace_runs <= dispatches);
+        if (tune == &Tune.joinedJit and ir.jit.supported) try testing.expect(ran.compiled > 0);
+        try testing.expectEqualSlices(u64, &want, &got);
+    }
 }
 
 /// Everything the cache can reach is a live block (not one given back to

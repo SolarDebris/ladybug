@@ -138,7 +138,17 @@ pub fn Mixin(comptime Cpu: type) type {
         pub fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
             _ = args;
             const self = from(ctx);
-            if (self.clock_hook) |h| h.func(h.ctx);
+            if (self.clock_hook) |h| {
+                h.boundary(h.ctx);
+                // Without exact time the core's own counters (a cycle
+                // CSR, CP0 Count, the generic timer) read the clock as
+                // `beforeBlock` last noted it: note it here as that does
+                // at a boundary the loop sees, or a read in a joined tail
+                // is the count as the trace's head began. With exact time
+                // each read brings the clock to its instruction itself
+                // (`syncClock`).
+                if (!self.exactTime()) self.last_retired = h.now.*;
+            }
             return 0;
         }
 
@@ -325,18 +335,24 @@ test "Mixin: sleep, time, trace and snapshot" {
     var b: B = .{};
     try testing.expect(b.isSleeping());
 
-    // syncClock and the clock_sync helper call the hook; only with exact
-    // time does syncClock take its clock.
+    // syncClock calls the hook, and only with exact time takes its clock;
+    // the clock_sync helper calls the hook's boundary (a joined trace's
+    // swallowed block boundary), not the mid-instruction sync.
     const Hook = struct {
         calls: u32 = 0,
+        boundaries: u32 = 0,
         now: u64 = 55,
         fn tick(ctx: *anyopaque) void {
             const h: *@This() = @ptrCast(@alignCast(ctx));
             h.calls += 1;
         }
+        fn boundary(ctx: *anyopaque) void {
+            const h: *@This() = @ptrCast(@alignCast(ctx));
+            h.boundaries += 1;
+        }
     };
     var hook: Hook = .{};
-    c.setClockHook(.{ .ctx = &hook, .func = Hook.tick, .now = &hook.now });
+    c.setClockHook(.{ .ctx = &hook, .func = Hook.tick, .boundary = Hook.boundary, .now = &hook.now });
     c.syncClock();
     try testing.expectEqual(@as(u32, 0), hook.calls);
     c.cfg.exact_time = true;
@@ -345,7 +361,8 @@ test "Mixin: sleep, time, trace and snapshot" {
     try testing.expectEqual(@as(u32, 1), hook.calls);
     try testing.expectEqual(@as(u64, 55), c.last_retired);
     _ = try TestCpu.helper_table[0](&c, &.{});
-    try testing.expectEqual(@as(u32, 2), hook.calls);
+    try testing.expectEqual(@as(u32, 1), hook.calls);
+    try testing.expectEqual(@as(u32, 1), hook.boundaries);
     c.resyncClock(9);
     try testing.expectEqual(@as(u64, 9), c.last_retired);
 

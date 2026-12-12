@@ -943,3 +943,45 @@ def test_solve_refuses_what_it_cannot_do(lb, tmp_path):
 def _sym_symbol(m, name):
     """A Thumb function's address, bit 0 dropped."""
     return m.symbol(name) & ~1
+
+
+def test_a_restore_keeps_a_device_deadline_inside_the_block_it_cuts(lb, tmp_path):
+    """RV32 with a timebase (a deadline stops its block on the
+    instruction), a model that arms a timer 5 instructions after each
+    write: a machine stepped to one instruction before a deadline, then
+    taken back there from a snapshot in memory and from one in a file,
+    runs on to the end the uncut machine reaches. A restore left the
+    devices' cached deadline at "none", and the first block ran whole
+    (PLAN.md M33 FT-12; tools/tracejoin_check.py's clock/timer-rv32-icount-5
+    is the same machine from the command line)."""
+    import sys
+
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    import tracejoin_check as tj
+
+    run = next(r for r in tj.timer_runs(str(tmp_path)) if r["name"] == "clock/timer-rv32-icount-5")
+    elf = str(tmp_path / "timer.elf")
+    with open(run["image"], "rb") as fh:
+        tj.elf32(elf, False, 243, 0x80000000, fh.read(), 0)
+
+    def end(m):
+        m.run(1_000_000)
+        return m.retired, m.pc, tuple(m.regs[n] for n in m.regs.names())
+
+    with lb.Machine(run["machine"], elf) as m:
+        want = end(m)
+    assert want[0] > tj.CLOCK_N * 6
+    for cut in range(tj.CLOCK_N * 3, tj.CLOCK_N * 3 + 7):
+        with lb.Machine(run["machine"], elf) as m:
+            m.step(cut)
+            assert m.retired == cut
+            m.snapshot("cut")
+            m.save(tmp_path / "cut.lbs")
+            assert end(m) == want, f"stepped to {cut} and run on"
+            m.goto("cut")
+            assert end(m) == want, f"back at {cut} from a snapshot in memory"
+            m.load(tmp_path / "cut.lbs")
+            assert end(m) == want, f"back at {cut} from a snapshot file"
+        with lb.Machine(run["machine"], elf) as m:
+            m.load(tmp_path / "cut.lbs")
+            assert end(m) == want, f"another machine from the snapshot file at {cut}"

@@ -63,9 +63,10 @@ subscription and notifications.
   replay    each member alone from its link log: console, clock, state
   snapshot  cut with an advertising PDU in flight and with a connection's
             packet in flight (the receiver mid-frame), restored: link
-            logs, pcap, consoles, clocks, states as the uncut run's; and
-            restored twice, the snapshot of the end the same bytes (it is
-            not the uncut run's, byte for byte: part_hr says why)
+            logs, pcap, consoles, clocks, states as the uncut run's, and
+            the snapshot of the restored run's end the uncut run's, byte
+            for byte -- at 4 s, both members asleep, and at an end inside
+            a burst of work
 
 tifs: the heart rate pair built with CONFIG_BT_CTLR_RADIO_ENABLE_FAST=n,
 which gives CONFIG_BT_CTLR_TIFS_HW=y (firmware/build_radio.sh's
@@ -469,7 +470,7 @@ def part_replay(lb, work, p: ls.Pair, first, traces: bool):
         diff = ["the run"] if x is None else \
             [k for k, ok in (("state", x["state_hash"] == mem[m]["state_hash"]), ("clock", x["clock"] == mem[m]["clock"]),
                              ("console", x["emu"]["console"] == mem[m]["emu"]["console"]),
-                             ("instructions", x["emu"].get("instructions") == mem[m]["emu"].get("instructions")),
+                             ("instructions", x["emu"]["retired"] == mem[m]["emu"]["retired"]),
                              ("trace", not traces or same_trace(read(os.path.join(fd, "trace", f"{m}.trace")),
                                                                 read(os.path.join(d, "trace", f"{m}.trace"))))) if not ok]
         check(not diff, f"{m} alone from its link log: its {'trace, ' if traces else ''}console, clock, instruction count and "
@@ -589,6 +590,13 @@ def part_beacon(lb, work):
 # -- the heart rate pair ---------------------------------------------------------------
 
 HR_END = 4_000_000_000
+# An instant with member a at work (part_hr's last comparison). It is this
+# build of the Zephyr images' (firmware/build_radio.sh pins them); part_hr
+# checks that a is running there, so that a rebuild which moves the burst
+# fails the check rather than quietly comparing two quiet ends.
+HR_BUSY = 3_679_206_084
+# How long before HR_BUSY a second run ends, to see a's instructions since.
+HR_BUSY_BACK = 2_000
 NAME = b"Zephyr Heartrate Sensor"
 # samples/bluetooth/peripheral_hr/src/main.c's ad[] and sd[]: flags
 # (general discoverable, no BR/EDR), the HRS, BAS and DIS UUIDs; the name.
@@ -810,31 +818,58 @@ def part_hr(lb, work):
         if not check(r1.returncode in (0, 1) and js1 is not None and js1.get("snapshot", {}).get("time_ns") == t,
                      f"cut {i}: saved at {t} ns (exit {r1.returncode}) {r1.stderr.decode()[-200:]}"):
             continue
-        # The restored run saves its end too. Against the uncut run's that
-        # file is not the same bytes, for two reasons that are not this
-        # check's to hide (PLAN.md M33 FT-12, the second proofreading, 5):
-        # a Lua model's table restored and saved again has its fields in
-        # another order, and `dev:icount()` in a guest's write can be one
-        # tick less in a run whose translated code is warm than in one
-        # that began cold at the cut (rtc_exact's `done` shows it). So
-        # the end is compared with a second restore's, byte for byte, and
-        # with the uncut run's by everything else.
-        ends = []
-        for tag in (f"rest{i}", f"rest{i}b"):
-            r2, js2, d2 = run_light(p, lb, work, tag, "--restore", snap, *end_snapshot(os.path.join(work, f"{p.name}-{tag}")))
-            if not check(r2.returncode in (0, 1) and js2 is not None and js2.get("restored_ns") == t,
-                         f"cut {i}: restored (exit {r2.returncode}) {r2.stderr.decode()[-300:]}"):
-                break
-            ends.append(outputs(p, js2, d2, False))
-        if len(ends) != 2:
+        # The restored run saves its end too, and that file is the uncut
+        # run's, byte for byte: registers, RAM, every model's state, the
+        # link's frames in flight. It was not, for two reasons since fixed
+        # (PLAN.md M33 FT-12, the second proofreading, a and b): a Lua
+        # model's table restored and saved again had its fields in another
+        # order, and `dev:icount()` in a guest's write was one tick less in
+        # a run whose translated code was warm (joined traces) than in one
+        # that began cold at the cut (rtc_exact's `done` showed it).
+        r2, js2, d2 = run_light(p, lb, work, f"rest{i}", "--restore", snap, *end_snapshot(os.path.join(work, f"{p.name}-rest{i}")))
+        if not check(r2.returncode in (0, 1) and js2 is not None and js2.get("restored_ns") == t,
+                     f"cut {i}: restored (exit {r2.returncode}) {r2.stderr.decode()[-300:]}"):
             continue
-        diff = differ({k: v for k, v in want.items() if k != "snapshot"}, ends[0])
-        check(not diff, f"cut at {t}: link logs, the pcap, consoles, clocks, states and counts as the uncut run's"
+        got = outputs(p, js2, d2, False)
+        diff = differ(want, got)
+        check(not diff and "snapshot" in want and "snapshot" in got,
+              f"cut at {t}: link logs, the pcap, consoles, clocks, states and counts as the uncut run's, and the snapshot "
+              f"of the end (RAM, the models, the link; {len(got.get('snapshot', b''))} bytes) byte for byte"
               f"{(' -- differ: ' + ', '.join(diff)) if diff else ''}")
-        diff = differ(ends[0], ends[1])
-        check(not diff and "snapshot" in ends[0] and "snapshot" in ends[1] and len(ends[0]["snapshot"]) == len(want["snapshot"]),
-              f"restored twice: the snapshot of the end (RAM, the models, the link) byte for byte the same, and as long as the "
-              f"uncut run's ({len(ends[0].get('snapshot', b''))} bytes){(' -- differ: ' + ', '.join(diff)) if diff else ''}")
+    # And an end that is not a quiet one: at 4 s both members sleep; at
+    # HR_BUSY member a is in a burst of work (the instant the two findings
+    # above were measured at: its last write to the RTC just made, the
+    # code around it warm in the uncut run and cold in the restored one).
+    # The set's end there is the same bytes too -- the models' clocks, and
+    # the core's own, which is brought up to the boundary a run bounded by
+    # time ends at rather than left where the engine last noted it.
+    snap = os.path.join(work, "hr-cut0.lblink")
+    if os.path.exists(snap):
+        ends = []
+        busy = None
+        for tag, extra in (("busy", ()), ("busyrest", ("--restore", snap))):
+            r3, js3, d3 = run_light(p, lb, work, tag, *extra, *end_snapshot(os.path.join(work, f"{p.name}-{tag}")), end=HR_BUSY)
+            ran = r3.returncode in (0, 1) and js3 is not None
+            if check(ran, f"{tag}: runs to {HR_BUSY} ns (exit {r3.returncode}){'' if ran else ' ' + r3.stderr.decode()[-200:]}"):
+                ends.append(outputs(p, js3, d3, False))
+                busy = busy or js3
+        # Member a is at work at HR_BUSY: a run that ends 2 us sooner has
+        # retired fewer instructions in it (asleep, it retires none).
+        r4, js4, _ = run_light(p, lb, work, "busyback", end=HR_BUSY - HR_BUSY_BACK)
+        if check(r4.returncode in (0, 1) and js4 is not None and busy is not None, f"busyback: runs to {HR_BUSY - HR_BUSY_BACK} ns"):
+            def retired(js):
+                return next(m["emu"]["retired"] for m in js["members"] if m["name"] == "a")
+
+            now, back = retired(busy), retired(js4)
+            check(now is not None and back is not None and now > back,
+                  f"member a is at work at {HR_BUSY} ns: {now} instructions retired, {back} at {HR_BUSY_BACK} ns before "
+                  f"(HR_BUSY is this build's; after a rebuild, an instant inside a burst of a's work)")
+        if len(ends) == 2:
+            diff = differ(ends[0], ends[1])
+            check(not diff and "snapshot" in ends[0] and "snapshot" in ends[1],
+                  f"an end inside a burst of work ({HR_BUSY} ns), uncut and restored from the first cut: link logs, the pcap, "
+                  f"consoles, clocks, states, counts and the snapshot of the end byte for byte "
+                  f"({len(ends[0].get('snapshot', b''))} bytes){(' -- differ: ' + ', '.join(diff)) if diff else ''}")
 
 
 # -- the hardware's T_IFS -----------------------------------------------------------

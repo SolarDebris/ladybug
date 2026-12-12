@@ -1470,7 +1470,7 @@ pub const Session = struct {
                 break;
             };
         }
-        self.sys.next_due = 0;
+        self.sys.timersReplaced();
         if (snap.natives.len == self.sys.natives.items.len) {
             for (self.sys.natives.items, snap.natives) |m, nb| m.restore(nb);
         }
@@ -1761,9 +1761,21 @@ pub const Session = struct {
             inline else => |*c| {
                 c.engine.time_limit = limit;
                 defer c.engine.time_limit = null;
+                // The run ends at a block boundary: the core's own clock
+                // is brought up to it (a snapshot of the set here is then
+                // the same bytes whatever the engine last noted).
+                const Note = struct {
+                    fn boundary(cc: anytype) void {
+                        if (comptime !@hasDecl(@TypeOf(cc.cpu.*), "noteClock")) return;
+                        if (cc.engine.resume_at == .fresh) cc.cpu.noteClock(cc.engine.env.retired +% cc.engine.sleep_offset);
+                    }
+                };
                 while (true) {
                     const now = c.engine.env.retired +% c.engine.sleep_offset;
-                    if (now >= limit) return .max_insns;
+                    if (now >= limit) {
+                        Note.boundary(c);
+                        return .max_insns;
+                    }
                     const ret0 = c.engine.env.retired;
                     const st = try c.engine.run(limit - now);
                     if (st != .max_insns) {
@@ -1774,7 +1786,10 @@ pub const Session = struct {
                     }
                     // No progress at all would spin (a sleep cut at the
                     // limit leaves the clock there, and returns above).
-                    if (c.engine.env.retired == ret0 and c.engine.env.retired +% c.engine.sleep_offset == now) return .max_insns;
+                    if (c.engine.env.retired == ret0 and c.engine.env.retired +% c.engine.sleep_offset == now) {
+                        Note.boundary(c);
+                        return .max_insns;
+                    }
                 }
             },
         }

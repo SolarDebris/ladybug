@@ -153,7 +153,7 @@ the default named. "Who" is the frontends that have it today.
 | `lastRetiredPtr(*Cpu) *u64` | the time `quietBoundary` notes, which a patched jump notes as it does | arm-a, arm-a64, mips32, riscv |
 | `direct_exit_mode_fixed` (marker) | the mode at a direct exit is fixed by its block, as its pc is (what changes the mode is a helper call or ends the block otherwise, or changes it alike on every path: IT, a delay slot): with the two above, machine code's direct exit is patched straight into its target (QEMU's goto_tb); without, every boundary asks `quietBoundary` | arm-a, arm-a64, mips32, riscv |
 | `nextDue(*const Cpu) u64` | when the core's own timer is next due: a trace or chained jump does not run past it, and the SMP scheduler counts it | all |
-| `clockSyncHelper() u64` | the helper a joined superblock trace calls where a block boundary was, to keep the clock exact | all |
+| `clockSyncHelper() u64` | the helper a joined superblock trace calls where a block boundary was. It must call the clock hook's `boundary` (which brings the engine's clock to the boundary and may ask the trace to end there, through `exitRequestPtr`: code written, a stop asked for, a device deadline due), and on a core without exact time bring the core's own note of the clock (what its counters and timers read) to the hook's `now`, as its `beforeBlock` does. `cpumixin.hClockSync` does both; a frontend with its own helper does them too (arm-m: its SysTick is brought to the clock at an access to the SCS instead, `ageToClock`) | all |
 | `setClockHook(*Cpu, ClockHook) void` | the engine's clock, for a helper that reads time mid-block | all |
 | `exactTime(*const Cpu) bool` | QEMU's `-icount`: a deadline inside a block stops it on that instruction | all but arm-m |
 | `exceptionTimed(*Cpu) bool` | with exact time: the exception just raised counts as an instruction (QEMU raised it without rewinding) | all but arm-m |
@@ -175,6 +175,7 @@ the default named. "Who" is the frontends that have it today.
 | `hasWork(*Cpu, now) bool` | QEMU's `cpu_has_work` (default `!isSleeping()`) | arm-m, arm-a, arm-a64, riscv, xtensa |
 | `hasQueuedWork`, `runQueuedWork` | work queued for a core (a PSCI CPU_ON), run at a round's top | arm-a, arm-a64 |
 | `fireTimers(*Cpu, now) void` | fire the core's timers due, whether or not it runs next | arm-m, arm-a, arm-a64, riscv |
+| `noteClock(*Cpu, now) void` | a run bounded by time (a linked set's slice) ended at this block boundary: the core's own clock brought up to it, as `beforeBlock` does first when the next run begins there, so a snapshot there does not depend on which boundary was last noted | arm-m |
 | `nextDueNs(*const Cpu) ?u64` | `nextDue` in ns, for deadlines not on a tick (mtimecmp) | riscv |
 | `onWarp(*Cpu, now, by) void` | the clock jumped while every core slept | riscv |
 | `releaseReset(*Cpu) bool` | a reset asked for while every core sleeps | xtensa |
