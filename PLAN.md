@@ -12251,9 +12251,10 @@ and are kept, so they have gaps.
   interrupt line raised. **Frames** at this boundary are Ethernet II
   (the libraries turn them into 802.11 data frames and back below it):
   `esp_wifi_internal_tx(ifx, buf, len)` (and `_tx_by_ref`) hands the
-  port the buffer, which reads it from guest memory, pads it to 60
-  bytes as an Ethernet MAC would (the medium is an Ethernet link: what
-  an access point's wired side carries) and sends it at that
+  port the buffer, which reads it from guest memory and sends it as it
+  is (the medium is an Ethernet link: what an access point's wired
+  side carries; not padded to 60 bytes -- first written so, corrected
+  in the Done paragraph below) at that
   instruction -- stage 3's rule, `Session.accessClock`, the wire time
   at the link's rate; refused with ESP_ERR_WIFI_NOT_CONNECT unless
   connected. Arrivals are open_eth's: the port is `"net": {"wake":
@@ -12306,9 +12307,9 @@ and are kept, so they have gaps.
   ready, the echo, the five refusals' results, disconnected, stopped),
   the client's exit, ARP, the ping, the echo both ways on the wire;
   the frames against link-openeth's pair run in the same work
-  directory: equal in content and order but for the station's MAC
-  address, the C3's initial TCP sequence number and what follows from
-  them; two runs, the other member order and other slices
+  directory: equal in content and order but for the C3's initial TCP
+  sequence number and what follows from it (the two machines have the
+  same MAC address); two runs, the other member order and other slices
   byte-identical (link logs, pcap, consoles, clocks, state hashes);
   each member replayed alone; the set cut mid-exchange and restored
   equal to the uncut run; the refusals' lines on stderr. It skips (77)
@@ -12320,6 +12321,98 @@ and are kept, so they have gaps.
   ESP32-S3. **Staging.** (1) this design; (2) the image; (3) hle.zig's
   three methods with unit tests, the port, the handlers, the machine;
   (4) the check; (5) the documents.
+
+  *Done, stage 6's second half (2026-12-11): the ESP Wi-Fi stub, on
+  the ESP32-C3.* An unmodified ESP-IDF v5.5.6 station application
+  (firmware/esp32c3/wifi; `firmware/build_esp32c3.sh wifi`, flash.bin
+  sha256 `c262c113c9e12536428a2dc9ab0e2922e418907a2a0c8bbe56eaa67271d7b00e`,
+  the same bytes from two build directories) boots on
+  machines/esp32c3-wifi.json, starts, connects to its SSID, gets
+  192.168.7.2 from esp_netif and answers the AN385 lwIP client over an
+  Ethernet link: ARP, a ping, a TCP echo of four lines. **There is no
+  QEMU reference**: Espressif's fork has no Wi-Fi device, so none of
+  this is compared with QEMU; the machine's trace is its own.
+  **What changed.** src/rehost/hle.zig: `call:jump(addr)` (leave to a
+  guest address with the registers as set -- a tail call, or with the
+  link register at the handler's own entry a call that comes back to
+  the hook, `call.ra == call.pc`), `call:io_read` and `call:io_write`
+  (a load or store through the bus, devices included).
+  plugins/lib/esp_wifi_port.lua, `wifi_port`: the station's state, its
+  event and frame queues, the packet port (`"wake"`) and the line, at
+  0x60033000 on source 0. plugins/hle/esp_wifi.lua: the handlers, with
+  no state of their own (the port's registers and frames on the
+  guest's stack hold it, so a snapshot does) -- the design's API, the
+  libraries' `ppTask` as the stub's task and `wDev_ProcessFiq` as its
+  interrupt handler, created and allocated by the guest's own
+  xTaskCreatePinnedToCore and esp_intr_alloc; events through the
+  guest's esp_event_post, receive buffers from its malloc.
+  machines/esp32c3-wifi.json. Nothing moves for a machine that does not
+  ask for it: no existing machine file, model or engine path changed
+  (the gate's trace, snapshot and the three esp32c3 checks below).
+  **Different from the design.** Frames are not padded to 60 bytes: no
+  end of a ladybug link pads, and open_eth's frames for the same
+  exchange are 54 and 58 bytes. The two machines have the same MAC
+  address, so the exchange differs from open_eth's only in the C3's TCP
+  sequence numbers and checksums. The machine file also sets one eFuse
+  word (Found, below).
+  **Results.** The pair to 1150 ms of set time, slice 6720 ns: the
+  station associates at about 55 ms; the client's two power-on frames
+  (2.2 and 2.6 ms) reach a station that is not connected and are
+  dropped at the port (counted `unheard`); its ARP retry at 1001.9 ms
+  starts the exchange, over by 1005 ms; 9 frames from the C3 (530
+  bytes), 11 from the client (614), 20 in the pcap, the 18 of the
+  exchange equal to link-openeth's frame for frame after the TCP
+  normalisation that check uses. At 1100 ms the application asks for a
+  scan, APSTA, promiscuous mode, ESP-NOW and modem sleep: each is
+  ESP_ERR_NOT_SUPPORTED with a line on stderr; then it disconnects and
+  stops. About 7.5 s of host time a run (Debug).
+  **The test.** Unit: hle.zig's `call:jump calls into the guest and
+  comes back to the hook; call:io_read and io_write reach a device`,
+  lua_plugin.zig's two `wifi_port:` tests (state, commands, events,
+  the line and its acknowledgement, the configuration, frames out and
+  their statuses, the filter, the queue of 32, a snapshot of each).
+  The gate's `link-wifi` (tests/firmware/link_wifi_check.py): the
+  pair's consoles, exits and wire; the refusals' lines; the exchange
+  against link-openeth's pair; a second run, the other member order
+  and slices of 3360 ns, 4999 ns and 1 us byte-identical (link logs,
+  pcap, state hashes); each member replayed alone; the set cut three
+  times in the exchange and once between the disconnection and the
+  stop, restored, equal to the uncut run; the application alone by
+  name and, as a stripped image needs, by address (the same console,
+  instruction count, state hash and handler calls), one callee left
+  out ending the run by name; the machine without the port refused at
+  esp_wifi_init. Exit 77 only for a missing image, named.
+  **Not done.** The ESP32 and ESP32-S3: their code is windowed
+  (CALL8/RETW), where a callee's return does not land on an address a
+  hook can stand on with the caller's window intact, so the stub's
+  calls into the guest have no form there; it needs a way for a
+  handler to run a guest function to its return (an engine feature,
+  not this item's). DHCP against a scripted server (the application's
+  address is static, to compare with open_eth's; ESP-IDF's client is
+  unreplaced code and would run over the port). The soft-AP, scans,
+  promiscuous mode, ESP-NOW, modem sleep, CSI, FTM, WPS, SmartConfig,
+  mesh: refused aloud. No entry in plugins/lib/manifest.json: the port
+  is not hardware an SVD names, so scaffold does not wire it.
+  **Found.** (1) With esp_wifi linked, ESP-IDF's start-up
+  (`adc2_init_code_calibration`) self-calibrates ADC2 on the SAR ADC
+  at 0x60040000 when the eFuse holds no calibration, and spins in
+  `read_cal_channel` on the catch-all's zeros. The fork has no SAR ADC
+  either, so this is not a divergence; machines/esp32c3-wifi.json says
+  "calibrated" in the eFuse (block 2, BLK_VERSION_MAJOR 1) as a
+  production chip does. Any ESP-IDF application that pulls in the ADC
+  calibration will meet it on machines/esp32c3.json. (2) ESP-IDF's log
+  timestamps are not set time: `I (1139)` is printed at 1100.4 ms
+  (why was not looked into).
+  (3) A handler library's state is outside a snapshot (docs/hle.md
+  said so); the stub avoids it, the shipped `libc` library's handlers
+  have none worth keeping, but a library that keeps some will restore
+  wrongly and nothing says so at `--snapshot`. (4) `ladybug link`'s
+  per-member `emu` object has no `hle` list (a single machine's has),
+  so the check counts handler calls on the application alone. (5)
+  `build_esp32c3.sh wifi` runs `git submodule update` for
+  components/esp_wifi/lib, esp_phy/lib and esp_coex/lib in the shared
+  ESP-IDF tree under firmware/images/_tools: it adds the blobs there
+  for every worktree (it changes no file another target builds from).
 
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
