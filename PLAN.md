@@ -12139,6 +12139,19 @@ and are kept, so they have gaps.
   the key is `retired`, so that field is None on both sides of every
   comparison and compares nothing. The state hashes and clocks beside
   it are compared.
+  *Its gate (2026-12-12).* Rebased onto ab310b0; Debug and ReleaseFast
+  of this code against the g36 reference, `--only`, scratch on a tmpfs,
+  after the merge's gate had ended: unit, fmt, corpus (128), trace,
+  trace-opt1 and trace-defer (128 identical each), determinism,
+  optcheck, snapshot (128 restore exactly), snaptree, revcheck, replay,
+  tracejoin (156), jit (256), fuzz (18), fuzz-bus (23), mcp (28),
+  library (71), hle (19), python (175), io (7), link-uart, link-eth,
+  link-can, link-snap, link-peer, link-radio, link-openeth, link-wifi,
+  and the kernel fingerprints malta, malta-le, riscv, riscv64, x86,
+  xtensa, rv32-smp, a64-smp, a32-smp and esp32c3 (20000000 instructions
+  agree, each): 0 failed, 0 skipped. The proofreader's harness on this
+  code: thumb 1392, rv32 1904, arm and mips 776 configurations, 0
+  differ.
   *Their gate (2026-12-11).* Rebased onto 97f4f42; Debug and ReleaseFast
   of this code against the g36 reference, `--only`, scratch on a tmpfs,
   no other gate running: unit, fmt, corpus (128), trace, trace-opt1 and
@@ -12225,14 +12238,14 @@ and are kept, so they have gaps.
   1.010; xtensa Linux 300M 8.55, 8.60, 1.006; esp32c3 hello 200M 14.99,
   14.88, 0.992. The dispatch counts are the reference's in every row.
   The proofreader's loop under a periodic device timer, RV32 with the
-  timebase: period 20000 0.39, 0.39 (0.994); 2000 0.41, 0.41 (1.000);
-  300 0.52, 0.52 (1.009); 150 0.63, 0.62 (0.997); 100 within the
-  noise; block and trace runs the reference's again (25111608 and 8174
-  at 20000). Its Thumb loop that reads SYST_CVR every round: 0.98 to
-  1.01 with SysTick off or slow, 1.04 to 1.05 with a reload of 996, 300
-  or 100 -- there the reference is the build that read a stale count
-  (its end state differs), and the count is now brought up at each
-  read.
+  timebase (measured again with the machine quieter): period 20000
+  1.012, 2000 1.010, 300 0.999, 150 1.017, 100 1.015; without the
+  timebase 0.989 to 1.015; block and trace runs the reference's again
+  (25111608 and 8174 at 20000). Its Thumb loop that reads SYST_CVR
+  every round: 1.03 with SysTick off, 1.00 to 1.04 with it on -- there
+  the reference is the build that read a stale count (its end state
+  differs), and the count is now brought up at each read. Again then:
+  cnc-long 0.985, rv32 Linux 1.016, armv7 Linux 1.021.
   *Tried and dropped:* the call only where there was an access since
   the last one (the rule before b1ffe6b), the engine ending the trace
   at that one look if the deadline falls anywhere in what is left of
