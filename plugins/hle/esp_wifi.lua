@@ -55,10 +55,9 @@
 --                               the access point the port describes
 --   esp_wifi_set_ps(WIFI_PS_NONE), esp_wifi_get_ps(*t)
 --   esp_wifi_internal_tx(ifx, buf, len), esp_wifi_internal_tx_by_ref(ifx,
---   buf, len, netstack_buf)     the Ethernet frame to the port, which pads
---                               it to 60 bytes and sends it at this
---                               instruction; ESP_ERR_WIFI_NOT_CONNECT
---                               unless connected
+--   buf, len, netstack_buf)     the Ethernet frame to the port, which
+--                               sends it as it is at this instruction;
+--                               ESP_ERR_WIFI_NOT_CONNECT unless connected
 --   esp_wifi_internal_reg_rxcb(WIFI_IF_STA, fn)
 --                               kept in the port. A frame that arrives
 --                               while connected (for the station's address

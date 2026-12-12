@@ -1042,3 +1042,81 @@ test "Xtensa: windowed (before ENTRY, through PS.CALLINC) and call0" {
     try testing.expectEqual(Abi.Kind.sysv64, Abi.detect("x86", "x86_64", null, &cx).?.kind);
     try testing.expect(Abi.detect("sparc", "sparc", null, &cx) == null);
 }
+
+test "call:jump calls into the guest and comes back to the hook; call:io_read and io_write reach a device (M33 FT-12)" {
+    // 0x100 bl 0x110        ; main calls F
+    // 0x104 b .
+    // 0x110 b .             ; F, replaced: its body never runs
+    // 0x120 adds r0, #1     ; G
+    // 0x122 bx lr
+    // F's handler calls G(5) -- the arguments and lr set, lr at F's own
+    // entry -- and is run again when G returns there (ra == pc); it then
+    // writes the result to plugins/lib/esp_wifi_port.lua's MODE register,
+    // reads it back through the bus and returns that plus 100 to main.
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var flash: [0x200]u8 = @splat(0);
+    std.mem.writeInt(u32, flash[0..4], 0x2000_1000, .little);
+    std.mem.writeInt(u32, flash[4..8], 0x101, .little);
+    for ([_]struct { usize, u16 }{ .{ 0x100, 0xf000 }, .{ 0x102, 0xf806 }, .{ 0x104, 0xe7fe }, .{ 0x110, 0xe7fe }, .{ 0x120, 0x3001 }, .{ 0x122, 0x4770 } }) |w|
+        std.mem.writeInt(u16, flash[w[0]..][0..2], w[1], .little);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fw.bin", .data = &flash });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib.lua", .data =
+        \\local PORT, SAVE = 0x40000000, 0x20000100
+        \\handler("f", function(call)
+        \\  if call.ra ~= call.pc then
+        \\    call:set_u32(SAVE, call:reg("lr"))
+        \\    call:set_reg("r0", 5)
+        \\    call:set_reg("lr", call.pc | 1)
+        \\    call:jump(0x120)
+        \\  else
+        \\    call:io_write(PORT + 0x10, 4, call:arg(1))
+        \\    call:set_reg("r0", call:io_read(PORT + 0x10, 4) + 100)
+        \\    call:jump(call:u32(SAVE) & ~1)
+        \\  end
+        \\end)
+    });
+    const img_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/fw.bin", .{tmp.sub_path});
+    defer gpa.free(img_path);
+    const lib_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/lib.lua", .{tmp.sub_path});
+    defer gpa.free(lib_path);
+    const machine = try std.fmt.allocPrint(gpa,
+        \\{{ "name": "t", "arch": "armv7m", "cpu": "cortex-m3",
+        \\  "memory": [ {{ "name": "flash", "kind": "rom", "base": "0x0", "size": "0x10000" }},
+        \\              {{ "name": "ram", "kind": "ram", "base": "0x20000000", "size": "0x10000" }} ],
+        \\  "peripherals": [ {{ "name": "wifi", "plugin": "{s}/plugins/lib/esp_wifi_port.lua", "model": "wifi_port",
+        \\                     "base": "0x40000000", "size": "0x1000", "irq": 5, "args": {{ "poll": 0 }} }} ],
+        \\  "flash": "flash", "vector_table": "0x0" }}
+    , .{build_options.src_root});
+    defer gpa.free(machine);
+    var d = session_mod.Diagnostic{};
+    const s = Session.create(gpa, testing.io, .{ .machine_path = "hle.json", .machine_text = machine, .image_path = img_path }, &d) catch |e| {
+        std.debug.print("session: {s}\n", .{d.message()});
+        return e;
+    };
+    defer s.destroy();
+    try testing.expect(s.boot() == null);
+    var core = instrument.Core.init(gpa, s);
+    defer core.deinit();
+    var err_buf: [512]u8 = undefined;
+    var err = Io.Writer.fixed(&err_buf);
+    const h = try Hle.create(gpa, testing.io, s, &core, &err);
+    defer h.destroy();
+    h.add(.{ .library = lib_path, .functions = &.{"0x110=f"} }, ".") catch |e| {
+        std.debug.print("hle: {s}\n", .{err.buffered()});
+        return e;
+    };
+    try h.install();
+    try core.attach();
+    _ = try s.run(6);
+    const cx = instrument.Ctx{ .s = s, .core = &core, .pc = 0 };
+    try testing.expectEqual(@as(u64, 106), cx.reg("r0").?);
+    try testing.expectEqual(@as(u64, 0x104), s.programCounter() & ~@as(u64, 1));
+    // Entered twice: the call, and G's return.
+    try testing.expectEqual(@as(u64, 2), h.funcs.items[0].calls);
+    // The store reached the device, not memory behind it.
+    try testing.expectEqual(@as(u64, 6), try s.sys.space.load(0x4000_0010, 4, .little));
+    try testing.expectEqual(@as(u64, 0x6966_6957), try s.sys.space.load(0x4000_0000, 4, .little));
+    try testing.expect(!h.failed);
+}

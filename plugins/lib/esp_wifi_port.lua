@@ -40,10 +40,11 @@
 --                      task's handle, the station's receive callback, the
 --                      interrupt's handle, sizeof(wifi_config_t)
 --   0x20 TX_ADDR   rw  a frame's address in guest memory
---   0x24 TX_LEN    w   send that many bytes from TX_ADDR, padded with
---                      zeros to 60; r: 0 sent, 1 not connected, 2 the
---                      buffer is not memory, 3 longer than 1514 or
---                      shorter than 14
+--   0x24 TX_LEN    w   send that many bytes from TX_ADDR, as they are
+--                      (no padding to Ethernet's 60: an 802.11 frame has
+--                      no minimum, and no end of a ladybug link pads);
+--                      r: 0 sent, 1 not connected, 2 the buffer is not
+--                      memory, 3 longer than 1514 or shorter than 14
 --   0x28 RX_LEN    r   the oldest received frame's length; 0: none
 --   0x2c RX_ADDR   w   copy that frame to this address and drop it from
 --                      the queue (0: only drop it); r: the bytes copied
@@ -74,7 +75,7 @@ local ID = 0x69666957
 local CMD_INIT, CMD_DEINIT, CMD_START, CMD_STOP, CMD_CONNECT, CMD_DISCONNECT, CMD_ACK = 1, 2, 3, 4, 5, 6, 7
 local EV_STA_START, EV_STA_STOP, EV_STA_CONNECTED, EV_STA_DISCONNECTED = 2, 3, 4, 5
 local K_POLL, K_WAKE = 0, 15
-local RXQ_MAX, FRAME_MIN, FRAME_PAD, FRAME_MAX = 32, 14, 60, 1514
+local RXQ_MAX, FRAME_MIN, FRAME_MAX = 32, 14, 1514
 local CFG_MAX = 1024
 
 local function parse_mac(s, what)
@@ -186,7 +187,6 @@ local function transmit(self, dev, len)
   if len < FRAME_MIN or len > FRAME_MAX then self.tx_status = 3; return end
   local data = dev:mem_read(self.tx_addr, len)
   if not data then self.tx_status = 2; return end
-  if len < FRAME_PAD then data = data .. string.rep("\0", FRAME_PAD - len) end
   dev:net_send(data)
   self.tx_frames = self.tx_frames + 1
   self.tx_status = 0

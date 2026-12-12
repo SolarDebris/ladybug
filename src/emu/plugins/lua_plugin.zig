@@ -6293,6 +6293,287 @@ test "Lua: static and shadowed registers are answered by the host, and snapshott
     try testing.expectEqual(0, try ts.load(0x4000_0088));
 }
 
+/// PLAN.md M33 FT-12 stage 6, second half: plugins/lib/esp_wifi_port.lua's
+/// `wifi_port`, the device the ESP Wi-Fi stub's handlers
+/// (plugins/hle/esp_wifi.lua) keep the station in, with 4 KiB of RAM and
+/// its packet port joined to a sink (a linked port, as a set's Ethernet end).
+const WifiPortBench = struct {
+    ts: *TestSys,
+    port: *netdev.Port = undefined,
+    sent: [8][128]u8 = undefined,
+    len: [8]usize = undefined,
+    n: usize = 0,
+
+    const base = 0x4000_0000;
+    const mac = [6]u8{ 0x02, 0x00, 0x5e, 0x10, 0x20, 0x30 };
+    const STATE = base + 0x04;
+    const CMD = base + 0x08;
+    const EVENT = base + 0x0c;
+    const TX_ADDR = base + 0x20;
+    const TX_LEN = base + 0x24;
+    const RX_LEN = base + 0x28;
+    const RX_ADDR = base + 0x2c;
+
+    fn init(self: *WifiPortBench) !void {
+        self.* = .{ .ts = try TestSys.init(
+            \\{ "arch": "armv7m", "cpu": "cortex-m4",
+            \\  "memory": [ { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "4K" } ],
+            \\  "peripherals": [
+            \\    { "name": "wifi", "plugin": "lib-esp-wifi-port", "model": "wifi_port", "base": "0x40000000", "size": "0x1000",
+            \\      "irq": 5, "net": { "wake": true }, "args": { "mac": "02:00:5e:10:20:30", "poll": 0 } } ] }
+        , &.{shippedPlugin("lib/esp_wifi_port.lua")}) };
+        self.port = self.ts.sys.net_ports.items[0].port;
+        self.port.linkTo(.{ .ctx = self, .send = send });
+        IrqLevels.level[5] = false;
+        self.ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    }
+
+    fn send(ctx: *anyopaque, frame: []const u8) void {
+        const b: *WifiPortBench = @ptrCast(@alignCast(ctx));
+        @memcpy(b.sent[b.n][0..frame.len], frame);
+        b.len[b.n] = frame.len;
+        b.n += 1;
+    }
+
+    /// `frame` on the wire at tick `t`, as an Ethernet link whose end has
+    /// `wake` gives it (OpenEthBench.arrive).
+    fn arrive(self: *WifiPortBench, t: u64, frame: []const u8) !void {
+        try self.port.arrive(.{ .at = t, .ns = t, .ord = 0, .data = frame });
+        self.ts.sys.peripherals.items[0].instance.scheduleKeyed(15, self.port.timed.items[0].at);
+    }
+
+    fn at(self: *WifiPortBench, t: u64) void {
+        self.ts.clock = t;
+        self.ts.sys.serviceTimers(t);
+    }
+};
+
+test "wifi_port: the station's state -- commands in order, their events, the line and its acknowledgement, the words and the configuration kept (M33 FT-12)" {
+    var b: WifiPortBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = WifiPortBench.base;
+    const W = WifiPortBench;
+    try testing.expectEqual(0x6966_6957, try ts.load(r)); // "WiFi"
+    try testing.expectEqual(0, try ts.load(W.STATE));
+    // With "poll": 0 and nothing on its port it arms no timer.
+    try testing.expect(ts.sys.nextDeadline() == null);
+    // Nothing starts before INIT, nothing connects before START.
+    try ts.store(W.CMD, 3);
+    try ts.store(W.CMD, 5);
+    try testing.expectEqual(0, try ts.load(W.STATE));
+    try testing.expectEqual(0, try ts.load(W.EVENT));
+    try ts.store(W.CMD, 1); // INIT
+    try ts.store(W.CMD, 5); // CONNECT, not started
+    try testing.expectEqual(1, try ts.load(W.STATE));
+    try testing.expect(!IrqLevels.level[5]);
+    // START: WIFI_EVENT_STA_START (2) queued, the line up until ACK.
+    try ts.store(W.CMD, 3);
+    try testing.expectEqual(1 | 2 | 8, try ts.load(W.STATE));
+    try testing.expect(IrqLevels.level[5]);
+    try ts.store(W.CMD, 3); // again: nothing more
+    try ts.store(W.CMD, 7); // ACK
+    try testing.expect(!IrqLevels.level[5]);
+    try testing.expectEqual(2 + 1, try ts.load(W.EVENT));
+    try testing.expectEqual(0, try ts.load(W.EVENT));
+    // CONNECT: STA_CONNECTED (4); again changes nothing.
+    try ts.store(W.CMD, 5);
+    try ts.store(W.CMD, 5);
+    try testing.expectEqual(1 | 2 | 4 | 8, try ts.load(W.STATE));
+    try testing.expectEqual(4 + 1, try ts.load(W.EVENT));
+    try testing.expectEqual(0, try ts.load(W.EVENT));
+    // The event taken, the line stays up until it is acknowledged.
+    try testing.expect(IrqLevels.level[5]);
+    try ts.store(W.CMD, 7);
+    // STOP while connected: STA_DISCONNECTED (5), then STA_STOP (3).
+    try ts.store(W.CMD, 4);
+    try testing.expectEqual(1 | 8, try ts.load(W.STATE));
+    try testing.expectEqual(5 + 1, try ts.load(W.EVENT));
+    try testing.expectEqual(3 + 1, try ts.load(W.EVENT));
+    try testing.expectEqual(0, try ts.load(W.EVENT));
+    try ts.store(W.CMD, 7);
+    // DISCONNECT: STA_DISCONNECTED once, and only when connected.
+    try ts.store(W.CMD, 3);
+    try ts.store(W.CMD, 5);
+    try ts.store(W.CMD, 6);
+    try ts.store(W.CMD, 6);
+    try testing.expectEqual(2 + 1, try ts.load(W.EVENT));
+    try testing.expectEqual(4 + 1, try ts.load(W.EVENT));
+    try testing.expectEqual(5 + 1, try ts.load(W.EVENT));
+    try testing.expectEqual(0, try ts.load(W.EVENT));
+    // The handlers' words.
+    for ([_]u64{ 0x10, 0x14, 0x18, 0x1c }, 0..) |o, i| {
+        try ts.store(r + o, 0x3fc9_0000 + i);
+        try testing.expectEqual(0x3fc9_0000 + i, try ts.load(r + o));
+    }
+    // The address: args.mac, then what is written.
+    try testing.expectEqual(0x105e_0002, try ts.load(r + 0x3c));
+    try testing.expectEqual(0x3020, try ts.load(r + 0x40));
+    try ts.store(r + 0x3c, 0x4433_2212);
+    try ts.store(r + 0x40, 0x6655);
+    try testing.expectEqual(0x4433_2212, try ts.load(r + 0x3c));
+    try testing.expectEqual(0x6655, try ts.load(r + 0x40));
+    // The access point: the defaults.
+    try testing.expectEqual(0x0000_0002, try ts.load(r + 0x44));
+    try testing.expectEqual(0x0100, try ts.load(r + 0x48));
+    try testing.expectEqual(1, try ts.load(r + 0x4c));
+    try testing.expectEqual(0xffff_ffd8, try ts.load(r + 0x50)); // -40 dBm
+    // The configuration: CFG_SIZE bytes of guest memory, kept and given
+    // back; nothing to give before a CFG_PUT, nothing taken from what is
+    // not memory.
+    try ts.store(r + 0x34, 0x2000_0400);
+    try testing.expectEqual(0, try ts.load(r + 0x34));
+    try ts.store(r + 0x38, 184);
+    var cfg: [184]u8 = undefined;
+    for (&cfg, 0..) |*x, i| x.* = @truncate(i * 7 + 1);
+    try ts.sys.space.writeBytes(0x2000_0100, &cfg);
+    try ts.store(r + 0x30, 0x2000_0100);
+    try testing.expectEqual(1, try ts.load(r + 0x34));
+    try ts.store(r + 0x30, 0x3000_0000);
+    try testing.expectEqual(0, try ts.load(r + 0x34));
+    try ts.store(r + 0x34, 0x2000_0400);
+    try testing.expectEqual(1, try ts.load(r + 0x34));
+    var back: [185]u8 = undefined;
+    try ts.sys.space.readBytes(0x2000_0400, &back);
+    try testing.expectEqualSlices(u8, &cfg, back[0..184]);
+    try testing.expectEqual(0, back[184]);
+    // A snapshot holds all of it: the state, a queued event, the line.
+    try ts.store(W.CMD, 5);
+    var snap = try ts.sys.saveDevices(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(4 + 1, try ts.load(W.EVENT));
+    try ts.store(W.CMD, 2); // DEINIT: everything but the address forgotten
+    try testing.expectEqual(0, try ts.load(W.STATE));
+    try testing.expect(!IrqLevels.level[5]);
+    try testing.expectEqual(0, try ts.load(r + 0x14));
+    try testing.expectEqual(0x4433_2212, try ts.load(r + 0x3c));
+    try ts.store(r + 0x34, 0x2000_0400);
+    try testing.expectEqual(0, try ts.load(r + 0x34));
+    try ts.sys.restoreDevices(&snap);
+    try testing.expectEqual(1 | 2 | 4 | 8, try ts.load(W.STATE));
+    try testing.expectEqual(0x3fc9_0001, try ts.load(r + 0x14));
+    try testing.expectEqual(4 + 1, try ts.load(W.EVENT));
+    try testing.expectEqual(0, try ts.load(W.EVENT));
+    try ts.store(r + 0x34, 0x2000_0600);
+    try ts.sys.space.readBytes(0x2000_0600, back[0..184]);
+    try testing.expectEqualSlices(u8, &cfg, back[0..184]);
+}
+
+test "wifi_port: frames -- sent from guest memory as they are, heard only while connected and for the station or a group, queued, copied out, timer 15 re-armed, a snapshot's (M33 FT-12)" {
+    var b: WifiPortBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const W = WifiPortBench;
+    var mine = [_]u8{0xa5} ** 100;
+    mine[0..6].* = W.mac;
+    var other = mine;
+    other[5] ^= 1;
+    var bcast = mine;
+    bcast[0..6].* = .{0xff} ** 6;
+    bcast[99] = 0xbc;
+    var mcast = mine;
+    mcast[0..6].* = .{ 0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb };
+    var out: [42]u8 = undefined;
+    for (&out, 0..) |*x, i| x.* = @truncate(i + 0x40);
+    try ts.sys.space.writeBytes(0x2000_0100, &out);
+    try ts.store(W.CMD, 1);
+    try ts.store(W.CMD, 3);
+    try ts.store(W.CMD, 7);
+    // Not connected: nothing is sent (status 1), nothing is heard.
+    try ts.store(W.TX_ADDR, 0x2000_0100);
+    try ts.store(W.TX_LEN, 42);
+    try testing.expectEqual(1, try ts.load(W.TX_LEN));
+    try testing.expectEqual(@as(usize, 0), b.n);
+    try b.arrive(100, &mine);
+    b.at(100);
+    try testing.expectEqual(@as(usize, 0), b.port.timed.items.len);
+    try testing.expectEqual(0, try ts.load(W.RX_LEN));
+    try testing.expect(!IrqLevels.level[5]);
+    try ts.store(W.CMD, 5);
+    try ts.store(W.CMD, 7);
+    try testing.expectEqual(2 + 1, try ts.load(W.EVENT));
+    try testing.expectEqual(4 + 1, try ts.load(W.EVENT));
+    // Connected: 42 bytes go out as 42 (no padding to Ethernet's 60).
+    try ts.store(W.TX_LEN, 42);
+    try testing.expectEqual(0, try ts.load(W.TX_LEN));
+    try testing.expectEqual(@as(usize, 1), b.n);
+    try testing.expectEqualSlices(u8, &out, b.sent[0][0..b.len[0]]);
+    // Shorter than a header, longer than a frame, not memory.
+    try ts.store(W.TX_LEN, 13);
+    try testing.expectEqual(3, try ts.load(W.TX_LEN));
+    try ts.store(W.TX_LEN, 1515);
+    try testing.expectEqual(3, try ts.load(W.TX_LEN));
+    try ts.store(W.TX_ADDR, 0x3000_0000);
+    try ts.store(W.TX_LEN, 42);
+    try testing.expectEqual(2, try ts.load(W.TX_LEN));
+    try testing.expectEqual(@as(usize, 1), b.n);
+    // Arrivals: another station's frame is not ours; ours, a broadcast
+    // and a multicast are queued in order and raise the line. Timer 15 is
+    // re-armed for a frame still to come.
+    try b.arrive(200, &other);
+    try b.arrive(200, &mine);
+    try b.arrive(200, &bcast);
+    try b.arrive(300, &mcast);
+    b.at(200);
+    try testing.expectEqual(300, ts.sys.nextDeadline().?);
+    try testing.expect(IrqLevels.level[5]);
+    try testing.expectEqual(100, try ts.load(W.RX_LEN));
+    try ts.store(W.CMD, 7);
+    try testing.expect(!IrqLevels.level[5]);
+    b.at(300);
+    try testing.expect(IrqLevels.level[5]);
+    try testing.expect(ts.sys.nextDeadline() == null);
+    // The head copied to guest memory and gone; a snapshot taken with
+    // two queued gives them again.
+    var ram: [100]u8 = undefined;
+    try ts.store(W.RX_ADDR, 0x2000_0200);
+    try testing.expectEqual(100, try ts.load(W.RX_ADDR));
+    try ts.sys.space.readBytes(0x2000_0200, &ram);
+    try testing.expectEqualSlices(u8, &mine, &ram);
+    var snap = try ts.sys.saveDevices(testing.allocator);
+    defer snap.deinit();
+    for (0..2) |round| {
+        try ts.store(W.RX_ADDR, 0x2000_0200);
+        try ts.sys.space.readBytes(0x2000_0200, &ram);
+        try testing.expectEqualSlices(u8, &bcast, &ram);
+        // Address 0: dropped, nothing copied.
+        try testing.expectEqual(100, try ts.load(W.RX_LEN));
+        try ts.store(W.RX_ADDR, 0);
+        try testing.expectEqual(0, try ts.load(W.RX_ADDR));
+        try testing.expectEqual(0, try ts.load(W.RX_LEN));
+        // An empty queue copies nothing.
+        try ts.store(W.RX_ADDR, 0x2000_0200);
+        try testing.expectEqual(0, try ts.load(W.RX_ADDR));
+        if (round == 0) try ts.sys.restoreDevices(&snap);
+    }
+    // 32 are kept, the 33rd is lost; leaving the access point empties
+    // the queue and queues STA_DISCONNECTED.
+    for (0..33) |i| {
+        mine[99] = @truncate(i);
+        try b.arrive(400 + i, &mine);
+        b.at(400 + i);
+    }
+    var kept: usize = 0;
+    var snap2 = try ts.sys.saveDevices(testing.allocator);
+    defer snap2.deinit();
+    while (try ts.load(W.RX_LEN) != 0) : (kept += 1) {
+        try ts.store(W.RX_ADDR, 0x2000_0200);
+        try ts.sys.space.readBytes(0x2000_0200, &ram);
+        try testing.expectEqual(@as(u8, @truncate(kept)), ram[99]);
+    }
+    try testing.expectEqual(@as(usize, 32), kept);
+    try ts.sys.restoreDevices(&snap2);
+    try testing.expectEqual(100, try ts.load(W.RX_LEN));
+    try ts.store(W.CMD, 6);
+    try testing.expectEqual(0, try ts.load(W.RX_LEN));
+    try testing.expectEqual(5 + 1, try ts.load(W.EVENT));
+    try ts.store(W.TX_ADDR, 0x2000_0100);
+    try ts.store(W.TX_LEN, 42);
+    try testing.expectEqual(1, try ts.load(W.TX_LEN));
+}
+
 /// PLAN.md M33 FT-12 stage 6: plugins/lib/opencores_eth.lua's `open_eth`
 /// with 4 KiB of RAM for its buffers, its packet port joined to a sink
 /// that keeps what it sends (a linked port, as a set's Ethernet end).

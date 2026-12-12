@@ -110,7 +110,10 @@ worktree needs, before its first run:
   check's lwIP client from `build_io.sh an385netc`, the `link-can`
   check's two-node CAN image from `build_io.sh f407can`, the
   `link-openeth` and `esp32c3-openeth-kernel` checks' ESP-IDF Ethernet
-  app from `build_esp32c3.sh openeth`, the `link-radio`
+  app from `build_esp32c3.sh openeth`, the `link-wifi` check's ESP-IDF
+  Wi-Fi station from `build_esp32c3.sh wifi` (it fetches Espressif's
+  Wi-Fi, PHY and coexistence libraries into the ESP-IDF tree, and needs
+  the openeth app beside it), the `link-radio`
   check's Zephyr Bluetooth samples from `build_radio.sh`, the `fuzz-bus`
   and `fuzz-solve` checks' bus firmware from `build_io.sh g474busfuzz`);
 - the C test plugins: `python3 -c "import sys; sys.path.insert(0,'tests/firmware'); import bench; bench.build_plugins('include')"`

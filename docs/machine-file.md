@@ -367,6 +367,19 @@ empty hub (`-nic hubport,hubid=0,model=open_eth`), whose console and
 trace it gives; for a socket, a TAP or a pcap add the source to `"net"`
 and take `"poll": 0` out of its args (docs/devices.md).
 
+`machines/esp32c3-wifi.json` is the same machine for an ESP-IDF
+application that uses Wi-Fi (PLAN.md M33 FT-12; docs/hle.md, "The ESP
+Wi-Fi stub"): an `"hle"` entry replaces Espressif's Wi-Fi libraries at
+their API (`plugins/hle/esp_wifi.lua`, its `"symbols"` the application's
+ELF -- the gate's as shipped; give your own), `plugins/lib/esp_wifi_port.lua`
+at 0x60033000 on interrupt source 0 holds the station and its packet port
+(no source and `"wake": true`: a linked set's Ethernet end as it stands),
+the catch-all `io` piece is split round it, and the eFuse's block 2 says
+"with calibration" (`"0x40": "0x00000001"`, BLK_VERSION_MAJOR 1, as a
+production chip's), without which ESP-IDF's start-up calibrates the ADC
+on hardware no model has. No fork runs this machine: there is nothing to
+compare its trace with, and no check does.
+
 | Field | Meaning |
 |---|---|
 | `bios` | The ROM image (the fork's `esp32c3-rom.bin`, the code of Espressif's `esp32c3_rev3_rom.elf`), relative to the machine file. Required. |

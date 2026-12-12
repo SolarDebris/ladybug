@@ -130,6 +130,22 @@ M31 ST-6).
                  -netdev stream (skipped without the images; without the
                  fork or qemu-system-arm the rest runs, then it skips;
                  ~2 min)
+  link-wifi      link_wifi_check.py (PLAN.md M33 FT-12 stage 6): an
+                 unmodified ESP-IDF Wi-Fi station on the ESP32-C3 with
+                 Espressif's Wi-Fi libraries replaced at their API (the
+                 ESP Wi-Fi stub: plugins/hle/esp_wifi.lua,
+                 plugins/lib/esp_wifi_port.lua, machines/esp32c3-wifi.json),
+                 linked over Ethernet to the AN385 lwIP echo client -- it
+                 connects, gets its address, answers ARP, a ping and a TCP
+                 echo, is refused a scan, the soft-AP, promiscuous mode,
+                 ESP-NOW and modem sleep with a line each, disconnects and
+                 stops; the exchange frame for frame against
+                 link-openeth's pair; link logs, the pcap and states
+                 identical across runs, member order and three slices;
+                 each member replayed alone; the set cut four times (in
+                 the exchange, in the disconnection) and restored as the
+                 uncut run. No QEMU reference: the fork has no Wi-Fi
+                 (skipped without the images; ~2 min)
 """
 
 from . import C, HERE
@@ -181,6 +197,10 @@ CHECKS = [
     # the fork and linked to the AN385 echo client -- deterministic, replayed,
     # cut and restored, and against a QEMU pair.
     C("link-openeth", [f"{HERE}/link_openeth_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], mem=1, est=120),
+    # ... its second half: an ESP-IDF Wi-Fi station with Espressif's Wi-Fi
+    # libraries replaced at their API, linked to the same client -- against
+    # link-openeth's exchange, deterministic, replayed, cut and restored.
+    C("link-wifi", [f"{HERE}/link_wifi_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], mem=1, est=120),
 ]
 
 QUICK_TIER = ()
