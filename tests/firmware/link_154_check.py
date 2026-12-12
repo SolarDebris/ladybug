@@ -38,14 +38,21 @@ echo:
             model's args.log: every assessment's start, end and answer,
             every TXEN, every 802.15.4 frame that came and whether its
             SFD was taken) in a run of the same pair on copies of the
-            machine files with that argument -- whose link logs, pcap,
-            consoles, clocks and states are the plain run's. Against the
-            air, as this file reads it:
+            machine files with that argument -- whose arrivals, pcap,
+            consoles, clocks, register hashes and instruction counts are
+            the plain run's (RAM is not compared: the snapshots of
+            different machine files are not comparable byte for byte).
+            Against the air, as this file reads it:
               every assessment is 128 us, to the tick, and its answer is
               busy exactly when one of its four samples (its start and
-              32, 64, 96 us on) is inside another end's frame and the
-              level its machine file gives what it hears (args.rssi:
-              -40 dBm here) is over the threshold the driver sets, -47
+              32, 64, 96 us on) is inside another end's frame, the
+              radio has that frame by the assessment's end (an 802.15.4
+              frame always: 24 us after its first bit; a BLE frame at
+              its address and the receive chain, 49.4 us, so one whose
+              first 17.4 us the last sample is in is not found: the
+              model's, docs/link.md "Not modelled") and the level its
+              machine file gives what it hears (args.rssi: -40 dBm
+              here) is at or over the threshold the driver sets, -47
               every frame's first bit is 41 us after a TXEN of its radio,
               and no TXEN is without its frame: an acknowledgement's
               TXEN is 151 us after the frame's last bit
@@ -55,15 +62,20 @@ echo:
               what IEEE 802.15.4-2006 7.5.1.4 gives a sender between the
               two; 41 of it the radio's). The time the driver's code
               takes of it is reported, per member
+              an SFD a member's log calls missed, whatever the frame:
+              the log's word is taken only where the member's own
+              assessments and frames show it could not take it between
+              104 us after the frame's first bit and its SFD (an
+              assessment and the ramp-up before it, a TXEN to 40 us
+              after its frame, the reception of a frame whose SFD it
+              had taken), or it had not begun
               a frame that asks for an acknowledgement, was alone on air
-              and has none: its receiver's log says the SFD was missed
-              (it was not receiving: assessing the channel for a frame
-              of its own, or turning round), or that it began an
-              assessment before the frame ended (nrf_802154 gives a
-              reception up for the L2's cca() while its
-              psdu_being_received is not yet set, which an interrupt of
-              the reception does); every other one has its
-              acknowledgement
+              and has none: its receiver missed the SFD, so explained,
+              or took it and began an assessment of its own within 469
+              us of the frame's first bit (GIVE_UP below: nrf_802154
+              gives a reception up for the L2's cca() until its BCMATCH
+              handler has marked a PSDU as being received); every other
+              one has its acknowledgement
             These hold in every run below too (`jam`, `hold`, `address`,
             `scaffold`): no count of them is fitted to a run
   slices    link logs, pcap, consoles, clocks, states and instruction
@@ -212,6 +224,20 @@ RAMP = 41 * US              # TXEN to the first bit: the fast ramp-up's 40 us an
 # What the driver writes to CCACTRL here is 0x022d2d00: CCAMODE Ed,
 # CCAEDTHRES 45 -- on an nRF52840 (ED_RSSIOFFS -92) energy over -47 dBm.
 THRESHOLD = -47
+SFD = 160 * US              # the preamble and the SFD: five bytes
+CHAIN = 22 * US             # the receive chain: an event of a reception is this long after its bit on air
+LOCK = 104 * US             # a receiver takes a frame it was in RX for by this long after the first bit
+# Until when a receiver may give a reception up for an assessment of its
+# own (the L2's cca()): nrf_802154 ends a reception for the request
+# unless it is `receiving_psdu_now`, which its BCMATCH handler sets --
+# BCMATCH is after the PHR and the frame control field and sequence
+# number, 96 us after the SFD, and the chain. The assessment begins when
+# the receiver is ready again, a ramp-up after the driver's RXEN. Between
+# the event and the handler's flag, and between the request and RXEN, is
+# the driver's code, which no standard bounds: it is given what
+# aTurnaroundTime leaves a driver between an assessment and TXEN, 151 us
+# (the one bound on its code this file has; `radio` measures at most 54).
+GIVE_UP = SFD + 96 * US + CHAIN + 40 * US + (TURNAROUND - RAMP)
 REF_TURNAROUND = 191        # the reference's, in its microseconds (part_reference says why)
 # The extended addresses as they are on air (FICR's DEVICEID under
 # Nordic's OUI, as Zephyr's nRF5 driver makes them; the reference's
@@ -310,9 +336,21 @@ def third(d: str) -> list[bytes]:
     return list(dict.fromkeys(raw for who, raw in got if who == "b" and raw in in_b))
 
 
-def split(d: str) -> tuple[list[Frame], list[tuple[int, int, int]]]:
-    """A run's frames of a and b, and what a third end sent as (MHz, first
-    tick, last tick)."""
+class Air(tuple):
+    """What a third end sent: (MHz, first tick, last tick), and `known`,
+    the tick from which a member's RADIO has it -- an 802.15.4 frame 24 us
+    after its first bit; any other when the link gives it, at its
+    address (a BLE frame at 1 Mb/s: 40 us), and the receive chain's 9.4 us
+    later (docs/link.md, "Not modelled")."""
+
+    def __new__(cls, mhz, start, end, mode):
+        self = super().__new__(cls, (mhz, start, end))
+        self.known = start + (24 * US if mode == 4 else 40 * US + 9400 * US // 1000)
+        return self
+
+
+def split(d: str) -> tuple[list[Frame], list[Air]]:
+    """A run's frames of a and b, and what a third end sent."""
     theirs = set(third(d))
     frames = sorted((Frame(who, raw) for who, raw in frames_of(d) if raw not in theirs), key=lambda f: (f.start, f.who))
     air = []
@@ -321,7 +359,7 @@ def split(d: str) -> tuple[list[Frame], list[tuple[int, int, int]]]:
         start = ns * HZ // 1_000_000_000
         # A peer's 802.15.4 frame: four bytes of preamble and the rest;
         # its BLE one: one of preamble, 8 us a byte.
-        air.append((mhz, start, start + ((4 + len(raw) - 12) * BYTE if mode == 4 else (1 + len(raw) - 12) * 8 * US)))
+        air.append(Air(mhz, start, start + ((4 + len(raw) - 12) * BYTE if mode == 4 else (1 + len(raw) - 12) * 8 * US), mode))
     return frames, sorted(air, key=lambda x: x[1])
 
 
@@ -571,17 +609,36 @@ def radio_log(stderr: bytes) -> dict:
     return out
 
 
-def check_radio(what: str, frames: list[Frame], air, log: dict, x: dict, minimum: int = 20, machines=MACHINE) -> dict:
+def deaf(r, mine: list[Frame], others: list[tuple], first: int) -> bool:
+    """Whether a member's own log and frames (`mine`) and the others' on
+    air (`others`: first and last ticks) show it could not take the frame
+    whose first bit was at `first`. A receiver takes a frame when it is in
+    RX, and in no reception, from 104 us after the first bit to the SFD's
+    last bit and the chain. It is not in RX: for an assessment, from a
+    ramp-up before it (the driver assesses by RXEN with the
+    RXREADY_CCASTART shortcut, 40 us) to its end; from a TXEN to 40 us
+    after its frame's last bit (the ramp-up back, at the soonest); before
+    it has done anything. And it is in a reception from an SFD it took to
+    that frame's end and the chain."""
+    lo, hi = first + LOCK, first + SFD + CHAIN
+    began = min([t0 for t0, _t1, _was in r.cca] + r.txen + [t for t, took in r.sfd.items() if took], default=None)
+    return (began is None or hi < began or any(t0 - 40 * US <= hi and lo <= t1 for t0, t1, _was in r.cca) or
+            any(f.start - RAMP <= hi and lo <= f.end + 40 * US for f in mine) or
+            any(s < first and lo <= e + CHAIN and r.sfd.get(s) is True for s, e in others))
+
+
+def check_radio(what: str, frames: list[Frame], air, log: dict, x: dict, until: int, minimum: int = 20, machines=MACHINE) -> dict:
     """The `radio` rules of this file's head: `log` against the frames on
     air (`frames` the members', and a third end's among them as "j";
-    `air` what else was sent) and `x`, their acknowledgements."""
+    `air` what else was sent), `x`, their acknowledgements, and `until`,
+    where the run ended."""
     bad, n, busy = [], 0, 0
     for m in "ab":
-        others = [(f.start, f.end) for f in frames if f.who != m] + [(s, e) for mhz, s, e in air if mhz == MHZ]
-        hears = level(machines[m]) > THRESHOLD
+        others = [(f.start, f.end, f.start + 24 * US) for f in frames if f.who != m] + [(a[1], a[2], a.known) for a in air if a[0] == MHZ]
+        hears = level(machines[m]) >= THRESHOLD
         for t0, t1, was in log[m].cca:
             n += 1
-            want = hears and any(s <= t0 + k < e for k in SAMPLES for s, e in others)
+            want = hears and any(s <= t0 + k < e and known < t1 for k in SAMPLES for s, e, known in others)
             busy += want
             if t1 - t0 != CCA:
                 bad.append(f"{m}'s assessment at {t0 / US:.3f} us took {(t1 - t0) / US:.3f}")
@@ -589,14 +646,17 @@ def check_radio(what: str, frames: list[Frame], air, log: dict, x: dict, minimum
                 bad.append(f"{m}'s assessment at {t0 / US:.3f} us: {'busy' if was else 'idle'}")
     check(not bad and n >= minimum,
           f"{what}: the radios' {n} assessments are 128 us each, to the tick, and busy exactly when one of the four samples "
-          f"is inside another end's frame (heard at {', '.join(f'{level(machines[m])} dBm by {m}' for m in 'ab')}; the "
-          f"threshold is {THRESHOLD}): {busy} busy, {n - busy} idle {bad[:3]}")
+          f"is inside another end's frame that the radio has by the assessment's end (heard at "
+          f"{', '.join(f'{level(machines[m])} dBm by {m}' for m in 'ab')}; the threshold is {THRESHOLD}): {busy} busy, "
+          f"{n - busy} idle {bad[:3]}")
     bad = []
     for m in "ab":
         want = [f.start - RAMP for f in frames if f.who == m]
-        if want != log[m].txen:
-            odd = sorted(set(want) ^ set(log[m].txen))
-            bad.append(f"{m}: {len(want)} frames, {len(log[m].txen)} TXENs; at {[t / US for t in odd[:3]]} us")
+        # (A TXEN in the run's last 41 us has no frame yet.)
+        got = [t for t in log[m].txen if t + RAMP < until]
+        if want != got:
+            odd = sorted(set(want) ^ set(got))
+            bad.append(f"{m}: {len(want)} frames, {len(got)} TXENs; at {[t / US for t in odd[:3]]} us")
     check(not bad, f"{what}: every frame's first bit is 41 us after a TXEN of its radio, and every TXEN has its frame "
           f"(an acknowledgement's is 151 us after the frame's last bit) {bad[:2]}")
     bad, took = [], {m: [] for m in "ab"}
@@ -617,26 +677,47 @@ def check_radio(what: str, frames: list[Frame], air, log: dict, x: dict, minimum
     check(not bad and all(took.values()),
           f"{what}: every frame that is not an acknowledgement follows an idle assessment of its sender, one each, its "
           f"first bit within 192 us of the assessment's end (aTurnaroundTime; 41 of it the radio's): {spread} {bad[:3]}")
+    # Every SFD a member's log calls missed, whoever the frame was for:
+    # the log's word is taken only where the member's own assessments and
+    # frames show it could not have been receiving.
+    bad, n_missed, n_taken = [], 0, 0
+    theirs = {m: [(f.start, f.end) for f in frames if f.who != m] + [(a[1], a[2]) for a in air if a[0] == MHZ] for m in "ab"}
+    for m in "ab":
+        mine = [f for f in frames if f.who == m]
+        for first, took_it in log[m].sfd.items():
+            if took_it:
+                n_taken += 1
+            else:
+                n_missed += 1
+                if not deaf(log[m], mine, theirs[m], first):
+                    bad.append(f"{m} missed the SFD of the frame at {first / US:.3f} us, and nothing in its log says why")
+    check(not bad and n_taken >= minimum,
+          f"{what}: of the 802.15.4 frames that came to a member on its frequency {n_taken} had their SFD taken; the "
+          f"{n_missed} missed are each explained by the member's own log -- between 104 us after the frame's first bit and "
+          f"its SFD it was assessing the channel (from the ramp-up before), transmitting (a TXEN to 40 us after its frame) "
+          f"or receiving a frame whose SFD it had taken, or it had not begun {bad[:3]}")
     bad, missed, left = [], 0, 0
     other = {"a": "b", "b": "a"}
     for f in frames:
         if f.who not in other or f.ack or not f.ar or f in x["lost"] or overlaps(f, frames, air):
             continue
+        if f not in x["unanswered"]:
+            continue
         r = log[other[f.who]]
         taken = r.sfd.get(f.start)
-        gave_up = any(f.start < t0 < f.end for t0, _t1, _was in r.cca)
-        if f in x["unanswered"]:
-            if taken is False:
-                missed += 1
-            elif taken and gave_up:
-                left += 1
-            else:
-                bad.append(f"{f!r} has no acknowledgement; its receiver's log: SFD {taken}")
+        inside = sorted(t0 for t0, _t1, _was in r.cca if f.start < t0 < f.end)
+        if taken is False and deaf(r, [g for g in frames if g.who == other[f.who]], theirs[other[f.who]], f.start):
+            missed += 1
+        elif taken and inside and inside[0] - f.start < GIVE_UP:
+            left += 1
+        else:
+            bad.append(f"{f!r} has no acknowledgement; its receiver's log: SFD {taken}, its first assessment in the frame "
+                       f"{((inside[0] - f.start) / US) if inside else None} us into it")
     un = [f for f in x["unanswered"] if f.who in other]
     check(not bad and x["acked"] >= 1,
           f"{what}: of the frames alone on air that ask for an acknowledgement {x['acked']} have it; of the {len(un)} that "
-          f"have none, the receiver's log says for {missed} that it missed the SFD (it was not receiving) and for {left} that "
-          f"it began an assessment of its own before the frame ended {bad[:2]}")
+          f"have none, the receiver missed the SFD of {missed} (explained as above) and gave the reception of {left} up "
+          f"for an assessment of its own that began within {GIVE_UP // US} us of the frame's first bit {bad[:2]}")
     return {"assessments": n, "busy": busy, "took": took}
 
 
@@ -777,9 +858,9 @@ def part_echo(lb, work):
         diff = lr.differ(plain(p, js, d), plain(pl, jsl, dl))
         log = radio_log(rl.stderr)
         check(not diff and all(log[m].cca and log[m].txen and log[m].sfd for m in "ab"),
-              f"with the RADIOs' logs on (args.log), every arrival in the link logs, the pcap, consoles, clocks, states and "
-              f"counts are the plain run's{(' -- differ: ' + ', '.join(diff)) if diff else ''}")
-        check_radio("the pair", frames, (), log, x, 100)
+              f"with the RADIOs' logs on (args.log), every arrival in the link logs, the pcap, consoles, clocks, the "
+              f"hashes of the CPUs' registers and the instruction counts are the plain run's (RAM is not compared){(' -- differ: ' + ', '.join(diff)) if diff else ''}")
+        check_radio("the pair", frames, (), log, x, js["time_ns"] * HZ // 1_000_000_000, 100)
     lr.part_slices(lb, work, lambda order=("a", "b"): pair("echo", order=order), first, False, (QUANTUM // 2, 4999))
     lr.part_replay(lb, work, p, first, False)
     print("echo: snapshot")
@@ -985,7 +1066,7 @@ def part_jam(lb, work, echo):
         check(len(ar) >= 1 and not x["bad"] and all(f in x["lost"] for f in ar),
               f"{tag}: the {len(ar)} frame{'s' if len(ar) != 1 else ''} it overlapped that ask for an acknowledgement get none; "
               f"{x['acked']} others have their own, 192 us after {x['bad'][:2]}")
-        check_radio(tag, frames, air, got.log, x)
+        check_radio(tag, frames, air, got.log, x, got.until)
         first = ar[0] if ar else None
         again = [f for f in frames if first is not None and f.start > first.start and f.who == first.who and f.seq == first.seq
                  and not f.ack]
@@ -1035,7 +1116,7 @@ def part_hold(lb, work, echo):
           f"its frame, 127 bytes ({(p1 - p0) / US / 1000:.3f} ms), begins 10 us after an acknowledgement's last bit "
           f"({p0 / US / 1000:.3f} ms)")
     x = exchange(frames, air, until=got.until)
-    check_radio("hold", frames, air, got.log, x)
+    check_radio("hold", frames, air, got.log, x, got.until)
     found = [(m, t0, was) for m in "ab" for t0, _t1, was in got.log[m].cca if any(p0 <= t0 + k < p1 for k in SAMPLES)]
     check(len(found) >= 1 and all(was for _, _, was in found),
           f"{len(found)} assessment{'s' if len(found) != 1 else ''} had a sample in the peer's frame, each busy: "
@@ -1100,7 +1181,7 @@ def part_address(lb, work):
           and ack.start == member.end + TURNAROUND and not x["bad"] and not x["stray"],
           f"to {to}'s address in their PAN: {to}'s acknowledgement with its sequence number, the first bit "
           f"{((ack.start - member.end) / US) if ack else 0:.3f} us after the frame's last {x['bad'][:2]}")
-    check_radio("address", everything, (), log, x)
+    check_radio("address", everything, (), log, x, got.until)
     ln = got.js["links"][0]
     check(ln["late"] == 0 and ln["early"] == 0 and ln["malformed"] == 0, f"late 0, early 0, malformed 0: {ln}")
 
@@ -1143,7 +1224,8 @@ def part_scaffold(lb, work):
     rl, jsl, dl = lr.run_light(pl, lb, work, "run")
     if check(rl.returncode in (0, 1) and jsl is not None and same_frames(split(dl)[0], frames),
              f"the same pair with the RADIOs' logs on: the frames the same (exit {rl.returncode})"):
-        check_radio("scaffolded", frames, (), radio_log(rl.stderr), x, 100, machines={"a": mpath, "b": MACHINE["b"]})
+        check_radio("scaffolded", frames, (), radio_log(rl.stderr), x, js["time_ns"] * HZ // 1_000_000_000, 100,
+                    machines={"a": mpath, "b": MACHINE["b"]})
 
 
 def part_refused(lb, work):

@@ -7069,6 +7069,39 @@ test "nrf radio, IEEE 802.15.4: CCAMODE CarrierAndEd, CarrierOrEd and EdModeTest
     try testing.expectEqual(1, try ts.load(r2 + 0x148));
     t += 100_000;
     b.at(t - 20_000);
+    // CCAMODE is read again at the end (NHW_RADIO.c's
+    // CCA_handle_end_response): begun as Ed over a BLE frame's energy,
+    // which is busy, and made CarrierMode while it runs, it is idle.
+    for ([_]u64{ 0x144, 0x148 }) |e| try ts.store(r2 + e, 0);
+    try ts.store(r2 + 0x66c, 44 << 8);
+    try b.arrive(1, t - 1000, &ble);
+    b.at(t);
+    try ts.store(r2 + 0x02c, 1);
+    b.at(t + 1000);
+    try ts.store(r2 + 0x66c, (44 << 8) | 1);
+    b.at(t + cca);
+    try testing.expectEqual(0, try ts.load(r2 + 0x148));
+    try testing.expectEqual(1, try ts.load(r2 + 0x144));
+    t += 100_000;
+    b.at(t - 20_000);
+    // Not modelled, and held here so that it is known: a frame that is
+    // not 802.15.4 is energy from when the link gives it, its ADDRESS (40
+    // us after its first bit at 1 Mb/s) and the receive chain's 9.4 us. An
+    // assessment whose last sample, 32 us before its end, is in the
+    // frame's first 17.4 us ends before that and is idle; later in the
+    // frame it is busy.
+    try ts.store(r2 + 0x66c, 44 << 8);
+    for ([_]u64{ 2, 16, 26 }) |into| {
+        for ([_]u64{ 0x144, 0x148 }) |e| try ts.store(r2 + e, 0);
+        b.at(t);
+        try ts.store(r2 + 0x02c, 1);
+        try b.arrive(1, t + (96 - into + 40) * 64, &ble);
+        b.at(t + cca);
+        try testing.expectEqual(@as(u64, @intFromBool(into == 26)), try ts.load(r2 + 0x148));
+        try testing.expectEqual(@as(u64, @intFromBool(into != 26)), try ts.load(r2 + 0x144));
+        t += 100_000;
+        b.at(t - 20_000);
+    }
     // ED on a BLE frame's energy: the level, on each chip's scale -- 52
     // on the nRF52840 (the default), 53 where args.ed_rssioffs is the
     // nRF52833's 93. And the threshold with it: CCAEDTHRES 53 is -40 dBm
@@ -7139,6 +7172,12 @@ test "nrf radio, IEEE 802.15.4: a frame whose header gives no lengths is the mod
     f[3] = 0;
     var a0: u64 = 20_000;
     try Radio154.hear(&b, 0, a0, f);
+    // ADDRESS where a frame with the lengths written out has it: five
+    // bytes and the receive chain after the first bit.
+    b.at(a0 + Radio154.sync - 1);
+    try testing.expectEqual(0, try ts.load(r + 0x104));
+    b.at(a0 + Radio154.sync);
+    try testing.expectEqual(1, try ts.load(r + 0x104));
     b.at(a0 + end);
     try testing.expectEqual(1, try ts.load(r + 0x130)); // CRCOK
     try testing.expectEqual(1, try ts.load(r + 0x10c));
@@ -7171,12 +7210,19 @@ test "nrf radio, IEEE 802.15.4: a frame whose header gives no lengths is the mod
     try ts.store(r + 0x02c, 1);
     b.at(600_000 + 128 * 64);
     try ts.store(r + 0x000, 1);
+    // An enable by the DISABLED_TXEN shortcut is a TXEN too: ready 40 us
+    // after the task, disabled 21 us after DISABLE.
+    b.at(608192 + 40 * 64);
+    try ts.store(r + 0x200, 1 << 2);
+    try ts.store(r + 0x010, 1);
+    b.at(608192 + 40 * 64 + 21 * 64);
     try testing.expectEqualStrings(
         \\[radio] radio x sfd 20000 taken
         \\[radio] radio x sfd 200000 taken
         \\[radio] radio x sfd 400000 missed
         \\[radio] radio x cca 600000 608192 idle
         \\[radio] radio x txen 608192
+        \\[radio] radio x txen 612096
         \\
     , ts.log.buffered());
 }
@@ -7196,7 +7242,7 @@ test "nrf clock: a reset while the crystal starts leaves no start pending -- the
     ts.sys.serviceTimers(ts.clock);
     try testing.expectEqual(0, try ts.load(0x4000_0100));
     try ts.store(0x4000_0000, 1);
-    try testing.expectEqual(50_000 + 23040, ts.sys.nextDeadline().?);
+    try testing.expectEqual(@as(?u64, 50_000 + 23040), ts.sys.nextDeadline());
     ts.clock = 50_000 + 23040;
     ts.sys.serviceTimers(ts.clock);
     try testing.expectEqual(1, try ts.load(0x4000_0100));

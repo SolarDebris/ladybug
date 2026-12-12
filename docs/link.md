@@ -427,6 +427,9 @@ Not modelled: propagation delay, fading and capture (who wins a
 collision is the rule above, not power), a transmission cut short by its
 sender (it is on the link whole from its START), 802.15.4 levels by
 distance (every frame is at `args.rssi` for CCA, ED and the LQI), the
+energy of a frame that is not 802.15.4 before the link gives it (at its
+address: a CCA or ED whose last sample is in a 1 Mb/s frame's first
+17.4 us ends before the RADIO has the frame, and does not find it), the
 Coded PHY and Nrf_250Kbit (nrf.lua's RADIO stops the machine with a
 plugin error naming the mode at TXEN or RXEN in one -- but in a run that
 has a fuzz input, where the mode may be the input's doing and an error
