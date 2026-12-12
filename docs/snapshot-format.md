@@ -141,6 +141,30 @@ region implies, or more pages in total than the regions could hold.
     nirqs    u32         interrupt lines held high
       source u64, irq u32
 
+A Lua model's blob ends in its `self`, copied value by value (unless the
+model has its own `save`):
+
+    nil 0 | false 'f' | true 't' | integer 'i' i64 | float 'd' f64 |
+    string 's' u32 len, bytes |
+    table 'T' u32 id, (key value)*, 0 | a table already written 'R' u32 id
+
+A table's fields are written in the order of their keys, so that one
+state is one sequence of bytes whatever the table's history -- a model
+restored and saved again, or the same run cut and restored, writes the
+bytes the uncut run writes: `false`, `true`; then the integers,
+ascending; then the floats, ascending; then the strings, by their bytes
+(a prefix before what it begins). A table's id is its place in that
+order of writing. Keys that are themselves tables have no order by
+value: they come last, in the table's own order, and a `self` that has
+such keys is not written canonically (it restores all the same).
+
+The order is only the writer's: a reader takes the fields as they come.
+So this is not a version bump -- a blob written before the keys were
+ordered (PLAN.md M33 FT-12; `lua_next`'s order, the table's history)
+restores as it always did, and saved again comes out in the order above;
+only a byte-for-byte comparison of a new snapshot with one from before
+tells the two apart.
+
 ### ENGN -- the run
 
     retired        u64  instructions retired

@@ -2067,6 +2067,10 @@ fn appendInt(out: *std.ArrayList(u8), gpa: Allocator, comptime T: type, v: T) Al
 ///   nil 0 | false 'f' | true 't' | integer 'i' i64 | float 'd' f64 |
 ///   string 's' u32 len, bytes | new table 'T' u32 id, (key value)*, 0 |
 ///   seen table 'R' u32 id
+///
+/// Canonical: a table's fields go in the order of their keys (`Key`), so
+/// the same values are the same bytes whatever the tables' histories
+/// (docs/snapshot-format.md; PLAN.md M33 FT-12).
 const Serializer = struct {
     L: *State,
     gpa: Allocator,
@@ -2118,13 +2122,69 @@ const Serializer = struct {
                 try self.out.append(self.gpa, 'T');
                 try appendInt(self.out, self.gpa, u32, id);
                 if (c.lua_checkstack(L, 4) == 0) return error.OutOfMemory;
+                // The fields in the order of their keys (`Key.before`),
+                // not in `lua_next`'s, which is the table's history: a
+                // table restored and saved again, or built another way to
+                // the same contents, is the same bytes.
+                var keys: std.ArrayList(Key) = .empty;
+                defer keys.deinit(self.gpa);
+                var table_keys = false;
+                var sorted = true;
                 c.lua_pushnil(L);
                 while (c.lua_next(L, i) != 0) {
+                    pop(L, 1);
+                    const k: Key = switch (c.lua_type(L, -1)) {
+                        c.LUA_TBOOLEAN => .{ .boolean = c.lua_toboolean(L, -1) != 0 },
+                        c.LUA_TNUMBER => if (c.lua_isinteger(L, -1) != 0)
+                            .{ .integer = c.lua_tointegerx(L, -1, null) }
+                        else
+                            .{ .float = c.lua_tonumberx(L, -1, null) },
+                        // A key's bytes stay where they are while the table
+                        // holds it, and nothing here changes the table.
+                        c.LUA_TSTRING => .{ .string = toSlice(L, -1).? },
+                        else => {
+                            // A table (written below), or what `value`
+                            // refuses when it comes to it there.
+                            table_keys = true;
+                            continue;
+                        },
+                    };
+                    if (keys.items.len > 0 and !keys.items[keys.items.len - 1].before(k)) sorted = false;
+                    try keys.append(self.gpa, k);
+                }
+                if (!sorted) std.sort.pdq(Key, keys.items, {}, Key.lessThan);
+                for (keys.items) |k| {
+                    switch (k) {
+                        .boolean => |b| c.lua_pushboolean(L, @intFromBool(b)),
+                        .integer => |n| c.lua_pushinteger(L, n),
+                        .float => |f| c.lua_pushnumber(L, f),
+                        .string => |s| _ = c.lua_pushlstring(L, s.ptr, s.len),
+                    }
+                    c.lua_pushvalue(L, -1);
+                    _ = c.lua_rawget(L, i);
                     var buf: [256]u8 = undefined;
                     const sub = subPath(&buf, L, path);
                     try self.value(-2, sub, depth + 1);
                     try self.value(-1, sub, depth + 1);
-                    pop(L, 1);
+                    pop(L, 2);
+                }
+                // Keys that are tables have no order by value: last, in the
+                // table's own order (such a table's bytes are not canonical;
+                // docs/snapshot-format.md).
+                if (table_keys) {
+                    c.lua_pushnil(L);
+                    while (c.lua_next(L, i) != 0) {
+                        switch (c.lua_type(L, -2)) {
+                            c.LUA_TBOOLEAN, c.LUA_TNUMBER, c.LUA_TSTRING => {},
+                            else => {
+                                var buf: [256]u8 = undefined;
+                                const sub = subPath(&buf, L, path);
+                                try self.value(-2, sub, depth + 1);
+                                try self.value(-1, sub, depth + 1);
+                            },
+                        }
+                        pop(L, 1);
+                    }
                 }
                 try self.out.append(self.gpa, 0);
             },
@@ -2135,6 +2195,34 @@ const Serializer = struct {
             },
         }
     }
+
+    /// A table key that has an order by value, and that order -- the one
+    /// a table's fields are written in: false, true; the integers,
+    /// ascending; the floats, ascending (a float key is never a whole
+    /// number -- Lua keeps those as integers -- nor a NaN); the strings,
+    /// by their bytes, a prefix before what it begins.
+    const Key = union(enum) {
+        boolean: bool,
+        integer: i64,
+        float: f64,
+        string: []const u8,
+
+        fn before(a: Key, b: Key) bool {
+            const ra = @intFromEnum(std.meta.activeTag(a));
+            const rb = @intFromEnum(std.meta.activeTag(b));
+            if (ra != rb) return ra < rb;
+            return switch (a) {
+                .boolean => |x| !x and b.boolean,
+                .integer => |x| x < b.integer,
+                .float => |x| x < b.float,
+                .string => |x| std.mem.order(u8, x, b.string) == .lt,
+            };
+        }
+
+        fn lessThan(_: void, a: Key, b: Key) bool {
+            return a.before(b);
+        }
+    };
 
     fn refuse(self: *Serializer, path: []const u8, what: []const u8) device.SaveError {
         self.bad_path.clearRetainingCapacity();
@@ -5139,6 +5227,59 @@ test "Lua: snapshots restore exactly -- X, then Y, then X again gives X's result
     var snap2 = try ts.sys.saveDevices(testing.allocator);
     defer snap2.deinit();
     for (snap.blobs, snap2.blobs) |a, b| try testing.expectEqualSlices(u8, a.?, b.?);
+}
+
+test "Lua: a snapshot is canonical -- one table's contents by two histories, and restored, are the same bytes (PLAN.md M33 FT-12)" {
+    // The same `self.bag` built forwards, and backwards among fields
+    // since removed: lua_next visits the two differently.
+    const a = try TestSys.init(regs_machine, &.{testdev()});
+    defer a.deinit();
+    try a.store(0x4000_00f0, 0);
+    var sa = try a.sys.saveDevices(testing.allocator);
+    defer sa.deinit();
+    const b = try TestSys.init(regs_machine, &.{testdev()});
+    defer b.deinit();
+    try b.store(0x4000_00f0, 1);
+    var sb = try b.sys.saveDevices(testing.allocator);
+    defer sb.deinit();
+    try testing.expectEqualSlices(u8, sa.blobs[0].?, sb.blobs[0].?);
+    // Restored (the table filled again in the snapshot's order, whatever
+    // it held before) and saved: the same bytes.
+    try b.store(0x4000_00f0, 0);
+    try b.store(0x4000_0020, 9);
+    try b.sys.restoreDevices(&sa);
+    var sc = try b.sys.saveDevices(testing.allocator);
+    defer sc.deinit();
+    for (sa.blobs, sc.blobs) |x, y| try testing.expectEqualSlices(u8, x.?, y.?);
+    // The order is the keys': false, true; integers; floats; strings by
+    // their bytes.
+    const blob = sa.blobs[0].?;
+    const bag = std.mem.indexOf(u8, blob, "s\x03\x00\x00\x00bagT").?;
+    const want = [_][]const u8{
+        "f",                                         "t",
+        "i" ++ std.mem.toBytes(@as(i64, -5)),        "i" ++ std.mem.toBytes(@as(i64, 1)),
+        "i" ++ std.mem.toBytes(@as(i64, 2)),         "i" ++ std.mem.toBytes(@as(i64, 3)),
+        "i" ++ std.mem.toBytes(@as(i64, 7)),         "i" ++ std.mem.toBytes(@as(i64, 40000)),
+        "d" ++ std.mem.toBytes(@as(f64, -0.25)),     "d" ++ std.mem.toBytes(@as(f64, 2.5)),
+        "s\x00\x00\x00\x00",                         "s\x01\x00\x00\x00a",
+        "s\x02\x00\x00\x00ab",                       "s\x07\x00\x00\x00air_end",
+        "s\x01\x00\x00\x00b",                        "s\x04\x00\x00\x00done",
+        "s\x08\x00\x00\x00has_port",                 "s\x50\x00\x00\x00" ++ "long" ** 20,
+        "s\x52\x00\x00\x00" ++ "long" ** 20 ++ "er", "s\x01\x00\x00\x00q",
+        "s\x03\x00\x00\x00run",                      "s\x08\x00\x00\x00rx_since",
+    };
+    // Each key is followed by its value, a table: { i, k = key }.
+    var at = bag + 13; // "bag", 'T', id
+    for (want) |k| {
+        try testing.expect(std.mem.startsWith(u8, blob[at..], k));
+        try testing.expectEqual('T', blob[at + k.len]);
+        at += k.len + 5; // 'T', id
+        at += 9 + 9; // [1] = i
+        at += 6 + k.len; // "k" = the key
+        try testing.expectEqual(0, blob[at]);
+        at += 1;
+    }
+    try testing.expectEqual(0, blob[at]);
 }
 
 test "Lua: a function in self cannot be snapshotted, and the error names the field" {

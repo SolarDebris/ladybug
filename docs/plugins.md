@@ -273,6 +273,16 @@ is rebuilt). Integers stay integers and floats floats. The per-instance
 snapshot always gives the same state: run input X, then Y, then X again, and X
 behaves the same both times.
 
+The copy is canonical: a table's fields are written in the order of their
+keys (booleans, integers, floats, strings; docs/snapshot-format.md), not in
+`pairs` order, so two instances holding the same values save the same bytes
+however their tables came to hold them -- a snapshot of a restored machine is
+the snapshot of the machine that was never cut. (A table used as a *key* has
+no such order; keep keys to numbers, strings and booleans.) A restore fills
+each table in that order, so `pairs` over a restored table may visit its
+fields in another order than before the save: as everywhere, do not let a
+model's behaviour depend on `pairs` order.
+
 Keep only those types in `self`. A function, a coroutine, userdata or a table
 with a metatable in `self` cannot be copied: saving then fails with an error
 naming the field (`cannot snapshot self.callbacks[2]: a function ...`). Such a

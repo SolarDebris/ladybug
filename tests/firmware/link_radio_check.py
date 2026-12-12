@@ -63,9 +63,9 @@ subscription and notifications.
   replay    each member alone from its link log: console, clock, state
   snapshot  cut with an advertising PDU in flight and with a connection's
             packet in flight (the receiver mid-frame), restored: link
-            logs, pcap, consoles, clocks, states as the uncut run's; and
-            restored twice, the snapshot of the end the same bytes (it is
-            not the uncut run's, byte for byte: part_hr says why)
+            logs, pcap, consoles, clocks, states as the uncut run's, and
+            the snapshot of the restored run's end the uncut run's, byte
+            for byte
 
 tifs: the heart rate pair built with CONFIG_BT_CTLR_RADIO_ENABLE_FAST=n,
 which gives CONFIG_BT_CTLR_TIFS_HW=y (firmware/build_radio.sh's
@@ -810,31 +810,24 @@ def part_hr(lb, work):
         if not check(r1.returncode in (0, 1) and js1 is not None and js1.get("snapshot", {}).get("time_ns") == t,
                      f"cut {i}: saved at {t} ns (exit {r1.returncode}) {r1.stderr.decode()[-200:]}"):
             continue
-        # The restored run saves its end too. Against the uncut run's that
-        # file is not the same bytes, for two reasons that are not this
-        # check's to hide (PLAN.md M33 FT-12, the second proofreading, 5):
-        # a Lua model's table restored and saved again has its fields in
-        # another order, and `dev:icount()` in a guest's write can be one
-        # tick less in a run whose translated code is warm than in one
-        # that began cold at the cut (rtc_exact's `done` shows it). So
-        # the end is compared with a second restore's, byte for byte, and
-        # with the uncut run's by everything else.
-        ends = []
-        for tag in (f"rest{i}", f"rest{i}b"):
-            r2, js2, d2 = run_light(p, lb, work, tag, "--restore", snap, *end_snapshot(os.path.join(work, f"{p.name}-{tag}")))
-            if not check(r2.returncode in (0, 1) and js2 is not None and js2.get("restored_ns") == t,
-                         f"cut {i}: restored (exit {r2.returncode}) {r2.stderr.decode()[-300:]}"):
-                break
-            ends.append(outputs(p, js2, d2, False))
-        if len(ends) != 2:
+        # The restored run saves its end too, and that file is the uncut
+        # run's, byte for byte: registers, RAM, every model's state, the
+        # link's frames in flight. It was not, for two reasons since fixed
+        # (PLAN.md M33 FT-12, the second proofreading, a and b): a Lua
+        # model's table restored and saved again had its fields in another
+        # order, and `dev:icount()` in a guest's write was one tick less in
+        # a run whose translated code was warm (joined traces) than in one
+        # that began cold at the cut (rtc_exact's `done` showed it).
+        r2, js2, d2 = run_light(p, lb, work, f"rest{i}", "--restore", snap, *end_snapshot(os.path.join(work, f"{p.name}-rest{i}")))
+        if not check(r2.returncode in (0, 1) and js2 is not None and js2.get("restored_ns") == t,
+                     f"cut {i}: restored (exit {r2.returncode}) {r2.stderr.decode()[-300:]}"):
             continue
-        diff = differ({k: v for k, v in want.items() if k != "snapshot"}, ends[0])
-        check(not diff, f"cut at {t}: link logs, the pcap, consoles, clocks, states and counts as the uncut run's"
+        got = outputs(p, js2, d2, False)
+        diff = differ(want, got)
+        check(not diff and "snapshot" in want and "snapshot" in got,
+              f"cut at {t}: link logs, the pcap, consoles, clocks, states and counts as the uncut run's, and the snapshot "
+              f"of the end (RAM, the models, the link; {len(got.get('snapshot', b''))} bytes) byte for byte"
               f"{(' -- differ: ' + ', '.join(diff)) if diff else ''}")
-        diff = differ(ends[0], ends[1])
-        check(not diff and "snapshot" in ends[0] and "snapshot" in ends[1] and len(ends[0]["snapshot"]) == len(want["snapshot"]),
-              f"restored twice: the snapshot of the end (RAM, the models, the link) byte for byte the same, and as long as the "
-              f"uncut run's ({len(ends[0].get('snapshot', b''))} bytes){(' -- differ: ' + ', '.join(diff)) if diff else ''}")
 
 
 # -- the hardware's T_IFS -----------------------------------------------------------

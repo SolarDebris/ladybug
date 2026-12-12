@@ -40,6 +40,24 @@ function regs.write(self, dev, off, size, value)
   if off == 0x64 then dev:schedule(3, dev:icount() + value) return end
   if off == 0x68 then self.cycle = self; self.nested.back = self.nested return end
   if off == 0x6c then dev:schedule(7, dev:icount() + value) return end
+  if off == 0xf0 then
+    -- One table's contents by two histories: the keys set in one order
+    -- (0), or the other way round after fields that are gone again (1).
+    -- `pairs` -- lua_next -- visits the two differently; a snapshot of
+    -- either is the same bytes.
+    local keys = { "q", "rx_since", "air_end", "has_port", "run", "done", 7, 3, 1, 2, 40000, -5, 2.5, -0.25, true, false,
+                   "", "a", "ab", "b", string.rep("long", 20), string.rep("long", 20) .. "er" }
+    local bag = {}
+    if value == 0 then
+      for i = 1, #keys do bag[keys[i]] = { i, k = keys[i] } end
+    else
+      for i = 1, 64 do bag["gone" .. i] = i end
+      for i = #keys, 1, -1 do bag[keys[i]] = { i, k = keys[i] } end
+      for i = 1, 64 do bag["gone" .. i] = nil end
+    end
+    self.bag = bag
+    return
+  end
   if off == 0x84 then dev:shadow(0x88, value ~= 0 and value or nil) return end
   if off == 0x8c then
     -- The write fast path: a counter at 0x90 (icount / 2, 8 bits), a
