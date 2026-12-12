@@ -10650,7 +10650,15 @@ and are kept, so they have gaps.
   skipped, wall 5812 s, against fc5ec40's ReleaseFast; trace 128
   identical, snapshot 128 restore exactly, tracejoin 156 identical
   (27 of them the new clock runs), link-radio passed (347 s), every
-  kernel fingerprint agreeing.
+  kernel fingerprint agreeing. The full gate on 8c1d50b (stage 5
+  merged: 802.15.4, 2026-12-12): 173 jobs, 0 failed, 0 skipped, wall
+  5880 s, against fc5ec40's ReleaseFast; trace 128 identical,
+  link-154 (78 s) and link-radio (353 s) passed, every kernel
+  fingerprint agreeing. The second proofreading's fixes (fc2ac9f)
+  were gated on thirteen checks only, the change being in link-154,
+  the RADIO's log and CCAMODE's reading: unit, fmt, library,
+  python, corpus, trace (128 identical), snapshot, tracejoin and the
+  five link checks, 0 failed, 0 skipped, wall 505 s.
 
   *Design (2026-12-10, for review).* **A linked set.** One process, one
   unchanged `Session` per member, and a coordinator (src/core/linkset.zig)
