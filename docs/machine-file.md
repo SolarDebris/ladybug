@@ -356,6 +356,17 @@ takes the fuzz input instead (`ladybug fuzz`, `emu --input`): a byte
 arrives whenever the firmware finds the receive FIFO empty, once the run
 has an input, and the input running out ends the run (PLAN.md M23 FZ-1).
 
+`machines/esp32c3-openeth.json` is the same machine with the OpenCores
+Ethernet MAC the fork gives it under `-nic ...,model=open_eth` (PLAN.md
+M33 FT-12): `plugins/lib/opencores_eth.lua` at 0x600cd000 on interrupt
+source 0, the catch-all `io` piece split round it. ESP-IDF's
+`CONFIG_ETH_USE_OPENETH` driver finds it there. Its packet port has no
+source and `"wake": true`, so it is a linked set's Ethernet end as it
+stands (docs/link.md) and alone it sends to nobody, as the fork's on an
+empty hub (`-nic hubport,hubid=0,model=open_eth`), whose console and
+trace it gives; for a socket, a TAP or a pcap add the source to `"net"`
+and take `"poll": 0` out of its args (docs/devices.md).
+
 | Field | Meaning |
 |---|---|
 | `bios` | The ROM image (the fork's `esp32c3-rom.bin`, the code of Espressif's `esp32c3_rev3_rom.elf`), relative to the machine file. Required. |

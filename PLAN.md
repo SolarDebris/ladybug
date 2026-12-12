@@ -11972,6 +11972,207 @@ and are kept, so they have gaps.
   gate running: unit, fmt, trace (127 identical, 0 differ: no reference
   to record again), snapshot (127 restore exactly), library (71),
   link-radio: 0 failed, 0 skipped. The full gate is the merge's.
+  *Design, stage 6's first half (2026-12-11): `open_eth` on the Ethernet
+  link.* The ESP side's QEMU-comparable path (the design's (5), the
+  user's decision: open_eth first, the Wi-Fi stub after it, not here).
+  **The model**, plugins/lib/opencores_eth.lua (`open_eth`): the
+  OpenCores Ethernet MAC as the fork's hw/net/opencores_eth.c has it
+  (esp-develop-9.2.2-20261109), function for function, which is what
+  ESP-IDF's esp_eth_mac_openeth.c (`CONFIG_ETH_USE_OPENETH`) drives. One
+  window from DR_REG_EMAC_BASE: the 21 registers at 0x00-0x50 (MODER
+  with RST, RXEN and TXEN's edges, PRO, IAM, BRO, PAD, HUGEN; INT_SOURCE
+  write-one-to-clear and INT_MASK, the line their AND; PACKETLEN's MINFL
+  and MAXFL; TX_BD_NUM below 0x80; MIICOMMAND, MIIADDRESS, MIITX_DATA,
+  MIIRX_DATA, MIISTATUS read-only; MAC_ADDR0/1, HASH0/1; the others kept
+  as written, an access as the fork answers it -- the register whole
+  whatever the size) and the 128 descriptors at 0x400-0x7ff (two words
+  each, kept as words; TX ring 0..TX_BD_NUM-1 with WR, RX from TX_BD_NUM
+  with WRAP, to 0x7f). Every descriptor write tries a transmit, as the
+  fork's: TXEN, the current TX descriptor RD with a length over 4 --
+  the frame read from guest memory at its pointer, padded to MINFL with
+  PAD, cut at MAXFL without HUGEN, sent whole, RD and the status bits
+  cleared, TXB if IRQ. Receive is open_eth_receive: the filter
+  (broadcast unless BRO, multicast and IAM by HASH's CRC bit, else
+  MAC_ADDR; PRO takes a miss and marks M), BUSY and the frame dropped
+  when the RX descriptor is not E, the copy cut at MAXFL (or 64 KiB
+  with HUGEN, TL), zero padding to MINFL with PAD, four zero bytes for
+  the FCS when neither cut nor padded past it, the length, E cleared,
+  the ring advanced, RXB if IRQ; a frame that arrives with RXEN off
+  waits as the fork queues it (can_receive) -- a link's in the model's
+  own state (`held`), a polled port's on the port -- and is taken when
+  RXEN is set. **The PHY** is the fork's DP83848C at MII address 1
+  (BMCR with reset, BMSR, PHYID 0x2000/0x5c90, ANAR, ANLPAR, PHYSTS at
+  0x10: link, 100 Mb/s, full duplex, negotiation complete; the link
+  always up; another address reads 0xffff), which IDF's
+  esp_eth_phy_dp83848.c probes. **The machine**:
+  machines/esp32c3-openeth.json, machines/esp32c3.json with the MAC at
+  0x600cd000 (the catch-all io piece split round it; the window's bytes
+  that are neither registers nor descriptors answer as io does) on
+  interrupt source 0 (ETS_ETH_MAC_INTR_SOURCE is ETS_WIFI_MAC's on the
+  C3 and S3), as the fork's esp32c3 with `-nic ...,model=open_eth`;
+  esp32c3.json itself does not change (the fork with -nic none has no
+  MAC, and its traces are that). The ESP32-S3 (the same base and
+  source) and the ESP32 (0x3ff69000, source 38) take the same model in
+  the manifest; machine files for them only if their images fit here.
+  **Arrivals.** The fork hands a frame to the MAC when its main loop
+  has it: an event, not a poll. So a packet port may ask for one:
+  `"net": {"wake": true}` has an Ethernet link arm the device's timer
+  15 at the first queued frame's tick, as a radio end's (netdev.zig's
+  Spec, linkset.zig's EthEnd.inst); the model takes every frame due and
+  re-arms from `dev:net_next()`. No poll then (`args.poll` 0, the
+  machine file's): alone and unlinked the model arms nothing, as the
+  fork's with nothing on its wire. With a socket, TAP or pcap_in
+  `args.poll` (instructions) polls as lan9118.lua does. lan9118.lua and
+  stm32_eth.lua ends are untouched (no `wake`: link-eth's traces must
+  not move). **The link's timing** is stage 3's rule, unchanged: the
+  frame leaves at the descriptor write that sent it
+  (`Session.accessClock`) or when the end's line is free, takes its wire
+  time at the link's rate and arrives that plus `delay_ns` later; the
+  slice is the 84-byte frame's 6.72 us at 100 Mb/s. The C3's member
+  clock is its timebase (8 ns an instruction), so no `hz`.
+  **The firmware**: firmware/esp32c3/openeth (build_esp32c3.sh
+  `openeth`, pinned by SHA-256 as the other C3 apps; ESP-IDF v5.5.6,
+  lwIP its submodule): firmware/esp32/eth's app on
+  esp_eth_mac_new_openeth and the DP83848 driver -- 192.168.7.2, a TCP
+  echo on port 7, a UDP pong on 7777 -- so the existing AN385 echo
+  client (io/an385-net-client: ARP, a ping, four lines echoed, FIN) is
+  its peer with no new ARM image. **References.** (1) Solo, the fork:
+  `-M esp32c3 -nic hubport,hubid=0,model=open_eth` (a hub with nobody
+  on it: the MAC exists, nothing arrives) under the oracle's -icount --
+  the console byte for byte, the trace from reset by fingerprint
+  through the driver's probe, the PHY's negotiation and the link-up
+  event, and the frames the fork's filter-dump holds (the gratuitous
+  ARPs) against the port's pcap. (2) The pair, QEMU: the fork's C3 and
+  qemu-system-arm -M mps2-an385 joined by `-netdev stream` with
+  filter-dump on each (link-eth's method): consoles, and each side's
+  frames sent and received in content and order; no timing (host
+  time). **The check** `link-openeth` (tests/firmware/link_openeth_check.py,
+  gate/io.py): the C3 and the AN385 client on an Ethernet link -- both
+  consoles, the client's exit, ARP, the ping, the echo; two runs, the
+  other member order and other slices byte-identical (traces, link
+  logs, pcap, JSON); each member replayed alone; the set cut mid-exchange
+  (LBLINK) and restored equal to the uncut run; the two references
+  above. It skips (77) only without the images, saying which; without
+  the fork or qemu-system-arm the rest runs, then it skips. **Out of
+  scope:** the Wi-Fi stub (stage 6's second half); collisions, MII
+  timing, MIIMODER's divider, CTRLMODER's flow control, TXCTRL (kept as
+  written, as the fork); link down. **Staging.** (1) this design; (2)
+  the image; (3) the model, the machine, `wake`, unit tests, the solo
+  reference; (4) the pair and its check; (5) the documents and the
+  library's entry.
+  *Done, stage 6's first half (2026-12-11): `open_eth`.* As designed.
+  plugins/lib/opencores_eth.lua (`open_eth`), machines/esp32c3-openeth.json,
+  the port's `"wake"` (netdev.zig's Spec and Port; linkset.zig gives such
+  an Ethernet end its device and arms timer 15 at every delivery, as a
+  radio end's -- an end without it is armed for nothing, so lan9118's and
+  stm32_eth's ends did not move), firmware/esp32c3/openeth and
+  build_esp32c3.sh `openeth` (esp32c3/openeth/flash.bin, SHA-256
+  6ee40901aa54f78b99bc23fb8c0753caaf04614bdc800edadbf49dda2006b4fb: the
+  same bytes built from two directories), the manifest's `esp.open_eth`
+  (C3 and S3; an `idle_cost`, so scaffold wires it only where the
+  firmware reaches it), docs/link.md, devices.md, machine-file.md,
+  model-library.md, firmware/MANIFEST.md, AGENTS.md's prerequisites.
+  **Against the fork, alone** (`-nic hubport,hubid=0,model=open_eth`, the
+  oracle's -icount): the first 14,000,000 instructions agree line for
+  line (kernel_check --reference on the recorded trace; its fingerprint
+  is riscv/expected/esp32c3-openeth.kernel.sha1, the gate's
+  `esp32c3-openeth-kernel`) -- through the driver's MODER check and
+  reset, the DP83848's probe and negotiation over MII, esp_eth_start,
+  the link-up event at 186 ms and the first gratuitous ARP; the console
+  at 14.1M is the fork's byte for byte (3197 bytes) and the one frame
+  sent is the fork's filter-dump's. **Linked**: the C3 and the AN385
+  lwIP client (`hz` 25 MHz; the C3 on its timebase) to 1008 ms -- the
+  client's first ARP request, at power-on, finds the C3 booting (its
+  link is up at 186 ms), lwIP asks again at 1 s, and from there the
+  exchange takes 5 ms: ARP, the ping, the handshake, four lines echoed,
+  both FINs, 20 frames; the client exits 0 at 1005.07 ms. Seven seconds
+  of host time a run on a Debug build. **Tests.** Unit: lua_plugin.zig's
+  three `open_eth` tests (the reset values and the fork's whole-register
+  access; the PHY's registers, their read-only ones, BMCR's reset; a
+  descriptor write transmitting from guest memory, TXEN's edge, TXB, the
+  line as INT_SOURCE and INT_MASK, the ring's wrap by TX_BD_NUM and WR,
+  PAD and MAXFL, a byte of a descriptor written alone; reception: held
+  until RXEN, padding to MINFL, the FCS's four zeros, WRAP, BUSY on a
+  full ring, the filter with PRO's M, BRO, the multicast hash's bit
+  -- worked with zlib's CRC, not the model's --, timer 15 re-armed from
+  net_next, a snapshot; no deadline armed with `"poll": 0`) and
+  netdev.zig's `wake`. Gate: `link-openeth`
+  (tests/firmware/link_openeth_check.py, gate/io.py; 54 assertions, 90 s)
+  -- solo against the fork's recorded console and frames; the pair's
+  consoles, the client's exit, the dialogue frame by frame, the payloads;
+  link logs, pcap, consoles, clocks, state hashes and counts identical
+  in a second run, the other member order and slices of 3360, 4999 and
+  1000 ns; each member replayed alone; the set cut at three times in the
+  exchange (one off the grid) and restored, and `--snapshot-at`: logs
+  and pcap byte for byte the uncut run's, states and consoles too; and
+  the pair on QEMU (the fork's esp32c3 and qemu-system-arm -M mps2-an385
+  over `-netdev stream`, filter-dump on each): both consoles equal, and
+  each side's frames sent and received equal in content and order once
+  what host time decides is taken out -- gratuitous ARPs, the client's
+  first ARP request here, and the C3's initial TCP sequence number (the
+  only bytes that differed: its SYN-ACK's sequence number, c9d475aa
+  there and c99f34da here, and the checksums after it; IP IDs, the
+  client's port and sequence numbers, every payload the same).
+  **Not done, and why.** (1) Machine files for the ESP32-S3 and the
+  ESP32: the model is not chip-specific and the manifest names the S3
+  (the fork's base 0x600cd000 and source 0, as the C3's), but no S3
+  image with the driver was built or run here; on the ESP32 the fork
+  puts the MAC at 0x3ff69000, source 38, which in the `esp32` family is
+  the chip's own EMAC (esp32_emac.lua), so the manifest does not offer
+  both. (2) No library_check case: the ESP families' machines are whole
+  SoCs in machines/, not scaffolded (esp32.emac has none either); the
+  model's check is link-openeth. (3) link-openeth writes no traces (a
+  second of both members is 32M lines, gigabytes a run): what says two
+  runs are one is each member's state hash, clock and retired count with
+  the logs and the pcap; the C3's trace is checked alone, against the
+  fork. (4) The check exits 77 for a missing image, and also -- after
+  every other part has run -- without the fork's binary or
+  qemu-system-arm, since the QEMU pair cannot run without them
+  (link-eth's convention); the solo reference needs neither (it is
+  recorded). (5) The Wi-Fi stub: stage 6's second half.
+  **Found.** (a) The fork's device, which the model follows: a register
+  read or write of any size is the whole register at offset / 4;
+  MIICOMMAND is never stored (reads 0); a write to MIITX_DATA writes the
+  PHY register at once, before any WCTRLDATA; MODER's RST clears
+  INT_SOURCE without lowering the interrupt line; its DP83848C sets
+  PHYSTS bit 1 with the link up, which ESP-IDF's esp_eth_phy_dp83848.c
+  (`speed_status`) takes as 10 Mb/s -- the app prints no speed, and
+  nothing in the fork or here depends on it. (b) A frame that arrives
+  while RXEN is off: QEMU queues it in the peer and flushes on RXEN; the
+  model holds up to 256 in its own state (a snapshot carries them)
+  rather than leave them on the port, where the link's next delivery
+  would arm the timer at a head already past. (c) `-nic none` is what keeps the fork's C3
+  from having the MAC at all (qemu_create_nic_device returns NULL): the
+  existing esp32c3 checks' machine is right not to have it.
+  *Proofreading (2026-12-11).* Fixed: a transmit whose buffer is not
+  memory sent nothing (`len > 0 and mem_read(..) or ""` made the nil of
+  a failed read an empty string, so the zero fill never ran; with PAD,
+  44 bytes for 64) where the fork sends the descriptor's length -- now
+  zeros of that length, with a unit test, which also holds a frame with
+  RXEN off across a snapshot and a restore; the check's `normal()`
+  dropped any repeated ARP frame, either side, any number of times --
+  now only the one repeat of the client's request, on ladybug's side;
+  the reference's recording command (the filter-dump needs the netdev's
+  id) is in the check's docstring and the fingerprint's header; the
+  Design paragraph above said held frames wait on the port and the
+  descriptors are bytes; the manifest's `idle_cost` and
+  docs/model-library.md say what scaffold does with the model (left out
+  of the first round with a note; wired by reach as a polled port with
+  `"net": {}`, not a linked end); docs/devices.md says a `wake` model
+  leaves timer key 15 to the link. No unit test of `wake` inside a Set
+  (linkset.zig's connect needs two whole sessions): link-openeth is its
+  test -- with `"poll": 0` the C3 receives nothing unless the link arms
+  the timer. **Notes, not fixed** (the model follows `dev:mem_read` and
+  `dev:mem_write`, which every model shares): (1) an RX buffer in ROM
+  is overwritten, where the fork's write to a ROM region is ignored;
+  (2) a copy that straddles a region's end writes nothing, though the
+  length is recorded in the descriptor (the fork writes what is
+  mapped); (3) a buffer inside a device's window is not dispatched to
+  the device; (4) `oe.reset` drops `held`, where the frames QEMU's peer
+  queued survive the device's reset; (5) 256 held frames against QEMU's
+  queue of 10000; (6) tests/firmware/oracle_esp32c3.py reports "0
+  instructions traced" with exit 0 when the fork refuses its arguments
+  (how the wrong `-nic` forms looked like an empty run here).
 
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.

@@ -116,6 +116,20 @@ M31 ST-6).
                  writes, unedited; refusals -- with BabbleSim's runs of
                  the same builds as the reference (skipped without
                  firmware/build_radio.sh's images; ~7 min)
+  link-openeth   link_openeth_check.py (PLAN.md M33 FT-12 stage 6): an
+                 ESP32-C3 on the OpenCores MAC of Espressif's QEMU fork
+                 (opencores_eth.lua, machines/esp32c3-openeth.json; ESP-IDF's
+                 CONFIG_ETH_USE_OPENETH driver and lwIP) -- alone, its
+                 console and frames the fork's; linked over Ethernet to
+                 the AN385 lwIP echo client: ARP, a ping, a TCP echo, both
+                 consoles; link logs, the pcap and states identical across
+                 runs, member order and three slices; each member replayed
+                 alone; the set cut three times mid-exchange and restored
+                 as the uncut run; consoles and each side's frames
+                 against the fork's esp32c3 and qemu-system-arm over
+                 -netdev stream (skipped without the images; without the
+                 fork or qemu-system-arm the rest runs, then it skips;
+                 ~2 min)
 """
 
 from . import C, HERE
@@ -163,6 +177,10 @@ CHECKS = [
     # advertising, scanning and in a connection, the air against the
     # specification's known answers.
     C("link-radio", [f"{HERE}/link_radio_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=420),
+    # ... stage 6: the ESP32-C3 on the fork's OpenCores MAC, alone against
+    # the fork and linked to the AN385 echo client -- deterministic, replayed,
+    # cut and restored, and against a QEMU pair.
+    C("link-openeth", [f"{HERE}/link_openeth_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], mem=1, est=120),
 ]
 
 QUICK_TIER = ()

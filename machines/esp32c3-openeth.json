@@ -1,0 +1,388 @@
+{
+  "name": "esp32c3-openeth",
+  "description": "machines/esp32c3.json with the OpenCores Ethernet MAC the fork gives the chip when it runs with a NIC (qemu-system-riscv32 -M esp32c3 -nic ...,model=open_eth; PLAN.md M33 FT-12 stage 6): plugins/lib/opencores_eth.lua at 0x600cd000 on interrupt source 0 (ETS_ETH_MAC_INTR_SOURCE, which is ETS_WIFI_MAC's on this chip), where ESP-IDF's CONFIG_ETH_USE_OPENETH driver looks for it, with its DP83848 PHY. Its packet port has no source: it is a linked set's Ethernet end as it stands (docs/link.md; \"wake\": the link arms the MAC's timer at each arrival, and with \"poll\": 0 the model arms none of its own, so alone the machine's time is the fork's with nothing on its wire); for a socket, a TAP or a pcap give \"net\" that source and take \"poll\" out of the MAC's args (docs/devices.md). The catch-all I/O piece is split round the MAC's window. Everything else is machines/esp32c3.json's.",
+  "arch": "rv32imac",
+  "cpu": "esp32c3",
+  "memory": [
+    {
+      "name": "irom",
+      "kind": "rom",
+      "base": "0x40000000",
+      "size": "0x60000",
+      "fill": 0
+    },
+    {
+      "name": "drom",
+      "kind": "alias",
+      "base": "0x3ff00000",
+      "size": "0x20000",
+      "target": "0x40040000"
+    },
+    {
+      "name": "iram",
+      "kind": "ram",
+      "base": "0x4037c000",
+      "size": "0x64000"
+    },
+    {
+      "name": "dram",
+      "kind": "alias",
+      "base": "0x3fc80000",
+      "size": "0x60000",
+      "target": "0x40380000"
+    },
+    {
+      "name": "rtcfast",
+      "kind": "ram",
+      "base": "0x50000000",
+      "size": "0x2000"
+    },
+    {
+      "name": "dcache",
+      "kind": "rom",
+      "base": "0x3c000000",
+      "size": "8M",
+      "fill": 0
+    },
+    {
+      "name": "icache",
+      "kind": "alias",
+      "base": "0x42000000",
+      "size": "8M",
+      "target": "0x3c000000"
+    },
+    {
+      "name": "spiflash",
+      "kind": "rom",
+      "base": "0x70000000",
+      "size": "4M"
+    }
+  ],
+  "flash": "spiflash",
+  "bios": "../firmware/images/esp32c3/esp32c3-rom.bin",
+  "peripherals": [
+    {
+      "name": "uart0",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "uart",
+      "base": "0x60000000",
+      "size": "0x1000",
+      "irq": 21,
+      "args": {
+        "console": true,
+        "rx": "console",
+        "tick_ns": 8
+      }
+    },
+    {
+      "name": "io0",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x60001000",
+      "size": "0x1000",
+      "args": {
+        "offset": "0x1000"
+      }
+    },
+    {
+      "name": "spi1",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "spi",
+      "base": "0x60002000",
+      "size": "0x1000",
+      "args": {
+        "flash": "0x70000000",
+        "flash_size": "4M"
+      }
+    },
+    {
+      "name": "io1",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x60003000",
+      "size": "0x1000",
+      "args": {
+        "offset": "0x3000"
+      }
+    },
+    {
+      "name": "gpio",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "gpio",
+      "base": "0x60004000",
+      "size": "0x1000",
+      "args": {}
+    },
+    {
+      "name": "io2",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x60005000",
+      "size": "0x3000",
+      "args": {
+        "offset": "0x5000"
+      }
+    },
+    {
+      "name": "efuse",
+      "plugin": "esp32c3",
+      "model": "efuse",
+      "base": "0x60008800",
+      "size": "0x800",
+      "irq": 24,
+      "args": {
+        "tick_ns": 8,
+        "blocks": {
+          "0x24": "0x000c0000"
+        }
+      }
+    },
+    {
+      "name": "io3",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x60009000",
+      "size": "0x7000",
+      "args": {
+        "offset": "0x9000"
+      }
+    },
+    {
+      "name": "uart1",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "uart",
+      "base": "0x60010000",
+      "size": "0x1000",
+      "irq": 22,
+      "args": {}
+    },
+    {
+      "name": "io4",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x60011000",
+      "size": "0xe000",
+      "args": {
+        "offset": "0x11000"
+      }
+    },
+    {
+      "name": "timg0",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "timg",
+      "base": "0x6001f000",
+      "size": "0x1000",
+      "irqs": [
+        32,
+        33
+      ],
+      "args": {
+        "tick_ns": 8
+      }
+    },
+    {
+      "name": "timg1",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "timg",
+      "base": "0x60020000",
+      "size": "0x1000",
+      "irqs": [
+        34,
+        35
+      ],
+      "args": {
+        "tick_ns": 8
+      }
+    },
+    {
+      "name": "io5",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x60021000",
+      "size": "0x2000",
+      "args": {
+        "offset": "0x21000"
+      }
+    },
+    {
+      "name": "systimer",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "systimer",
+      "base": "0x60023000",
+      "size": "0x1000",
+      "irqs": [
+        37,
+        38,
+        39
+      ],
+      "args": {
+        "tick_ns": 8
+      }
+    },
+    {
+      "name": "io6",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x60024000",
+      "size": "0x16000",
+      "args": {
+        "offset": "0x24000"
+      }
+    },
+    {
+      "name": "aes",
+      "plugin": "esp32c3",
+      "model": "aes",
+      "base": "0x6003a000",
+      "size": "0x1000",
+      "irq": 48,
+      "args": {}
+    },
+    {
+      "name": "sha",
+      "plugin": "esp32c3",
+      "model": "sha",
+      "base": "0x6003b000",
+      "size": "0x1000",
+      "irq": 49,
+      "args": {}
+    },
+    {
+      "name": "rsa",
+      "plugin": "esp32c3",
+      "model": "rsa",
+      "base": "0x6003c000",
+      "size": "0x1000",
+      "irq": 47,
+      "args": {}
+    },
+    {
+      "name": "ds",
+      "plugin": "esp32c3",
+      "model": "ds",
+      "base": "0x6003d000",
+      "size": "0x1000",
+      "args": {}
+    },
+    {
+      "name": "hmac",
+      "plugin": "esp32c3",
+      "model": "hmac",
+      "base": "0x6003e000",
+      "size": "0x1000",
+      "args": {}
+    },
+    {
+      "name": "gdma",
+      "plugin": "esp32c3",
+      "model": "gdma",
+      "base": "0x6003f000",
+      "size": "0x1000",
+      "irqs": [
+        44,
+        45,
+        46
+      ],
+      "args": {
+        "dram": "0x3fc80000",
+        "dram_size": "0x60000"
+      }
+    },
+    {
+      "name": "io7",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x60040000",
+      "size": "0x80000",
+      "args": {
+        "offset": "0x40000"
+      }
+    },
+    {
+      "name": "system",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "system",
+      "base": "0x600c0000",
+      "size": "0x1000",
+      "irqs": [
+        50,
+        51,
+        52,
+        53
+      ],
+      "args": {}
+    },
+    {
+      "name": "io8",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x600c1000",
+      "size": "0x1000",
+      "args": {
+        "offset": "0xc1000"
+      }
+    },
+    {
+      "name": "io9",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x600c2800",
+      "size": "0x1800",
+      "args": {
+        "offset": "0xc2800"
+      }
+    },
+    {
+      "name": "extmem",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "extmem",
+      "base": "0x600c4000",
+      "size": "0x2000",
+      "args": {
+        "flash": "0x70000000",
+        "window": "0x3c000000"
+      }
+    },
+    {
+      "name": "io10",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x600c6000",
+      "size": "0x7000",
+      "args": {
+        "offset": "0xc6000"
+      }
+    },
+    {
+      "name": "eth",
+      "plugin": "../plugins/lib/opencores_eth.lua",
+      "model": "open_eth",
+      "base": "0x600cd000",
+      "size": "0x1000",
+      "irq": 0,
+      "net": {
+        "wake": true
+      },
+      "args": {
+        "mac": "52:54:00:12:34:56",
+        "poll": 0
+      }
+    },
+    {
+      "name": "io11",
+      "plugin": "../plugins/esp32c3.lua",
+      "model": "io",
+      "base": "0x600ce000",
+      "size": "0x3000",
+      "args": {
+        "offset": "0xce000"
+      }
+    }
+  ],
+  "unmapped": "fault",
+  "timebase": {
+    "tick_ns": 8,
+    "count_hz": 10000000,
+    "boot_ticks": 0
+  }
+}

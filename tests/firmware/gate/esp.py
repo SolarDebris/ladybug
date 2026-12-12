@@ -59,6 +59,15 @@ CHECKS = [
                                 "--fingerprint", f"{HERE}/riscv/expected/esp32c3-crypto.kernel.sha1",
                                 "--machine", f"{REPO}/machines/esp32c3.json",
                                 f"{REPO}/firmware/images/esp32c3/crypto/flash.bin"], mem=1, est=200),
+    # M33 FT-12's Ethernet app on machines/esp32c3-openeth.json (the fork with
+    # -nic hubport,hubid=0,model=open_eth): its trace from reset through
+    # the OpenCores MAC's driver, the PHY's negotiation and the link-up
+    # event, 14M instructions by the fork's fingerprint; skipped without the
+    # image (firmware/build_esp32c3.sh openeth).
+    C("esp32c3-openeth-kernel", KERNEL + [f"{HERE}/riscv/expected/esp32c3-openeth.kernel.sha1",
+                                          "--machine", f"{REPO}/machines/esp32c3-openeth.json",
+                                          f"{REPO}/firmware/images/esp32c3/openeth/flash.bin"],
+      mem=1, est=200),
     # ESP-IDF's hello_world on the ESP32 against Espressif's QEMU fork (PLAN.md
     # M23, ESP-2): two boots' console (200M instructions, the reference
     # build; ESP-IDF's log timestamps masked until the two-core schedule after

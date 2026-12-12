@@ -9,6 +9,7 @@
 #   firmware/build_esp32c3.sh app        only hello_world (needs idf)
 #   firmware/build_esp32c3.sh apps       only M23's crypto, uart_echo and fuzz
 #   firmware/build_esp32c3.sh fuzz       only M23 FZ-2's fuzz target app
+#   firmware/build_esp32c3.sh openeth    only M33 FT-12's Ethernet app (firmware/esp32c3/openeth)
 #   firmware/build_esp32c3.sh --verify   check what is present
 #
 # Results (git-ignored):
@@ -18,6 +19,8 @@
 #       (bootloader at 0, partition table at 0x8000, the app at 0x10000)
 #   firmware/images/esp32c3/hello_world/{bootloader,hello_world}.elf  symbols
 #   firmware/images/esp32c3/esp32c3-rom.bin         the ROM (a copy of QEMU's)
+#   firmware/images/esp32c3/openeth/flash.bin       M33 FT-12's Ethernet app
+#       (with openeth.elf and bootloader.elf; --verify asks for it)
 #
 # Needs: a C compiler, meson, ninja, glib, pixman, libgcrypt and libslirp for
 # QEMU; git, cmake, ninja and python3 (with venv) for ESP-IDF. Everything is
@@ -61,6 +64,8 @@ CRYPTO_SHA=f5fe3073989f68b24a6e608926f891bd0e29a22ff526750ace72b9ee088e1620
 ECHO_SHA=b47b70b03b856f227c456ef1a13cdb1405c7be9bb4c625c4f1ffbd80a58ec00e
 # M23 FZ-2's fuzz target (build_fuzz).
 FUZZ_SHA=77f9790a0d41eaad2ef5321cda12cc554986bab465b0ce1d4655f9d63b93cc28
+# M33 FT-12's Ethernet app (build_openeth).
+OPENETH_SHA=6ee40901aa54f78b99bc23fb8c0753caaf04614bdc800edadbf49dda2006b4fb
 
 say() { printf '==> %s\n' "$*"; }
 
@@ -237,6 +242,18 @@ build_fuzz() {
     check "$FUZZ_SHA" "$DEST/fuzz/flash.bin"
 }
 
+# M33 FT-12 stage 6 (PLAN.md): esp_eth on the OpenCores MAC the fork gives
+# the chip (CONFIG_ETH_USE_OPENETH) and its DP83848 PHY, lwIP with a static
+# address, a TCP echo and a UDP pong (firmware/esp32c3/openeth).
+build_openeth() {
+    # lwIP: a submodule hello_world's build does not read.
+    git -C "$IDF_DIR" submodule update --quiet --init --depth 1 components/lwip/lwip
+    build_project esp32c3 riscv32-esp-elf "$HERE/esp32c3/openeth" openeth "$DEST/openeth" \
+        CONFIG_ETH_USE_OPENETH=y CONFIG_ESP_TASK_WDT_INIT=n
+    write_efuse "$DEST/openeth/efuse.bin"
+    check "$OPENETH_SHA" "$DEST/openeth/flash.bin"
+}
+
 # Sourced by build_esp32.sh for its functions; run, it does its own.
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
@@ -247,13 +264,15 @@ case "${1:-all}" in
         check "$CRYPTO_SHA" "$DEST/crypto/flash.bin"
         check "$ECHO_SHA" "$DEST/uart_echo/flash.bin"
         check "$FUZZ_SHA" "$DEST/fuzz/flash.bin"
+        check "$OPENETH_SHA" "$DEST/openeth/flash.bin"
         ;;
     qemu) build_qemu ;;
     idf) build_idf ;;
     app) build_app ;;
     apps) build_apps ;;
     fuzz) build_fuzz ;;
-    all) build_qemu; build_idf; build_app; build_apps ;;
-    *) echo "usage: $0 [qemu|idf|app|apps|fuzz|--verify]" >&2; exit 2 ;;
+    openeth) build_openeth ;;
+    all) build_qemu; build_idf; build_app; build_apps; build_openeth ;;
+    *) echo "usage: $0 [qemu|idf|app|apps|fuzz|openeth|--verify]" >&2; exit 2 ;;
 esac
 say "done"

@@ -426,6 +426,7 @@ Espressif's esp-rom-elfs (Apache-2.0).
 |---|---|---|---|---|
 | `esp32c3/esp32c3-rom.bin` (sha256 `0de1e65020e803bea0d7443dca149d61895e01fca3bb9c82d073234eebd73f99`) | RV32IMC | raw binary, 384 KiB at 0x40000000 (its last 128 KiB also at 0x3ff00000) | the ESP32-C3 rev 3 mask ROM, "esp32c3-api1-20210207" | the reset vector |
 | `esp32c3/hello_world/flash.bin` (sha256 `1ea2a426ccbe3f9bb83ca939824abf075fcaf8be361ec333f4df09f33005de61`) | RV32IMC | 4 MiB SPI flash: the bootloader at 0, the partition table at 0x8000, the app at 0x10000 (esptool merge_bin) | ESP-IDF v5.5.6 hello_world, a reproducible build; `efuse.bin` beside it is idf.py qemu's eFuse image (chip revision 0.3) | `tests/firmware/oracle_esp32c3.py flash.bin`: the ROM banner, the bootloader, "Hello world!", a ten-second countdown and a software reset, forever |
+| `esp32c3/openeth/flash.bin` (sha256 `6ee40901aa54f78b99bc23fb8c0753caaf04614bdc800edadbf49dda2006b4fb`; `build_esp32c3.sh openeth`, PLAN.md M33 FT-12) | RV32IMC | 4 MiB SPI flash, as hello_world's | firmware/esp32c3/openeth on ESP-IDF v5.5.6 with `CONFIG_ETH_USE_OPENETH`: esp_eth on the fork's OpenCores MAC and DP83848 PHY, lwIP at 192.168.7.2, a TCP echo on port 7, a UDP pong on 7777; a reproducible build (the same bytes from two directories) | with `-nic hubport,hubid=0,model=open_eth`: `eth: driver ESP_OK`, `eth: link up, mac 52:54:00:12:34:56` at 186 ms, gratuitous ARPs; it answers ARP, pings and the echo (the gate's `link-openeth`, `esp32c3-openeth-kernel`) |
 
 ## Per-architecture acceptance material (all-ARM roadmap)
 

@@ -27,7 +27,10 @@
 //! A linked set's Ethernet link (PLAN.md M33 FT-12, src/core/linkset.zig)
 //! takes a port with none of these: `linkTo` hands every sent frame to the
 //! set, and the set puts what arrives in a timed queue (`arrive`), each
-//! frame given once the device's clock reaches its tick.
+//! frame given once the device's clock reaches its tick. `"wake": true`
+//! asks an Ethernet link to arm the device's timer 15 at each arrival's
+//! tick as well (a MAC that takes frames as events, not by polling:
+//! plugins/lib/opencores_eth.lua); it means nothing to an unlinked port.
 //!
 //! `"pcap": FILE` writes every frame both ways to a pcap file (Ethernet
 //! link type), timestamped with the machine clock as microseconds.
@@ -51,6 +54,8 @@ pub const Spec = struct {
     /// With `fuzz`: the typed input's record to read; empty, the default stream.
     stream: []const u8 = "",
     loopback: bool = false,
+    /// Linked to an Ethernet link: arm the device's timer at arrivals.
+    wake: bool = false,
 };
 
 pub const MAX_FRAME = 16384;
@@ -124,6 +129,8 @@ pub const Port = struct {
     out: ?std.posix.fd_t = null,
     stats: Stats = .{},
     loopback: bool = false,
+    /// `Spec.wake`: an Ethernet link arms the device's timer at arrivals.
+    wake: bool = false,
     /// A linked set's link (`linkTo`): frames sent go to it, frames
     /// received come from `timed` (owned copies).
     link: ?LinkHook = null,
@@ -134,7 +141,7 @@ pub const Port = struct {
 
     pub fn create(gpa: Allocator, io: ?std.Io, machine_dir: []const u8, spec: Spec) Error!*Port {
         const self = try gpa.create(Port);
-        self.* = .{ .gpa = gpa, .gap = spec.gap, .timestamps = spec.timestamps, .fuzz = spec.fuzz, .loopback = spec.loopback };
+        self.* = .{ .gpa = gpa, .gap = spec.gap, .timestamps = spec.timestamps, .fuzz = spec.fuzz, .loopback = spec.loopback, .wake = spec.wake };
         self.stream_len = @intCast(@min(spec.stream.len, self.stream_buf.len));
         @memcpy(self.stream_buf[0..self.stream_len], spec.stream[0..self.stream_len]);
         errdefer self.destroy();
@@ -576,6 +583,11 @@ pub fn parseSpec(v: std.json.Value, why: *[]const u8) error{BadValue}!Spec {
                 .bool => |b| b,
                 else => return error.BadValue,
             };
+        } else if (std.mem.eql(u8, k, "wake")) {
+            s.wake = switch (val) {
+                .bool => |b| b,
+                else => return error.BadValue,
+            };
         } else if (std.mem.eql(u8, k, "timestamps")) {
             s.timestamps = switch (val) {
                 .bool => |b| b,
@@ -812,4 +824,13 @@ test "netdev: parse the machine file's object" {
     try std.testing.expectEqual(@as(u64, 1024), s.gap);
     const two = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"pcap_in\": \"x\", \"socket\": \"s\"}", .{});
     try std.testing.expectError(error.BadValue, parseSpec(two, &why));
+    // "wake" (PLAN.md M33 FT-12 stage 6): a flag, no source -- the port is
+    // still a link's end -- and off unless asked for.
+    try std.testing.expect(!s.wake);
+    const w = try parseSpec(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"wake\": true}", .{}), &why);
+    try std.testing.expect(w.wake);
+    const port = try Port.create(std.testing.allocator, null, ".", w);
+    defer port.destroy();
+    try std.testing.expect(port.wake and !port.hasSource());
+    try std.testing.expectError(error.BadValue, parseSpec(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"wake\": 1}", .{}), &why));
 }
