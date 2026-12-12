@@ -909,6 +909,30 @@ pub fn Engine(comptime Arch: type) type {
         fn boundaryClockCb(ctx: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.syncClockAt(1);
+            // A deadline the loop would act on at this boundary. The
+            // engine does not enter a trace one falls inside
+            // (`traceUsable`), but that is what is armed as the trace
+            // begins: a device written in the trace may arm one since (a
+            // model's `dev:schedule(dev:icount() + n)` from a write), and
+            // the blocks one by one service it at the first boundary at
+            // or after it -- with exact time, stop the block it falls
+            // inside on its instruction (`deadlineInside`). So the trace
+            // ends here, at the boundary, when one is due, or with exact
+            // time could fall inside what is left of the trace; the loop
+            // then does what it does at any boundary, and takes the trace
+            // up again or not by the same rule as ever. (A trace calls
+            // this at every boundary after its first access or helper:
+            // `ir.trace.concat`.)
+            var due: u64 = std.math.maxInt(u64);
+            if (comptime @hasDecl(Arch, "nextDue")) due = self.arch.nextDue();
+            if (self.timer) |t| due = @min(due, t.dueNow());
+            var horizon = self.clock;
+            if (comptime @hasDecl(Arch, "exactTime")) {
+                if (self.arch.exactTime()) horizon +|= self.trace_max_insns;
+            }
+            if (due <= horizon) {
+                if (self.env.exit_request) |p| p.* = true;
+            }
         }
 
         fn syncClockAt(self: *Self, running: u64) void {
@@ -2677,7 +2701,9 @@ const ClockLog = struct {
 ///   A (0x1000): r0 += 1 ; r0 += 1 ; jump B
 ///   B (0x1006): store ; r0 += 2 ; store ; jump A
 /// with the engine as `tune` leaves it. `traces`: how many were built.
-fn toyClockRun(tune: *const fn (*Engine(ToyClock)) void, seen: *[200]u64, traces: *u64) !void {
+const ToyClockRan = struct { traces: u64 = 0, trace_runs: u64 = 0, compiled: u64 = 0 };
+
+fn toyClockRun(tune: *const fn (*Engine(ToyClock)) void, seen: *[200]u64, ran: *ToyClockRan) !void {
     var s = AddressSpace.init(testing.allocator);
     defer s.deinit();
     try s.addRam("ram", 0x1000, 0x1000);
@@ -2692,7 +2718,7 @@ fn toyClockRun(tune: *const fn (*Engine(ToyClock)) void, seen: *[200]u64, traces
     _ = try e.run(700);
     try testing.expectEqual(200, log.n);
     seen.* = log.seen[0..200].*;
-    traces.* = e.stats.traces;
+    ran.* = .{ .traces = e.stats.traces, .trace_runs = e.stats.trace_runs, .compiled = if (e.jit) |j| j.blocks else 0 };
 }
 
 test "a device in a joined trace sees the clock its block began with, as the blocks run one by one do (PLAN.md M33 FT-12)" {
@@ -2715,9 +2741,9 @@ test "a device in a joined trace sees the clock its block began with, as the blo
         }
     };
     var want: [200]u64 = undefined;
-    var traces: u64 = 0;
-    try toyClockRun(Tune.blocks, &want, &traces);
-    try testing.expectEqual(0, traces);
+    var ran: ToyClockRan = .{};
+    try toyClockRun(Tune.blocks, &want, &ran);
+    try testing.expectEqual(0, ran.traces);
     // B begins after A's three instructions, in every turn of seven; a
     // machine without exact time has one clock a block.
     for (want, 0..) |c, i| try testing.expectEqual(7 * (i / 2) + 3, c);
@@ -2726,8 +2752,13 @@ test "a device in a joined trace sees the clock its block began with, as the blo
     // running at the call, counted. It was one less.
     for ([_]*const fn (*Engine(ToyClock)) void{ Tune.joined, Tune.joinedPlain, Tune.joinedJit }) |tune| {
         var got: [200]u64 = undefined;
-        try toyClockRun(tune, &got, &traces);
-        try testing.expect(traces > 0);
+        try toyClockRun(tune, &got, &ran);
+        // The traces were not only built: half and more of the hundred
+        // turns ran in one, and where machine code is asked for (and this
+        // host has it) code was compiled -- after one run, so the trace's.
+        try testing.expect(ran.traces > 0);
+        try testing.expect(ran.trace_runs >= 50);
+        if (tune == &Tune.joinedJit and ir.jit.supported) try testing.expect(ran.compiled > 0);
         try testing.expectEqualSlices(u64, &want, &got);
     }
 }

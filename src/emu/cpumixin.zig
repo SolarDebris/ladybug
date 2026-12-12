@@ -138,7 +138,17 @@ pub fn Mixin(comptime Cpu: type) type {
         pub fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
             _ = args;
             const self = from(ctx);
-            if (self.clock_hook) |h| h.boundary(h.ctx);
+            if (self.clock_hook) |h| {
+                h.boundary(h.ctx);
+                // Without exact time the core's own counters (a cycle
+                // CSR, CP0 Count, the generic timer) read the clock as
+                // `beforeBlock` last noted it: note it here as that does
+                // at a boundary the loop sees, or a read in a joined tail
+                // is the count as the trace's head began. With exact time
+                // each read brings the clock to its instruction itself
+                // (`syncClock`).
+                if (!self.exactTime()) self.last_retired = h.now.*;
+            }
             return 0;
         }
 

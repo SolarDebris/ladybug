@@ -107,12 +107,15 @@ pub fn concat(gpa: Allocator, head: *const Block, tail: *const Block, slot: u64,
     // have seen as this block's own, and so that code the head just wrote
     // or a stop a hook asked for ends the trace here. Touches no guest
     // state, so the optimiser need not write anything back around it.
-    // Needed only if something could have done either since the last
-    // such call (an access or a helper in the head after it) or could
-    // read the clock before the next (one in the tail): between blocks of
-    // nothing but arithmetic and branches there is nothing to tell.
+    // The engine also ends the trace here for a deadline that has come
+    // due: one a device armed when the trace reached it (a timer set from
+    // a write) is not one the engine saw as the trace began, and may fall
+    // at any boundary after. So: at every boundary once the trace has
+    // had an access or a helper anywhere before it, or has one in the
+    // tail (which could read the clock). A trace of nothing but
+    // arithmetic and branches has nothing to tell and arms nothing.
     if (clock_helper) |h| {
-        if (sinceSync(head, h) or touches(tail.insts.items, h))
+        if (touches(head.insts.items, h) or touches(tail.insts.items, h))
             try out.callHelper(h, .i32, null, &.{}, .{ .reads_globals = false, .writes_globals = false });
     }
     const inst_base = out.insts.items.len;
@@ -149,21 +152,6 @@ fn touches(insts: []const op.Inst, clock_helper: u64) bool {
         else => {},
     };
     return false;
-}
-
-/// `touches` for the head after its last clock sync (all of it if none).
-fn sinceSync(head: *const Block, clock_helper: u64) bool {
-    const insts = head.insts.items;
-    var from: usize = 0;
-    var i = insts.len;
-    while (i > 0) {
-        i -= 1;
-        if (insts[i].op == .call and insts[i].imm == clock_helper) {
-            from = i + 1;
-            break;
-        }
-    }
-    return touches(insts[from..], clock_helper);
 }
 
 fn mapTemp(map: []const TempRef, t: TempRef) TempRef {
@@ -307,10 +295,12 @@ test "a join tells the engine about the boundary only where something could noti
     var abca = try concat(gpa, &abc, &a, 0, clock);
     defer abca.deinit();
     try testing.expectEqual(2, syncs(&abca));
-    // ...and the next join, after that sync and pure arithmetic, is not.
+    // ...and so is every join after it, pure arithmetic or not: a device
+    // the trace reached may have armed a deadline that falls at any later
+    // boundary (PLAN.md M33 FT-12).
     var abcab = try concat(gpa, &abca, &b, 0, clock);
     defer abcab.deinit();
-    try testing.expectEqual(2, syncs(&abcab));
+    try testing.expectEqual(3, syncs(&abcab));
 }
 
 test "a compare-and-swap is an access a join tells the engine about (PLAN.md M32 BUG-2)" {
@@ -346,7 +336,11 @@ test "a compare-and-swap is an access a join tells the engine about (PLAN.md M32
     // And as the head: what it did is told before a tail of arithmetic.
     var ca = try concat(gpa, &c, &a, 0, clock);
     defer ca.deinit();
-    try testing.expect(sinceSync(&c, clock));
+    n = 0;
+    for (ca.insts.items) |inst| {
+        if (inst.op == .call and inst.imm == clock) n += 1;
+    }
+    try testing.expectEqual(1, n);
 }
 
 test "the optimiser sees across the join" {

@@ -590,8 +590,13 @@ def part_beacon(lb, work):
 # -- the heart rate pair ---------------------------------------------------------------
 
 HR_END = 4_000_000_000
-# An instant with member a at work (part_hr's last comparison).
+# An instant with member a at work (part_hr's last comparison). It is this
+# build of the Zephyr images' (firmware/build_radio.sh pins them); part_hr
+# checks that a is running there, so that a rebuild which moves the burst
+# fails the check rather than quietly comparing two quiet ends.
 HR_BUSY = 3_679_206_084
+# How long before HR_BUSY a second run ends, to see a's instructions since.
+HR_BUSY_BACK = 2_000
 NAME = b"Zephyr Heartrate Sensor"
 # samples/bluetooth/peripheral_hr/src/main.c's ad[] and sd[]: flags
 # (general discoverable, no BR/EDR), the HRS, BAS and DIS UUIDs; the name.
@@ -846,6 +851,17 @@ def part_hr(lb, work):
             ran = r3.returncode in (0, 1) and js3 is not None
             if check(ran, f"{tag}: runs to {HR_BUSY} ns (exit {r3.returncode}){'' if ran else ' ' + r3.stderr.decode()[-200:]}"):
                 ends.append(outputs(p, js3, d3, False))
+        # Member a is at work at HR_BUSY: a run that ends 2 us sooner has
+        # retired fewer instructions in it (asleep, it retires none).
+        r4, js4, _ = run_light(p, lb, work, "busyback", end=HR_BUSY - HR_BUSY_BACK)
+        if check(r4.returncode in (0, 1) and js4 is not None and len(ends) > 0, f"busyback: runs to {HR_BUSY - HR_BUSY_BACK} ns"):
+            def retired(js):
+                return next(m["emu"].get("instructions") for m in js["members"] if m["name"] == "a")
+
+            now, back = ends[0]["summary"]["members"][0]["retired"], retired(js4)
+            check(ends[0]["summary"]["members"][0]["name"] == "a" and now is not None and back is not None and now > back,
+                  f"member a is at work at {HR_BUSY} ns: {now} instructions retired, {back} at {HR_BUSY_BACK} ns before "
+                  f"(HR_BUSY is this build's; after a rebuild, an instant inside a burst of a's work)")
         if len(ends) == 2:
             diff = differ(ends[0], ends[1])
             check(not diff and "snapshot" in ends[0] and "snapshot" in ends[1],
