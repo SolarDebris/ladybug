@@ -37,6 +37,7 @@ const Session = session_mod.Session;
 const build_options = @import("build_options");
 const agent_json = @import("../frontend/agent_json.zig");
 const loader = @import("../core/loader.zig");
+const emu_space = @import("../emu/space.zig");
 
 /// One `"hle"` entry: a library and the functions it replaces (empty: every
 /// handler the library has whose function the image has a symbol for). A
@@ -350,6 +351,9 @@ pub const Hle = struct {
     live_abi: Abi = .{ .kind = .aapcs_m },
     live_ret: ?u64 = null,
     live_ret64: bool = false,
+    /// `call:jump(addr)`: where the handler leaves to instead of the
+    /// caller.
+    live_jump: ?u64 = null,
 
     pub fn create(gpa: Allocator, io: Io, s: *Session, core: *instrument.Core, err: *Io.Writer) Allocator.Error!*Hle {
         const self = try gpa.create(Hle);
@@ -489,6 +493,7 @@ pub const Hle = struct {
         self.live_abi = abi;
         self.live_ret = null;
         self.live_ret64 = false;
+        self.live_jump = null;
         defer {
             self.live = null;
             self.live_func = null;
@@ -522,10 +527,13 @@ pub const Hle = struct {
         // A number returned is the result, as call:ret(v).
         if (c.lua_isinteger(L, -1) != 0) self.live_ret = @bitCast(c.lua_tointegerx(L, -1, null));
         if (self.live_ret) |v| _ = if (self.live_ret64) abi.setRet64(cx, v) else abi.setRet(cx, v);
-        abi.doReturn(cx, ra);
+        // `call:jump`: the registers are the handler's (the arguments and
+        // the link register of the call it makes), and nothing returns.
+        const to = self.live_jump orelse ra;
+        if (self.live_jump) |t| cx.setPc(t) else abi.doReturn(cx, ra);
         if (self.s.trace_rec) |rec| {
             const idx: u32 = @intCast((@intFromPtr(f) - @intFromPtr(self.funcs.items.ptr)) / @sizeOf(Func));
-            rec.event(.{ .kind = .hle, .number = idx, .from = pc, .to = ra });
+            rec.event(.{ .kind = .hle, .number = idx, .from = pc, .to = to });
             var line: [256]u8 = undefined;
             var w = Io.Writer.fixed(&line);
             w.print("hle: {s}(", .{f.name}) catch {};
@@ -606,7 +614,7 @@ pub const Hle = struct {
         if (!lua.pushJsonArgs(L, lib.args_json)) c.lua_createtable(L, 0, 0);
         c.lua_setglobal(L, "args");
         // `call`: one table per library, its methods closures over it.
-        c.lua_createtable(L, 0, 16);
+        c.lua_createtable(L, 0, 24);
         const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
             .{ "arg", apiArg },
             .{ "ret", apiRet },
@@ -626,6 +634,9 @@ pub const Hle = struct {
             .{ "stop", apiStop },
             .{ "reg", apiReg },
             .{ "set_reg", apiSetReg },
+            .{ "jump", apiJump },
+            .{ "io_read", apiIoRead },
+            .{ "io_write", apiIoWrite },
         };
         for (methods) |m| {
             c.lua_pushlightuserdata(L, lib);
@@ -825,6 +836,53 @@ pub const Hle = struct {
         const lv = liveOf(L) orelse return 0;
         const n = lua.toSlice(L, 2) orelse return c.luaL_error(L, "call:set_reg(name, value)");
         if (!lv.cx.setReg(n, @bitCast(c.luaL_checkinteger(L, 3)))) return raise(L, "call:set_reg: no register '{s}'", .{n});
+        return 0;
+    }
+
+    /// `call:jump(addr)`: when the handler returns, the guest goes on at
+    /// `addr` and not at the caller -- with the registers as the handler
+    /// left them (`call:set_reg`), so with the arguments and the link
+    /// register set this is a call into the guest (docs/hle.md, "Calling
+    /// the guest"). `call:ret` is still applied first, if it was called.
+    fn apiJump(L0: ?*State) callconv(.c) c_int {
+        const L = L0.?;
+        const lv = liveOf(L) orelse return 0;
+        lv.h.live_jump = @bitCast(c.luaL_checkinteger(L, 2));
+        return 0;
+    }
+
+    fn ioSize(L: *State, what: []const u8) ?u8 {
+        const size = c.luaL_checkinteger(L, 3);
+        if (size != 1 and size != 2 and size != 4 and size != 8) {
+            _ = raise(L, "call:{s}: a size of 1, 2, 4 or 8, not {d}", .{ what, size });
+            return null;
+        }
+        return @intCast(size);
+    }
+
+    /// `call:io_read(addr, size)`: a load as the guest's own would be at
+    /// this instruction, devices included (a device's `read` runs: unlike
+    /// `call:read`, this has the access's side effects).
+    fn apiIoRead(L0: ?*State) callconv(.c) c_int {
+        const L = L0.?;
+        const lv = liveOf(L) orelse return 0;
+        const addr: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+        const size = ioSize(L, "io_read") orelse return 0;
+        const endian: std.builtin.Endian = if (lv.h.live_abi.big_endian) .big else .little;
+        const v = lv.h.s.sys.space.load(addr, size, endian) catch |e| return raise(L, "call:io_read: 0x{x}: {t}", .{ addr, e });
+        c.lua_pushinteger(L, @bitCast(v));
+        return 1;
+    }
+
+    /// `call:io_write(addr, size, value)`: a store as the guest's own.
+    fn apiIoWrite(L0: ?*State) callconv(.c) c_int {
+        const L = L0.?;
+        const lv = liveOf(L) orelse return 0;
+        const addr: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+        const size = ioSize(L, "io_write") orelse return 0;
+        const v: u64 = @bitCast(c.luaL_checkinteger(L, 4));
+        const endian: std.builtin.Endian = if (lv.h.live_abi.big_endian) .big else .little;
+        lv.h.s.sys.space.store(addr, size, endian, v & emu_space.sizeMask(size)) catch |e| return raise(L, "call:io_write: 0x{x}: {t}", .{ addr, e });
         return 0;
     }
 };
