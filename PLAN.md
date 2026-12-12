@@ -13127,6 +13127,13 @@ and are kept, so they have gaps.
   if configured); CCA's correlator thresholds; the slow ramp-up's times
   in 802.15.4 against anything (no firmware here uses them); two
   captures at once; a default HFCLK delay for scaffolded machines.
+  **The gate** (--only, Debug and ReleaseFast of this code, the
+  reference a ReleaseFast build of the base): unit every test passed;
+  fmt; corpus 128 of 128; trace 128 identical, 0 differ; snapshot 128
+  restore exactly; tracejoin 156 identical; library 71 passed; python
+  175 passed; io 7 of 7; fuzz-bus 23 of 23; link-uart, link-snap,
+  link-peer, link-radio (347 s) and link-154 (67 s) all passed; 0
+  failed, 0 skipped.
 
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
