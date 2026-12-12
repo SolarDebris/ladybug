@@ -10634,6 +10634,13 @@ and are kept, so they have gaps.
   merged beside them): 0 failed, 0 skipped, against cef8b7c's
   ReleaseFast; library 71, fuzz-solve 48, sym-p2im 47, python 174,
   link-snap and link-peer passed, every kernel fingerprint agreeing.
+  The full gate on fc5ec40 (stage 4's radio link and FT-2's leftovers
+  merged): 169 jobs, 0 failed, 0 skipped, wall 5717 s, against its own
+  ReleaseFast -- FT-2's new corpus run arch/a32/v5te/t_pcalign is a
+  change of behaviour (b9b103e's build runs through the unaligned PC);
+  a separate `trace` against b9b103e's ReleaseFast: 127 identical and
+  that one run differing, so no older trace moved. The corpus is 128
+  runs; link-radio passed (310 s), every kernel fingerprint agreeing.
 
   *Design (2026-12-10, for review).* **A linked set.** One process, one
   unchanged `Session` per member, and a coordinator (src/core/linkset.zig)
