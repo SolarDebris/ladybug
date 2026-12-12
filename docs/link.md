@@ -191,6 +191,36 @@ while its receiver is off (up to 256 frames, as QEMU queues them) and
 takes it when RXEN is set; a frame that finds no empty RX descriptor is
 dropped with the MAC's BUSY interrupt, as on the fork.
 
+**A Wi-Fi station as an end.** machines/esp32c3-wifi.json is an ESP32-C3
+whose ESP-IDF application uses Wi-Fi: Espressif's Wi-Fi libraries are
+replaced at their API by high-level handlers, and the station's frames --
+Ethernet II at that API -- leave and arrive by the packet port of
+plugins/lib/esp_wifi_port.lua, a `"wake"` end like open_eth's
+(docs/hle.md, "The ESP Wi-Fi stub"). Its end is `"esp:wifi"`; its
+address is by default machines/esp32c3-openeth.json's, 52:54:00:12:34:56,
+so two of these (or one of each) on a link need a `"mac"` of their own in
+the port's args:
+
+```json
+  "members": { "esp": { "machine": "machines/esp32c3-wifi.json", "image": "wifi/flash.bin" }, ... },
+  "links": [ { "kind": "ethernet", "ends": ["esp:wifi", "b:eth"], "pcap": "wire.pcap" } ]
+```
+
+The link is what an access point's wired side would carry, and its timing
+is an Ethernet link's, not a radio's: a frame leaves at the instruction
+of the `esp_wifi_internal_tx` that sent it and takes its wire time at the
+link's `rate`. A frame that arrives while the station is not connected is
+dropped at the port (counted, and in the link's pcap): a peer that speaks
+first -- the AN385 client's ARP request at power-on -- has to ask again.
+There is no QEMU pair to compare this with (the fork has no Wi-Fi); the
+gate's `link-wifi` check runs the AN385 client against the station
+(firmware/esp32c3/wifi: ESP-IDF's station example with openeth's
+servers), lays the exchange beside link-openeth's frame for frame, and
+cuts and restores the set mid-exchange and in the disconnection. The
+application is ESP-IDF's station example with a static address, those
+servers and a list of refused calls added, built with
+`CONFIG_ESP_TASK_WDT_INIT=n` (`firmware/build_esp32c3.sh wifi`).
+
 `"pcap"` (relative to the link file) writes every frame as it left, its
 departure in set time as a nanosecond pcap, in departure order.
 

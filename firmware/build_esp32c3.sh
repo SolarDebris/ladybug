@@ -10,6 +10,7 @@
 #   firmware/build_esp32c3.sh apps       only M23's crypto, uart_echo and fuzz
 #   firmware/build_esp32c3.sh fuzz       only M23 FZ-2's fuzz target app
 #   firmware/build_esp32c3.sh openeth    only M33 FT-12's Ethernet app (firmware/esp32c3/openeth)
+#   firmware/build_esp32c3.sh wifi       only M33 FT-12's Wi-Fi station app (firmware/esp32c3/wifi)
 #   firmware/build_esp32c3.sh --verify   check what is present
 #
 # Results (git-ignored):
@@ -21,6 +22,9 @@
 #   firmware/images/esp32c3/esp32c3-rom.bin         the ROM (a copy of QEMU's)
 #   firmware/images/esp32c3/openeth/flash.bin       M33 FT-12's Ethernet app
 #       (with openeth.elf and bootloader.elf; --verify asks for it)
+#   firmware/images/esp32c3/wifi/flash.bin          M33 FT-12's Wi-Fi station app
+#       (with wifi.elf, whose symbols plugins/hle/esp_wifi.lua replaces
+#       Espressif's Wi-Fi libraries by; --verify asks for it)
 #
 # Needs: a C compiler, meson, ninja, glib, pixman, libgcrypt and libslirp for
 # QEMU; git, cmake, ninja and python3 (with venv) for ESP-IDF. Everything is
@@ -66,6 +70,8 @@ ECHO_SHA=b47b70b03b856f227c456ef1a13cdb1405c7be9bb4c625c4f1ffbd80a58ec00e
 FUZZ_SHA=77f9790a0d41eaad2ef5321cda12cc554986bab465b0ce1d4655f9d63b93cc28
 # M33 FT-12's Ethernet app (build_openeth).
 OPENETH_SHA=6ee40901aa54f78b99bc23fb8c0753caaf04614bdc800edadbf49dda2006b4fb
+# M33 FT-12's Wi-Fi station app (build_wifi).
+WIFI_SHA=befd0e0c068d5e98a3a9a1e09c21d61a41566f1b203c7b6a75f9040da9029e4f
 
 say() { printf '==> %s\n' "$*"; }
 
@@ -254,6 +260,21 @@ build_openeth() {
     check "$OPENETH_SHA" "$DEST/openeth/flash.bin"
 }
 
+# M33 FT-12 stage 6, second half (PLAN.md): ESP-IDF's Wi-Fi station on
+# Espressif's own Wi-Fi, PHY and coexistence libraries (binary, three
+# submodules pinned by ESP-IDF's tag), lwIP with a static address, the TCP
+# echo and UDP pong of openeth (firmware/esp32c3/wifi). The image is an
+# ordinary one; ladybug replaces the libraries at their API
+# (plugins/hle/esp_wifi.lua, machines/esp32c3-wifi.json).
+build_wifi() {
+    git -C "$IDF_DIR" submodule update --quiet --init --depth 1 components/lwip/lwip \
+        components/esp_wifi/lib components/esp_phy/lib components/esp_coex/lib
+    build_project esp32c3 riscv32-esp-elf "$HERE/esp32c3/wifi" wifi "$DEST/wifi" \
+        CONFIG_ESP_TASK_WDT_INIT=n
+    write_efuse "$DEST/wifi/efuse.bin"
+    check "$WIFI_SHA" "$DEST/wifi/flash.bin"
+}
+
 # Sourced by build_esp32.sh for its functions; run, it does its own.
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
@@ -265,6 +286,7 @@ case "${1:-all}" in
         check "$ECHO_SHA" "$DEST/uart_echo/flash.bin"
         check "$FUZZ_SHA" "$DEST/fuzz/flash.bin"
         check "$OPENETH_SHA" "$DEST/openeth/flash.bin"
+        check "$WIFI_SHA" "$DEST/wifi/flash.bin"
         ;;
     qemu) build_qemu ;;
     idf) build_idf ;;
@@ -272,7 +294,8 @@ case "${1:-all}" in
     apps) build_apps ;;
     fuzz) build_fuzz ;;
     openeth) build_openeth ;;
-    all) build_qemu; build_idf; build_app; build_apps; build_openeth ;;
-    *) echo "usage: $0 [qemu|idf|app|apps|fuzz|openeth|--verify]" >&2; exit 2 ;;
+    wifi) build_wifi ;;
+    all) build_qemu; build_idf; build_app; build_apps; build_openeth; build_wifi ;;
+    *) echo "usage: $0 [qemu|idf|app|apps|fuzz|openeth|wifi|--verify]" >&2; exit 2 ;;
 esac
 say "done"

@@ -37,6 +37,7 @@ const Session = session_mod.Session;
 const build_options = @import("build_options");
 const agent_json = @import("../frontend/agent_json.zig");
 const loader = @import("../core/loader.zig");
+const emu_space = @import("../emu/space.zig");
 
 /// One `"hle"` entry: a library and the functions it replaces (empty: every
 /// handler the library has whose function the image has a symbol for). A
@@ -350,6 +351,9 @@ pub const Hle = struct {
     live_abi: Abi = .{ .kind = .aapcs_m },
     live_ret: ?u64 = null,
     live_ret64: bool = false,
+    /// `call:jump(addr)`: where the handler leaves to instead of the
+    /// caller.
+    live_jump: ?u64 = null,
 
     pub fn create(gpa: Allocator, io: Io, s: *Session, core: *instrument.Core, err: *Io.Writer) Allocator.Error!*Hle {
         const self = try gpa.create(Hle);
@@ -489,6 +493,7 @@ pub const Hle = struct {
         self.live_abi = abi;
         self.live_ret = null;
         self.live_ret64 = false;
+        self.live_jump = null;
         defer {
             self.live = null;
             self.live_func = null;
@@ -522,10 +527,13 @@ pub const Hle = struct {
         // A number returned is the result, as call:ret(v).
         if (c.lua_isinteger(L, -1) != 0) self.live_ret = @bitCast(c.lua_tointegerx(L, -1, null));
         if (self.live_ret) |v| _ = if (self.live_ret64) abi.setRet64(cx, v) else abi.setRet(cx, v);
-        abi.doReturn(cx, ra);
+        // `call:jump`: the registers are the handler's (the arguments and
+        // the link register of the call it makes), and nothing returns.
+        const to = self.live_jump orelse ra;
+        if (self.live_jump) |t| cx.setPc(t) else abi.doReturn(cx, ra);
         if (self.s.trace_rec) |rec| {
             const idx: u32 = @intCast((@intFromPtr(f) - @intFromPtr(self.funcs.items.ptr)) / @sizeOf(Func));
-            rec.event(.{ .kind = .hle, .number = idx, .from = pc, .to = ra });
+            rec.event(.{ .kind = .hle, .number = idx, .from = pc, .to = to });
             var line: [256]u8 = undefined;
             var w = Io.Writer.fixed(&line);
             w.print("hle: {s}(", .{f.name}) catch {};
@@ -606,7 +614,7 @@ pub const Hle = struct {
         if (!lua.pushJsonArgs(L, lib.args_json)) c.lua_createtable(L, 0, 0);
         c.lua_setglobal(L, "args");
         // `call`: one table per library, its methods closures over it.
-        c.lua_createtable(L, 0, 16);
+        c.lua_createtable(L, 0, 25);
         const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
             .{ "arg", apiArg },
             .{ "ret", apiRet },
@@ -626,6 +634,10 @@ pub const Hle = struct {
             .{ "stop", apiStop },
             .{ "reg", apiReg },
             .{ "set_reg", apiSetReg },
+            .{ "jump", apiJump },
+            .{ "io_read", apiIoRead },
+            .{ "io_write", apiIoWrite },
+            .{ "handled", apiHandled },
         };
         for (methods) |m| {
             c.lua_pushlightuserdata(L, lib);
@@ -827,6 +839,74 @@ pub const Hle = struct {
         if (!lv.cx.setReg(n, @bitCast(c.luaL_checkinteger(L, 3)))) return raise(L, "call:set_reg: no register '{s}'", .{n});
         return 0;
     }
+
+    /// `call:jump(addr)`: when the handler returns, the guest goes on at
+    /// `addr` and not at the caller -- with the registers as the handler
+    /// left them (`call:set_reg`), so with the arguments and the link
+    /// register set this is a call into the guest (docs/hle.md, "Calling
+    /// the guest"). `call:ret` is still applied first, if it was called.
+    fn apiJump(L0: ?*State) callconv(.c) c_int {
+        const L = L0.?;
+        const lv = liveOf(L) orelse return 0;
+        lv.h.live_jump = @bitCast(c.luaL_checkinteger(L, 2));
+        return 0;
+    }
+
+    fn ioSize(L: *State, what: []const u8) ?u8 {
+        const size = c.luaL_checkinteger(L, 3);
+        if (size != 1 and size != 2 and size != 4 and size != 8) {
+            _ = raise(L, "call:{s}: a size of 1, 2, 4 or 8, not {d}", .{ what, size });
+            return null;
+        }
+        return @intCast(size);
+    }
+
+    /// `call:io_read(addr, size)`: a load as the guest's own would be at
+    /// this instruction, devices included (a device's `read` runs: unlike
+    /// `call:read`, this has the access's side effects).
+    fn apiIoRead(L0: ?*State) callconv(.c) c_int {
+        const L = L0.?;
+        const lv = liveOf(L) orelse return 0;
+        const addr: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+        const size = ioSize(L, "io_read") orelse return 0;
+        const endian: std.builtin.Endian = if (lv.h.live_abi.big_endian) .big else .little;
+        // The access is this instruction's: the MMIO log and report, an
+        // access hook and a watchpoint see it from the replaced function's
+        // entry, not from address 0.
+        const v = lv.h.s.sys.space.access(.read, addr, size, 0, .{ .endian = endian, .pc = lv.cx.pc }) catch |e| return raise(L, "call:io_read: 0x{x}: {t}", .{ addr, e });
+        c.lua_pushinteger(L, @bitCast(v));
+        return 1;
+    }
+
+    /// `call:io_write(addr, size, value)`: a store as the guest's own.
+    fn apiIoWrite(L0: ?*State) callconv(.c) c_int {
+        const L = L0.?;
+        const lv = liveOf(L) orelse return 0;
+        const addr: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+        const size = ioSize(L, "io_write") orelse return 0;
+        const v: u64 = @bitCast(c.luaL_checkinteger(L, 4));
+        const endian: std.builtin.Endian = if (lv.h.live_abi.big_endian) .big else .little;
+        _ = lv.h.s.sys.space.access(.write, addr, size, v & emu_space.sizeMask(size), .{ .endian = endian, .pc = lv.cx.pc }) catch |e| return raise(L, "call:io_write: 0x{x}: {t}", .{ addr, e });
+        return 0;
+    }
+
+    /// `call:handled(addr)`: is a handler installed at `addr` (any
+    /// library's)? For a library whose handlers hand one another to the
+    /// guest by address -- a task's body, an interrupt's handler -- and
+    /// must not find the function it replaced there instead.
+    fn apiHandled(L0: ?*State) callconv(.c) c_int {
+        const L = L0.?;
+        const h = libOf(L).hle;
+        var addr: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+        // As addFunc: the Thumb bit (and MIPS16's) is not the address.
+        if (std.mem.startsWith(u8, h.s.traceArch().arch, "arm") or std.mem.eql(u8, h.s.traceArch().arch, "mips32")) addr &= ~@as(u64, 1);
+        var found = false;
+        for (h.funcs.items) |f| {
+            if (f.addr == addr) found = true;
+        }
+        c.lua_pushboolean(L, @intFromBool(found));
+        return 1;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -983,4 +1063,100 @@ test "Xtensa: windowed (before ENTRY, through PS.CALLINC) and call0" {
     _ = cx.setReg("efer", 0x500);
     try testing.expectEqual(Abi.Kind.sysv64, Abi.detect("x86", "x86_64", null, &cx).?.kind);
     try testing.expect(Abi.detect("sparc", "sparc", null, &cx) == null);
+}
+
+test "call:jump calls into the guest and comes back to the hook; call:io_read and io_write reach a device (M33 FT-12)" {
+    // 0x100 bl 0x110        ; main calls F
+    // 0x104 b .
+    // 0x110 b .             ; F, replaced: its body never runs
+    // 0x120 adds r0, #1     ; G
+    // 0x122 bx lr
+    // F's handler calls G(5) -- the arguments and lr set, lr at F's own
+    // entry -- and is run again when G returns there (ra == pc); it then
+    // writes the result to plugins/lib/esp_wifi_port.lua's MODE register,
+    // reads it back through the bus and returns that plus 100 to main.
+    // An access hook sees both from F's entry; call:handled knows F.
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var flash: [0x200]u8 = @splat(0);
+    std.mem.writeInt(u32, flash[0..4], 0x2000_1000, .little);
+    std.mem.writeInt(u32, flash[4..8], 0x101, .little);
+    for ([_]struct { usize, u16 }{ .{ 0x100, 0xf000 }, .{ 0x102, 0xf806 }, .{ 0x104, 0xe7fe }, .{ 0x110, 0xe7fe }, .{ 0x120, 0x3001 }, .{ 0x122, 0x4770 } }) |w|
+        std.mem.writeInt(u16, flash[w[0]..][0..2], w[1], .little);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fw.bin", .data = &flash });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib.lua", .data =
+        \\local PORT, SAVE = 0x40000000, 0x20000100
+        \\handler("f", function(call)
+        \\  if call.ra ~= call.pc then
+        \\    call:set_u32(SAVE, call:reg("lr"))
+        \\    call:set_reg("r0", 5)
+        \\    call:set_reg("lr", call.pc | 1)
+        \\    call:jump(0x120)
+        \\  else
+        \\    assert(call:handled(0x110) and call:handled(0x111) and not call:handled(0x120))
+        \\    call:io_write(PORT + 0x10, 4, call:arg(1))
+        \\    call:set_reg("r0", call:io_read(PORT + 0x10, 4) + 100)
+        \\    call:jump(call:u32(SAVE) & ~1)
+        \\  end
+        \\end)
+    });
+    const img_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/fw.bin", .{tmp.sub_path});
+    defer gpa.free(img_path);
+    const lib_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/lib.lua", .{tmp.sub_path});
+    defer gpa.free(lib_path);
+    const machine = try std.fmt.allocPrint(gpa,
+        \\{{ "name": "t", "arch": "armv7m", "cpu": "cortex-m3",
+        \\  "memory": [ {{ "name": "flash", "kind": "rom", "base": "0x0", "size": "0x10000" }},
+        \\              {{ "name": "ram", "kind": "ram", "base": "0x20000000", "size": "0x10000" }} ],
+        \\  "peripherals": [ {{ "name": "wifi", "plugin": "{s}/plugins/lib/esp_wifi_port.lua", "model": "wifi_port",
+        \\                     "base": "0x40000000", "size": "0x1000", "irq": 5, "args": {{ "poll": 0 }} }} ],
+        \\  "flash": "flash", "vector_table": "0x0" }}
+    , .{build_options.src_root});
+    defer gpa.free(machine);
+    var d = session_mod.Diagnostic{};
+    const s = Session.create(gpa, testing.io, .{ .machine_path = "hle.json", .machine_text = machine, .image_path = img_path }, &d) catch |e| {
+        std.debug.print("session: {s}\n", .{d.message()});
+        return e;
+    };
+    defer s.destroy();
+    try testing.expect(s.boot() == null);
+    var core = instrument.Core.init(gpa, s);
+    defer core.deinit();
+    var err_buf: [512]u8 = undefined;
+    var err = Io.Writer.fixed(&err_buf);
+    const h = try Hle.create(gpa, testing.io, s, &core, &err);
+    defer h.destroy();
+    h.add(.{ .library = lib_path, .functions = &.{"0x110=f"} }, ".") catch |e| {
+        std.debug.print("hle: {s}\n", .{err.buffered()});
+        return e;
+    };
+    try h.install();
+    try core.attach();
+    // Every access to the port's MODE register, and where it came from.
+    const Seen = struct {
+        var pcs: [4]u64 = undefined;
+        var n: usize = 0;
+        fn f(_: ?*anyopaque, a: emu_space.Access) ?u64 {
+            if (a.phase == .before and n < pcs.len) {
+                pcs[n] = a.pc;
+                n += 1;
+            }
+            return null;
+        }
+    };
+    Seen.n = 0;
+    try s.sys.space.addHook(.{ .func = Seen.f, .lo = 0x4000_0010, .hi = 0x4000_0014, .ranged = true });
+    _ = try s.run(6);
+    // The write and the read, both from F's entry (not from address 0).
+    try testing.expectEqualSlices(u64, &.{ 0x110, 0x110 }, Seen.pcs[0..Seen.n]);
+    const cx = instrument.Ctx{ .s = s, .core = &core, .pc = 0 };
+    try testing.expectEqual(@as(u64, 106), cx.reg("r0").?);
+    try testing.expectEqual(@as(u64, 0x104), s.programCounter() & ~@as(u64, 1));
+    // Entered twice: the call, and G's return.
+    try testing.expectEqual(@as(u64, 2), h.funcs.items[0].calls);
+    // The store reached the device, not memory behind it.
+    try testing.expectEqual(@as(u64, 6), try s.sys.space.load(0x4000_0010, 4, .little));
+    try testing.expectEqual(@as(u64, 0x6966_6957), try s.sys.space.load(0x4000_0000, 4, .little));
+    try testing.expect(!h.failed);
 }
