@@ -501,7 +501,8 @@ pub const radio = struct {
 
     /// `whitened`: S0 to the CRC were whitened by the sender (flags bit
     /// 0). `address`, `preamble`: their bytes on air (flags bits 1-3 and
-    /// 4-7; 0: the mode's BLE lengths, 4 and 1 or 2).
+    /// 4-7; 0: the mode's own lengths -- BLE's 4 and 1 or 2, IEEE
+    /// 802.15.4's SFD and four bytes of preamble).
     pub const Header = struct {
         mhz: u16,
         mode: Mode,
@@ -541,8 +542,9 @@ pub const radio = struct {
     /// From the first preamble bit to the last address bit: when a
     /// receiver's ADDRESS can first be.
     pub fn syncNs(h: Header) u64 {
-        const pre: u64 = if (h.preamble != 0) h.preamble else if (byteNs(h.mode) == 4_000) 2 else 1;
-        const addr: u64 = if (h.address != 0) h.address else 4;
+        const ieee = h.mode == .ieee802154;
+        const pre: u64 = if (h.preamble != 0) h.preamble else if (ieee) 4 else if (byteNs(h.mode) == 4_000) 2 else 1;
+        const addr: u64 = if (h.address != 0) h.address else if (ieee) 1 else 4;
         return (pre + addr) * byteNs(h.mode);
     }
 
@@ -2522,6 +2524,9 @@ test "a radio link's IEEE 802.15.4 frame arrives 24 us after its first bit; \"pc
     const f = testRadioFrame(&b, 2480, 4 | flags, 2500, &air);
     try testing.expectEqual(@as(u64, 32_000), radio.byteNs(.ieee802154));
     try testing.expectEqual(@as(u64, 160_000), radio.syncNs(radio.header(f).?));
+    // Flags 0 are the mode's own lengths: the same frame.
+    var b0: [64]u8 = undefined;
+    try testing.expectEqual(@as(u64, 160_000), radio.syncNs(radio.header(testRadioFrame(&b0, 2480, 4, 2500, &air)).?));
     try h.link.depart(&h.ends[0], 100_000, f);
     try testing.expectEqual(@as(u64, 100_000), h.link.wire.items[0].leave);
     // Not at the SFD's end, 260 us: at the first bit and 24 us.

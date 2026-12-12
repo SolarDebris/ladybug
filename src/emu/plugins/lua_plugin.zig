@@ -6433,11 +6433,17 @@ const Radio154 = struct {
     const notice = 24 * us;
 
     fn init(b: *RadioBench) !void {
+        return initArgs(b, "{ \"rssi\": 40 }");
+    }
+
+    /// With the first radio's arguments as given.
+    fn initArgs(b: *RadioBench, comptime args: []const u8) !void {
         b.* = .{ .ts = try TestSys.init(
             \\{ "arch": "armv7m", "cpu": "cortex-m4",
             \\  "memory": [ { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "4K" } ],
             \\  "peripherals": [
-            \\    { "name": "radio", "plugin": "lib-nrf", "model": "radio", "base": "0x40001000", "size": "0x1000", "irq": 1, "net": {}, "args": { "rssi": 40 } },
+            \\    { "name": "radio", "plugin": "lib-nrf", "model": "radio", "base": "0x40001000", "size": "0x1000", "irq": 1, "net": {}, "args":
+        ++ " " ++ args ++ " },\n" ++
             \\    { "name": "radio2", "plugin": "lib-nrf", "model": "radio", "base": "0x40041000", "size": "0x1000", "irq": 3, "net": {}, "args": { "rssi": 40 } },
             \\    { "name": "timer0", "plugin": "lib-nrf", "model": "timer_exact", "base": "0x40008000", "size": "0x1000", "irq": 8 },
             \\    { "name": "ppi", "plugin": "lib-nrf", "model": "ppi", "base": "0x4001f000", "size": "0x1000" },
@@ -6462,7 +6468,7 @@ const Radio154 = struct {
         try b.ts.store(r + 0x534, 0x202); // CRCCNF: two bytes, from the PSDU
         try b.ts.store(r + 0x538, 0x11021);
         try b.ts.store(r + 0x53c, 0);
-        try b.ts.store(r + 0x66c, 0x022d_2c00); // CCACTRL: energy, over -49 dBm
+        try b.ts.store(r + 0x66c, 0x022d_2c00); // CCACTRL: energy, CCAEDTHRES 44: over -48 dBm on an nRF52840
     }
 
     /// The FCS, written apart from the model's: the ITU-T CRC-16 as
@@ -6600,7 +6606,8 @@ test "nrf radio, IEEE 802.15.4: a reception -- SYNC, ADDRESS and FRAMESTART 22 u
         b.at(addr + 72 * 256);
         try testing.expectEqual(1, try ts.load(r + 0x128));
         // PAYLOAD at the PSDU's last bit before the FCS, CRCOK and END
-        // two bytes on; the LQI after the PSDU in RAM: -40 dBm + 93.
+        // two bytes on; the LQI after the PSDU in RAM: -40 dBm + 92 (the
+        // nRF52840's ED_RSSIOFFS).
         b.at(addr + (1 + body.len) * Radio154.byte);
         try testing.expectEqual(1, try ts.load(r + 0x108));
         try testing.expectEqual(0, try ts.load(r + 0x10c));
@@ -6611,7 +6618,7 @@ test "nrf radio, IEEE 802.15.4: a reception -- SYNC, ADDRESS and FRAMESTART 22 u
         try testing.expectEqual(1, try ts.load(r + 0x400)); // CRCSTATUS
         try testing.expectEqual(2, try ts.load(r + 0x550)); // RXIDLE
         try ts.sys.space.readBytes(0x2000_0200, &ram);
-        try testing.expectEqualSlices(u8, &([_]u8{14} ++ body ++ [_]u8{53}), &ram);
+        try testing.expectEqualSlices(u8, &([_]u8{14} ++ body ++ [_]u8{52}), &ram);
         if (round == 0) {
             // (The PHR and the first two bytes were in RAM before the save.)
             try ts.sys.space.writeBytes(0x2000_0203, &([_]u8{0} ** 11));
@@ -6774,7 +6781,7 @@ test "nrf radio, IEEE 802.15.4: CCA is 128 us of four samples against the frames
         b.at(t + into + air);
     }
     // A frame under way when the CCA starts is found; with the threshold
-    // above its level (CCAEDTHRES 60: -33 dBm) it is not; nor on another
+    // above its level (CCAEDTHRES 60: -32 dBm) it is not; nor on another
     // frequency.
     for (0..3) |k| {
         try clear(ts, r);
@@ -6835,7 +6842,7 @@ test "nrf radio, IEEE 802.15.4: CCA is 128 us of four samples against the frames
     try testing.expectEqual(0, try ts.load(r + 0x144));
     try testing.expectEqual(0, try ts.load(r + 0x148));
     // ED over EDCNT + 1 rounds of 128 us: EDSAMPLE is the highest level
-    // seen, in the hardware's unit (dBm + 93), and nothing on air is 0.
+    // seen, in the hardware's unit (dBm + 92), and nothing on air is 0.
     // Saved in the middle, the end comes after a restore too.
     try clear(ts, r);
     t = 1_200_000;
@@ -6851,7 +6858,7 @@ test "nrf radio, IEEE 802.15.4: CCA is 128 us of four samples against the frames
         try testing.expectEqual(0, try ts.load(r + 0x13c));
         b.at(t + 2 * cca);
         try testing.expectEqual(1, try ts.load(r + 0x13c)); // EDEND
-        try testing.expectEqual(53, try ts.load(r + 0x668));
+        try testing.expectEqual(52, try ts.load(r + 0x668));
         if (round == 0) {
             try ts.sys.restoreDevices(&snap);
             try testing.expectEqual(0, try ts.load(r + 0x13c));
@@ -6896,7 +6903,8 @@ test "nrf radio, IEEE 802.15.4: CCA is 128 us of four samples against the frames
         b.at(t + 60_000);
     }
     // What is on air stays there while the radio is powered off and on
-    // (nrf_802154 does that before an operation): the CCA after finds it.
+    // (nrf_802154 does that when it enables its transceiver): the CCA
+    // after finds it.
     try clear(ts, r);
     t = 1_700_000;
     try Radio154.hear(&b, 0, t - 2000, f);
@@ -6997,6 +7005,202 @@ test "nrf clock: with hfclk_delay HFCLKSTARTED comes that many instructions afte
     ts.clock = 100_000;
     ts.sys.serviceTimers(ts.clock);
     try testing.expectEqual(0, try ts.load(0x4000_0100));
+}
+
+test "nrf radio, IEEE 802.15.4: CCAMODE CarrierAndEd, CarrierOrEd and EdModeTest1, ED on a BLE frame's energy, CCACTRL as CCASTART read it, the other chips' level offset; what is refused or ignored says so (M33 FT-12 stage 5, proofreading)" {
+    var b: RadioBench = undefined;
+    try Radio154.initArgs(&b, "{ \"rssi\": 40, \"ed_rssioffs\": 93 }");
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = RadioBench.radio[0];
+    const r2 = RadioBench.radio[1];
+    const cca = 128 * 64;
+    const body = [_]u8{ 0x41, 0xd8, 1, 2, 3 };
+    var fb: [64]u8 = undefined;
+    const f = Radio154.frame(&fb, &body);
+    const air = Radio154.airTicks(&body);
+    const ble = [_]u8{ 0xb0, 0x09, 0, 0 } ++ [_]u8{0} ** 8 ++ [_]u8{ 0xd6, 0xbe, 0x89, 0x8e } ++ [_]u8{0x55} ** 16;
+    for ([_]u64{ r, r2 }) |x| {
+        try ts.store(x + 0x004, 1);
+    }
+    b.at(40 * 64);
+    // On the second radio (the nRF52840's offset, 92), each: CCAMODE, the
+    // threshold, what is on air (0 a BLE frame, 1 an 802.15.4 one), busy.
+    // -40 dBm is over CCAEDTHRES 44 (-48 dBm) and under 60 (-32 dBm).
+    const cases = [_]struct { mode: u32, thres: u32, carrier: bool, busy: bool }{
+        .{ .mode = 2, .thres = 44, .carrier = false, .busy = false }, // energy and no carrier
+        .{ .mode = 2, .thres = 44, .carrier = true, .busy = true },
+        .{ .mode = 2, .thres = 60, .carrier = true, .busy = false }, // a carrier under the threshold
+        .{ .mode = 3, .thres = 44, .carrier = false, .busy = true }, // energy is enough
+        .{ .mode = 3, .thres = 60, .carrier = true, .busy = true }, // so is a carrier
+        .{ .mode = 3, .thres = 60, .carrier = false, .busy = false },
+        .{ .mode = 4, .thres = 44, .carrier = false, .busy = true },
+        .{ .mode = 4, .thres = 60, .carrier = true, .busy = false },
+    };
+    var t: u64 = 100_000;
+    for (cases) |case| {
+        for ([_]u64{ 0x144, 0x148 }) |e| try ts.store(r2 + e, 0);
+        try ts.store(r2 + 0x66c, (case.thres << 8) | case.mode);
+        if (case.carrier) try Radio154.hear(&b, 1, t - 3000, f) else try b.arrive(1, t - 1000, &ble);
+        b.at(t);
+        try ts.store(r2 + 0x02c, 1);
+        // EdModeTest1 ends where it finds energy over the threshold: here
+        // at its first sample.
+        if (case.mode == 4 and case.busy) {
+            b.at(t + 1);
+            try testing.expectEqual(1, try ts.load(r2 + 0x148));
+        }
+        b.at(t + cca);
+        try testing.expectEqual(@as(u64, @intFromBool(case.busy)), try ts.load(r2 + 0x148));
+        try testing.expectEqual(@as(u64, @intFromBool(!case.busy)), try ts.load(r2 + 0x144));
+        t += 100_000;
+        b.at(t - 20_000);
+    }
+    // CCACTRL is read at CCASTART: the threshold raised while the
+    // assessment runs changes the next one, not this.
+    try ts.store(r2 + 0x148, 0);
+    try ts.store(r2 + 0x66c, 44 << 8);
+    try Radio154.hear(&b, 1, t - 3000, f);
+    b.at(t);
+    try ts.store(r2 + 0x02c, 1);
+    b.at(t + 1000);
+    try ts.store(r2 + 0x66c, 60 << 8);
+    b.at(t + cca);
+    try testing.expectEqual(1, try ts.load(r2 + 0x148));
+    t += 100_000;
+    b.at(t - 20_000);
+    // ED on a BLE frame's energy: the level, on each chip's scale -- 52
+    // on the nRF52840 (the default), 53 where args.ed_rssioffs is the
+    // nRF52833's 93. And the threshold with it: CCAEDTHRES 53 is -40 dBm
+    // at 93 (busy at -40) and -39 at 92 (idle).
+    for ([_]u64{ r, r2 }) |x| {
+        try ts.store(x + 0x13c, 0);
+        try ts.store(x + 0x664, 0);
+    }
+    try b.arrive(0, t - 1000, &ble);
+    try b.arrive(1, t - 1000, &ble);
+    b.at(t);
+    try ts.store(r + 0x024, 1);
+    try ts.store(r2 + 0x024, 1);
+    b.at(t + cca);
+    try testing.expectEqual(53, try ts.load(r + 0x668));
+    try testing.expectEqual(52, try ts.load(r2 + 0x668));
+    t += 100_000;
+    b.at(t - 20_000);
+    for ([_]u64{ r, r2 }) |x| {
+        try ts.store(x + 0x66c, 53 << 8);
+    }
+    try Radio154.hear(&b, 0, t - 3000, f);
+    try Radio154.hear(&b, 1, t - 3000, f);
+    b.at(t);
+    try ts.store(r + 0x02c, 1);
+    try ts.store(r2 + 0x02c, 1);
+    b.at(t + cca);
+    try testing.expectEqual(1, try ts.load(r + 0x148));
+    try testing.expectEqual(1, try ts.load(r2 + 0x144));
+    t += 100_000;
+    b.at(t - 20_000);
+    // CCASTART and EDSTART in RX (after START) do nothing, and the log
+    // says so, once.
+    try testing.expect(std.mem.indexOf(u8, ts.log.buffered(), "ignored") == null);
+    try ts.store(r2 + 0x144, 0);
+    try ts.store(r2 + 0x148, 0);
+    try ts.store(r2 + 0x13c, 0);
+    try ts.store(r2 + 0x008, 1); // START
+    try testing.expectEqual(3, try ts.load(r2 + 0x550));
+    try ts.store(r2 + 0x02c, 1);
+    try ts.store(r2 + 0x024, 1);
+    b.at(t + 2 * cca);
+    try testing.expectEqual(0, try ts.load(r2 + 0x144));
+    try testing.expectEqual(0, try ts.load(r2 + 0x148));
+    try testing.expectEqual(0, try ts.load(r2 + 0x13c));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, ts.log.buffered(), "ignored"));
+    try testing.expect(std.mem.indexOf(u8, ts.log.buffered(), "radio: CCASTART in state 3: ignored (it measures in RxIdle only)") != null);
+    // A CCAMODE the part does not have: an error, not energy detection.
+    try ts.store(r + 0x66c, (44 << 8) | 5);
+    try testing.expectError(error.PluginError, ts.store(r + 0x02c, 1));
+    _ = air;
+}
+
+test "nrf radio, IEEE 802.15.4: a frame whose header gives no lengths is the mode's own (four bytes of preamble, the SFD); a frame the link gave before the radio was powered off and on is taken at its SFD; args.log says what the air does not show (M33 FT-12 stage 5, proofreading)" {
+    var b: RadioBench = undefined;
+    try Radio154.initArgs(&b, "{ \"rssi\": 40, \"log\": \"x\" }");
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = RadioBench.radio[0];
+    const body = [_]u8{ 0x41, 0xd8, 0xe9, 0xcd, 0xab, 0xff, 0xff, 1, 2, 3 };
+    var fb: [64]u8 = undefined;
+    const f = Radio154.frame(&fb, &body);
+    const end = Radio154.sync + (1 + body.len + 2) * Radio154.byte;
+    try ts.store(r + 0x200, 1 << 19); // RXREADY_START
+    try ts.store(r + 0x004, 1);
+    b.at(40 * 64);
+    // Flags 0, as a scripted peer may send it.
+    f[3] = 0;
+    var a0: u64 = 20_000;
+    try Radio154.hear(&b, 0, a0, f);
+    b.at(a0 + end);
+    try testing.expectEqual(1, try ts.load(r + 0x130)); // CRCOK
+    try testing.expectEqual(1, try ts.load(r + 0x10c));
+    // Powered off and on 30 us after a frame's first bit (the link gave it
+    // at 24), in RX again 40 us later: by 104 us, and the frame is taken.
+    f[3] = 0x42;
+    a0 = 200_000;
+    b.at(a0 - 1000);
+    try Radio154.hear(&b, 0, a0, f);
+    b.at(a0 + 30 * 64);
+    try ts.store(r + 0xffc, 0);
+    try ts.store(r + 0xffc, 1);
+    try Radio154.config(&b, 0);
+    try ts.store(r + 0x200, 1 << 19);
+    try ts.store(r + 0x004, 1);
+    b.at(a0 + end);
+    try testing.expectEqual(1, try ts.load(r + 0x130));
+    var ram: [14]u8 = undefined;
+    try ts.sys.space.readBytes(0x2000_0100, &ram);
+    try testing.expectEqualSlices(u8, &([_]u8{12} ++ body ++ [_]u8{52}), ram[0..12]);
+    // One that comes while the radio is not listening is missed; a CCA
+    // and a TXEN are on the log too, with their ticks.
+    try ts.store(r + 0x200, 0);
+    try ts.store(r + 0x00c, 1); // STOP: RXIDLE
+    a0 = 400_000;
+    b.at(a0 - 1000);
+    try Radio154.hear(&b, 0, a0, f);
+    b.at(a0 + end);
+    b.at(600_000);
+    try ts.store(r + 0x02c, 1);
+    b.at(600_000 + 128 * 64);
+    try ts.store(r + 0x000, 1);
+    try testing.expectEqualStrings(
+        \\[radio] radio x sfd 20000 taken
+        \\[radio] radio x sfd 200000 taken
+        \\[radio] radio x sfd 400000 missed
+        \\[radio] radio x cca 600000 608192 idle
+        \\[radio] radio x txen 608192
+        \\
+    , ts.log.buffered());
+}
+
+test "nrf clock: a reset while the crystal starts leaves no start pending -- the next HFCLKSTART has its delay and its event (M33 FT-12 stage 5, proofreading)" {
+    const ts = try TestSys.init(
+        \\{ "arch": "armv7m", "cpu": "cortex-m4", "memory": [],
+        \\  "peripherals": [
+        \\    { "name": "clock", "plugin": "lib-nrf", "model": "clock", "base": "0x40000000", "size": "0x1000", "irq": 0, "args": { "hfclk_delay": 23040 } } ] }
+    , &.{shippedPlugin("lib/nrf.lua")});
+    defer ts.deinit();
+    ts.clock = 1000;
+    try ts.store(0x4000_0000, 1); // HFCLKSTART
+    ts.clock = 5000;
+    ts.sys.reset(.warm);
+    ts.clock = 50_000;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(0, try ts.load(0x4000_0100));
+    try ts.store(0x4000_0000, 1);
+    try testing.expectEqual(50_000 + 23040, ts.sys.nextDeadline().?);
+    ts.clock = 50_000 + 23040;
+    ts.sys.serviceTimers(ts.clock);
+    try testing.expectEqual(1, try ts.load(0x4000_0100));
+    try testing.expectEqual(0x10001, try ts.load(0x4000_040c));
 }
 
 test "Lua: static and shadowed registers are answered by the host, and snapshotted" {

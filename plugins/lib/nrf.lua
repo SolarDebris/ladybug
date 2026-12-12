@@ -311,6 +311,9 @@ local common = {}
 function common.reset(self, dev, kind)
   for i = 0, NREGS - 1 do self.regs[i] = 0 end
   self.running=false; self.last=0; self.prev=0; self.rx_started=false
+  -- (A reset clears the device's timers: a crystal that was starting is
+  -- not, and the next HFCLKSTART begins its delay again.)
+  if self.hf_delay then self.hf_due = 0 end
   if self.kind == "uart" then setR(self,0x524,0x04000000); self.crx_armed = false; uart_rx_keep(self, dev) end
   -- The host keeps shadows across a reset: zero the shadowed EVENTS/CC too,
   -- or timer_pull_cc would read the old CC values back.
@@ -1332,9 +1335,12 @@ end
 -- the PHR (LENGTH, PCNF0.LFLEN 8: the PSDU's bytes, with the FCS when
 -- PCNF0.CRCINC), the PSDU, of which the last two bytes are the CRC as
 -- CRCCNF says (the ITU-T polynomial, from 0, over the PSDU: CRCCNF.
--- SKIPADDR 2); not whitened. Events: a transmitter's FRAMESTART when the
--- PHR is out and a receiver's a chain after the PHR, with ADDRESS (and
--- SYNC, which only this mode's receptions raise); BCMATCH counted from
+-- SKIPADDR 2); not whitened. Events: FRAMESTART with ADDRESS -- a
+-- transmitter's when the SFD is out, a receiver's a chain after the SFD's
+-- last bit, where its SYNC is too (which only this mode's receptions
+-- raise): NHW_RADIO.c's, whose note 22 says the hardware seems to give a
+-- receiver's FRAMESTART at the PHR's end, 32 us later (see "Leaves out");
+-- BCMATCH counted from
 -- there, and again where a handler moves BCC on while the counter runs
 -- (the driver reads the frame control field, then the addresses); a
 -- received PSDU is followed in RAM by its LQI, as the hardware puts it in
@@ -1369,7 +1375,11 @@ end
 -- MHRMATCH event), CCACTRL.CCACORRTHRES and CCACORRCNT (a carrier is a
 -- frame of the mode on the frequency, however strong), the slow ramp-up's
 -- times (taken as the fast one's plus 90 us; nothing run against them),
--- a frame's LQI by its quality (all are args.rssi's).
+-- a frame's LQI by its quality (all are args.rssi's); a receiver's
+-- FRAMESTART at the PHR's end (it is at the SFD's, with ADDRESS, as the
+-- reference model's: what FRAMESTART_BCSTART counts from on the part was
+-- not established, and nrf_802154 starts the counter from ADDRESS);
+-- CCASTART and EDSTART outside RxIdle (ignored, logged once).
 -- Where this is not nrf_hw_models (M33 FT-12, the second proofreading):
 -- the ramp-up at 2 Mb/s while the hardware's TIFS is in use is Zephyr's
 -- measured 144.9 and 144.8 us (radio_nrf52840.h), NHW_RADIO_timings.c
@@ -1402,11 +1412,26 @@ local RD_NOTICE = 24000
 -- not begin more than this before one heard earlier.
 local RD_SYNCMAX = 64000
 local RD_SYMBOL = 16000                     -- an 802.15.4 symbol
-local RD_EDOFFS = 93                        -- ED and LQI: dBm + 93 (NHW_RADIO_ED_RSSIOFFS)
+-- ED, the LQI and CCACTRL.CCAEDTHRES are dBm + this (the Product
+-- Specification's ED_RSSIOFFS, negated): 92 on the nRF52840, 52832 and
+-- 52820, 93 on the nRF52833 and 5340 -- hal_nordic's
+-- nrf_802154_nrfx_addons.h, which is what the firmware converts with;
+-- nrf_hw_models' nrf52_bsim is a 52833. args.ed_rssioffs says another.
+local RD_EDOFFS = 92
 
 function xd.new(dev, args)
   -- Without a packet port the calls are errors: ask once.
-  return { ev = {}, rssi = math.tointeger(args.rssi) or 50, has_port = pcall(dev.net_recv, dev) }
+  local self = { ev = {}, rssi = math.tointeger(args.rssi) or 50, has_port = pcall(dev.net_recv, dev) }
+  -- Only when asked for: a default machine's state has neither field.
+  local offs = math.tointeger(args.ed_rssioffs)
+  if offs and offs ~= RD_EDOFFS then self.edoffs = offs end
+  -- args.log (a name): a line on the log for each clear channel
+  -- assessment and energy detection (its first and last tick and what it
+  -- found), each TXEN, and each IEEE 802.15.4 frame on the frequency at
+  -- its SFD (taken or not): what the air does not show
+  -- (tests/firmware/link_154_check.py reads them).
+  if type(args.log) == "string" and args.log ~= "" then self.logtag = args.log end
+  return self
 end
 function xd.reset(self, dev)
   self.ev = {}; self.inten = 0
@@ -1553,7 +1578,7 @@ end
 local function rd_sfd(self) return string.char(rd_reg(self, 0x660) & 0xff) end
 -- The level every frame is heard at, in ED and LQI units.
 local function rd_edlevel(self)
-  local v = RD_EDOFFS - self.rssi
+  local v = (self.edoffs or RD_EDOFFS) - self.rssi
   return v < 0 and 0 or v > 255 and 255 or v
 end
 
@@ -1676,28 +1701,39 @@ end
 -- A frame's ADDRESS at this receiver, at t (the air's plus the chain).
 -- An 802.15.4 frame was heard when the link gave it (xd.pull), `bad` by
 -- then or since; any other is heard here.
+local function rd_say(self, dev, fmt, ...)
+  dev:log("radio " .. self.logtag .. " " .. string.format(fmt, ...))
+end
 local function rd_air(self, dev, t, frame, bad)
   local mhz, fmode, flags = string.unpack("<I2BB", frame)
   local rate = RD_RATE[fmode] or 0
   local bit = RD_BIT[rate]
   local alen, pre = (flags >> 1) & 7, flags >> 4
-  if alen == 0 then alen = 4 end
-  if pre == 0 then pre = rate + 1 end
+  -- 0: the mode's own -- BLE's four address bytes and one or two of
+  -- preamble; IEEE 802.15.4's SFD and four (linkset.zig's syncNs).
+  if alen == 0 then alen = fmode == RD_154 and 1 or 4 end
+  if pre == 0 then pre = fmode == RD_154 and 4 or rate + 1 end
   local at = t - rd_ticks(self, RD_RXCHAIN[rate])
   local a0 = at - rd_ticks(self, 8 * (pre + alen) * bit)
   local a1 = at + rd_ticks(self, 8 * (#frame - 12 - alen) * bit)
   local hit = bad
   if fmode ~= RD_154 then hit = rd_hear(self, a0, a1, mhz, fmode, t) end
-  if self.rxp then return end
-  if self.st ~= RD.RX or fmode ~= self.mode or mhz ~= self.rxmhz then return end
+  local say = self.logtag and fmode == RD_154 and mhz == rd_mhz(self)
+  if self.rxp or self.st ~= RD.RX or fmode ~= self.mode or mhz ~= self.rxmhz then
+    if say then rd_say(self, dev, "sfd %d missed", a0) end
+    return
+  end
   local c = rd_cfg(self)
   local addr = frame:sub(13, 12 + alen)
   local match
   if fmode == RD_154 then
     -- In RX no later than 104 us after the first bit: the modem syncs on
     -- the last three preamble symbols (NHW_RADIO_utils.c's pre_trunc).
-    if self.rx_since > a0 + rd_ticks(self, 104000) then return end
-    if addr ~= rd_sfd(self) then return end
+    if self.rx_since > a0 + rd_ticks(self, 104000) or addr ~= rd_sfd(self) then
+      if say then rd_say(self, dev, "sfd %d missed", a0) end
+      return
+    end
+    if say then rd_say(self, dev, "sfd %d taken", a0) end
     match = 0
   else
     -- In RX before the address began (the preamble may be half heard).
@@ -1824,13 +1860,21 @@ local function rd_enable(self, dev, t, tx, short)
 end
 
 -- A frame's level against CCACTRL.CCAEDTHRES.
-local function rd_over(self, ctl) return -self.rssi >= ((ctl >> 8) & 0xff) - RD_EDOFFS end
+local function rd_over(self, ctl) return -self.rssi >= ((ctl >> 8) & 0xff) - (self.edoffs or RD_EDOFFS) end
 -- CCASTART (ed false) or EDSTART in RXIDLE: the medium sampled now and
 -- every two symbols, four times in the eight symbols of a CCA or of one
 -- ED round (NHW_RADIO_utils.c's nhwra_prep_cca_request and the phy's
 -- f_cca_meas); the answer at the end. STATE stays RxIdle (NHW's does).
 local function rd_measure(self, dev, t, ed)
-  if self.st ~= RD.RXIDLE or self.cca then return end
+  if self.st ~= RD.RXIDLE or self.cca then
+    -- Ignored (NHW_RADIO.c warns: "It will be ignored. Expect problems").
+    if not self.cca_said then
+      self.cca_said = true
+      dev:log(string.format("radio: %s in state %d%s: ignored (it measures in RxIdle only); said once",
+        ed and "EDSTART" or "CCASTART", self.st, self.cca and ", a measurement under way" or ""))
+    end
+    return
+  end
   if rd_mode(self) ~= RD_154 then
     rd_refuse(self, dev, string.format("radio: %s in MODE %d: clear channel assessment and energy detection are modelled in IEEE 802.15.4 only",
       ed and "EDSTART" or "CCASTART", rd_reg(self, 0x510) & 0xf), "the task")
@@ -1839,20 +1883,27 @@ local function rd_measure(self, dev, t, ed)
   local rounds = ed and (rd_reg(self, 0x664) & 0x1fffff) + 1 or 1
   local ctl = rd_reg(self, 0x66c)
   local m = ctl & 7
+  if not ed and m > 4 then
+    rd_refuse(self, dev, string.format("radio: CCASTART with CCACTRL.CCAMODE %d: not a mode of the nRF52840's", m), "the task")
+    return
+  end
   local early = 0
   if not ed and m >= 1 and m <= 3 then early = 1
   elseif not ed and m == 4 and rd_over(self, ctl) then early = 2 end
   local c = { t0 = t, t1 = t + rounds * rd_ticks(self, 8 * RD_SYMBOL), n = 4 * rounds, mhz = rd_mhz(self),
-              ed = ed, early = early, energy = false, carrier = false }
+              ed = ed, early = early, energy = false, carrier = false, ctl = ctl }
   self.cca = c
   rd_push(self, c.t1, "ccaend")
   for _, h in ipairs(self.heard) do
     if h[3] == c.mhz then rd_sample(self, c, h[1], h[2], h[4], t) end
   end
 end
--- A CCA's answer by CCACTRL.CCAMODE (NHW_RADIO.c's CCA_handle_end_response).
+-- A CCA's answer by CCACTRL.CCAMODE (NHW_RADIO.c's CCA_handle_end_response),
+-- the register as CCASTART read it: the threshold is in the request to
+-- the medium there, and a write while the assessment runs changes the
+-- next one.
 local function rd_busy(self, c)
-  local ctl = rd_reg(self, 0x66c)
+  local ctl = c.ctl
   local over = c.energy and rd_over(self, ctl)
   local m = ctl & 7
   if m == 1 then return c.carrier end
@@ -1870,6 +1921,7 @@ rd_task = function(self, dev, off, t)
     if self.cca then return end
     if st == RD.DISABLED or st == RD.TXIDLE or st == RD.RXIDLE then
       if off == 0x004 then self.tifs_arm = false end
+      if self.logtag and off == 0x000 then rd_say(self, dev, "txen %d", t) end
       rd_enable(self, dev, t, off == 0x000, false)
     end
   elseif off == 0x008 then                                       -- START
@@ -1949,6 +2001,8 @@ function xd.pull(self, dev, now)
       local mhz, _, flags = string.unpack("<I2BB", frame)
       local bit = RD_BIT[2]
       local alen, pre = (flags >> 1) & 7, flags >> 4
+      if alen == 0 then alen = 1 end
+      if pre == 0 then pre = 4 end
       local a0 = (at or now) - rd_ticks(self, RD_NOTICE)
       local sfd = a0 + rd_ticks(self, 8 * (pre + alen) * bit)
       local a1 = sfd + rd_ticks(self, 8 * (#frame - 12 - alen) * bit)
@@ -1981,6 +2035,9 @@ function xd.run(self, dev, t)
   elseif kind == "ccaend" then
     local c = self.cca
     self.cca = nil
+    if c and self.logtag then
+      rd_say(self, dev, "%s %d %d %s", c.ed and "ed" or "cca", c.t0, t, c.ed and "end" or rd_busy(self, c) and "busy" or "idle")
+    end
     if c and c.ed then
       self.regs[0x668] = c.energy and rd_edlevel(self) or 0      -- EDSAMPLE
       rd_event(self, dev, 0x13c)                                 -- EDEND
@@ -2059,11 +2116,17 @@ function xd.reg_write(self, dev, w, v, t)
   if w == 0x400 or w == 0x408 or w == 0x40c or w == 0x410 or w == 0x548 or w == 0x550 or w == 0x668 then return end
   if w == 0xffc and v & 1 == 0 then                              -- POWER off: the reset values
     -- What is on air stays on air: nrf_802154 turns the radio off and on
-    -- before every operation, and the CCA after it must find the frame
-    -- that began while it was off.
-    local heard = self.heard
+    -- when it enables and disables its transceiver (nrf_802154_trx_enable
+    -- and _disable), and a CCA after that must find the frame that began
+    -- before it -- and a frame the link has given but whose SFD is still
+    -- to come can be taken by a receiver that is ready in time.
+    local heard, air = self.heard, {}
+    for _, e in ipairs(self.q) do
+      if e[2] == "air" then air[#air + 1] = e end
+    end
     xd.reset(self, dev)
     self.heard = heard
+    self.q = air
     self.regs[0xffc] = 0
     return
   end
@@ -2076,7 +2139,7 @@ function xd.reg_write(self, dev, w, v, t)
     if bt >= t then rd_push(self, bt, "bcmatch") end
   elseif (w == 0x644 or w == 0x648) and v ~= 0 and not self.mhr_said then
     self.mhr_said = true
-    dev:log("radio: MHRMATCHCONF/MHRMATCHMAS written: the MAC header match is not modelled, EVENTS_MHRMATCH never comes\n")
+    dev:log("radio: MHRMATCHCONF/MHRMATCHMAS written: the MAC header match is not modelled, EVENTS_MHRMATCH never comes")
   end
 end
 
