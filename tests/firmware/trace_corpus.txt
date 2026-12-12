@@ -7,6 +7,7 @@ arch/a32/v5te/t_irq
 arch/a32/v5te/t_ldst
 arch/a32/v5te/t_modes
 arch/a32/v5te/t_mul
+arch/a32/v5te/t_pcalign
 arch/dspvfp/t_dsp
 arch/dspvfp/t_vfp
 arch/v6m/t_alu
