@@ -19,6 +19,8 @@
 #       (bootloader at 0, partition table at 0x8000, the app at 0x10000)
 #   firmware/images/esp32c3/hello_world/{bootloader,hello_world}.elf  symbols
 #   firmware/images/esp32c3/esp32c3-rom.bin         the ROM (a copy of QEMU's)
+#   firmware/images/esp32c3/openeth/flash.bin       M33 FT-12's Ethernet app
+#       (with openeth.elf and bootloader.elf; --verify asks for it)
 #
 # Needs: a C compiler, meson, ninja, glib, pixman, libgcrypt and libslirp for
 # QEMU; git, cmake, ninja and python3 (with venv) for ESP-IDF. Everything is

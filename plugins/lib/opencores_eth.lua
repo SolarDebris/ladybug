@@ -286,7 +286,9 @@ local function start_xmit(self, dev, at)
   if flags & TXD_PAD ~= 0 and tx_len < minfl then tx_len = minfl end
   if r[MODER] & MODER_HUGEN == 0 and tx_len > maxfl then tx_len = maxfl end
   if len > tx_len then len = tx_len end
-  local data = len > 0 and dev:mem_read(buf, len) or ""
+  -- A buffer that is not memory reads as zeros: the frame's length is the
+  -- descriptor's whatever its address (the fork always sends tx_len bytes).
+  local data = len > 0 and dev:mem_read(buf & 0xffffffff, len) or nil
   if not data then data = string.rep("\0", len) end
   if tx_len > len then data = data .. string.rep("\0", tx_len - len) end
   if tx_len <= PORT_MAX then

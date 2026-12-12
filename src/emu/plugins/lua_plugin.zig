@@ -6575,3 +6575,54 @@ test "open_eth: reception -- the filter, PRO's M, padding to MINFL, the FCS's ze
     try testing.expectEqual(1 << 15, try ts.load(r + 0x48));
     try testing.expectEqual((104 << 16) | WRAP, try ts.load(d + 16));
 }
+
+test "open_eth: a transmit whose buffer is not memory sends the descriptor's length of zeros; a held frame is a snapshot's (M33 FT-12)" {
+    var b: OpenEthBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = OpenEthBench.base;
+    const d = OpenEthBench.desc;
+    // The fork's open_eth_start_xmit sends tx_len bytes whatever
+    // cpu_physical_memory_read found: 60 bytes from nowhere are 60 zeros,
+    // 20 with PAD are 64.
+    try ts.store(r + 0x20, 2);
+    try ts.store(r + 0x00, 0xa002);
+    try ts.store(d + 4, 0xdead_0000);
+    try ts.store(d + 0, (60 << 16) | 0x8000);
+    try testing.expectEqual(@as(usize, 1), b.n);
+    try testing.expectEqualSlices(u8, &([_]u8{0} ** 60), b.sent[0][0..b.len[0]]);
+    try ts.store(d + 12, 0xdead_0000);
+    try ts.store(d + 8, (20 << 16) | 0x8000 | 0x1000);
+    try testing.expectEqual(@as(usize, 2), b.n);
+    try testing.expectEqualSlices(u8, &([_]u8{0} ** 64), b.sent[1][0..b.len[1]]);
+    // A frame that arrived with RXEN off is the model's, so a snapshot's:
+    // taken after the snapshot, it is there to take again after a restore.
+    var mine = [_]u8{0xa5} ** 100;
+    mine[0..6].* = OpenEthBench.mac;
+    try ts.store(d + 16 + 4, 0x2000_0200);
+    try ts.store(d + 16, 0x8000 | 0x2000); // E, WRAP: descriptor 2, the first RX one
+    try b.arrive(100, &mine);
+    b.at(100);
+    try testing.expectEqual(@as(usize, 0), b.port.timed.items.len);
+    try testing.expectEqual(0x8000 | 0x2000, try ts.load(d + 16));
+    var snap = try ts.sys.saveDevices(testing.allocator);
+    defer snap.deinit();
+    try ts.store(r + 0x00, 0xa003);
+    try testing.expectEqual((104 << 16) | 0x2000, try ts.load(d + 16));
+    try ts.sys.space.writeBytes(0x2000_0200, &([_]u8{0xee} ** 104));
+    try ts.sys.restoreDevices(&snap);
+    try testing.expectEqual(0xa002, try ts.load(r + 0x00));
+    try testing.expectEqual(0x8000 | 0x2000, try ts.load(d + 16));
+    try ts.store(r + 0x00, 0xa003);
+    try testing.expectEqual((104 << 16) | 0x2000, try ts.load(d + 16));
+    var ram: [104]u8 = undefined;
+    try ts.sys.space.readBytes(0x2000_0200, &ram);
+    try testing.expectEqualSlices(u8, &mine, ram[0..100]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, ram[100..104]);
+    // Once taken it is not held: RXEN off and on again takes nothing.
+    try ts.store(d + 16, 0x8000 | 0x2000);
+    try ts.store(r + 0x00, 0xa002);
+    try ts.store(r + 0x00, 0xa003);
+    try testing.expectEqual(0x8000 | 0x2000, try ts.load(d + 16));
+}

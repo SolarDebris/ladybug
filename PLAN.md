@@ -11986,7 +11986,7 @@ and are kept, so they have gaps.
   MIIRX_DATA, MIISTATUS read-only; MAC_ADDR0/1, HASH0/1; the others kept
   as written, an access as the fork answers it -- the register whole
   whatever the size) and the 128 descriptors at 0x400-0x7ff (two words
-  each, kept as bytes; TX ring 0..TX_BD_NUM-1 with WR, RX from TX_BD_NUM
+  each, kept as words; TX ring 0..TX_BD_NUM-1 with WR, RX from TX_BD_NUM
   with WRAP, to 0x7f). Every descriptor write tries a transmit, as the
   fork's: TXEN, the current TX descriptor RD with a length over 4 --
   the frame read from guest memory at its pointer, padded to MINFL with
@@ -11998,8 +11998,9 @@ and are kept, so they have gaps.
   with HUGEN, TL), zero padding to MINFL with PAD, four zero bytes for
   the FCS when neither cut nor padded past it, the length, E cleared,
   the ring advanced, RXB if IRQ; a frame that arrives with RXEN off
-  waits on the port, as the fork queues it (can_receive), and is taken
-  when RXEN is set. **The PHY** is the fork's DP83848C at MII address 1
+  waits as the fork queues it (can_receive) -- a link's in the model's
+  own state (`held`), a polled port's on the port -- and is taken when
+  RXEN is set. **The PHY** is the fork's DP83848C at MII address 1
   (BMCR with reset, BMSR, PHYID 0x2000/0x5c90, ANAR, ANLPAR, PHYSTS at
   0x10: link, 100 Mb/s, full duplex, negotiation complete; the link
   always up; another address reads 0xffff), which IDF's
@@ -12143,6 +12144,35 @@ and are kept, so they have gaps.
   would arm the timer at a head already past. (c) `-nic none` is what keeps the fork's C3
   from having the MAC at all (qemu_create_nic_device returns NULL): the
   existing esp32c3 checks' machine is right not to have it.
+  *Proofreading (2026-12-11).* Fixed: a transmit whose buffer is not
+  memory sent nothing (`len > 0 and mem_read(..) or ""` made the nil of
+  a failed read an empty string, so the zero fill never ran; with PAD,
+  44 bytes for 64) where the fork sends the descriptor's length -- now
+  zeros of that length, with a unit test, which also holds a frame with
+  RXEN off across a snapshot and a restore; the check's `normal()`
+  dropped any repeated ARP frame, either side, any number of times --
+  now only the one repeat of the client's request, on ladybug's side;
+  the reference's recording command (the filter-dump needs the netdev's
+  id) is in the check's docstring and the fingerprint's header; the
+  Design paragraph above said held frames wait on the port and the
+  descriptors are bytes; the manifest's `idle_cost` and
+  docs/model-library.md say what scaffold does with the model (left out
+  of the first round with a note; wired by reach as a polled port with
+  `"net": {}`, not a linked end); docs/devices.md says a `wake` model
+  leaves timer key 15 to the link. No unit test of `wake` inside a Set
+  (linkset.zig's connect needs two whole sessions): link-openeth is its
+  test -- with `"poll": 0` the C3 receives nothing unless the link arms
+  the timer. **Notes, not fixed** (the model follows `dev:mem_read` and
+  `dev:mem_write`, which every model shares): (1) an RX buffer in ROM
+  is overwritten, where the fork's write to a ROM region is ignored;
+  (2) a copy that straddles a region's end writes nothing, though the
+  length is recorded in the descriptor (the fork writes what is
+  mapped); (3) a buffer inside a device's window is not dispatched to
+  the device; (4) `oe.reset` drops `held`, where the frames QEMU's peer
+  queued survive the device's reset; (5) 256 held frames against QEMU's
+  queue of 10000; (6) tests/firmware/oracle_esp32c3.py reports "0
+  instructions traced" with exit 0 when the fork refuses its arguments
+  (how the wrong `-nic` forms looked like an empty run here).
 
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.

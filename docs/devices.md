@@ -183,7 +183,10 @@ Wireshark. `"loopback": true` hands every transmitted frame back to the
 receiver. `"wake": true` is for a linked set's Ethernet end (docs/link.md):
 the link arms the device's timer 15 at each arrival, for a MAC model that
 takes frames as events (opencores_eth.lua); it means nothing to a port
-that is not linked. A MAC model polls for frames with a host-poll timer
+that is not linked. Such a model must leave timer key 15 to the link --
+schedule it only from `dev:net_next()`, in its `tick` for that key --
+since nothing keeps a machine's device from arming the key for something
+else, and the link would then move its deadline. A MAC model polls for frames with a host-poll timer
 (`dev:host_poll`), as a UART polls the console. `emu --json` (and an MCP
 run's result) has `net`: per port, its `backend` and the frames and bytes
 each way.

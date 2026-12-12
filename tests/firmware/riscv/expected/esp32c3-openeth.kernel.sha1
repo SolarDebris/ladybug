@@ -1,4 +1,7 @@
 # kernel_check.py fingerprint: SHA-1 of each 1000000 trace lines of q.trace.zst
+# Recorded from Espressif's fork (firmware/images/esp32c3/openeth/flash.bin, PLAN.md M33 FT-12):
+#   tests/firmware/oracle_esp32c3.py --max-insns 14100000 --trace-file q.trace.zst --qemu-args "-nic hubport,hubid=0,model=open_eth,id=n0 -object filter-dump,id=f0,netdev=n0,file=P" flash.bin
+#   tests/firmware/mips/kernel_check.py --reference q.trace.zst --fingerprint-out THIS
 1ab36b9358decbc700567a82d847f07c236c8977
 3d4d8a9fcc0d1b36ceeaa0a3033099c776d1be85
 e5c8927d72ff5b7068ee5a8e22020fb996da2dac

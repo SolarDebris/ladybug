@@ -14,12 +14,19 @@ echoed over TCP, FIN, SYS_EXIT).
   solo      the C3 alone for 14.1M instructions: its console is the fork's
             byte for byte, and the frames it sends (a gratuitous ARP) are
             the ones the fork's filter-dump holds -- both recorded from
-            `qemu-system-riscv32 -M esp32c3 -nic hubport,hubid=0,model=open_eth`
-            (a hub with nobody on it) under oracle_esp32c3.py's -icount, in
-            linux/expected/esp32c3-openeth.qemu.{console,frames} (the oracle
-            with --max-insns 14100000 --trace-file and those --qemu-args plus
-            a filter-dump). The trace of the same run against the fork's,
-            instruction for instruction, is the gate's esp32c3-openeth-kernel.
+            the fork's esp32c3 with the MAC on a hub with nobody on it,
+            under oracle_esp32c3.py's -icount, in
+            linux/expected/esp32c3-openeth.qemu.{console,frames}:
+
+              oracle_esp32c3.py --max-insns 14100000 --trace-file T \
+                --qemu-args "-nic hubport,hubid=0,model=open_eth,id=n0 \
+                  -object filter-dump,id=f0,netdev=n0,file=P" flash.bin
+
+            (the console is its stdout, the frames pcap P's, one line of
+            hex each; the filter-dump needs the netdev's id). The trace T
+            of that run, instruction for instruction, is the gate's
+            esp32c3-openeth-kernel: `mips/kernel_check.py --reference T
+            --fingerprint-out riscv/expected/esp32c3-openeth.kernel.sha1`.
   pair      the C3 and the AN385 client on an Ethernet link to 1008 ms: both
             consoles (link up, the ping's reply, the connection, four echoes,
             the close, 32 bytes echoed), the client's SYS_EXIT 0; on the
@@ -186,11 +193,15 @@ def tcp(f: bytes):
     return at, f[at + 13]
 
 
-def normal(frames: list[bytes]) -> list[bytes]:
+def normal(frames: list[bytes], here: bool = False) -> list[bytes]:
     """`frames` (one direction or both, in order) without what the host's
-    time decides: no gratuitous ARPs, an ARP request repeated at once
-    counted once, the C3's TCP sequence numbers relative to its initial one
-    (its SYN-ACK's) and TCP checksums zeroed."""
+    time decides: no gratuitous ARPs, the C3's TCP sequence numbers
+    relative to its initial one (its SYN-ACK's) and TCP checksums zeroed;
+    and of ladybug's (`here`) the client's ARP request counted once -- its
+    first, at power-on, finds the C3 booting, and lwIP asks again a second
+    later: that one repeat of the client's request, no other frame and not
+    on QEMU's side."""
+    repeat = here
     iss = None
     for f in frames:
         t = tcp(f)
@@ -211,7 +222,9 @@ def normal(frames: list[bytes]) -> list[bytes]:
                     struct.pack_into(">I", g, at + 8, (struct.unpack_from(">I", f, at + 8)[0] - iss) & 0xffffffff)
             g[at + 16:at + 18] = b"\0\0"
             f = bytes(g)
-        elif f[12:14] == b"\x08\x06" and out and out[-1] == f:
+        elif (repeat and f[12:14] == b"\x08\x06" and f[20:22] == b"\x00\x01" and f[6:12] == MAC["b"]
+              and out and out[-1] == f):
+            repeat = False
             continue
         out.append(f)
     return out
@@ -274,7 +287,7 @@ def part_pair(lb, work):
     check(ln["kind"] == "ethernet" and min(ln["frames"]) > 0 and len(frames) == sum(ln["frames"]),
           f"frames both ways ({ln['frames']}, {ln['bytes']} bytes), every one in the link's pcap ({len(frames)})")
     # The dialogue, by what each frame is.
-    got = [describe(f) for f in normal(frames)]
+    got = [describe(f) for f in normal(frames, here=True)]
     want = ["b arp op 1", "esp arp op 2", "b ip proto 1 len 74", "esp ip proto 1 len 74",
             "b tcp flags 0x02 len 58", "esp tcp flags 0x12 len 58"] + \
         ["b tcp flags 0x18 len 62", "esp tcp flags 0x18 len 62"] * 4 + \
@@ -433,7 +446,7 @@ def part_qemu(work, first):
         q = console(m)
         check(q == mem[m]["emu"]["console"], f"{m}: the console as on QEMU ({q[-200:]!r})")
     wire = le.pcap_frames(os.path.join(d1, "wire.pcap"))
-    here = normal(wire)
+    here = normal(wire, here=True)
     for m in ("esp", "b"):
         theirs = normal(le.pcap_frames(pcaps[m]))
         for what, mine_side in (("sent", True), ("received", False)):
