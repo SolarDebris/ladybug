@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The reference of the gate's `link-radio` check (PLAN.md M33 FT-12 stage
-# 4): what Zephyr's own simulated radio puts on air for the samples
+# The reference of the gate's `link-radio` and `link-154` checks (PLAN.md
+# M33 FT-12 stages 4 and 5): what Zephyr's own simulated radio puts on air for the samples
 # build_radio.sh builds. The same Zephyr 3.7.1 sources are built for the
 # board nrf52_bsim (the host's gcc, 32-bit: the controller and host as on
 # the nRF52840, Nordic's register-level models, nrf_hw_models, under
@@ -13,16 +13,27 @@
 #   tests/firmware/link/radio-bsim/hrtifs.d0.Tx.csv, hrtifs.d1.Tx.csv
 #       the same pair with CONFIG_BT_CTLR_RADIO_ENABLE_FAST=n (and so
 #       CONFIG_BT_CTLR_TIFS_HW=y: the RADIO's own TIFS turns it round), 3 s
+#   tests/firmware/link/radio-bsim/echo154.d0.Tx.csv, echo154.d1.Tx.csv
+#       samples/net/sockets/echo_server (d0) and echo_client (d1) with
+#       overlay-802154.conf, on nrf_802154 over the simulated RADIO, 1 s
+#       (ECHO154_US), 40 dB between the two (what Zephyr's own
+#       tests/bsim/net/sockets/echo_test runs the pair at)
+#   tests/firmware/link/radio-bsim/echo154.d0.CCA.csv, echo154.d1.CCA.csv
+#       their clear channel assessments: the first and last microsecond,
+#       the sampling period, the frequency, the thresholds and what was
+#       found
 #
 # (the observer transmits nothing). A line is the packet's first and last
 # microsecond on air, its frequency above 2400 MHz, the access address,
 # the modulation (16: 1 Mb/s, 32: 2 Mb/s) and, last, the PDU and CRC
-# before whitening. The files are committed; this script regenerates them
+# before whitening (an 802.15.4 packet: modulation 256, the PHR and the
+# PSDU). The files are committed; this script regenerates them
 # byte for byte (the simulation is deterministic) and says so, or says
 # what differs.
 #
 #   firmware/build_radio_bsim.sh           build, run, compare with the committed files
 #   firmware/build_radio_bsim.sh --update  ... and replace them
+#   firmware/build_radio_bsim.sh [--update] SET...   only those (beacon, hr, hrtifs, echo154)
 #
 # Needs gcc with 32-bit support (-m32 and a 32-bit libc), make, cmake and
 # ninja; nothing as root. BabbleSim (Apache-2.0) and nrf_hw_models
@@ -62,7 +73,7 @@ BSIM=(
     "ext_2G4_modem_magic edfcda2d3937a74be0a59d6cd47e0f50183453da 1fe5d82b46ddf19ef68c5dece17edd7599a2e8bbcdca092c7d7921004c9f11ca"
 )
 # How long the 802.15.4 echo pair is simulated, in microseconds.
-ECHO154_US="${ECHO154_US:-6e6}"
+ECHO154_US="${ECHO154_US:-1e6}"
 PY_PINS=(PyYAML==6.0.2 pyelftools==0.31 pykwalify==1.8.0 ruamel.yaml==0.19.1 python-dateutil==4.0.0 docopt==0.6.2
          packaging==26.4 tzdata==2026.6)
 

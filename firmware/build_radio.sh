@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The images of the gate's `link-radio` check (PLAN.md M33 FT-12 stage 4):
-# Zephyr's own Bluetooth samples for the nRF52840 DK
-# (nrf52840dk/nrf52840), unchanged, on Zephyr's own BLE controller, built
-# from pinned sources.
+# The images of the gate's `link-radio` and `link-154` checks (PLAN.md M33
+# FT-12 stages 4 and 5): Zephyr's own Bluetooth samples for the nRF52840
+# DK (nrf52840dk/nrf52840), unchanged, on Zephyr's own BLE controller, and
+# its echo samples over IEEE 802.15.4 on Nordic's nrf_802154 radio driver,
+# built from pinned sources.
 #
 #   radio/beacon.elf         samples/bluetooth/beacon: scannable advertising
 #                            (ADV_SCAN_IND) every 100 ms on channels 37-39
@@ -21,6 +22,17 @@
 #                            turns the radio round by the RADIO's own TIFS
 #                            and DISABLED_TXEN/DISABLED_RXEN shortcuts (the
 #                            default build does it with a TIMER and the PPI)
+#   radio/echo_server_154.elf, radio/echo_client_154.elf
+#                            samples/net/sockets/echo_server and
+#                            echo_client with the samples' own
+#                            overlay-802154.conf: IPv6 and UDP over
+#                            6LoWPAN on Zephyr's IEEE 802.15.4 L2
+#                            (channel 26, PAN 0xabcd), the nRF5 driver
+#                            over hal_nordic's nrf_802154 (its
+#                            serialization off: the radio driver runs on
+#                            this core); the client sends pieces of a
+#                            text to 2001:db8::1, the server sends each
+#                            back
 #
 # Zephyr 3.7.1 (LTS; Apache-2.0) with the modules cmsis (Apache-2.0),
 # hal_nordic (BSD-3-Clause) and tinycrypt (BSD-3-Clause; the host's
@@ -28,7 +40,7 @@
 # the inputs, toolchain and Python pins of build_agent_bench.sh, whose
 # downloads are reused when they are there.
 #
-#   firmware/build_radio.sh            build all six (a few minutes)
+#   firmware/build_radio.sh            build all eight (a few minutes)
 #   firmware/build_radio.sh --verify   only check what is present
 #   firmware/build_radio.sh NAME...    build those (beacon, observer, ...)
 #
@@ -72,8 +84,8 @@ declare -A ELF_SHA=(
     [central_hr]=0989246dcb43f4db55e15b31381ce764e0da6e58d0b8ac2eec74ddd68a3f490d
     [peripheral_hr_tifs]=d53ee0656791453fc56dbda5f28e1c016d23a9a5bce6665bb09b0f159f000282
     [central_hr_tifs]=3a633532aa87a23066c8fc163e5b93382c51662a1956bd01afe6a96d6511d5d3
-    [echo_server_154]=
-    [echo_client_154]=
+    [echo_server_154]=d2ee11b6eddfe54bc9563d495afd3cab6654d0690d17e555f44825395ab29354
+    [echo_client_154]=0fde96e262ccac290b3d3359992cd77cdf306945e5df3e83c1d143593aae3a65
 )
 
 say() { printf '==> %s\n' "$*" >&2; }

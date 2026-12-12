@@ -116,6 +116,25 @@ M31 ST-6).
                  writes, unedited; refusals -- with BabbleSim's runs of
                  the same builds as the reference (skipped without
                  firmware/build_radio.sh's images; ~7 min)
+  link-154       link_154_check.py (PLAN.md M33 FT-12 stage 5): two
+                 nRF52840s on a radio link running Zephyr 3.7.1's
+                 echo_server and echo_client over IEEE 802.15.4 (6LoWPAN,
+                 UDP; Nordic's nrf_802154 driver on the RADIO's MODE 15)
+                 -- the server's console, the frames on air against the
+                 standard worked in the check (the FCS, every
+                 acknowledgement 192 us after its frame to the tick, the
+                 datagrams reassembled and echoed, UDP checksums), the
+                 802.15.4 pcap; identical twice, in the other order and
+                 in other slices, the end's snapshot byte for byte; each
+                 member replayed alone; cut at four places and restored;
+                 BabbleSim's run of the same sources as the reference
+                 (what agrees exactly and what in content, said); a
+                 scripted peer transmitting over a frame (no
+                 acknowledgement; the client's timeout and the echo
+                 again) and holding the channel (the members'
+                 assessments find it busy); late and early 0; the server
+                 on the machine `scaffold` writes, unedited (skipped
+                 without firmware/build_radio.sh's images; ~1.5 min)
   link-openeth   link_openeth_check.py (PLAN.md M33 FT-12 stage 6): an
                  ESP32-C3 on the OpenCores MAC of Espressif's QEMU fork
                  (opencores_eth.lua, machines/esp32c3-openeth.json; ESP-IDF's
@@ -197,6 +216,12 @@ CHECKS = [
     # advertising, scanning and in a connection, the air against the
     # specification's known answers.
     C("link-radio", [f"{HERE}/link_radio_check.py", "--ladybug", "{lb}", "--work", "{scratch}"], est=420),
+    # ... stage 5: the same two on IEEE 802.15.4, Zephyr's echo pair over
+    # 6LoWPAN: acknowledgements at their turnaround, CSMA-CA's assessments
+    # against a peer that holds the channel, a collision and its recovery.
+    # (ReleaseFast: the pair retires 16 million instructions a second of
+    # traffic, and one run is 11.5 s of set time.)
+    C("link-154", [f"{HERE}/link_154_check.py", "--ladybug", "{fast}", "--work", "{scratch}"], est=90),
     # ... stage 6: the ESP32-C3 on the fork's OpenCores MAC, alone against
     # the fork and linked to the AN385 echo client -- deterministic, replayed,
     # cut and restored, and against a QEMU pair.

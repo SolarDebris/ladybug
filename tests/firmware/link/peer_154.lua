@@ -14,8 +14,8 @@
 -- args.hold (ns): hold the channel once. At the end of the first
 -- acknowledgement heard at or after that time -- the medium is free
 -- then: whoever sends next must assess the channel first, 128 us --
--- wait 10 us and transmit one 802.15.4 frame of 127 bytes, 4.256 ms on
--- air. A clear channel assessment in that time finds it.
+-- wait 10 us and transmit one 802.15.4 frame of args.hold_len bytes
+-- (default 127: 4.256 ms on air) on args.on plus args.shift. A clear channel assessment in that time finds it.
 local peer = {}
 
 local BYTE = 32000          -- ns a byte at 250 kb/s
@@ -27,7 +27,8 @@ function peer.create(dev, args)
   return { from = jam and math.tointeger(jam[1]) or -1, to = jam and math.tointeger(jam[2]) or -1,
            on = math.tointeger(args.on) or 2480, shift = math.tointeger(args.shift) or 0,
            mode = math.tointeger(args.mode) or 0, len = math.tointeger(args.len) or 60,
-           hold = math.tointeger(args.hold) or -1, held = false, jammed = 0 }
+           hold = math.tointeger(args.hold) or -1, hold_len = math.tointeger(args.hold_len) or 127,
+           held = false, jammed = 0 }
 end
 
 function peer.read() return 0 end
@@ -41,7 +42,7 @@ end
 
 function peer.tick(self, dev, key, now)
   if key == K_HOLD then
-    dev:net_send(frame154(self.on, now, 127))
+    dev:net_send(frame154(self.on + self.shift, now, self.hold_len))
     dev:log(string.format("held the channel from %d\n", now))
     return
   end

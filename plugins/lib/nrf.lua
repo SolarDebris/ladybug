@@ -1266,7 +1266,7 @@ function xr.touch(self, t)
   xr_plan(self)
 end
 
--- ---- radio: the nRF52 RADIO, BLE and Nordic 1 Mb/s and 2 Mb/s -------------
+-- ---- radio: the nRF52 RADIO, BLE and Nordic 1 Mb/s and 2 Mb/s, IEEE 802.15.4 --
 -- Its machine-file entry needs a packet port ("net": {}), the end of a
 -- linked set's radio link; alone it transmits to nobody and hears nothing.
 -- References: the nRF52840 Product Specification's RADIO chapter (the
@@ -1322,14 +1322,54 @@ end
 -- whatever the radio was tuned to when it came -- but for a frame whose
 -- address ends after the other's END event: the link gives a frame at its
 -- address, and the reception is over by then.
--- Leaves out: the Coded PHY, IEEE 802.15.4 and Nrf_250Kbit (TXEN or RXEN
--- in one of them is a plugin error naming the mode: the machine stops
--- there instead of waiting for an END that would never come -- but under
--- a fuzz input, where the enable is ignored and logged once, see
--- rd_enable), CTE, EDSTART and CCA, RSSI other than args.rssi (RSSISAMPLE,
--- default 50: -50 dBm), a transmission cut short by DISABLE (it is on the
--- link whole from START), a LENGTH field wider than 8 bits (one byte of it
--- in RAM).
+-- IEEE 802.15.4 (MODE 15, Ieee802154_250Kbit; M33 FT-12 stage 5), as
+-- NHW_RADIO.c and NHW_RADIO_timings.c have it and Zephyr's nrf_802154
+-- driver uses it. A byte is 32 us on air (two symbols of 16). TXEN to
+-- the first bit 41 us with the fast ramp-up (40 and a transmit chain of
+-- 1), RXEN to READY 40, a receiver's events 22 us after the air's,
+-- TXDISABLE 21, RXDISABLE none. The frame: four bytes of preamble, the
+-- SFD (the register, 0xa7 at reset) where a BLE frame has its address,
+-- the PHR (LENGTH, PCNF0.LFLEN 8: the PSDU's bytes, with the FCS when
+-- PCNF0.CRCINC), the PSDU, of which the last two bytes are the CRC as
+-- CRCCNF says (the ITU-T polynomial, from 0, over the PSDU: CRCCNF.
+-- SKIPADDR 2); not whitened. Events: a transmitter's FRAMESTART when the
+-- PHR is out and a receiver's a chain after the PHR, with ADDRESS (and
+-- SYNC, which only this mode's receptions raise); BCMATCH counted from
+-- there, and again where a handler moves BCC on while the counter runs
+-- (the driver reads the frame control field, then the addresses); a
+-- received PSDU is followed in RAM by its LQI, as the hardware puts it in
+-- the place of the FCS' second byte + 1: args.rssi as EDSAMPLE has it.
+-- A receiver takes a frame when it was in RX on its frequency by 104 us
+-- into the preamble (NHW_RADIO_timings.c: two symbols of preamble and the
+-- SFD are enough to synchronise) and its SFD is the register's. A frame
+-- is given to the other radios 24 us after its first bit, not at its
+-- ADDRESS (rd_hear): its energy is on the channel from then, for CCASTART
+-- and EDSTART. CCASTART, in RXIDLE only: 128 us (eight symbols), four
+-- samples 32 us apart of what is on air on the frequency at args.rssi --
+-- CCACTRL.CCAMODE Ed (energy, of any mode, over CCAEDTHRES - 93 dBm),
+-- Carrier (an 802.15.4 frame), And, Or (which end at the first carrier
+-- found) and EdModeTest1 (ends at the first energy) -- then CCAIDLE or
+-- CCABUSY with their shortcuts (CCAIDLE_TXEN: the frame's first bit 41 us
+-- after the assessment's end); CCASTOP ends one with CCASTOPPED. EDSTART:
+-- 128 us times EDCNT + 1, EDSAMPLE the highest level found (93 - the dBm
+-- below zero, 0 for none), EDEND; EDSTOP with EDSTOPPED. While either
+-- runs the radio receives nothing and TXEN, RXEN and START wait for
+-- nothing: they are ignored, as NHW_RADIO.c does not model them there.
+-- Frames of different modes on one frequency corrupt each other like any
+-- two (a BLE frame under an 802.15.4 one is CRCERROR for both
+-- receivers), and are energy for each other's CCA but never a carrier.
+-- Leaves out: the Coded PHY and Nrf_250Kbit (TXEN or RXEN in one of them
+-- is a plugin error naming the mode: the machine stops there instead of
+-- waiting for an END that would never come -- but under a fuzz input,
+-- where the enable is ignored and logged once, see rd_enable), CTE, RSSI
+-- other than args.rssi (RSSISAMPLE, default 50: -50 dBm), a transmission
+-- cut short by DISABLE (it is on the link whole from START), a LENGTH
+-- field wider than 8 bits (one byte of it in RAM); of 802.15.4 the MAC
+-- header match (MHRMATCHCONF, MHRMATCHMAS: storage, logged once, no
+-- MHRMATCH event), CCACTRL.CCACORRTHRES and CCACORRCNT (a carrier is a
+-- frame of the mode on the frequency, however strong), the slow ramp-up's
+-- times (taken as the fast one's plus 90 us; nothing run against them),
+-- a frame's LQI by its quality (all are args.rssi's).
 -- Where this is not nrf_hw_models (M33 FT-12, the second proofreading):
 -- the ramp-up at 2 Mb/s while the hardware's TIFS is in use is Zephyr's
 -- measured 144.9 and 144.8 us (radio_nrf52840.h), NHW_RADIO_timings.c

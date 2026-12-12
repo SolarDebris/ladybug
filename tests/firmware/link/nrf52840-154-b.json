@@ -1,6 +1,6 @@
 {
   "name": "nrf52840-154-b",
-  "description": "PLAN.md M33 FT-12 stage 5: nrf52840-radio-b.json for Zephyr's IEEE 802.15.4 samples (firmware/build_radio.sh's echo_server_154 and echo_client_154): the same nRF52840 DK with EGU3 (nrf_802154 chains every ramp-up through it by PPI), the crystal's start-up time (HFCLKSTARTED 0.36 ms after HFCLKSTART: the driver takes it in the clock's interrupt, later than its request) and the RADIO hearing every frame at -40 dBm (\"rssi\": 40, over the driver's -48 dBm CCA threshold; BabbleSim's echo test runs the pair at 40 dB of attenuation). nrf52840-154-a.json: another device and RNG seed. FICR's DEVICEID gives the extended address the reference's device has (firmware/build_radio_bsim.sh's echo154).",
+  "description": "PLAN.md M33 FT-12 stage 5: nrf52840-radio-b.json for Zephyr's IEEE 802.15.4 samples (firmware/build_radio.sh's echo_server_154 and echo_client_154): the same nRF52840 DK with EGU3 (nrf_802154 chains every ramp-up through it by PPI), the crystal's start-up time (HFCLKSTARTED 0.36 ms after HFCLKSTART: the driver takes it in the clock's interrupt, later than its request) and the RADIO hearing every frame at -40 dBm (\"rssi\": 40, over the driver's -48 dBm CCA threshold; BabbleSim's echo test runs the pair at 40 dB of attenuation). nrf52840-154-a.json: another device and RNG seed. FICR's DEVICEID gives the extended address the reference's device has (firmware/build_radio_bsim.sh's echo154). The RNG's seed is not nrf52840-radio-b.json's 0x0badf00d: with that one the two stacks' backoffs put the client's neighbour advertisement under a frame of the server's at 154 ms (each assessed the channel before the other began), Zephyr's L2 does not send an unacknowledged frame again, and the echo begins ten seconds later, at the client's timeout -- a true run, and a long one for the gate.",
   "arch": "armv7m",
   "cpu": "cortex-m4",
   "memory": [
@@ -19,7 +19,7 @@
     { "name": "timer2", "plugin": "../../../plugins/lib/nrf.lua", "model": "timer_exact", "base": "0x4000a000", "size": "0x1000", "irq": 10 },
     { "name": "rtc0", "plugin": "../../../plugins/lib/nrf.lua", "model": "rtc_exact", "base": "0x4000b000", "size": "0x1000", "irq": 11 },
     { "name": "temp", "plugin": "../../../plugins/lib/nrf.lua", "model": "instant", "base": "0x4000c000", "size": "0x1000", "irq": 12 },
-    { "name": "rng", "plugin": "../../../plugins/lib/nrf.lua", "model": "rng", "base": "0x4000d000", "size": "0x1000", "irq": 13, "args": { "period": 7680, "seed": "0x0badf00d" } },
+    { "name": "rng", "plugin": "../../../plugins/lib/nrf.lua", "model": "rng", "base": "0x4000d000", "size": "0x1000", "irq": 13, "args": { "period": 7680, "seed": "0x0badf00e" } },
     { "name": "ecb", "plugin": "../../../plugins/lib/nrf.lua", "model": "ecb", "base": "0x4000e000", "size": "0x1000", "irq": 14 },
     { "name": "ccm_aar", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x4000f000", "size": "0x1000", "args": { "size": "0x1000" } },
     { "name": "rtc1", "plugin": "../../../plugins/lib/nrf.lua", "model": "rtc_exact", "base": "0x40011000", "size": "0x1000", "irq": 17 },
@@ -29,7 +29,7 @@
     { "name": "p0", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x50000000", "size": "0x1000", "args": { "size": "0x1000" } },
     { "name": "ficr", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x10000000", "size": "0x1000",
       "args": { "size": "0x1000", "fill": "0xffffffff",
-                "init": { "0x10": "4096", "0x14": "256", "0x60": "0x2b3c4d01", "0x64": "0x579bf66c",
+                "init": { "0x10": "4096", "0x14": "256", "0x60": "0x2b3c4d01", "0x64": "0x6cf69b57",
                           "0xa0": "0xffffffff", "0xa4": "0x0e54a609", "0xa8": "0x0000ebe9",
                           "0x100": "0x52840", "0x130": "8", "0x134": "0" } } },
     { "name": "uicr", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x10001000", "size": "0x1000",
