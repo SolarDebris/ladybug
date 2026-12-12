@@ -124,15 +124,23 @@ M31 ST-6).
                  standard worked in the check (the FCS, every
                  acknowledgement 192 us after its frame to the tick, the
                  datagrams reassembled and echoed, UDP checksums), the
-                 802.15.4 pcap; identical twice, in the other order and
+                 802.15.4 pcap; the RADIOs' own logs against the air
+                 (every assessment 128 us and busy exactly when a sample
+                 is in another's frame, every TXEN 41 us before its
+                 frame, a frame within aTurnaroundTime of its
+                 assessment, why a frame has no acknowledgement);
+                 identical twice, in the other order and
                  in other slices, the end's snapshot byte for byte; each
                  member replayed alone; cut at four places and restored;
                  BabbleSim's run of the same sources as the reference
                  (what agrees exactly and what in content, said); a
                  scripted peer transmitting over a frame (no
                  acknowledgement; the client's timeout and the echo
-                 again) and holding the channel (the members'
-                 assessments find it busy); late and early 0; the server
+                 again), holding the channel (the members'
+                 assessments find it busy) and sending frames with a
+                 right FCS to a member (acknowledged 192 us on), to
+                 another address and another PAN (not); late and early
+                 0; the server
                  on the machine `scaffold` writes, unedited (skipped
                  without firmware/build_radio.sh's images; ~1.5 min)
   link-openeth   link_openeth_check.py (PLAN.md M33 FT-12 stage 6): an

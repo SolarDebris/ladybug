@@ -1352,12 +1352,12 @@ end
 -- ADDRESS (rd_hear): its energy is on the channel from then, for CCASTART
 -- and EDSTART. CCASTART, in RXIDLE only: 128 us (eight symbols), four
 -- samples 32 us apart of what is on air on the frequency at args.rssi --
--- CCACTRL.CCAMODE Ed (energy, of any mode, over CCAEDTHRES - 93 dBm),
+-- CCACTRL.CCAMODE Ed (energy, of any mode, over CCAEDTHRES - 92 dBm),
 -- Carrier (an 802.15.4 frame), And, Or (which end at the first carrier
 -- found) and EdModeTest1 (ends at the first energy) -- then CCAIDLE or
 -- CCABUSY with their shortcuts (CCAIDLE_TXEN: the frame's first bit 41 us
 -- after the assessment's end); CCASTOP ends one with CCASTOPPED. EDSTART:
--- 128 us times EDCNT + 1, EDSAMPLE the highest level found (93 - the dBm
+-- 128 us times EDCNT + 1, EDSAMPLE the highest level found (92 - the dBm
 -- below zero, 0 for none), EDEND; EDSTOP with EDSTOPPED. While either
 -- runs the radio receives nothing and TXEN, RXEN and START wait for
 -- nothing: they are ignored, as NHW_RADIO.c does not model them there.

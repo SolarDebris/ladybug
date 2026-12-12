@@ -3,7 +3,7 @@
 clock (PLAN.md M33 FT-12, stage 5; `ladybug link`, src/core/linkset.zig,
 plugins/lib/nrf.lua's `radio` and `egu`, docs/link.md).
 
-  link_154_check.py --ladybug L [--work DIR] [--only echo,reference,jam,hold,scaffold,refused]
+  link_154_check.py --ladybug L [--work DIR] [--only echo,reference,jam,hold,address,scaffold,refused]
 
 Zephyr 3.7.1's own samples/net/sockets/echo_server (a) and echo_client (b)
 with their overlay-802154.conf, unchanged (firmware/build_radio.sh's
@@ -21,20 +21,51 @@ echo:
             as they were on air), against IEEE 802.15.4-2006 and RFC 4944
             / 6282 worked in this file and not by the model: channel 26,
             the SFD, the PHR the PSDU's length, every FCS (CRC-16 ITU-T,
-            by this file); nobody talks over himself; every frame that
-            asks for an acknowledgement and was alone on air gets one --
-            the three-byte ACK with its sequence number, from the other
+            by this file); nobody talks over himself; an acknowledgement
+            is the three-byte ACK with the sequence number of a frame
+            that asked for one and was alone on air, from the other
             radio, its first bit 192 us (aTurnaroundTime, 12 symbols)
             after the frame's last, exactly, to the tick -- which is also
             what holds a frame's length to (6 + PHR) * 32 us: the
             receiver counts from the last bit it heard; no ACK without
-            such a frame; frames that overlap get none; the datagrams,
-            reassembled from their 6LoWPAN fragments: each one of the
-            client's to port 4242 is the sample's text from its
-            beginning, its UDP checksum right, and the server's next
-            datagram is the same bytes back; the pcap
+            such a frame; the datagrams, reassembled from their 6LoWPAN
+            fragments: each one of the client's to port 4242 is the
+            sample's text from its beginning, its UDP checksum right, and
+            the server's next datagram is the same bytes back; the pcap
             (LINKTYPE_IEEE802_15_4_WITHFCS) the same frames, each at its
             first bit; the link's `late`, `early` and `malformed` 0
+  radio     what the air does not show, from the RADIOs' own logs (the
+            model's args.log: every assessment's start, end and answer,
+            every TXEN, every 802.15.4 frame that came and whether its
+            SFD was taken) in a run of the same pair on copies of the
+            machine files with that argument -- whose link logs, pcap,
+            consoles, clocks and states are the plain run's. Against the
+            air, as this file reads it:
+              every assessment is 128 us, to the tick, and its answer is
+              busy exactly when one of its four samples (its start and
+              32, 64, 96 us on) is inside another end's frame and the
+              level its machine file gives what it hears (args.rssi:
+              -40 dBm here) is over the threshold the driver sets, -47
+              every frame's first bit is 41 us after a TXEN of its radio,
+              and no TXEN is without its frame: an acknowledgement's
+              TXEN is 151 us after the frame's last bit
+              every frame that is not an acknowledgement follows an idle
+              assessment of its sender, one frame each, its first bit at
+              most 192 us after the assessment's end (aTurnaroundTime:
+              what IEEE 802.15.4-2006 7.5.1.4 gives a sender between the
+              two; 41 of it the radio's). The time the driver's code
+              takes of it is reported, per member
+              a frame that asks for an acknowledgement, was alone on air
+              and has none: its receiver's log says the SFD was missed
+              (it was not receiving: assessing the channel for a frame
+              of its own, or turning round), or that it began an
+              assessment before the frame ended (nrf_802154 gives a
+              reception up for the L2's cca() while its
+              psdu_being_received is not yet set, which an interrupt of
+              the reception does); every other one has its
+              acknowledgement
+            These hold in every run below too (`jam`, `hold`, `address`,
+            `scaffold`): no count of them is fitted to a run
   slices    link logs, pcap, consoles, clocks, states and instruction
             counts identical across two runs (the end's snapshot too,
             byte for byte), with the members in the other order and at
@@ -76,11 +107,10 @@ files' FICR gives the reference devices' extended addresses.
             every time: its CPU takes no time. Zephyr's L2 does CSMA-CA
             in software here (the driver's cca(), then tx()), so between
             CCAIDLE and TXEN is the driver's code, which on this machine
-            takes time; the air cannot show an assessment, so the pair
-            is held only to what follows whatever the software takes: a
-            frame is at least 41 us after the assessment's end (`hold`
-            below, and the model's unit tests for the 128 us, the
-            samples and the modes)
+            takes time: `radio` above holds ours to 128 us and the same
+            samples, and the frame to aTurnaroundTime after it. (The
+            reference is an nRF52833, whose levels are dBm + 93; the
+            machines here are nRF52840s, + 92: no level is compared)
 
 jam: the pair and a third radio, a scripted peer (link/peer_154.lua).
 
@@ -94,29 +124,47 @@ jam: the pair and a third radio, a scripted peer (link/peer_154.lua).
             received"), sends its next datagram, and the echo goes on.
             5 MHz away the same peer does no harm: the members' frames
             are the plain pair's, tick for tick
-  counters  late 0, early 0 in each
+  counters  late 0, early 0 in each; `radio`'s rules in each (an
+            assessment with a sample in the peer's frame is busy,
+            whatever the frame's mode)
 
 hold: the peer holds the channel -- 10 us after an ACK's end (the moment
-both members are free to send again) it transmits one 802.15.4 frame.
+both members are free to send again) it transmits one 802.15.4 frame of
+127 bytes, 4.256 ms.
 
-  busy      no frame of a member begins while an assessment that could
-            have preceded it would have had a sample in the peer's frame:
-            from 73 us + D after its first bit until 169 us after its
-            last (the last sample is 32 us before the assessment's end
-            and the first 128; a frame's first bit 41 us after the end at
-            the soonest; D, the driver's time from CCAIDLE to TXEN, is
-            bounded at 300 us, a bound fitted to this build's 44). In
+  busy      the assessments with a sample in the peer's frame, by the
+            members' logs: at least one, each busy (`radio`'s rule). And
+            on air alone: no frame of a member begins from 224 us after
+            the peer's first bit until 169 us after its last -- an
+            assessment that ended idle had its last sample, 32 us before
+            its end, before the peer's first bit, and the frame after it
+            begins within aTurnaroundTime, 192 us; one that began after
+            the peer's last bit takes 128 us and the radio 41 more. In
             the plain pair a frame begins in that time; here the member
             backs off, sends afterwards, and the echo goes on
   away      the same frame 5 MHz away: the members' frames are the plain
             pair's
+
+address: the peer sends three data frames that ask for an acknowledgement,
+each with its FCS right and alone on air (10 us after an ACK's end).
+
+  foreign   to an extended address neither member has, and to a member's
+            address in another PAN: the member the frame names (or would)
+            took its SFD, by its log, and no acknowledgement follows
+  member    to a member, in its PAN: that member's acknowledgement with
+            the frame's sequence number, its first bit 192 us after the
+            frame's last, to the tick
 
 scaffold: `ladybug scaffold echo_server_154.elf`, and the machine it
 writes with no hand edit as a (the client on its machine as b), 1 s.
 
   machine   the family's models, with the EGUs
   runs      the echo: a's console, the datagrams on air, every frame's
-            acknowledgement 192 us after it
+            acknowledgement 192 us after it; `radio`'s rules, on a copy
+            of that machine whose RADIO logs (the frames the same). What
+            scaffold writes has no args.rssi: its RADIO hears everything
+            at the model's default, -50 dBm, under the driver's
+            threshold, so none of a's assessments is busy
 
   refused   "pcap" and "pcap_154" on one link: exit 2 or 3, saying why (a
             link writes one capture)
@@ -129,9 +177,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -156,6 +206,12 @@ QUANTUM = 16_000
 END = 1_000_000_000
 MHZ = 2480                  # channel 26 (the overlay's CONFIG_NET_CONFIG_IEEE802154_CHANNEL)
 TURNAROUND = 192 * US       # aTurnaroundTime: 12 symbols
+CCA = 128 * US              # aCcaTime: 8 symbols
+SAMPLES = tuple(k * 32 * US for k in range(4))  # where an assessment looks (NHW_RADIO.c; the product specification's CCA)
+RAMP = 41 * US              # TXEN to the first bit: the fast ramp-up's 40 us and the transmit chain's 1
+# What the driver writes to CCACTRL here is 0x022d2d00: CCAMODE Ed,
+# CCAEDTHRES 45 -- on an nRF52840 (ED_RSSIOFFS -92) energy over -47 dBm.
+THRESHOLD = -47
 REF_TURNAROUND = 191        # the reference's, in its microseconds (part_reference says why)
 # The extended addresses as they are on air (FICR's DEVICEID under
 # Nordic's OUI, as Zephyr's nRF5 driver makes them; the reference's
@@ -219,9 +275,11 @@ class Frame(Mac):
     (the sender's ticks: the preamble's), and the bytes after the
     preamble -- the SFD, the PHR, the PSDU."""
 
-    def __init__(self, src: str, raw: bytes):
+    def __init__(self, src: str, raw: bytes, ns: bool = False):
         self.who = src
         self.mhz, self.mode, self.flags, self.start = struct.unpack_from("<HBBQ", raw, 0)
+        if ns:                                  # a scripted peer's clock
+            self.start = self.start * HZ // 1_000_000_000
         self.raw = raw
         self.sfd, self.phr = (raw[12], raw[13]) if len(raw) >= 14 else (None, None)
         super().__init__(raw[14:])
@@ -245,16 +303,20 @@ def frames_of(d: str, members="ab") -> list[Frame]:
     return out
 
 
+def third(d: str) -> list[bytes]:
+    """What a third end sent: the frames both members' logs have."""
+    got = frames_of(d)
+    in_b = {raw for who, raw in got if who == "a"}
+    return list(dict.fromkeys(raw for who, raw in got if who == "b" and raw in in_b))
+
+
 def split(d: str) -> tuple[list[Frame], list[tuple[int, int, int]]]:
     """A run's frames of a and b, and what a third end sent as (MHz, first
-    tick, last tick): a frame that both logs have is the third end's."""
-    got = frames_of(d)
-    in_a = [raw for who, raw in got if who == "b"]      # what a heard
-    in_b = [raw for who, raw in got if who == "a"]
-    third = [raw for raw in in_a if raw in in_b]
-    frames = sorted((Frame(who, raw) for who, raw in got if raw not in third), key=lambda f: (f.start, f.who))
+    tick, last tick)."""
+    theirs = set(third(d))
+    frames = sorted((Frame(who, raw) for who, raw in frames_of(d) if raw not in theirs), key=lambda f: (f.start, f.who))
     air = []
-    for raw in dict.fromkeys(third):
+    for raw in third(d):
         mhz, mode, _flags, ns = struct.unpack_from("<HBBQ", raw)
         start = ns * HZ // 1_000_000_000
         # A peer's 802.15.4 frame: four bytes of preamble and the rest;
@@ -456,6 +518,128 @@ def echo_rule(dgs: list[Datagram], src={"a": "a", "b": "b"}) -> tuple[list[str],
     return bad, n
 
 
+# -- what the air does not show: the radios' own logs ----------------------------------
+
+def level(path: str) -> int:
+    """The level, in dBm, a machine file's RADIO hears every frame at
+    (the model's args.rssi; 50 without)."""
+    with open(path) as f:
+        m = json.load(f)
+    return -int(next(per for per in m["peripherals"] if per["name"] == "radio").get("args", {}).get("rssi", 50))
+
+
+def logging(path: str, tag: str, out: str) -> str:
+    """A copy of a machine file whose RADIO logs under `tag` (the model's
+    args.log), its plugins by their absolute paths."""
+    with open(path) as f:
+        m = json.load(f)
+    for per in m["peripherals"]:
+        if not os.path.isabs(per["plugin"]):
+            per["plugin"] = os.path.normpath(os.path.join(os.path.dirname(path), per["plugin"]))
+        if per["name"] == "radio":
+            per.setdefault("args", {})["log"] = tag
+    with open(out, "w") as f:
+        json.dump(m, f, indent=1)
+    return out
+
+
+LOGGED = {}
+
+
+def logged(work: str) -> dict:
+    if not LOGGED:
+        d = os.path.join(work, "machines")
+        os.makedirs(d, exist_ok=True)
+        for m in "ab":
+            LOGGED[m] = logging(MACHINE[m], m, os.path.join(d, f"{m}.json"))
+    return LOGGED
+
+
+def radio_log(stderr: bytes) -> dict:
+    """Each member's assessments as (start, end, busy), its TXENs, and the
+    802.15.4 frames that came to it on its frequency, by their first bit:
+    whether the SFD was taken. In the member's ticks."""
+    out = {m: types.SimpleNamespace(cca=[], txen=[], sfd={}) for m in "ab"}
+    for m, kind, rest in re.findall(rb"^\[radio\] radio ([ab]) (cca|txen|sfd) ([0-9a-z ]+)$", stderr, re.M):
+        w, x = rest.decode().split(), out[m.decode()]
+        if kind == b"cca":
+            x.cca.append((int(w[0]), int(w[1]), {"busy": True, "idle": False}[w[2]]))
+        elif kind == b"txen":
+            x.txen.append(int(w[0]))
+        else:
+            x.sfd[int(w[0])] = {"taken": True, "missed": False}[w[1]]
+    return out
+
+
+def check_radio(what: str, frames: list[Frame], air, log: dict, x: dict, minimum: int = 20, machines=MACHINE) -> dict:
+    """The `radio` rules of this file's head: `log` against the frames on
+    air (`frames` the members', and a third end's among them as "j";
+    `air` what else was sent) and `x`, their acknowledgements."""
+    bad, n, busy = [], 0, 0
+    for m in "ab":
+        others = [(f.start, f.end) for f in frames if f.who != m] + [(s, e) for mhz, s, e in air if mhz == MHZ]
+        hears = level(machines[m]) > THRESHOLD
+        for t0, t1, was in log[m].cca:
+            n += 1
+            want = hears and any(s <= t0 + k < e for k in SAMPLES for s, e in others)
+            busy += want
+            if t1 - t0 != CCA:
+                bad.append(f"{m}'s assessment at {t0 / US:.3f} us took {(t1 - t0) / US:.3f}")
+            if was != want:
+                bad.append(f"{m}'s assessment at {t0 / US:.3f} us: {'busy' if was else 'idle'}")
+    check(not bad and n >= minimum,
+          f"{what}: the radios' {n} assessments are 128 us each, to the tick, and busy exactly when one of the four samples "
+          f"is inside another end's frame (heard at {', '.join(f'{level(machines[m])} dBm by {m}' for m in 'ab')}; the "
+          f"threshold is {THRESHOLD}): {busy} busy, {n - busy} idle {bad[:3]}")
+    bad = []
+    for m in "ab":
+        want = [f.start - RAMP for f in frames if f.who == m]
+        if want != log[m].txen:
+            odd = sorted(set(want) ^ set(log[m].txen))
+            bad.append(f"{m}: {len(want)} frames, {len(log[m].txen)} TXENs; at {[t / US for t in odd[:3]]} us")
+    check(not bad, f"{what}: every frame's first bit is 41 us after a TXEN of its radio, and every TXEN has its frame "
+          f"(an acknowledgement's is 151 us after the frame's last bit) {bad[:2]}")
+    bad, took = [], {m: [] for m in "ab"}
+    for m in "ab":
+        idle = [t1 for _t0, t1, was in log[m].cca if not was]
+        used = set()
+        for f in frames:
+            if f.who != m or f.ack:
+                continue
+            before = [t for t in idle if t <= f.start]
+            if not before or before[-1] in used or f.start - before[-1] > TURNAROUND:
+                bad.append(f"{f!r}: " + (f"{(f.start - before[-1]) / US:.3f} us after its sender's last idle assessment"
+                                         if before else "no assessment before it"))
+                continue
+            used.add(before[-1])
+            took[m].append(f.start - before[-1] - RAMP)
+    spread = "; ".join(f"{m}'s code took {min(v) / US:.3f} to {max(v) / US:.3f} us of it ({len(v)} frames)" for m, v in took.items() if v)
+    check(not bad and all(took.values()),
+          f"{what}: every frame that is not an acknowledgement follows an idle assessment of its sender, one each, its "
+          f"first bit within 192 us of the assessment's end (aTurnaroundTime; 41 of it the radio's): {spread} {bad[:3]}")
+    bad, missed, left = [], 0, 0
+    other = {"a": "b", "b": "a"}
+    for f in frames:
+        if f.who not in other or f.ack or not f.ar or f in x["lost"] or overlaps(f, frames, air):
+            continue
+        r = log[other[f.who]]
+        taken = r.sfd.get(f.start)
+        gave_up = any(f.start < t0 < f.end for t0, _t1, _was in r.cca)
+        if f in x["unanswered"]:
+            if taken is False:
+                missed += 1
+            elif taken and gave_up:
+                left += 1
+            else:
+                bad.append(f"{f!r} has no acknowledgement; its receiver's log: SFD {taken}")
+    un = [f for f in x["unanswered"] if f.who in other]
+    check(not bad and x["acked"] >= 1,
+          f"{what}: of the frames alone on air that ask for an acknowledgement {x['acked']} have it; of the {len(un)} that "
+          f"have none, the receiver's log says for {missed} that it missed the SFD (it was not receiving) and for {left} that "
+          f"it began an assessment of its own before the frame ended {bad[:2]}")
+    return {"assessments": n, "busy": busy, "took": took}
+
+
 # -- the pair -------------------------------------------------------------------------
 
 class Pair154(ls.Pair):
@@ -472,9 +656,9 @@ class Pair154(ls.Pair):
         return path
 
 
-def pair(name: str, end: int = END, order=("a", "b"), machine_a=None, peer=None) -> Pair154:
-    members = {"a": {"machine": machine_a or MACHINE["a"], "image": IMAGES["echo_server_154"], "hz": HZ},
-               "b": {"machine": MACHINE["b"], "image": IMAGES["echo_client_154"], "hz": HZ}}
+def pair(name: str, end: int = END, order=("a", "b"), machines=MACHINE, peer=None) -> Pair154:
+    members = {"a": {"machine": machines["a"], "image": IMAGES["echo_server_154"], "hz": HZ},
+               "b": {"machine": machines["b"], "image": IMAGES["echo_client_154"], "hz": HZ}}
     members = {m: members[m] for m in order}
     ends = ["a:radio", "b:radio"]
     if peer is not None:
@@ -499,9 +683,9 @@ def replies(con: str) -> list[int]:
     return out
 
 
-def check_air(what: str, frames: list[Frame], js: dict, con: dict, minimum: int, unanswered: int = 0):
-    """The rules every run of the pair alone keeps. `unanswered`: how many
-    frames alone on air may go without an acknowledgement."""
+def check_air(what: str, frames: list[Frame], js: dict, con: dict, minimum: int):
+    """The rules every run of the pair alone keeps, by the air alone
+    (check_radio has the ones that need the radios' logs)."""
     bad = [repr(f) for f in frames if not f.shape_ok]
     check(len(frames) >= minimum and not bad,
           f"{what}: {len(frames)} frames, each on {MHZ} MHz in the link's mode 4 with four bytes of preamble, the SFD 0xa7 and "
@@ -515,11 +699,10 @@ def check_air(what: str, frames: list[Frame], js: dict, con: dict, minimum: int,
         last[f.who] = f
     check(not bad, f"{what}: no radio begins a frame before its last one ended {bad[:2]}")
     x = exchange(frames, until=js["time_ns"] * HZ // 1_000_000_000)
-    un = x["unanswered"]
-    check(not x["bad"] and x["acked"] >= minimum // 4 and len(un) <= unanswered,
-          f"{what}: {x['acked']} frames that ask for an acknowledgement and were alone on air have it from the other radio, "
-          f"with their sequence number, the first bit 192 us after the frame's last, to the tick; "
-          f"{'every one' if not un else f'{len(un)} have none (the receiver was not listening: {un[0]!r})'} {x['bad'][:2]}")
+    check(not x["bad"] and x["acked"] >= minimum // 4,
+          f"{what}: {x['acked']} frames that ask for an acknowledgement have it from the other radio, with their sequence "
+          f"number, the first bit 192 us after the frame's last, to the tick; none that overlapped another has one "
+          f"({len(x['lost'])} overlapped, {len(x['unanswered'])} more have none: `radio`) {x['bad'][:2]}")
     check(not x["stray"], f"{what}: no acknowledgement but those {[repr(g) for g in x['stray'][:2]]}")
     dgs = datagrams(frames, lambda f: not overlaps(f, frames))
     bad, n = echo_rule(dgs)
@@ -577,12 +760,26 @@ def part_echo(lb, work):
         kinds[k] = kinds.get(k, 0) + 1
     check(all(kinds.get(k, 0) for k in ("ACK", "udp", "fragment", "NS", "NA", "MLDv2")),
           f"what is on air: {', '.join(f'{v} {k}' for k, v in sorted(kinds.items()))}")
-    lost = x["lost"]
-    check(all(not any(g.ack and g.seq == f.seq and f.end <= g.start <= f.end + 2 * TURNAROUND for g in frames) for f in lost),
-          f"{len(lost)} frames overlapped another on air (two senders whose assessments both found the channel clear): "
-          f"none of them acknowledged {[repr(f) for f in lost[:2]]}")
     check_pcap(d, frames)
     first = (js, d)
+    print("echo: radio")
+    pl = pair("echo-logged", machines=logged(work))
+    rl, jsl, dl = lr.run_light(pl, lb, work, "run")
+    if check(rl.returncode in (0, 1) and jsl is not None, f"the pair on the logging machines runs (exit {rl.returncode}): "
+             f"{rl.stderr.decode()[-300:]}"):
+        # (A link log's head has its machine's fingerprint: the arrivals
+        # are compared, not the files.)
+        def plain(run_pair, run_js, run_d):
+            out = {k: v for k, v in lr.outputs(run_pair, run_js, run_d, False).items() if k != "snapshot"}
+            for e in run_pair.ends:
+                out[f"log {e}"] = lc.arrivals(os.path.join(run_d, "logs", f"{e}.lbinput"))
+            return out
+        diff = lr.differ(plain(p, js, d), plain(pl, jsl, dl))
+        log = radio_log(rl.stderr)
+        check(not diff and all(log[m].cca and log[m].txen and log[m].sfd for m in "ab"),
+              f"with the RADIOs' logs on (args.log), every arrival in the link logs, the pcap, consoles, clocks, states and "
+              f"counts are the plain run's{(' -- differ: ' + ', '.join(diff)) if diff else ''}")
+        check_radio("the pair", frames, (), log, x, 100)
     lr.part_slices(lb, work, lambda order=("a", "b"): pair("echo", order=order), first, False, (QUANTUM // 2, 4999))
     lr.part_replay(lb, work, p, first, False)
     print("echo: snapshot")
@@ -734,7 +931,7 @@ def part_reference(echo):
     check(not bad and begun >= 100,
           f"the reference's assessments are 128 us with a sample every 32, and each of its {begun} frames that is not an "
           f"acknowledgement begins 168 us after one began (its CPU takes no time, and its assessment ends a microsecond "
-          f"before the eighth symbol does); ours are behind the driver's code (see `hold`) {bad[:3]}")
+          f"before the eighth symbol does); ours are behind the driver's code (`radio`) {bad[:3]}")
 
 
 # -- a third radio ------------------------------------------------------------------------
@@ -743,17 +940,22 @@ JAM = (300_000_000, 400_000_000)
 # (The client's log thread prints up to a second after the message is made.)
 RECOVER_END = 11_500_000_000
 HOLD_AT = 500_000_000
-# The driver's time from CCAIDLE to TXEN (this build: 44 us), bounded.
-SOFT = 300 * US
+PLAN = [[400_000_000, "foreign"], [500_000_000, "pan"], [600_000_000, "member"]]
 
 
 def run_trio(lb, work, name, end, **args):
-    p = pair(name, end=end, peer=args)
+    """The pair on the logging machines and the peer: the run's JSON, the
+    consoles, the members' frames, what the peer sent (and its 802.15.4
+    frames as "j"'s), the radios' logs."""
+    p = pair(name, end=end, machines=logged(work), peer=args)
     r, js, d = lr.run_light(p, lb, work, "run")
-    if not check(r.returncode in (0, 1) and js is not None, f"{name}: the three run (exit {r.returncode}): {r.stderr.decode()[-300:]}"):
+    ok = r.returncode in (0, 1) and js is not None
+    if not check(ok, f"{name}: the three run (exit {r.returncode}){'' if ok else ': ' + r.stderr.decode()[-300:]}"):
         return None
     frames, air = split(d)
-    return js, consoles(js), frames, air
+    peers = sorted((Frame("j", raw, ns=True) for raw in third(d) if raw[2] == 4), key=lambda f: f.start)
+    return types.SimpleNamespace(js=js, con=consoles(js), frames=frames, air=air, peers=peers, log=radio_log(r.stderr),
+                                 until=end * HZ // 1_000_000_000)
 
 
 def same_frames(a: list[Frame], b: list[Frame]) -> bool:
@@ -771,18 +973,19 @@ def part_jam(lb, work, echo):
         got = run_trio(lb, work, f"jam-{tag}", end, jam=list(JAM), mode=mode, len=60 if mode == 0 else 20)
         if got is None:
             continue
-        js, con, frames, air = got
+        js, con, frames, air = got.js, got.con, got.frames, got.air
         what = "a BLE frame" if mode == 0 else "an 802.15.4 frame"
         hit = [f for f in frames if not f.ack and overlaps(f, [], air)]
         before = [f for f in frames if f.end <= lo]
         check(len(air) >= 1 and "jamming" in con["j"] and same_frames(before, [f for f in plain if f.end <= lo]) and len(before) > 50,
               f"{tag}: until {JAM[0] // 1_000_000} ms the pair's frames are the plain pair's ({len(before)}); then the peer "
               f"sends {what} over each frame it hears: {len(air)}")
-        x = exchange(frames, air, until=end * HZ // 1_000_000_000)
+        x = exchange(frames, air, until=got.until)
         ar = [f for f in hit if f.ar]
-        check(len(ar) >= 1 and not x["bad"] and all(f in x["lost"] for f in ar) and not x["unanswered"],
+        check(len(ar) >= 1 and not x["bad"] and all(f in x["lost"] for f in ar),
               f"{tag}: the {len(ar)} frame{'s' if len(ar) != 1 else ''} it overlapped that ask for an acknowledgement get none; "
-              f"every other one ({x['acked']}) has its own, 192 us after {x['bad'][:2]} {x['unanswered'][:2]}")
+              f"{x['acked']} others have their own, 192 us after {x['bad'][:2]}")
+        check_radio(tag, frames, air, got.log, x)
         first = ar[0] if ar else None
         again = [f for f in frames if first is not None and f.start > first.start and f.who == first.who and f.seq == first.seq
                  and not f.ack]
@@ -805,7 +1008,7 @@ def part_jam(lb, work, echo):
                   f"{con['b'][-160:]!r}")
     got = run_trio(lb, work, "jam-away", END, jam=list(JAM), mode=0, len=60, shift=5)
     if got is not None:
-        js, con, frames, air = got
+        js, con, frames, air = got.js, got.con, got.frames, got.air
         check(len(air) >= 10 and all(m == MHZ + 5 for m, _, _ in air) and same_frames(frames, plain),
               f"away: the same peer 5 MHz off, {len(air)} frames of its own: the members' {len(frames)} frames are the plain "
               f"pair's, tick for tick and byte for byte")
@@ -822,37 +1025,84 @@ def part_hold(lb, work, echo):
     got = run_trio(lb, work, "hold-on", END, hold=HOLD_AT)
     if got is None:
         return
-    js, con, frames, air = got
-    if not check(len(air) == 1 and "held the channel" in con["j"], f"the peer holds the channel once: {con['j'].strip()[-60:]!r}"):
+    js, con, frames, air = got.js, got.con, got.frames, got.air
+    if not check(len(air) == 1 and "sent hold" in con["j"], f"the peer holds the channel once: {con['j'].strip()[-60:]!r}"):
         return
     _, p0, p1 = air[0]
-    # (The peer's clock is in ns: its time is the tick's, rounded down.)
-    trig = next((f for f in plain if f.ack and 0 <= f.end + 10 * US - p0 <= 1), None)
+    # (The peer's clock is in ns, and it sends on a whole microsecond.)
+    trig = next((f for f in plain if f.ack and 0 <= p0 - (f.end + 10 * US) < US), None)
     check(trig is not None and p1 - p0 == (6 + 127) * BYTE,
           f"its frame, 127 bytes ({(p1 - p0) / US / 1000:.3f} ms), begins 10 us after an acknowledgement's last bit "
           f"({p0 / US / 1000:.3f} ms)")
-    lo, hi = p0 + 73 * US + SOFT, p1 + 169 * US
+    x = exchange(frames, air, until=got.until)
+    check_radio("hold", frames, air, got.log, x)
+    found = [(m, t0, was) for m in "ab" for t0, _t1, was in got.log[m].cca if any(p0 <= t0 + k < p1 for k in SAMPLES)]
+    check(len(found) >= 1 and all(was for _, _, was in found),
+          f"{len(found)} assessment{'s' if len(found) != 1 else ''} had a sample in the peer's frame, each busy: "
+          f"{', '.join(f'{m} at {(t0 - p0) / US:.3f} us into it' for m, t0, _ in found[:4])}")
+    # An idle assessment's last sample was before p0, so it ended within
+    # 32 us of p0 and its frame began within aTurnaroundTime of that; one
+    # wholly after the frame began at p1 or later.
+    lo, hi = p0 + 32 * US + TURNAROUND, p1 + CCA + RAMP
     there = [f for f in plain if not f.ack and lo <= f.start < hi]
     inside = [f for f in frames if not f.ack and lo <= f.start < hi]
     nxt = next((f for f in frames if not f.ack and f.start >= hi), None)
     check(len(there) >= 1 and not inside and nxt is not None,
-          f"no frame of a member begins from {73 + SOFT // US} us after its first bit until 169 us after its last (an "
-          f"assessment before such a frame would have had a sample in it); in the plain pair {len(there)} do. The next "
-          f"begins {((nxt.start - p1) / US) if nxt else 0:.3f} us after the peer's last bit")
+          f"on air: no frame of a member begins from {(lo - p0) // US} us after its first bit until {(hi - p1) // US} us "
+          f"after its last (32 + aTurnaroundTime; an assessment and the ramp-up); in the plain pair {len(there)} do. The "
+          f"next begins {((nxt.start - p1) / US) if nxt else 0:.3f} us after the peer's last bit")
     after = [f for f in frames if f.start >= hi]
-    x = exchange(frames, air, until=END * HZ // 1_000_000_000)
     dgs = [d for d in datagrams(frames, lambda f: not overlaps(f, frames, air)) if d.start >= hi]
     bad, n = echo_rule(dgs[1:] if dgs and dgs[0].who == "a" else dgs)
-    check(not x["bad"] and not x["unanswered"] and n >= 5 and not bad and len(after) >= 50,
+    check(not x["bad"] and not x["stray"] and n >= 5 and not bad and len(after) >= 50,
           f"the member backed off and sent afterwards: {len(after)} frames after the peer's, every acknowledgement in its "
-          f"place, {n} datagrams sent back {x['bad'][:2]} {x['unanswered'][:2]} {bad[:2]}")
+          f"place, {n} datagrams sent back {x['bad'][:2]} {bad[:2]}")
     ln = js["links"][0]
     check(ln["late"] == 0 and ln["early"] == 0, f"late 0, early 0: {ln}")
     got = run_trio(lb, work, "hold-away", END, hold=HOLD_AT, shift=5)
     if got is not None:
-        js, con, frames, air = got
+        js, con, frames, air = got.js, got.con, got.frames, got.air
         check(len(air) == 1 and air[0][0] == MHZ + 5 and air[0][1] == p0 and same_frames(frames, plain),
               f"away: the same frame at the same time 5 MHz off: the members' {len(frames)} frames are the plain pair's")
+
+
+def part_address(lb, work):
+    print("address: foreign")
+    got = run_trio(lb, work, "address", END, plan=PLAN)
+    if got is None:
+        return
+    frames, peers, log = got.frames, got.peers, got.log
+    by = {f.seq: f for f in peers}
+    name = {v: k for k, v in EXT.items()}
+    pan = {f.psdu[3:5] for f in frames if not f.ack and f.src}
+    acks = [f for f in frames if f.ack]
+    bad = [repr(f) for f in peers if not (f.fcs_ok and f.ar and f.type == 1 and f.phr == len(f.psdu) and not overlaps(f, frames)
+                                          and any(0 <= f.start - (g.end + 10 * US) < US for g in acks))]
+    if not check(sorted(by) == [0x21, 0x22, 0x23] and len(peers) == 3 and not bad and len(pan) == 1,
+                 f"the peer's three data frames, each asking for an acknowledgement, its FCS this file's, alone on air, "
+                 f"10 us after an acknowledgement's last bit: {[repr(f) for f in peers]} {bad[:2]} {got.con['j'].strip()[-80:]!r}"):
+        return
+    everything = sorted(frames + peers, key=lambda f: (f.start, f.who))
+    x = exchange(everything, until=got.until)
+    foreign, other_pan, member = by[0x22], by[0x23], by[0x21]
+    heard = [m for m in "ab" if log[m].sfd.get(foreign.start) is True]
+    check(foreign.dst not in name and foreign.psdu[3:5] in pan and heard and foreign in x["unanswered"],
+          f"to {foreign.dst.hex()}, an address neither has, in their PAN: its SFD taken by {' and '.join(heard) or 'nobody'}, "
+          f"and no acknowledgement")
+    to = name.get(other_pan.dst)
+    check(to is not None and other_pan.psdu[3:5] not in pan and log[to].sfd.get(other_pan.start) is True and other_pan in x["unanswered"],
+          f"to {to}'s address in PAN {other_pan.psdu[3:5][::-1].hex()} (theirs is {next(iter(pan))[::-1].hex()}): its SFD taken by {to}, "
+          f"and no acknowledgement")
+    print("address: member")
+    to = name.get(member.dst)
+    ack = next((g for g in frames if g.ack and g.seq == member.seq and member.end <= g.start <= member.end + 2000 * US), None)
+    check(to is not None and member.psdu[3:5] in pan and log[to].sfd.get(member.start) is True and ack is not None and ack.who == to
+          and ack.start == member.end + TURNAROUND and not x["bad"] and not x["stray"],
+          f"to {to}'s address in their PAN: {to}'s acknowledgement with its sequence number, the first bit "
+          f"{((ack.start - member.end) / US) if ack else 0:.3f} us after the frame's last {x['bad'][:2]}")
+    check_radio("address", everything, (), log, x)
+    ln = got.js["links"][0]
+    check(ln["late"] == 0 and ln["early"] == 0 and ln["malformed"] == 0, f"late 0, early 0, malformed 0: {ln}")
 
 
 # -- a scaffolded machine ---------------------------------------------------------------
@@ -876,7 +1126,7 @@ def part_scaffold(lb, work):
     check(got == want and all(per[n].get("wired") == "family" for n in want) and per["radio"].get("net") == {},
           f"the family's models for an 802.15.4 image, the RADIO with a packet port and the six EGUs: {got}")
     print("scaffold: runs")
-    p = pair("scaffolded", machine_a=mpath)
+    p = pair("scaffolded", machines={"a": mpath, "b": MACHINE["b"]})
     r, js, rd = lr.run_light(p, lb, work, "run")
     if not check(r.returncode in (0, 1) and js is not None, f"the pair runs (exit {r.returncode}): {r.stderr.decode()[-300:]}"):
         return
@@ -887,9 +1137,13 @@ def part_scaffold(lb, work):
           f"a, on the machine as scaffold wrote it (no FICR: Zephyr makes its address of what it reads there): the radio "
           f"initialized, {len(got)} datagrams received and sent back: {con['a'][-100:]!r}")
     # (Its address is another, so its frames come at other times than the
-    # plain pair's: here b is assessing the channel for a frame of its own
-    # when a's first neighbour solicitation comes.)
-    check_air("scaffolded", frames, js, con, 200, unanswered=2)
+    # plain pair's.)
+    x, _ = check_air("scaffolded", frames, js, con, 200)
+    pl = pair("scaffolded-logged", machines={"a": logging(mpath, "a", os.path.join(d, "logging.json")), "b": logged(work)["b"]})
+    rl, jsl, dl = lr.run_light(pl, lb, work, "run")
+    if check(rl.returncode in (0, 1) and jsl is not None and same_frames(split(dl)[0], frames),
+             f"the same pair with the RADIOs' logs on: the frames the same (exit {rl.returncode})"):
+        check_radio("scaffolded", frames, (), radio_log(rl.stderr), x, 100, machines={"a": mpath, "b": MACHINE["b"]})
 
 
 def part_refused(lb, work):
@@ -915,7 +1169,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ladybug", required=True)
     ap.add_argument("--work", help="where to run (default: a temporary directory)")
-    ap.add_argument("--only", help="parts to run, comma-separated (echo, reference, jam, hold, scaffold, refused)")
+    ap.add_argument("--only", help="parts to run, comma-separated (echo, reference, jam, hold, address, scaffold, refused)")
     a = ap.parse_args()
     lb = os.path.abspath(a.ladybug)
     missing = [os.path.relpath(p, REPO) for p in IMAGES.values() if not os.path.exists(p)]
@@ -924,7 +1178,7 @@ def main() -> int:
         return 77
     work = os.path.abspath(a.work) if a.work else tempfile.mkdtemp(prefix="link-154-check-")
     os.makedirs(work, exist_ok=True)
-    only = a.only.split(",") if a.only else ["echo", "reference", "jam", "hold", "scaffold", "refused"]
+    only = a.only.split(",") if a.only else ["echo", "reference", "jam", "hold", "address", "scaffold", "refused"]
     echo = None
     if "echo" in only:
         echo = part_echo(lb, work)
@@ -939,6 +1193,8 @@ def main() -> int:
         part_jam(lb, work, echo)
     if "hold" in only:
         part_hold(lb, work, echo)
+    if "address" in only:
+        part_address(lb, work)
     if "scaffold" in only:
         part_scaffold(lb, work)
     if "refused" in only:

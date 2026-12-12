@@ -12868,7 +12868,8 @@ and are kept, so they have gaps.
   preamble symbols) and the frame's SFD is its SFD register; RXMATCH 0;
   ADDRESS_RSSISTART samples RSSISAMPLE; the LQI byte and EDSAMPLE are
   the level in the hardware's unit, dBm + 93 held to 0..255
-  (NHW_RADIO_ED_RSSIOFFS -93). *CCA*: CCASTART in RXIDLE (anywhere else
+  (NHW_RADIO_ED_RSSIOFFS -93; that is the simulated nRF52833's, and
+  the nRF52840's is 92: *Proofreading, stage 5*, 1). *CCA*: CCASTART in RXIDLE (anywhere else
   ignored, as NHW); eight symbols, 128 us; CCAIDLE or CCABUSY at its
   end; CCASTOP while it runs gives CCASTOPPED; STOP and DISABLE end it
   with no event. *ED*: EDSTART in RXIDLE, 128 us times EDCNT + 1,
@@ -12880,8 +12881,8 @@ and are kept, so they have gaps.
   model's argument stage 4 gave RSSISAMPLE from (default 50: -50 dBm).
   The 802.15.4 machines say 40: -40 dBm, what Zephyr's bsim test runs
   the pair at (`-at=40` on a 0 dBm transmitter) and above the driver's
-  CCA threshold (CCACTRL.CCAEDTHRES 45: -48 dBm; at stage 4's -50 no CCA
-  would ever be busy). No frame: nothing (ED 0). A measurement samples
+  CCA threshold (CCACTRL.CCAEDTHRES 45: -47 dBm on an nRF52840, -48 on
+  the reference's nRF52833; at stage 4's -50 no CCA would ever be busy). No frame: nothing (ED 0). A measurement samples
   the medium at its start and every two symbols after it -- four
   samples a CCA, the phy's `scan_period` (NHW_RADIO_utils.c: "let's
   measure 4 times", a model's choice there too; the part integrates) --
@@ -13026,8 +13027,10 @@ and are kept, so they have gaps.
   0fde96e262ccac290b3d3359992cd77cdf306945e5df3e83c1d143593aae3a65; the
   machines tests/firmware/link/nrf52840-154-{a,b}.json; the reference,
   four CSVs of one second (100 KB; `build_radio_bsim.sh echo154`
-  regenerates them); the gate's `link-154` (62 assertions, 69 s on the
-  ReleaseFast build, which the gate gives it: the Debug build takes
+  regenerates them); the gate's `link-154` (85 assertions as handed in
+  -- the 62 first written here was a miscount -- and 118 after
+  *Proofreading, stage 5*; 75 s on the ReleaseFast build, which the
+  gate gives it: the Debug build takes
   minutes a second of traffic); docs/link.md and docs/model-library.md.
   **Where it is not the design**, each found by running it.
   (1) *One capture a link, not two.* A link's snapshot holds one
@@ -13040,8 +13043,10 @@ and are kept, so they have gaps.
   CSMA-CA in software on this driver: `cca()` is a CCA of its own
   (SHORTS RXREADY_CCASTART and CCABUSY_DISABLE only), and after CCAIDLE
   the driver's code stops it, disables, and enables the transmitter --
-  44 us of instructions on this machine before TXEN, so the first bit is
-  85 us after the assessment, not 41. In BabbleSim the same code takes
+  39.5 to 53.9 us of instructions on this machine before TXEN (by the
+  RADIOs' logs, per frame: a 40.3 to 50.3 over 71 frames, b 39.5 to 53.9
+  over 71), so the first bit is 80.5 to 94.9 us after the assessment,
+  not 41. In BabbleSim the same code takes
   no time and every frame is 168 us after its assessment began (128 - 1
   + 41: its phy ends a scan a microsecond early, as the design noted).
   So the reference's frame-after-CCA time is checked on the reference
@@ -13049,10 +13054,12 @@ and are kept, so they have gaps.
   CCAIDLE_TXEN shortcut's 41 us are in the unit tests, and the pair is
   held to what follows for any software: against a peer that holds the
   channel, no member's frame begins from 73 us + D after the peer's
-  first bit to 169 us after its last (D bounds the driver's 44 us at
+  first bit to 169 us after its last (D bounded the driver's time at
   300: fitted, and said so in the check; the 73 and the 169 are
-  derived). The design's "every data frame after an idle CCA" is not
-  asserted from the air for the same reason.
+  derived). The design's "every data frame after an idle CCA" was not
+  asserted from the air for the same reason. (*Proofreading, stage 5*,
+  6 and 7: the RADIOs log their assessments now, both are asserted, and
+  the bound is the standard's.)
   (3) *The reference's acknowledgement is 191 us after the frame, not
   192.* NHW_RADIO.c's Rx_handle_end_response takes a reception to end
   at the phy's `end_time`, the last microsecond the frame is on air
@@ -13081,7 +13088,8 @@ and are kept, so they have gaps.
   same thing happens unprovoked with stage 4's RNG seed in machine b:
   the two stacks' boot exchanges collide at 154 ms (each assessed the
   channel before the other began: with CSMA-CA in software the blind
-  time is the driver's 85 us) and the echo begins at 10.15 s. Machine
+  time is the driver's 80 to 95 us) and the echo begins at 10.15 s.
+  Machine
   b's seed is another (0x0badf00e) so that the gate's second has an
   echo in it; with it there is still one collision at 156 ms (two
   neighbour discovery frames, 64 us apart, neither acknowledged; the
@@ -13108,7 +13116,8 @@ and are kept, so they have gaps.
   (link-radio's times did not move).
   (c) *POWER off and on forgot the frames on air* (the list is the
   RADIO's memory of the medium, and the driver power-cycles the RADIO
-  when it enables it, a frame's energy still there): it is kept across
+  when it enables its transceiver -- nrf_802154_trx_enable, not every
+  operation -- a frame's energy still there): it is kept across
   the reset.
   (d) *A frame alone on air may still go unanswered*: on the scaffolded
   machine (another address, other times) the server's first neighbour
@@ -13117,7 +13126,8 @@ and are kept, so they have gaps.
   that is not in RX. The check's rule is "an acknowledgement, if there
   is one, is 192 us after, and none for a frame that overlapped
   another"; the plain pair is held to none unanswered, the scaffolded
-  one to two.
+  one to two. (Counts fitted to the seed; *Proofreading, stage 5*, 6,
+  has the rule that replaced them.)
   (e) *The model library has the EGUs now* (`nrf52.egu`, EGU0-5):
   every scaffolded nRF52 machine gets six more peripherals. Nothing
   reads them but an 802.15.4 image.
@@ -13127,13 +13137,111 @@ and are kept, so they have gaps.
   if configured); CCA's correlator thresholds; the slow ramp-up's times
   in 802.15.4 against anything (no firmware here uses them); two
   captures at once; a default HFCLK delay for scaffolded machines.
+  *Proofreading, stage 5 (2026-12-12).* Fourteen findings on caf3907;
+  the sources looked up again, not remembered (hal_nordic's
+  nrf_802154_nrfx_addons.h and nrf_802154_trx.c, nrf_hw_models'
+  NHW_RADIO.c and NHW_config.h, at the pins). The ELFs and the
+  reference's CSVs did not change. Three unit tests more in
+  lua_plugin.zig (nine for the stage) and one extended in linkset.zig.
+  1 *The level was the nRF52833's.* EDSAMPLE, the LQI and CCAEDTHRES
+  were dBm + 93, NHW's ED_RSSIOFFS for the board BabbleSim simulates;
+  firmware built for an nRF52840 converts with 92 (the header's `#if`
+  gives 93 to the 52833 and the 5340 only). 92 now, `args.ed_rssioffs`
+  for another part; -40 dBm reads 52, and the driver's CCAEDTHRES 45 is
+  -47 dBm. No level is compared with the reference, and the check says
+  the reference is a 52833. Unit tests: 52 where 53 was, and both
+  scales side by side (the level, and a threshold that is busy on one
+  and idle on the other).
+  2 *A reset while the crystal started left the start pending*: the
+  reset cleared the model's timer and not `hf_due`, so the next
+  HFCLKSTART saw one under way and HFCLKSTARTED never came. Reset
+  clears it; the unit test failed first.
+  3 *A scripted peer's 802.15.4 frame with flags 0 was never received*:
+  the model and linkset.zig's syncNs read 0 as BLE's lengths (four
+  address bytes), 160 us short. 0 is the mode's own -- for mode 4 the
+  SFD and four bytes of preamble -- in xd.pull, rd_air and syncNs;
+  docs/link.md's flags row says it; unit tests in both files.
+  4 *CCASTART and EDSTART outside RxIdle* are ignored as before (NHW
+  warns "It will be ignored. Expect problems") and logged once now.
+  5 *POWER off and on dropped a frame the link had given whose SFD was
+  still to come* (the energy was kept, the reception lost): those queue
+  entries stay. Unit test: a frame given at 24 us, POWER cycled at 30,
+  RX again in time, taken.
+  6, 7, 9 *The check held the assessments to counts and a bound fitted
+  to this seed.* The RADIO model logs, when its machine file asks
+  (`args.log`), every assessment's start, end and answer, every TXEN,
+  and every 802.15.4 frame that came with whether its SFD was taken;
+  the check runs the pair on copies of the machine files that ask, shows
+  that run's arrivals, pcap, consoles, clocks and states are the plain
+  run's, and asserts against the air, in the echo, both jam runs, hold,
+  address and the scaffolded pair: every assessment 128 us to the tick
+  and busy exactly when one of its samples (0, 32, 64, 96 us) is inside
+  another end's frame heard over the threshold (145 in the plain
+  second: 3 busy; 230 in the long jam run); every frame's first bit 41
+  us after a TXEN and no TXEN without its frame; every frame that is
+  not an acknowledgement after an idle assessment of its sender, one
+  each, within aTurnaroundTime, 192 us, of its end -- the standard's
+  bound in place of the fitted 300 (the driver's code takes 39.5 to
+  53.9 us of the 151 left after the ramp-up); a frame alone on air
+  without its acknowledgement only where the receiver's log says it
+  missed the SFD or began an assessment of its own before the frame
+  ended. No count of unanswered frames is asserted any more: the plain
+  pair has none, the scaffolded pair one, and that one is the second
+  kind -- the receiver took the SFD and began an assessment 312 us
+  after the frame's first bit: nrf_802154 gives a reception up for the
+  L2's cca() while its `psdu_being_received` is not yet set, which an
+  interrupt of the reception does. `hold` is two statements now: the two
+  assessments with a sample in the peer's frame are busy (by the logs),
+  and on air no member's frame begins from 224 us after its first bit
+  (32 + 192) to 169 after its last. "None of the overlapped frames is
+  acknowledged", true by how the list was made, is gone; the
+  acknowledgement rule itself covers it. Three mutations of the model
+  each fail the check: an assessment of 129 us, POWER forgetting the
+  air, an assessment that does not see a frame already under way.
+  *Found by it:* the scaffolded machine's RADIO has no `args.rssi` and
+  hears at the default -50 dBm, under the driver's -47: none of the
+  server's assessments there can be busy (its one in a frame of the
+  client's is idle, and the two collide). The check says so and holds
+  the machine to it; a default over the 802.15.4 driver's threshold
+  would change stage 4's RSSISAMPLE and is the same decision as the
+  HFCLK delay's.
+  8 *No frame with a right FCS was ever refused.* `address`: the peer
+  sends three data frames that ask for an acknowledgement, each alone
+  on air -- to an extended address nobody has (both members take its
+  SFD, by their logs; no acknowledgement), to b's address in PAN 0x1234
+  (b takes it; none), and to a's address in their PAN: a's
+  acknowledgement with the sequence number, 192.000 us after the
+  frame's last bit.
+  10 *A receiver's FRAMESTART.* The header comment said the PHR's end
+  and the code the SFD's. The code stays -- with ADDRESS, as NHW has it
+  (its note 22 says the part's is at the PHR's end): nrf_802154 starts
+  the bit counter from ADDRESS, so nothing here tells them apart, and
+  what FRAMESTART_BCSTART would count from on the part is not
+  established. The comment and the documents say which, under what the
+  model leaves out.
+  11 The comments said the driver power-cycles the RADIO before every
+  operation; it does in nrf_802154_trx_enable and _disable. Corrected
+  in nrf.lua, lua_plugin.zig and (c) above.
+  12 The Done paragraph's count of assertions was wrong; corrected
+  there, with the range of the driver's time where it said 44 and 85.
+  13 *nrf52.egu gives six EGUs to every nRF52*; the 52805, 52810 and
+  52811 have two. The manifest's entries are a family's; the entry and
+  docs/model-library.md say so. Not split: the manifest keys an entry
+  by family, and a part there is a change to the library's matching.
+  14 *CCACTRL is the one CCASTART read* (NHW puts the threshold in its
+  request to the medium), and a CCAMODE over 4 is a plugin error where
+  it was taken for energy detection (NHW: "not yet implemented"). Unit
+  tests: CarrierAndEd, CarrierOrEd and EdModeTest1 over both kinds of
+  frame and both sides of the threshold, ED on a BLE frame's energy,
+  the threshold raised mid-assessment, mode 5 refused.
   **The gate** (--only, Debug and ReleaseFast of this code, the
   reference a ReleaseFast build of the base): unit every test passed;
   fmt; corpus 128 of 128; trace 128 identical, 0 differ; snapshot 128
   restore exactly; tracejoin 156 identical; library 71 passed; python
   175 passed; io 7 of 7; fuzz-bus 23 of 23; link-uart, link-snap,
-  link-peer, link-radio (347 s) and link-154 (67 s) all passed; 0
-  failed, 0 skipped.
+  link-peer, link-radio (347 s) and link-154 (79 s) all passed; 0
+  failed, 0 skipped -- as handed in at caf3907, and the same again
+  after the proofreading.
 
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.

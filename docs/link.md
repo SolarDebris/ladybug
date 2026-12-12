@@ -302,7 +302,7 @@ CRC and the whitening itself, so these are the bits a sniffer would see.
 |---|---|
 | u16 | the frequency in MHz |
 | u8 | the mode: 0 BLE 1 Mb/s, 1 BLE 2 Mb/s, 2 Nordic 1 Mb/s, 3 Nordic 2 Mb/s, 4 IEEE 802.15.4 (250 kb/s; the "address" is the SFD, one byte, the preamble four) |
-| u8 | flags. Bit 0: the sender whitened what follows the address. Bits 1-3: the address's bytes on air; bits 4-7: the preamble's (0 in either: the mode's BLE lengths, four address bytes and a preamble of one byte at 1 Mb/s, two at 2) |
+| u8 | flags. Bit 0: the sender whitened what follows the address. Bits 1-3: the address's bytes on air; bits 4-7: the preamble's (0 in either: the mode's own lengths -- for BLE and Nordic's modes four address bytes and a preamble of one byte at 1 Mb/s, two at 2; for IEEE 802.15.4, mode 4, one "address" byte, the SFD, and a preamble of four) |
 | u64 | the tick of the sender's clock at which the first preamble bit is on air |
 
 **Its time.** The frame leaves at the header's tick, not at the
@@ -401,7 +401,11 @@ arrivals: a clear channel assessment (CCASTART: 128 us, a sample every
 energy whatever the frame's mode, a carrier only for an 802.15.4 one --
 so two radios whose assessments end before either's frame begins both
 transmit and the frames collide, as on air; energy detection (EDSTART)
-reads `args.rssi` while a frame is there. An acknowledgement is the
+reads `args.rssi` while a frame is there (as the nRF52840 scales it:
+dBm + 92), and energy under CCACTRL's threshold is not found: a RADIO
+without `args.rssi` hears at -50 dBm, under the -47 Zephyr's driver
+sets. `args.log` puts every assessment, TXEN and frame that came on the
+machine's log. An acknowledgement is the
 guest's own work: Zephyr's nrf_802154 driver times it with a TIMER, the
 PPI and an EGU from the frame's end, and its first bit is on the link
 192 us after the frame's last (aTurnaroundTime), to the tick. The gate's
@@ -414,8 +418,10 @@ tests/firmware/link/peer_radio_jam.lua is a jammer the gate runs beside
 a beacon and an observer: one that transmits over each frame it hears,
 and one that is on the advertiser's next channels before the advertiser
 is. tests/firmware/link/peer_154.lua is one beside the 802.15.4 pair:
-it transmits over a frame (the frame is not acknowledged), and it holds
-the channel (the members' assessments find it busy and they back off).
+it transmits over a frame (the frame is not acknowledged), it holds
+the channel (the members' assessments find it busy and they back off),
+and it sends frames of its own with the FCS right -- to a member, which
+acknowledges, and to an address or a PAN nobody has, which nobody does.
 
 Not modelled: propagation delay, fading and capture (who wins a
 collision is the rule above, not power), a transmission cut short by its
