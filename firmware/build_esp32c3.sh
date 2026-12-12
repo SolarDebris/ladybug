@@ -63,7 +63,7 @@ ECHO_SHA=b47b70b03b856f227c456ef1a13cdb1405c7be9bb4c625c4f1ffbd80a58ec00e
 # M23 FZ-2's fuzz target (build_fuzz).
 FUZZ_SHA=77f9790a0d41eaad2ef5321cda12cc554986bab465b0ce1d4655f9d63b93cc28
 # M33 FT-12's Ethernet app (build_openeth).
-OPENETH_SHA=
+OPENETH_SHA=6ee40901aa54f78b99bc23fb8c0753caaf04614bdc800edadbf49dda2006b4fb
 
 say() { printf '==> %s\n' "$*"; }
 

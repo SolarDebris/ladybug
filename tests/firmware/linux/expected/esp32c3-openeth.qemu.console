@@ -1,0 +1,62 @@
+ESP-ROM:esp32c3-api1-20210207
+Build:Feb  7 2021
+rst:0x1 (POWERON),boot:0x8 (SPI_FAST_FLASH_BOOT)
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fcd5820,len:0x144c
+load:0x403cbf10,len:0xc0c
+load:0x403ce710,len:0x2f98
+entry 0x403cbf1a
+I (0) boot: ESP-IDF v5.5.6 2nd stage bootloader
+I (0) boot: chip revision: v0.3
+I (0) boot.esp32c3: SPI Speed      : 80MHz
+I (0) boot.esp32c3: SPI Mode       : SLOW READ
+I (0) boot.esp32c3: SPI Flash Size : 2MB
+I (0) boot: Partition Table:
+I (0) boot: ## Label            Usage          Type ST Offset   Length
+I (0) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (1) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (1) boot:  2 factory          factory app      00 00 00010000 00100000
+I (1) esp_image: segment 0: paddr=00010020 vaddr=3c040020 size=0e4b0h ( 58544) map
+I (6) esp_image: segment 1: paddr=0001e4d8 vaddr=3fc8c800 size=0181ch (  6172) load
+I (7) esp_image: segment 2: paddr=0001fcfc vaddr=40380000 size=0031ch (   796) load
+I (7) esp_image: segment 3: paddr=00020020 vaddr=42000020 size=35808h (219144) map
+I (26) esp_image: segment 4: paddr=00055830 vaddr=4038031c size=0c434h ( 50228) load
+I (32) esp_image: segment 5: paddr=00061c6c vaddr=50000000 size=00020h (    32) load
+I (35) boot: Loaded app from partition at offset 0x10000
+I (36) cpu_start: Unicore app
+I (44) cpu_start: GPIO 20 and 21 are used as console UART I/O pins
+I (44) cpu_start: Pro cpu start user code
+I (44) cpu_start: cpu freq: 160000000 Hz
+I (44) app_init: Application information:
+I (44) app_init: Project name:     openeth
+I (44) app_init: App version:      1
+I (44) app_init: ELF file SHA256:  f85bd322b...
+I (44) app_init: ESP-IDF:          v5.5.6
+I (44) efuse_init: Min chip rev:     v0.3
+I (44) efuse_init: Max chip rev:     v1.99 
+I (45) efuse_init: Chip rev:         v0.3
+I (45) heap_init: Initializing. RAM available for dynamic allocation:
+I (45) heap_init: At 3FC8F8E0 len 00030720 (193 KiB): RAM
+I (45) heap_init: At 3FCC0000 len 0001C710 (113 KiB): Retention RAM
+I (45) heap_init: At 3FCDC710 len 00002950 (10 KiB): Retention RAM
+I (45) heap_init: At 50000020 len 00001FC8 (7 KiB): RTCRAM
+I (45) spi_flash: detected chip: gd
+I (45) spi_flash: flash io: dio
+W (45) spi_flash: Detected size(4096k) larger than the size in the binary image header(2048k). Using the size in the binary image header.
+I (46) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (46) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (46) main_task: Started on CPU0
+I (66) main_task: Calling app_main()
+eth: start
+eth: driver ESP_OK
+I (86) esp_eth.netif.netif_glue: 52:54:00:12:34:56
+I (86) esp_eth.netif.netif_glue: ethernet attached to netif
+eth: started
+E (186) esp_eth: esp_eth_ioctl(533): add mac address to filter not supported
+E (186) esp_eth.netif.netif_glue: eth_set_mac_filter(56): failed to add mac filter
+E (186) esp_netif_lwip: Failed to add multicast filter for IPv6
+eth: link up, mac 52:54:00:12:34:56
+I (186) esp_netif_handlers: eth ip: 192.168.7.2, mask: 255.255.255.0, gw: 192.168.7.1
+eth: ready
+I (186) main_task: Returned from app_main()

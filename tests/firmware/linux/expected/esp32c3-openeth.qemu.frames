@@ -1,0 +1,3 @@
+# The frames Espressif's QEMU fork's esp32c3 sends in its first 14100000 instructions running
+# firmware/esp32c3/openeth with open_eth on an empty hub (filter-dump), one a line, hex.
+ffffffffffff52540012345608060001080006040001525400123456c0a80702000000000000c0a80702

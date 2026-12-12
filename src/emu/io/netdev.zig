@@ -824,4 +824,13 @@ test "netdev: parse the machine file's object" {
     try std.testing.expectEqual(@as(u64, 1024), s.gap);
     const two = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"pcap_in\": \"x\", \"socket\": \"s\"}", .{});
     try std.testing.expectError(error.BadValue, parseSpec(two, &why));
+    // "wake" (PLAN.md M33 FT-12 stage 6): a flag, no source -- the port is
+    // still a link's end -- and off unless asked for.
+    try std.testing.expect(!s.wake);
+    const w = try parseSpec(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"wake\": true}", .{}), &why);
+    try std.testing.expect(w.wake);
+    const port = try Port.create(std.testing.allocator, null, ".", w);
+    defer port.destroy();
+    try std.testing.expect(port.wake and !port.hasSource());
+    try std.testing.expectError(error.BadValue, parseSpec(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"wake\": 1}", .{}), &why));
 }

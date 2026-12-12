@@ -6292,3 +6292,286 @@ test "Lua: static and shadowed registers are answered by the host, and snapshott
     try ts.store(0x4000_0084, 0);
     try testing.expectEqual(0, try ts.load(0x4000_0088));
 }
+
+/// PLAN.md M33 FT-12 stage 6: plugins/lib/opencores_eth.lua's `open_eth`
+/// with 4 KiB of RAM for its buffers, its packet port joined to a sink
+/// that keeps what it sends (a linked port, as a set's Ethernet end).
+const OpenEthBench = struct {
+    ts: *TestSys,
+    port: *netdev.Port = undefined,
+    sent: [8][128]u8 = undefined,
+    len: [8]usize = undefined,
+    n: usize = 0,
+
+    const base = 0x4000_0000;
+    const desc = base + 0x400;
+    const mac = [6]u8{ 0x02, 0x00, 0x5e, 0x10, 0x20, 0x30 };
+
+    fn init(self: *OpenEthBench) !void {
+        self.* = .{ .ts = try TestSys.init(
+            \\{ "arch": "armv7m", "cpu": "cortex-m4",
+            \\  "memory": [ { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "4K" } ],
+            \\  "peripherals": [
+            \\    { "name": "eth", "plugin": "lib-opencores-eth", "model": "open_eth", "base": "0x40000000", "size": "0x1000",
+            \\      "irq": 5, "net": { "wake": true }, "args": { "mac": "02:00:5e:10:20:30", "poll": 0 } } ] }
+        , &.{shippedPlugin("lib/opencores_eth.lua")}) };
+        self.port = self.ts.sys.net_ports.items[0].port;
+        self.port.linkTo(.{ .ctx = self, .send = send });
+        IrqLevels.level[5] = false;
+        self.ts.sys.setIrqSink(.{ .func = IrqLevels.f });
+    }
+
+    fn send(ctx: *anyopaque, frame: []const u8) void {
+        const b: *OpenEthBench = @ptrCast(@alignCast(ctx));
+        @memcpy(b.sent[b.n][0..frame.len], frame);
+        b.len[b.n] = frame.len;
+        b.n += 1;
+    }
+
+    /// `frame` on the wire at tick `t`, as an Ethernet link whose end has
+    /// `wake` gives it: into the port's queue, the device's timer 15 armed
+    /// at the queue's head.
+    fn arrive(self: *OpenEthBench, t: u64, frame: []const u8) !void {
+        try self.port.arrive(.{ .at = t, .ns = t, .ord = 0, .data = frame });
+        self.ts.sys.peripherals.items[0].instance.scheduleKeyed(15, self.port.timed.items[0].at);
+    }
+
+    fn at(self: *OpenEthBench, t: u64) void {
+        self.ts.clock = t;
+        self.ts.sys.serviceTimers(t);
+    }
+
+    fn mii(self: *OpenEthBench, phy: u64, reg: u64) !u64 {
+        try self.ts.store(base + 0x30, (reg << 8) | phy); // MIIADDRESS
+        try self.ts.store(base + 0x2c, 2); // MIICOMMAND: RSTAT
+        return self.ts.load(base + 0x38); // MIIRX_DATA
+    }
+};
+
+test "open_eth: the fork's registers at reset, the DP83848C over MII, a register whole whatever the access (M33 FT-12)" {
+    // hw/net/opencores_eth.c of Espressif's fork (esp-develop-9.2.2):
+    // open_eth_reset, mii_reset with the link up, open_eth_reg_read/write.
+    var b: OpenEthBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = OpenEthBench.base;
+    try testing.expectEqual(0xa000, try ts.load(r + 0x00)); // MODER: PAD, CRCEN
+    try testing.expectEqual(0x12, try ts.load(r + 0x0c));
+    try testing.expectEqual(0x0040_0600, try ts.load(r + 0x18)); // PACKETLEN
+    try testing.expectEqual(0x000f_003f, try ts.load(r + 0x1c)); // COLLCONF
+    try testing.expectEqual(0x40, try ts.load(r + 0x20)); // TX_BD_NUM
+    try testing.expectEqual(0x64, try ts.load(r + 0x28)); // MIIMODER
+    try testing.expectEqual(0x5e10_2030, try ts.load(r + 0x40)); // MAC_ADDR0: bytes 2-5
+    try testing.expectEqual(0x0200, try ts.load(r + 0x44)); // MAC_ADDR1: bytes 0-1
+    // The fork answers with the register at offset / 4 cut to the access:
+    // a byte at 0x1d is COLLCONF's low byte, not its second.
+    try testing.expectEqual(0x3f, try ts.sys.space.load(r + 0x1d, 1, .little));
+    // Past the registers and the descriptors the window is the catch-all.
+    try ts.store(r + 0x54, 0x1234);
+    try testing.expectEqual(0, try ts.load(r + 0x54));
+    try testing.expectEqual(0, try ts.load(r + 0x800));
+    // TX_BD_NUM takes only a count below 0x80; MIISTATUS is read-only.
+    try ts.store(r + 0x20, 0x80);
+    try testing.expectEqual(0x40, try ts.load(r + 0x20));
+    try ts.store(r + 0x20, 1);
+    try testing.expectEqual(1, try ts.load(r + 0x20));
+    try ts.store(r + 0x3c, 7);
+    try testing.expectEqual(0, try ts.load(r + 0x3c));
+    // The PHY at address 1: IDs, BMSR and PHYSTS with the link up.
+    try testing.expectEqual(0x1000, try b.mii(1, 0));
+    try testing.expectEqual(0x786c, try b.mii(1, 1));
+    try testing.expectEqual(0x2000, try b.mii(1, 2));
+    try testing.expectEqual(0x5c90, try b.mii(1, 3));
+    try testing.expectEqual(0x01e1, try b.mii(1, 4));
+    try testing.expectEqual(0x01e1, try b.mii(1, 5));
+    try testing.expectEqual(0x0017, try b.mii(1, 0x10));
+    try testing.expectEqual(0, try b.mii(1, 0x1e)); // past its registers
+    try testing.expectEqual(0xffff, try b.mii(0, 2)); // nobody at address 0
+    try testing.expectEqual(0, try ts.load(r + 0x2c)); // MIICOMMAND keeps nothing
+    // A write to MIITX_DATA already writes the PHY register (the fork's),
+    // WCTRLDATA writes it again; the ID is read-only; BMCR's reset resets.
+    try ts.store(r + 0x30, (0 << 8) | 1);
+    try ts.store(r + 0x34, 0x2100);
+    try testing.expectEqual(0x2100, try b.mii(1, 0));
+    try ts.store(r + 0x30, (2 << 8) | 1);
+    try ts.store(r + 0x34, 0x1111);
+    try ts.store(r + 0x2c, 4);
+    try testing.expectEqual(0x2000, try b.mii(1, 2));
+    try ts.store(r + 0x30, (4 << 8) | 1);
+    try ts.store(r + 0x34, 0x0041);
+    try testing.expectEqual(0x0041, try b.mii(1, 4));
+    try ts.store(r + 0x30, (0 << 8) | 1);
+    try ts.store(r + 0x34, 0x8000);
+    try testing.expectEqual(0x1000, try b.mii(1, 0));
+    try testing.expectEqual(0x01e1, try b.mii(1, 4));
+    // MODER's RST resets the MAC (TX_BD_NUM again 0x40) and then holds
+    // what was written.
+    try ts.store(r + 0x00, 0xa800);
+    try testing.expectEqual(0xa800, try ts.load(r + 0x00));
+    try testing.expectEqual(0x40, try ts.load(r + 0x20));
+    // With "poll": 0 the model has armed nothing: alone it is the fork
+    // with nothing on its wire.
+    try testing.expect(ts.sys.nextDeadline() == null);
+}
+
+test "open_eth: a descriptor write transmits from guest memory; TXB, INT_MASK and the line; PAD and MAXFL (M33 FT-12)" {
+    var b: OpenEthBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = OpenEthBench.base;
+    const d = OpenEthBench.desc;
+    var frame: [60]u8 = undefined;
+    for (&frame, 0..) |*x, i| x.* = @intCast(i + 1);
+    try ts.sys.space.writeBytes(0x2000_0100, &frame);
+    try ts.store(r + 0x20, 2); // two TX descriptors
+    // RD with TXEN off: nothing; TXEN's rising edge sends it.
+    try ts.store(d + 4, 0x2000_0100);
+    try ts.store(d + 0, (60 << 16) | 0x8000 | 0x4000); // RD, IRQ
+    try testing.expectEqual(@as(usize, 0), b.n);
+    try ts.store(r + 0x00, 0xa002);
+    try testing.expectEqual(@as(usize, 1), b.n);
+    try testing.expectEqualSlices(u8, &frame, b.sent[0][0..b.len[0]]);
+    try testing.expectEqual((60 << 16) | 0x4000, try ts.load(d + 0)); // RD cleared
+    try testing.expectEqual(1, try ts.load(r + 0x04)); // TXB
+    // The line is INT_SOURCE and INT_MASK; a one written clears a source.
+    try testing.expect(!IrqLevels.level[5]);
+    try ts.store(r + 0x08, 1);
+    try testing.expect(IrqLevels.level[5]);
+    try ts.store(r + 0x04, 1);
+    try testing.expectEqual(0, try ts.load(r + 0x04));
+    try testing.expect(!IrqLevels.level[5]);
+    // The ring is at descriptor 1: descriptor 0 made ready again waits.
+    try ts.store(d + 0, (60 << 16) | 0x8000);
+    try testing.expectEqual(@as(usize, 1), b.n);
+    // Descriptor 1, 20 bytes with PAD: zeros to MINFL (64); no IRQ, no TXB;
+    // it is the last (TX_BD_NUM 2), so the ring is back at 0 -- whose RD
+    // is sent by the next descriptor write, whichever it is.
+    try ts.store(d + 12, 0x2000_0100);
+    try ts.store(d + 8, (20 << 16) | 0x8000 | 0x1000);
+    try testing.expectEqual(@as(usize, 2), b.n);
+    try testing.expectEqual(@as(usize, 64), b.len[1]);
+    try testing.expectEqualSlices(u8, frame[0..20], b.sent[1][0..20]);
+    try testing.expectEqualSlices(u8, &([_]u8{0} ** 44), b.sent[1][20..64]);
+    try testing.expectEqual(0, try ts.load(r + 0x04));
+    try ts.store(d + 12, 0x2000_0100);
+    try testing.expectEqual(@as(usize, 3), b.n);
+    try testing.expectEqual(@as(usize, 60), b.len[2]);
+    // A length of 4 or less is not a frame; one byte of the length written
+    // alone (the descriptors are memory) makes it one.
+    try ts.store(d + 8, (4 << 16) | 0x8000 | 0x2000); // WR: the ring wraps here
+    try testing.expectEqual(@as(usize, 3), b.n);
+    try ts.sys.space.store(d + 8 + 2, 1, .little, 30);
+    try testing.expectEqual(@as(usize, 4), b.n);
+    try testing.expectEqual(@as(usize, 30), b.len[3]);
+    try testing.expectEqual((30 << 16) | 0x2000, try ts.load(d + 8));
+    // MAXFL cuts a longer frame unless HUGEN.
+    try ts.store(r + 0x18, (64 << 16) | 40);
+    try ts.store(d + 0, (60 << 16) | 0x8000);
+    try testing.expectEqual(@as(usize, 5), b.n);
+    try testing.expectEqual(@as(usize, 40), b.len[4]);
+}
+
+test "open_eth: reception -- the filter, PRO's M, padding to MINFL, the FCS's zeros, BUSY on a full ring, frames held until RXEN, timer 15 re-armed (M33 FT-12)" {
+    var b: OpenEthBench = undefined;
+    try b.init();
+    defer b.ts.deinit();
+    const ts = b.ts;
+    const r = OpenEthBench.base;
+    const d = OpenEthBench.desc;
+    const E = 0x8000;
+    const IRQ = 0x4000;
+    const WRAP = 0x2000;
+    var mine = [_]u8{0xa5} ** 100;
+    mine[0..6].* = OpenEthBench.mac;
+    var other = mine;
+    other[5] ^= 1;
+    var bcast = mine;
+    bcast[0..6].* = .{0xff} ** 6;
+    var mcast = mine;
+    mcast[0..6].* = .{ 0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb };
+    try ts.sys.space.writeBytes(0x2000_0200, &([_]u8{0xee} ** 0x200));
+    try ts.store(r + 0x20, 1); // RX descriptors from 1
+    try ts.store(d + 8 + 4, 0x2000_0200);
+    try ts.store(d + 8, E | IRQ);
+    try ts.store(d + 16 + 4, 0x2000_0300);
+    try ts.store(d + 16, E | IRQ | WRAP);
+    // A frame while RXEN is off waits, as the fork queues it; RXEN's rising
+    // edge takes it: 42 bytes padded with zeros to MINFL, no FCS after.
+    try b.arrive(100, mine[0..42]);
+    b.at(100);
+    try testing.expectEqual(E | IRQ, try ts.load(d + 8));
+    try testing.expectEqual(0, try ts.load(r + 0x04));
+    try ts.store(r + 0x08, 4); // INT_MASK: RXB
+    try ts.store(r + 0x00, 0xa001);
+    try testing.expectEqual((64 << 16) | IRQ, try ts.load(d + 8));
+    try testing.expectEqual(4, try ts.load(r + 0x04));
+    try testing.expect(IrqLevels.level[5]);
+    var ram: [68]u8 = undefined;
+    try ts.sys.space.readBytes(0x2000_0200, &ram);
+    try testing.expectEqualSlices(u8, mine[0..42], ram[0..42]);
+    try testing.expectEqualSlices(u8, &([_]u8{0} ** 22), ram[42..64]);
+    try testing.expectEqualSlices(u8, &([_]u8{0xee} ** 4), ram[64..68]);
+    // Two frames queued: the model takes the first at its tick and arms
+    // timer 15 for the second itself. 100 bytes: four zeros for the FCS.
+    try b.arrive(300, &mine);
+    try b.arrive(500, &mine);
+    b.at(300);
+    try testing.expectEqual((104 << 16) | IRQ | WRAP, try ts.load(d + 16));
+    var ram2: [108]u8 = undefined;
+    try ts.sys.space.readBytes(0x2000_0300, &ram2);
+    try testing.expectEqualSlices(u8, &mine, ram2[0..100]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0xee, 0xee, 0xee, 0xee }, ram2[100..108]);
+    try testing.expectEqual(500, ts.sys.nextDeadline().?);
+    // WRAP took the ring back to descriptor 1, which is not empty: the
+    // third frame is dropped with BUSY.
+    b.at(500);
+    try testing.expectEqual((64 << 16) | IRQ, try ts.load(d + 8));
+    try testing.expectEqual(0x14, try ts.load(r + 0x04));
+    try testing.expect(ts.sys.nextDeadline() == null);
+    try ts.store(r + 0x04, 0x14);
+    try testing.expect(!IrqLevels.level[5]);
+    // Another station's address: not taken; with PRO taken and marked M.
+    // Broadcast is taken unless BRO; multicast by the hash.
+    try ts.store(d + 8, E | IRQ);
+    try b.arrive(600, &other);
+    b.at(600);
+    try testing.expectEqual(E | IRQ, try ts.load(d + 8));
+    try ts.store(r + 0x00, 0xa021); // PRO
+    try b.arrive(700, &other);
+    b.at(700);
+    try testing.expectEqual((104 << 16) | IRQ | 0x80, try ts.load(d + 8));
+    try ts.store(r + 0x00, 0xa001);
+    try ts.store(d + 16, E | WRAP); // no IRQ: no RXB
+    try ts.store(r + 0x04, 4);
+    try b.arrive(800, &bcast);
+    b.at(800);
+    try testing.expectEqual((104 << 16) | WRAP, try ts.load(d + 16));
+    try testing.expectEqual(0, try ts.load(r + 0x04));
+    try ts.store(d + 8, E);
+    try ts.store(r + 0x00, 0xa009); // BRO: broadcast rejected
+    try b.arrive(900, &bcast);
+    try b.arrive(901, &mcast);
+    b.at(901);
+    try testing.expectEqual(E, try ts.load(d + 8));
+    // 01:00:5e:00:00:fb: the fork's net_crc32 is the CRC-32 register not
+    // inverted and bit-reversed -- zlib's crc32 so turned is 0x3f7b3b21 --
+    // whose top six bits are 15: HASH0's bit 15.
+    try ts.store(r + 0x48, 1 << 14);
+    try b.arrive(1000, &mcast);
+    b.at(1000);
+    try testing.expectEqual(E, try ts.load(d + 8));
+    try ts.store(r + 0x48, 1 << 15);
+    try b.arrive(1100, &mcast);
+    b.at(1100);
+    try testing.expectEqual(104 << 16, try ts.load(d + 8));
+    // The state is a snapshot's: the ring's place and the registers.
+    var snap = try ts.sys.saveDevices(testing.allocator);
+    defer snap.deinit();
+    try ts.store(r + 0x48, 0);
+    try ts.store(d + 16, E | WRAP);
+    try ts.sys.restoreDevices(&snap);
+    try testing.expectEqual(1 << 15, try ts.load(r + 0x48));
+    try testing.expectEqual((104 << 16) | WRAP, try ts.load(d + 16));
+}

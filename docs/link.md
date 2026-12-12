@@ -136,7 +136,8 @@ and its own `"pcap"` is kept. What the MAC model sends (`dev:net_send`)
 goes on the link, and what arrives is what it receives
 (`dev:net_pending`, `dev:net_recv`): no model changes.
 tests/firmware/link/an385-eth-a.json and -b.json are two MPS2-AN385s
-(lan9118.lua) so.
+(lan9118.lua) so, and machines/esp32c3-openeth.json is an ESP32-C3 on the
+OpenCores MAC Espressif's QEMU fork gives it (opencores_eth.lua; below).
 
 Each end has its own transmit line (full duplex: no collisions); a frame
 goes to every other end. It leaves when its sender's line is free and
@@ -157,6 +158,38 @@ at or after B, and the receiver has taken no frame whose tick is not
 before B's) every query sees the same frames whatever the slice. An
 arrival arms no deadline: the model finds a frame when it looks (on a
 register read, on its own poll), as from a socket.
+
+**An end that is told.** A MAC that takes a frame as an event -- QEMU
+hands its model the frame when it has one, and the model raises its
+interrupt there -- asks for that in its port: `"net": {"wake": true}`.
+The link then arms the device's timer 15 at the first queued frame's
+tick, as a radio end's (below): `tick(self, dev, 15, now)`, which wakes a
+sleeping core; the model takes every frame due (`dev:net_pending`,
+`dev:net_recv`) and arms the timer again at `dev:net_next()`. Such a model
+needs no poll, so alone it arms nothing and its machine's time is what it
+would be without a wire. plugins/lib/opencores_eth.lua is one: the
+OpenCores Ethernet MAC as Espressif's QEMU fork models it
+(hw/net/opencores_eth.c), which ESP-IDF drives as `CONFIG_ETH_USE_OPENETH`.
+machines/esp32c3-openeth.json is machines/esp32c3.json with it, where the
+fork's esp32c3 has it under `-nic ...,model=open_eth`; an ESP32-C3 needs
+no `hz` (the machine has a timebase, 8 ns an instruction):
+
+```json
+{ "link": 1,
+  "members": { "esp": { "machine": "machines/esp32c3-openeth.json", "image": "openeth/flash.bin" },
+               "b":   { "machine": "an385-eth-b.json", "image": "client.elf", "hz": 25000000 } },
+  "links": [ { "kind": "ethernet", "ends": ["esp:eth", "b:eth"], "pcap": "wire.pcap" } ] }
+```
+
+The link's timing is the same for it: its frame leaves at the descriptor
+write that sent it. The gate's `link-openeth` check runs this pair
+(firmware/esp32c3/openeth, ESP-IDF's esp_eth and lwIP, answering the
+AN385's lwIP client: ARP, a ping, a TCP echo), cut and restored
+mid-exchange, and against the same pair on QEMU -- the fork's esp32c3 and
+qemu-system-arm joined by `-netdev stream`. The model keeps what arrives
+while its receiver is off (up to 256 frames, as QEMU queues them) and
+takes it when RXEN is set; a frame that finds no empty RX descriptor is
+dropped with the MAC's BUSY interrupt, as on the fork.
 
 `"pcap"` (relative to the link file) writes every frame as it left, its
 departure in set time as a nanosecond pcap, in departure order.
