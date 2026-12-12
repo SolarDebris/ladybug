@@ -12059,6 +12059,90 @@ and are kept, so they have gaps.
   the image; (3) the model, the machine, `wake`, unit tests, the solo
   reference; (4) the pair and its check; (5) the documents and the
   library's entry.
+  *Done, stage 6's first half (2026-12-11): `open_eth`.* As designed.
+  plugins/lib/opencores_eth.lua (`open_eth`), machines/esp32c3-openeth.json,
+  the port's `"wake"` (netdev.zig's Spec and Port; linkset.zig gives such
+  an Ethernet end its device and arms timer 15 at every delivery, as a
+  radio end's -- an end without it is armed for nothing, so lan9118's and
+  stm32_eth's ends did not move), firmware/esp32c3/openeth and
+  build_esp32c3.sh `openeth` (esp32c3/openeth/flash.bin, SHA-256
+  6ee40901aa54f78b99bc23fb8c0753caaf04614bdc800edadbf49dda2006b4fb: the
+  same bytes built from two directories), the manifest's `esp.open_eth`
+  (C3 and S3; an `idle_cost`, so scaffold wires it only where the
+  firmware reaches it), docs/link.md, devices.md, machine-file.md,
+  model-library.md, firmware/MANIFEST.md, AGENTS.md's prerequisites.
+  **Against the fork, alone** (`-nic hubport,hubid=0,model=open_eth`, the
+  oracle's -icount): the first 14,000,000 instructions agree line for
+  line (kernel_check --reference on the recorded trace; its fingerprint
+  is riscv/expected/esp32c3-openeth.kernel.sha1, the gate's
+  `esp32c3-openeth-kernel`) -- through the driver's MODER check and
+  reset, the DP83848's probe and negotiation over MII, esp_eth_start,
+  the link-up event at 186 ms and the first gratuitous ARP; the console
+  at 14.1M is the fork's byte for byte (3197 bytes) and the one frame
+  sent is the fork's filter-dump's. **Linked**: the C3 and the AN385
+  lwIP client (`hz` 25 MHz; the C3 on its timebase) to 1008 ms -- the
+  client's first ARP request, at power-on, finds the C3 booting (its
+  link is up at 186 ms), lwIP asks again at 1 s, and from there the
+  exchange takes 5 ms: ARP, the ping, the handshake, four lines echoed,
+  both FINs, 20 frames; the client exits 0 at 1005.07 ms. Seven seconds
+  of host time a run on a Debug build. **Tests.** Unit: lua_plugin.zig's
+  three `open_eth` tests (the reset values and the fork's whole-register
+  access; the PHY's registers, their read-only ones, BMCR's reset; a
+  descriptor write transmitting from guest memory, TXEN's edge, TXB, the
+  line as INT_SOURCE and INT_MASK, the ring's wrap by TX_BD_NUM and WR,
+  PAD and MAXFL, a byte of a descriptor written alone; reception: held
+  until RXEN, padding to MINFL, the FCS's four zeros, WRAP, BUSY on a
+  full ring, the filter with PRO's M, BRO, the multicast hash's bit
+  -- worked with zlib's CRC, not the model's --, timer 15 re-armed from
+  net_next, a snapshot; no deadline armed with `"poll": 0`) and
+  netdev.zig's `wake`. Gate: `link-openeth`
+  (tests/firmware/link_openeth_check.py, gate/io.py; 54 assertions, 90 s)
+  -- solo against the fork's recorded console and frames; the pair's
+  consoles, the client's exit, the dialogue frame by frame, the payloads;
+  link logs, pcap, consoles, clocks, state hashes and counts identical
+  in a second run, the other member order and slices of 3360, 4999 and
+  1000 ns; each member replayed alone; the set cut at three times in the
+  exchange (one off the grid) and restored, and `--snapshot-at`: logs
+  and pcap byte for byte the uncut run's, states and consoles too; and
+  the pair on QEMU (the fork's esp32c3 and qemu-system-arm -M mps2-an385
+  over `-netdev stream`, filter-dump on each): both consoles equal, and
+  each side's frames sent and received equal in content and order once
+  what host time decides is taken out -- gratuitous ARPs, the client's
+  first ARP request here, and the C3's initial TCP sequence number (the
+  only bytes that differed: its SYN-ACK's sequence number, c9d475aa
+  there and c99f34da here, and the checksums after it; IP IDs, the
+  client's port and sequence numbers, every payload the same).
+  **Not done, and why.** (1) Machine files for the ESP32-S3 and the
+  ESP32: the model is not chip-specific and the manifest names the S3
+  (the fork's base 0x600cd000 and source 0, as the C3's), but no S3
+  image with the driver was built or run here; on the ESP32 the fork
+  puts the MAC at 0x3ff69000, source 38, which in the `esp32` family is
+  the chip's own EMAC (esp32_emac.lua), so the manifest does not offer
+  both. (2) No library_check case: the ESP families' machines are whole
+  SoCs in machines/, not scaffolded (esp32.emac has none either); the
+  model's check is link-openeth. (3) link-openeth writes no traces (a
+  second of both members is 32M lines, gigabytes a run): what says two
+  runs are one is each member's state hash, clock and retired count with
+  the logs and the pcap; the C3's trace is checked alone, against the
+  fork. (4) The check exits 77 for a missing image, and also -- after
+  every other part has run -- without the fork's binary or
+  qemu-system-arm, since the QEMU pair cannot run without them
+  (link-eth's convention); the solo reference needs neither (it is
+  recorded). (5) The Wi-Fi stub: stage 6's second half.
+  **Found.** (a) The fork's device, which the model follows: a register
+  read or write of any size is the whole register at offset / 4;
+  MIICOMMAND is never stored (reads 0); a write to MIITX_DATA writes the
+  PHY register at once, before any WCTRLDATA; MODER's RST clears
+  INT_SOURCE without lowering the interrupt line; its DP83848C sets
+  PHYSTS bit 1 with the link up, which ESP-IDF's esp_eth_phy_dp83848.c
+  (`speed_status`) takes as 10 Mb/s -- the app prints no speed, and
+  nothing in the fork or here depends on it. (b) A frame that arrives
+  while RXEN is off: QEMU queues it in the peer and flushes on RXEN; the
+  model holds up to 256 in its own state (a snapshot carries them)
+  rather than leave them on the port, where the link's next delivery
+  would arm the timer at a head already past. (c) `-nic none` is what keeps the fork's C3
+  from having the MAC at all (qemu_create_nic_device returns NULL): the
+  existing esp32c3 checks' machine is right not to have it.
 
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
