@@ -13003,6 +13003,130 @@ and are kept, so they have gaps.
   bandwidth, MHRMATCH. **Staging**, each its own commit: this design;
   the model with EGU and its unit tests; the link's mode 4 and second
   pcap; images, machines and reference; the check; docs.
+  *Done (2026-12-12): stage 5.* Zephyr 3.7.1's echo_server and
+  echo_client, built unchanged with their own overlay-802154.conf, talk
+  over the radio link on two nRF52840 machines: neighbour discovery,
+  then UDP datagrams of the sample's text to port 4242 and each one
+  back, fragmented by 6LoWPAN, every unicast frame acknowledged by the
+  driver's TIMER-PPI-EGU chain with its first bit 192.000 us after the
+  frame's last (12288 ticks, every one of the 124 in the gate's second).
+  **What was built.** nrf.lua's `radio` in MODE 15 as the design has it
+  (the SFD, FRAMESTART and SYNC, BCMATCH on a BCC that moves, the LQI,
+  CCASTART/CCASTOP by CCAMODE and threshold, EDSTART/EDSTOP, their
+  shortcuts, POWER); a new model `egu`; the link's mode 4 (32 us a byte,
+  arrival 24 us after the first bit) and `"pcap_154"`; six unit tests in
+  lua_plugin.zig (a known frame's bits and FCS; a reception with a
+  snapshot in the middle; the acknowledgement's 192 us through the EGU,
+  TIMER0 and the PPI; CCA and ED against frames on air; collisions
+  across modes in five orders; the clock's delay) and one in
+  linkset.zig; the images, pinned here and in build_radio.sh (two builds
+  in different directories give the same bytes): echo_server_154.elf
+  d2ee11b6eddfe54bc9563d495afd3cab6654d0690d17e555f44825395ab29354,
+  echo_client_154.elf
+  0fde96e262ccac290b3d3359992cd77cdf306945e5df3e83c1d143593aae3a65; the
+  machines tests/firmware/link/nrf52840-154-{a,b}.json; the reference,
+  four CSVs of one second (100 KB; `build_radio_bsim.sh echo154`
+  regenerates them); the gate's `link-154` (62 assertions, 69 s on the
+  ReleaseFast build, which the gate gives it: the Debug build takes
+  minutes a second of traffic); docs/link.md and docs/model-library.md.
+  **Where it is not the design**, each found by running it.
+  (1) *One capture a link, not two.* A link's snapshot holds one
+  capture's position; a second file beside the first would have changed
+  the LBLINK format for every link kind. `"pcap_154"` is chosen in place
+  of `"pcap"`, and both on one link are refused ("a link writes one
+  capture"). Stage 4's files do not move.
+  (2) *"The frame after a CCA 41 us after the CCA's end" is not a fact
+  of this pair, and the air cannot show it.* Zephyr 3.7.1's L2 does
+  CSMA-CA in software on this driver: `cca()` is a CCA of its own
+  (SHORTS RXREADY_CCASTART and CCABUSY_DISABLE only), and after CCAIDLE
+  the driver's code stops it, disables, and enables the transmitter --
+  44 us of instructions on this machine before TXEN, so the first bit is
+  85 us after the assessment, not 41. In BabbleSim the same code takes
+  no time and every frame is 168 us after its assessment began (128 - 1
+  + 41: its phy ends a scan a microsecond early, as the design noted).
+  So the reference's frame-after-CCA time is checked on the reference
+  only (171 frames, every one), the model's 128 us, its samples and the
+  CCAIDLE_TXEN shortcut's 41 us are in the unit tests, and the pair is
+  held to what follows for any software: against a peer that holds the
+  channel, no member's frame begins from 73 us + D after the peer's
+  first bit to 169 us after its last (D bounds the driver's 44 us at
+  300: fitted, and said so in the check; the 73 and the 169 are
+  derived). The design's "every data frame after an idle CCA" is not
+  asserted from the air for the same reason.
+  (3) *The reference's acknowledgement is 191 us after the frame, not
+  192.* NHW_RADIO.c's Rx_handle_end_response takes a reception to end
+  at the phy's `end_time`, the last microsecond the frame is on air
+  (inclusive), and the same 22 + 129 + 40 + 1 follow; the model counts
+  from the frame's end and gives the standard's 192. The check asserts
+  each: 191 for every one of the reference's 156, 192 to the tick for
+  every one of ours. Exact too: each reference packet (6 + PHR) * 32
+  us on air; the check's FCS right for all 327; the acknowledgement of
+  a sequence number the same five bytes in both (62 numbers).
+  (4) *Content.* With the reference devices' addresses in FICR, each
+  device's multicast frames before its first datagram (MLD reports,
+  duplicate address detection, router solicitation, the neighbour
+  solicitations: 7 and 8 frames) are the reference's in the same order,
+  byte for byte but the sequence number and the FCS over it, and the
+  neighbour discovery to the other's address the same set; the
+  datagrams keep one rule in both (the text from its beginning, the UDP
+  checksum, the same bytes back). Times of those frames, datagram
+  lengths and sequence numbers are the two RNGs' and are not compared.
+  (5) *No retransmissions to show.* The design expected a jammed frame
+  to be sent again. Zephyr 3.7.1's L2 gives a frame up when its
+  acknowledgement does not come (on this driver the send returns the
+  error), and nothing above it retries before the client's own 10 s
+  timeout: the jam case is one frame overlapped (a BLE-mode frame in one
+  run, an 802.15.4 one in another), no acknowledgement, silence, and at
+  10.011 s after it "Data packet not received" and the echo again. The
+  same thing happens unprovoked with stage 4's RNG seed in machine b:
+  the two stacks' boot exchanges collide at 154 ms (each assessed the
+  channel before the other began: with CSMA-CA in software the blind
+  time is the driver's 85 us) and the echo begins at 10.15 s. Machine
+  b's seed is another (0x0badf00e) so that the gate's second has an
+  echo in it; with it there is still one collision at 156 ms (two
+  neighbour discovery frames, 64 us apart, neither acknowledged; the
+  exchange goes on 4.6 ms later) and the check counts it.
+  (6) *Energy detection is unit-tested only*: neither sample starts one
+  (EDSTART is OpenThread's and the shell's scan).
+  **Findings in the models this stage did not set out to change.**
+  (a) *The clock's HFCLKSTARTED was at once, and nrf_802154 cannot
+  live with that*: it requests the clock inside a critical section and
+  takes "ready" from the interrupt after it; with the event inside the
+  request's own instruction the driver's state machine initialises the
+  receiver twice, a ramp-up PPI channel stays enabled and the client
+  asserts in the driver (`wait_until_radio_is_disabled`). The `clock`
+  model has `args.hfclk_delay` (instructions; the 802.15.4 machines say
+  23040, 0.36 ms at 64 MHz), absent by default: every other machine's
+  clock, state and snapshot are what they were. scaffold does not set
+  it; the server ran on the scaffolded machine without it (the gate's
+  case), the client is the one that needs it -- a default for the nRF52
+  family would move stage 4's traces and is left for a decision.
+  (b) *timer_exact's SHUTDOWN kept the count* (it was STOP). It is a
+  stop and a clear (NHW_TIMER.c); nrf_802154 restarts TIMER0 after a
+  SHUTDOWN expecting 0, and with the old count the acknowledgement's
+  compare never came. Zephyr's BLE controller does not use the task
+  (link-radio's times did not move).
+  (c) *POWER off and on forgot the frames on air* (the list is the
+  RADIO's memory of the medium, and the driver power-cycles the RADIO
+  when it enables it, a frame's energy still there): it is kept across
+  the reset.
+  (d) *A frame alone on air may still go unanswered*: on the scaffolded
+  machine (another address, other times) the server's first neighbour
+  solicitation arrives while the client is assessing the channel for a
+  frame of its own, and gets no acknowledgement -- right for a radio
+  that is not in RX. The check's rule is "an acknowledgement, if there
+  is one, is 192 us after, and none for a frame that overlapped
+  another"; the plain pair is held to none unanswered, the scaffolded
+  one to two.
+  (e) *The model library has the EGUs now* (`nrf52.egu`, EGU0-5):
+  every scaffolded nRF52 machine gets six more peripherals. Nothing
+  reads them but an 802.15.4 image.
+  (f) The older unit test of an unmodelled MODE used 15; it uses 5
+  (Ble_LR125Kbit) now.
+  **Not done:** TCP (the overlay turns it off); MHRMATCH (logged once
+  if configured); CCA's correlator thresholds; the slow ramp-up's times
+  in 802.15.4 against anything (no firmware here uses them); two
+  captures at once; a default HFCLK delay for scaffolded machines.
 
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.

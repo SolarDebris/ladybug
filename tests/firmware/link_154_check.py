@@ -118,8 +118,8 @@ writes with no hand edit as a (the client on its machine as b), 1 s.
   runs      the echo: a's console, the datagrams on air, every frame's
             acknowledgement 192 us after it
 
-  refused   "pcap" and "pcap_154" on one link; "pcap_154" on a link that
-            is not a radio's: exit 2 or 3, saying why
+  refused   "pcap" and "pcap_154" on one link: exit 2 or 3, saying why (a
+            link writes one capture)
 
 Exits 77 (skip) only without the images (firmware/build_radio.sh).
 """
