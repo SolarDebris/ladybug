@@ -1,0 +1,41 @@
+{
+  "name": "nrf52840-154-a",
+  "description": "PLAN.md M33 FT-12 stage 5: nrf52840-radio-a.json for Zephyr's IEEE 802.15.4 samples (firmware/build_radio.sh's echo_server_154 and echo_client_154): the same nRF52840 DK with EGU3 (nrf_802154 chains every ramp-up through it by PPI), the crystal's start-up time (HFCLKSTARTED 0.36 ms after HFCLKSTART: the driver takes it in the clock's interrupt, later than its request) and the RADIO hearing every frame at -40 dBm (\"rssi\": 40, over the driver's -48 dBm CCA threshold; BabbleSim's echo test runs the pair at 40 dB of attenuation). nrf52840-154-b.json: another device and RNG seed. FICR's DEVICEID gives the extended address the reference's device has (firmware/build_radio_bsim.sh's echo154).",
+  "arch": "armv7m",
+  "cpu": "cortex-m4",
+  "memory": [
+    { "name": "flash", "kind": "rom", "base": "0x00000000", "size": "1M" },
+    { "name": "sram", "kind": "ram", "base": "0x20000000", "size": "256K" }
+  ],
+  "flash": "flash",
+  "vector_table": "0x00000000",
+  "peripherals": [
+    { "name": "clock", "plugin": "../../../plugins/lib/nrf.lua", "model": "clock", "base": "0x40000000", "size": "0x1000", "irq": 0, "args": { "hfclk_delay": 23040 } },
+    { "name": "radio", "plugin": "../../../plugins/lib/nrf.lua", "model": "radio", "base": "0x40001000", "size": "0x1000", "irq": 1, "net": {}, "args": { "rssi": 40 } },
+    { "name": "uarte0", "plugin": "../../../plugins/lib/nrf.lua", "model": "uart", "base": "0x40002000", "size": "0x1000", "irq": 2, "args": { "rx": "none" } },
+    { "name": "gpiote", "plugin": "../../../plugins/lib/nrf.lua", "model": "instant", "base": "0x40006000", "size": "0x1000", "irq": 6 },
+    { "name": "timer0", "plugin": "../../../plugins/lib/nrf.lua", "model": "timer_exact", "base": "0x40008000", "size": "0x1000", "irq": 8 },
+    { "name": "timer1", "plugin": "../../../plugins/lib/nrf.lua", "model": "timer_exact", "base": "0x40009000", "size": "0x1000", "irq": 9 },
+    { "name": "timer2", "plugin": "../../../plugins/lib/nrf.lua", "model": "timer_exact", "base": "0x4000a000", "size": "0x1000", "irq": 10 },
+    { "name": "rtc0", "plugin": "../../../plugins/lib/nrf.lua", "model": "rtc_exact", "base": "0x4000b000", "size": "0x1000", "irq": 11 },
+    { "name": "temp", "plugin": "../../../plugins/lib/nrf.lua", "model": "instant", "base": "0x4000c000", "size": "0x1000", "irq": 12 },
+    { "name": "rng", "plugin": "../../../plugins/lib/nrf.lua", "model": "rng", "base": "0x4000d000", "size": "0x1000", "irq": 13, "args": { "period": 7680, "seed": "0x1234abcd" } },
+    { "name": "ecb", "plugin": "../../../plugins/lib/nrf.lua", "model": "ecb", "base": "0x4000e000", "size": "0x1000", "irq": 14 },
+    { "name": "ccm_aar", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x4000f000", "size": "0x1000", "args": { "size": "0x1000" } },
+    { "name": "rtc1", "plugin": "../../../plugins/lib/nrf.lua", "model": "rtc_exact", "base": "0x40011000", "size": "0x1000", "irq": 17 },
+    { "name": "egu3", "plugin": "../../../plugins/lib/nrf.lua", "model": "egu", "base": "0x40017000", "size": "0x1000", "irq": 23 },
+    { "name": "nvmc", "plugin": "../../../plugins/lib/nrf.lua", "model": "nvmc", "base": "0x4001e000", "size": "0x1000", "args": { "page_size": 4096, "flash_size": "1M" } },
+    { "name": "ppi", "plugin": "../../../plugins/lib/nrf.lua", "model": "ppi", "base": "0x4001f000", "size": "0x1000" },
+    { "name": "p0", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x50000000", "size": "0x1000", "args": { "size": "0x1000" } },
+    { "name": "ficr", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x10000000", "size": "0x1000",
+      "args": { "size": "0x1000", "fill": "0xffffffff",
+                "init": { "0x10": "4096", "0x14": "256", "0x60": "0x1a2b3c00", "0x64": "0xf43e9b37",
+                          "0xa0": "0xffffffff", "0xa4": "0xb2484739", "0xa8": "0x0000fd9e",
+                          "0x100": "0x52840", "0x130": "8", "0x134": "0" } } },
+    { "name": "uicr", "plugin": "../../../plugins/lib/stm32.lua", "model": "regfile", "base": "0x10001000", "size": "0x1000",
+      "args": { "size": "0x1000", "fill": "0xffffffff", "init": { "0x200": "18", "0x204": "18" } } }
+  ],
+  "nvic_irqs": 48,
+  "nvic_prio_bits": 3,
+  "unmapped": "log"
+}

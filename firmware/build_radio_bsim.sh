@@ -61,6 +61,8 @@ BSIM=(
     "ext_2G4_channel_NtNcable 20a38c997f507b0aa53817aab3d73a462fff7af1 fa2f489b32c48b5da529e9f746c878c88396f0481a0b0b662f2b7352aba8fa4e"
     "ext_2G4_modem_magic edfcda2d3937a74be0a59d6cd47e0f50183453da 1fe5d82b46ddf19ef68c5dece17edd7599a2e8bbcdca092c7d7921004c9f11ca"
 )
+# How long the 802.15.4 echo pair is simulated, in microseconds.
+ECHO154_US="${ECHO154_US:-6e6}"
 PY_PINS=(PyYAML==6.0.2 pyelftools==0.31 pykwalify==1.8.0 ruamel.yaml==0.19.1 python-dateutil==4.0.0 docopt==0.6.2
          packaging==26.4 tzdata==2026.6)
 
@@ -139,10 +141,15 @@ build_zephyr() {
         b="$WORK/build/$n"
         rm -rf "$b"; mkdir -p "$WORK/build"
         # NAME_tifs: the sample NAME with the hardware T_IFS switch.
-        local conf=()
+        # NAME_154: samples/net/sockets/NAME with its own overlay-802154.conf.
+        local conf=() src="$s/zephyr/samples/bluetooth/${n%_tifs}"
         [[ "$n" == *_tifs ]] && conf=(-DCONFIG_BT_CTLR_ADVANCED_FEATURES=y -DCONFIG_BT_CTLR_RADIO_ENABLE_FAST=n)
+        if [[ "$n" == *_154 ]]; then
+            src="$s/zephyr/samples/net/sockets/${n%_154}"
+            conf=(-DEXTRA_CONF_FILE=overlay-802154.conf)
+        fi
         ZEPHYR_BASE="$s/zephyr" ZEPHYR_TOOLCHAIN_VARIANT=host \
-            cmake -G Ninja -S "$s/zephyr/samples/bluetooth/${n%_tifs}" -B "$b" -DBOARD=nrf52_bsim "${conf[@]}" \
+            cmake -G Ninja -S "$src" -B "$b" -DBOARD=nrf52_bsim "${conf[@]}" \
             -DZEPHYR_MODULES="$s/hal_nordic;$s/nrf_hw_models;$s/tinycrypt;$s/cmsis" \
             -DPython3_EXECUTABLE="$WORK/venv/bin/python3" -DUSER_CACHE_DIR="$WORK/zephyr-cache" \
             -DBUILD_VERSION="$ZEPHYR_TAG" >"$b.log" 2>&1 || { tail -30 "$b.log" >&2; return 1; }
@@ -154,46 +161,64 @@ build_zephyr() {
 }
 
 # simulate NAME LENGTH_US SAMPLE...: device N runs the Nth sample.
+# PHY_ARGS: more arguments for the physical layer (the channel's);
+# DUMPS: what to keep of each device beside Tx (CCA: its clear channel
+# assessments and energy detections).
 simulate() {
     local name="$1" len="$2"; shift 2
     say "simulate $name"
     rm -rf "$WORK/bsim/results/$name"
-    local d=0 n pids=()
+    local d=0 n k pids=()
     for n in "$@"; do
         (cd "$WORK/bsim/bin" && exec timeout -s KILL 300 "$WORK/build/$n/zephyr/zephyr.exe" -s="$name" -d="$d") >"$WORK/$name.d$d.log" 2>&1 &
         pids+=($!)
         d=$((d + 1))
     done
-    (cd "$WORK/bsim/bin" && timeout -s KILL 300 ./bs_2G4_phy_v1 -s="$name" -D="$d" -sim_length="$len" -dump) >"$WORK/$name.phy.log" 2>&1 \
+    # shellcheck disable=SC2086
+    (cd "$WORK/bsim/bin" && timeout -s KILL 300 ./bs_2G4_phy_v1 -s="$name" -D="$d" -sim_length="$len" -dump ${PHY_ARGS:-}) >"$WORK/$name.phy.log" 2>&1 \
         || { tail -20 "$WORK/$name.phy.log" >&2; return 1; }
     wait "${pids[@]}" || true
     mkdir -p "$WORK/out"
     d=0
     for n in "$@"; do
-        # The header and nothing else: a device that sent nothing.
-        if [[ "$(wc -l <"$WORK/bsim/results/$name/d_2G4_0$d.Tx.csv")" -gt 1 ]]; then
-            cp "$WORK/bsim/results/$name/d_2G4_0$d.Tx.csv" "$WORK/out/$name.d$d.Tx.csv"
-        fi
+        for k in Tx ${DUMPS:-}; do
+            # The header and nothing else: a device that sent nothing.
+            if [[ "$(wc -l <"$WORK/bsim/results/$name/d_2G4_0$d.$k.csv")" -gt 1 ]]; then
+                cp "$WORK/bsim/results/$name/d_2G4_0$d.$k.csv" "$WORK/out/$name.d$d.$k.csv"
+            fi
+        done
         d=$((d + 1))
     done
 }
 
 update=0
-case "${1:-}" in
-    "") ;;
-    --update) update=1 ;;
-    *) echo "usage: $0 [--update]" >&2; exit 2 ;;
-esac
+SETS=()
+for arg in "$@"; do
+    case "$arg" in
+        --update) update=1 ;;
+        beacon|hr|hrtifs|echo154) SETS+=("$arg") ;;
+        *) echo "usage: $0 [--update] [beacon|hr|hrtifs|echo154]..." >&2; exit 2 ;;
+    esac
+done
+[[ ${#SETS[@]} -gt 0 ]] || SETS=(beacon hr hrtifs echo154)
 
 export BSIM_COMPONENTS_PATH="$WORK/bsim/components" BSIM_OUT_PATH="$WORK/bsim" BSIM_COM_ROOT="$WORK/com"
 mkdir -p "$WORK/com"
 sources
 build_bsim
-build_zephyr beacon observer peripheral_hr central_hr peripheral_hr_tifs central_hr_tifs
 rm -rf "$WORK/out"
-simulate beacon 2e6 beacon observer
-simulate hr 4e6 peripheral_hr central_hr
-simulate hrtifs 3e6 peripheral_hr_tifs central_hr_tifs
+for set in "${SETS[@]}"; do
+    case "$set" in
+        beacon) build_zephyr beacon observer; simulate beacon 2e6 beacon observer ;;
+        hr) build_zephyr peripheral_hr central_hr; simulate hr 4e6 peripheral_hr central_hr ;;
+        hrtifs) build_zephyr peripheral_hr_tifs central_hr_tifs; simulate hrtifs 3e6 peripheral_hr_tifs central_hr_tifs ;;
+        # The channel's attenuation is the one Zephyr's own
+        # tests/bsim/net/sockets/echo_test runs this pair at (40 dB: a
+        # frame is heard at -40 dBm, above the driver's CCA threshold).
+        echo154) build_zephyr echo_server_154 echo_client_154
+                 PHY_ARGS="-argschannel -at=40" DUMPS="CCA" simulate echo154 "$ECHO154_US" echo_server_154 echo_client_154 ;;
+    esac
+done
 rc=0
 for f in "$WORK"/out/*.csv; do
     if [[ $update == 1 ]]; then
@@ -206,5 +231,5 @@ for f in "$WORK"/out/*.csv; do
         rc=1
     fi
 done
-[[ $rc != 0 ]] || rm -rf "$WORK/src" "$WORK/bsim" "$WORK/build" "$WORK/com" "$WORK/out"
+[[ $rc != 0 || -n "${KEEP:-}" ]] || rm -rf "$WORK/src" "$WORK/bsim" "$WORK/build" "$WORK/com" "$WORK/out"
 exit $rc
