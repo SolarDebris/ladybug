@@ -1469,9 +1469,10 @@ pub const Cpu = struct {
     /// next, as `beforeBlock` does it.
     pub fn fireTimers(self: *Cpu, now: u64) void {
         if (now <= self.last_retired) return;
-        const delta = now - self.last_retired;
-        self.last_retired = now;
-        if (self.nvic.systick.advance(delta)) self.nvic.pend(nvic_mod.SYSTICK);
+        // Both SysTicks: this had its own copy of the ageing, of the
+        // Secure (or only) one alone, and took the time from the
+        // Non-secure one with it (PLAN.md M33 FT-12).
+        _ = self.ageSysTick(now);
     }
 
     /// Several cores: a YIELD (or WFE, which sleeps) ends the turn.
@@ -3040,6 +3041,33 @@ test "two M-profile cores: exception entry and return set the event register, a 
     _ = try Cpu.hYield(c1, &.{ 0x100, 2 });
     try std.testing.expect(c1.sleeping == .wfe);
     try std.testing.expectEqual(@as(u64, 0x100), c1.sleepStop().halt);
+}
+
+test "several cores: the Non-secure SysTick ages with the Secure one when the clock moves on a core that is not running (PLAN.md M33 FT-12)" {
+    const gpa = std.testing.allocator;
+    var space = AddressSpace.init(gpa);
+    defer space.deinit();
+    try space.addRom("flash", 0, 0x1000);
+    try space.addRam("sram", 0x2000_0000, 0x1000);
+    try space.writeBytes(0, &.{ 0x00, 0x10, 0x00, 0x20, 0x01, 0x01, 0x00, 0x00 });
+    const c = try Cpu.create(gpa, &space, .{ .model = Model.named("cortex-m33").?, .num_irq = 32, .prio_bits = 3 });
+    defer c.destroy(gpa);
+    try std.testing.expect(c.nvic.security);
+    for ([_]*nvic_mod.SysTick{ &c.nvic.systick, &c.nvic.systick_ns }) |st| st.* = .{ .csr = 7, .rvr = 99, .cvr = 50 };
+    c.last_retired = 1000;
+    c.fireTimers(1030);
+    try std.testing.expectEqual(@as(u64, 1030), c.last_retired);
+    try std.testing.expectEqual(@as(u32, 20), c.nvic.systick.cvr);
+    try std.testing.expectEqual(@as(u32, 20), c.nvic.systick_ns.cvr);
+    // Past zero: both reload, and both exceptions are pending.
+    c.fireTimers(1060);
+    try std.testing.expectEqual(@as(u32, 90), c.nvic.systick.cvr);
+    try std.testing.expectEqual(@as(u32, 90), c.nvic.systick_ns.cvr);
+    try std.testing.expect(c.nvic.pending.isSet(nvic_mod.SYSTICK));
+    try std.testing.expect(c.nvic.pending.isSet(nvic_mod.NS_BASE + nvic_mod.SYSTICK));
+    // A clock that has not moved on changes nothing.
+    c.fireTimers(1060);
+    try std.testing.expectEqual(@as(u32, 90), c.nvic.systick_ns.cvr);
 }
 
 test "a core restore drops the block cache only when the MPU it restores is on (PLAN.md M33 FT-2)" {
