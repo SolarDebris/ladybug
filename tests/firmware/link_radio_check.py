@@ -65,7 +65,8 @@ subscription and notifications.
             packet in flight (the receiver mid-frame), restored: link
             logs, pcap, consoles, clocks, states as the uncut run's, and
             the snapshot of the restored run's end the uncut run's, byte
-            for byte
+            for byte -- at 4 s, both members asleep, and at an end inside
+            a burst of work
 
 tifs: the heart rate pair built with CONFIG_BT_CTLR_RADIO_ENABLE_FAST=n,
 which gives CONFIG_BT_CTLR_TIFS_HW=y (firmware/build_radio.sh's
@@ -589,6 +590,8 @@ def part_beacon(lb, work):
 # -- the heart rate pair ---------------------------------------------------------------
 
 HR_END = 4_000_000_000
+# An instant with member a at work (part_hr's last comparison).
+HR_BUSY = 3_679_206_084
 NAME = b"Zephyr Heartrate Sensor"
 # samples/bluetooth/peripheral_hr/src/main.c's ad[] and sd[]: flags
 # (general discoverable, no BR/EDR), the HRS, BAS and DIS UUIDs; the name.
@@ -828,6 +831,27 @@ def part_hr(lb, work):
               f"cut at {t}: link logs, the pcap, consoles, clocks, states and counts as the uncut run's, and the snapshot "
               f"of the end (RAM, the models, the link; {len(got.get('snapshot', b''))} bytes) byte for byte"
               f"{(' -- differ: ' + ', '.join(diff)) if diff else ''}")
+    # And an end that is not a quiet one: at 4 s both members sleep; at
+    # HR_BUSY member a is in a burst of work (the instant the two findings
+    # above were measured at: its last write to the RTC just made, the
+    # code around it warm in the uncut run and cold in the restored one).
+    # The set's end there is the same bytes too -- the models' clocks, and
+    # the core's own, which is brought up to the boundary a run bounded by
+    # time ends at rather than left where the engine last noted it.
+    snap = os.path.join(work, "hr-cut0.lblink")
+    if os.path.exists(snap):
+        ends = []
+        for tag, extra in (("busy", ()), ("busyrest", ("--restore", snap))):
+            r3, js3, d3 = run_light(p, lb, work, tag, *extra, *end_snapshot(os.path.join(work, f"{p.name}-{tag}")), end=HR_BUSY)
+            ran = r3.returncode in (0, 1) and js3 is not None
+            if check(ran, f"{tag}: runs to {HR_BUSY} ns (exit {r3.returncode}){'' if ran else ' ' + r3.stderr.decode()[-200:]}"):
+                ends.append(outputs(p, js3, d3, False))
+        if len(ends) == 2:
+            diff = differ(ends[0], ends[1])
+            check(not diff and "snapshot" in ends[0] and "snapshot" in ends[1],
+                  f"an end inside a burst of work ({HR_BUSY} ns), uncut and restored from the first cut: link logs, the pcap, "
+                  f"consoles, clocks, states, counts and the snapshot of the end byte for byte "
+                  f"({len(ends[0].get('snapshot', b''))} bytes){(' -- differ: ' + ', '.join(diff)) if diff else ''}")
 
 
 # -- the hardware's T_IFS -----------------------------------------------------------

@@ -1381,6 +1381,17 @@ pub const Cpu = struct {
         return fired;
     }
 
+    /// A run bounded by time has ended at the block boundary at clock
+    /// `now` (a linked set's slice): what `beforeBlock` does to the
+    /// core's clock first when the next run begins there, done now. The
+    /// run is the same either way; a snapshot taken in between holds the
+    /// core as of this boundary, not as of whichever earlier one the loop
+    /// or a trace last noted -- so a run cut and restored ends in the
+    /// bytes the uncut run ends in (PLAN.md M33 FT-12).
+    pub fn noteClock(self: *Cpu, now: u64) void {
+        _ = self.ageSysTick(now);
+    }
+
     /// The `clock_sync` helper a joined trace calls where a block
     /// boundary was: the engine's clock brought up to it, and SysTick
     /// with it as `beforeBlock` ages it at a boundary the loop sees -- or

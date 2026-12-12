@@ -145,6 +145,7 @@ pub const session_optional_cpu = [_]Entry{
     .{ .name = "hasQueuedWork", .kind = .func, .by = "session.zig", .sig = m(&.{.self}, .{ .is = bool }), .what = "work queued for the core (a PSCI CPU_ON): the round ends" },
     .{ .name = "runQueuedWork", .kind = .func, .by = "session.zig", .sig = m(&.{.self}, .{ .is = void }), .what = "run it, at the top of a round" },
     .{ .name = "fireTimers", .kind = .func, .by = "session.zig", .sig = m(&.{ .self, .{ .is = u64 } }, .{ .is = void }), .what = "fire the core's own timers due by the clock, whether or not it runs next" },
+    .{ .name = "noteClock", .kind = .func, .by = "session.zig", .sig = m(&.{ .self, .{ .is = u64 } }, .{ .is = void }), .what = "a run bounded by time ended at this boundary: the core's clock brought up to it, as beforeBlock would first" },
     .{ .name = "nextDueNs", .kind = .func, .by = "session.zig", .sig = m(&.{.self}, .{ .is = ?u64 }), .what = "nextDue in ns, for a core whose deadlines are not on a tick" },
     .{ .name = "onWarp", .kind = .func, .by = "session.zig", .sig = m(&.{ .self, .{ .is = u64 }, .{ .is = u64 } }, .{ .is = void }), .what = "the clock jumped while every core slept" },
     .{ .name = "releaseReset", .kind = .func, .by = "session.zig", .sig = m(&.{.self}, .{ .is = bool }), .what = "carry out a reset asked for while every core sleeps" },

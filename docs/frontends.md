@@ -175,6 +175,7 @@ the default named. "Who" is the frontends that have it today.
 | `hasWork(*Cpu, now) bool` | QEMU's `cpu_has_work` (default `!isSleeping()`) | arm-m, arm-a, arm-a64, riscv, xtensa |
 | `hasQueuedWork`, `runQueuedWork` | work queued for a core (a PSCI CPU_ON), run at a round's top | arm-a, arm-a64 |
 | `fireTimers(*Cpu, now) void` | fire the core's timers due, whether or not it runs next | arm-m, arm-a, arm-a64, riscv |
+| `noteClock(*Cpu, now) void` | a run bounded by time (a linked set's slice) ended at this block boundary: the core's own clock brought up to it, as `beforeBlock` does first when the next run begins there, so a snapshot there does not depend on which boundary was last noted | arm-m |
 | `nextDueNs(*const Cpu) ?u64` | `nextDue` in ns, for deadlines not on a tick (mtimecmp) | riscv |
 | `onWarp(*Cpu, now, by) void` | the clock jumped while every core slept | riscv |
 | `releaseReset(*Cpu) bool` | a reset asked for while every core sleeps | xtensa |
