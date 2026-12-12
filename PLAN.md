@@ -12801,6 +12801,209 @@ and are kept, so they have gaps.
   openeth machine has none). The cause was not looked into. The
   linked set's cuts (`link-wifi`, `link-openeth`) restore exactly.
 
+  *Design, stage 5 (2026-12-12): IEEE 802.15.4 on the nRF52840 RADIO
+  and the radio link.* Written from the sources before any code:
+  hal_nordic's nrf_802154 at the revision build_radio.sh pins
+  (nrf_802154_trx.c, _trx_ppi.c, _core.c, the open-source service
+  layer), nrf_hw_models' NHW_RADIO*.c and BabbleSim's 2G4 phy
+  (p2G4_main.c) at build_radio_bsim.sh's pins, the MDK's nrf52840.h
+  for offsets and bits. The Product Specification is quoted as
+  nrf_hw_models quotes it; it was not fetched.
+  **The pair, and why.** `samples/net/sockets/echo_server` (a) and
+  `echo_client` (b) with each sample's own `overlay-802154.conf`,
+  nothing else changed: IPv6 over 6LoWPAN (IPHC, fragments) over
+  Zephyr's 802.15.4 L2 on `ieee802154_nrf5` and nrf_802154 with the
+  open-source service layer, serialization off, channel 26, PAN 0xabcd.
+  It is the strongest pair that is still Zephyr's own: neighbour
+  discovery, then UDP datagrams of random length to port 4242 and back,
+  every unicast frame with an ACK request, every transmission behind the
+  driver's CSMA-CA -- and it is the pair Zephyr itself runs in BabbleSim
+  (tests/bsim/net/sockets/echo_test), so the reference exists (tried
+  before this was written: both samples build for `nrf52_bsim` with the
+  overlay and exchange 1074 frames in 6 s). The overlay turns TCP off
+  ("to avoid heavy traffic"): UDP only; a TCP build would be another
+  image and another reference and is left. OpenThread and the
+  ieee802154 shell would be weaker (a commissioning state machine, or
+  frames typed by hand). The consoles: the server prints `Received and
+  replied with N bytes` for each datagram; the client prints nothing
+  per datagram at its log level and an error for a datagram lost or
+  changed, so the echo is the server's lines, the client's silence, and
+  the air.
+  **MODE 15 on air.** O-QPSK with DSSS at 250 kb/s: 62.5 k symbols a
+  second, 16 us a symbol, four bits a symbol, 32 us a byte, bytes least
+  significant bit first. The frame: the SHR -- four preamble bytes of
+  zeros (PCNF0.PLEN 32bitZero) and the SFD (register SFD, reset 0xA7),
+  160 us -- the PHR (one byte, the PSDU's length with its FCS:
+  PCNF0.LFLEN 8 and CRCINC), the PSDU, at most 127 bytes, its last two
+  the FCS: the 16-bit ITU-T CRC (CRCCNF.LEN 2, CRCPOLY 0x11021, CRCINIT
+  0, as nrf_802154 sets them; CRCCNF.SKIPADDR 2: neither the SFD nor
+  the PHR is in it), which the model computes bit by bit as stage 4's
+  does. No whitening (PCNF1.WHITEEN clear), no S0 or S1, one address
+  byte (BALEN 0), which is the SFD and not BASE/PREFIX. In RAM: the PHR,
+  the PSDU without the FCS, and on reception one more byte after it, the
+  LQI. MAXLEN is compared with the length less the FCS (NHW_RADIO.c's
+  note 10).
+  **The model** (plugins/lib/nrf.lua, `radio`; MODE 15 was a plugin
+  error). *Times*, nrf_hw_models' NHW_RADIO_timings.c for 15.4, whole
+  microseconds (BabbleSim counts in them): TXEN or RXEN to READY 40
+  with MODECNF0.RU fast (what the driver sets), 130 without under the
+  hardware's TIFS and 129 bare (NHW's own comments doubt the two; no
+  firmware here uses them); START to the first bit 1; a receiver's
+  events 22 after the air's; TXDISABLE 21, RXDISABLE 0. A transmitter's
+  ADDRESS and FRAMESTART are at the SFD's end and END and PHYEND at the
+  FCS's, each the chain's 1 us before the air (NHW's arithmetic); a
+  receiver's SYNC, ADDRESS and FRAMESTART a chain after the SFD's last
+  bit (NHW notes 18 and 22: the part gives SYNC in the preamble and
+  FRAMESTART after the PHR; the model follows NHW and says so),
+  PAYLOAD at the PSDU's last bit before the FCS, CRCOK or CRCERROR, then
+  PHYEND and END at the FCS's. *The bit counter*: BCSTART (the driver's
+  ADDRESS_BCSTART; FRAMESTART_BCSTART too) counts from the event,
+  BCMATCH is BCC bits of 4 us later, and BCC written while it runs moves
+  the match (NHW_RADIO_bitcounter.c; a value already passed gives none)
+  -- nrf_802154 filters a frame so, at the frame control field and
+  again at the addresses; the bytes are in RAM as they come (stage 4's
+  rule). *A reception*: a radio takes a frame when its mode is 15, it
+  is in RX on the frame's frequency since no later than 104 us after
+  the frame's first bit (NHW: the modem syncs on the last three
+  preamble symbols) and the frame's SFD is its SFD register; RXMATCH 0;
+  ADDRESS_RSSISTART samples RSSISAMPLE; the LQI byte and EDSAMPLE are
+  the level in the hardware's unit, dBm + 93 held to 0..255
+  (NHW_RADIO_ED_RSSIOFFS -93). *CCA*: CCASTART in RXIDLE (anywhere else
+  ignored, as NHW); eight symbols, 128 us; CCAIDLE or CCABUSY at its
+  end; CCASTOP while it runs gives CCASTOPPED; STOP and DISABLE end it
+  with no event. *ED*: EDSTART in RXIDLE, 128 us times EDCNT + 1,
+  EDSAMPLE the highest level seen, EDEND; EDSTOP gives EDSTOPPED.
+  **What CCA and ED read on this medium.** Energy is frames: a frame
+  is on air on its centre frequency from its first preamble bit to its
+  last FCS bit, whatever its mode (a BLE frame on 2480 MHz is energy on
+  channel 26), at one level for every receiver: `args.rssi`, the RADIO
+  model's argument stage 4 gave RSSISAMPLE from (default 50: -50 dBm).
+  The 802.15.4 machines say 40: -40 dBm, what Zephyr's bsim test runs
+  the pair at (`-at=40` on a 0 dBm transmitter) and above the driver's
+  CCA threshold (CCACTRL.CCAEDTHRES 45: -48 dBm; at stage 4's -50 no CCA
+  would ever be busy). No frame: nothing (ED 0). A measurement samples
+  the medium at its start and every two symbols after it -- four
+  samples a CCA, the phy's `scan_period` (NHW_RADIO_utils.c: "let's
+  measure 4 times", a model's choice there too; the part integrates) --
+  and CCAMODE decides as NHW's CCA_handle_end_response does: Ed, over
+  the threshold at any sample; Carrier, a 15.4 frame at any sample, the
+  CCA ending at that sample; CarrierAndEd, CarrierOrEd; EdModeTest1
+  ending at the first sample over. The last sample is 32 us before the
+  end and the link gives a 15.4 frame to the other radios 24 us after
+  its first bit (below), so at its end a CCA knows every frame its
+  samples could have met: the rule is exact on the link's bookkeeping,
+  not an approximation of it. Two things are not BabbleSim's: its CCA
+  reports 127 us (the phy's `scan_end = start + duration - 1`), the
+  model's is the 128 the standard names; and a BLE frame is given at
+  its ADDRESS (stage 4, unchanged), 40 us after its first bit at 1
+  Mb/s, so a sample in a BLE frame's first 8 us can miss it (docs).
+  **The link** (linkset.zig). Mode 4 beside stage 4's four: 32 us a
+  byte, flags: not whitened, one address byte, four preamble bytes; the
+  bytes after the header are the SFD, the PHR and the PSDU with its
+  FCS. A mode-4 frame leaves as any (the header's tick, the 8 us
+  clamp, `late`/`early`) and *arrives 24 us after its first bit*
+  (`min_sync_ns`, the soonest the slice allows), not at its ADDRESS 160
+  us after it: a receiver must know of the energy long before the SFD,
+  for CCA. The model works the frame's own times out from the arrival
+  tick (first bit = arrival - 24 us). BLE and Nordic frames arrive
+  where they did: no log or pcap of stage 4's moves. **Collisions
+  across modes**: stage 4's rule already knows no mode -- two frames
+  that overlap in time on one centre frequency corrupt each other at a
+  receiver tuned there, whichever came first -- and a 15.4 frame is in
+  it from its first bit to its last, so a BLE frame on 2480 MHz and a
+  15.4 frame on channel 26 destroy each other (CRCERROR on whichever
+  the receiver was taking); frequencies are compared as centre MHz, no
+  bandwidth, no capture effect. **The pcap**: two files. `"pcap"` stays
+  what it was, LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR and BLE frames only;
+  a new link key `"pcap_154"` is a second file,
+  LINKTYPE_IEEE802_15_4_WITHFCS (195), each mode-4 frame's PSDU with its
+  FCS at its first preamble bit in set time. Two, because a classic
+  pcap has one link type and stage 4's file must not move (pcapng would
+  hold both and change it). WITHFCS and not TAP (283), because no
+  decoder at hand reads TAP to check the TLVs against (scapy 2.8 reads
+  195 and its 6LoWPAN); the channel is in the link log's header.
+  **Beside the RADIO, what nrf_802154 touches.** *EGU* (new model
+  `egu`, on event time; SWI3/EGU3 at 0x40017000): the driver starts
+  every ramp-up as RADIO DISABLED -> EGU TRIGGER15 -> RADIO RXEN or
+  TXEN, with FORK to PPI's CHG0 DIS so the channel fires once, and
+  TIMER0 START from the same EGU event. *PPI*: programmable channels
+  and forks, group tasks as tasks (stage 4 has them). *TIMER0*
+  (timer_exact): 1 MHz, CC0 with COMPARE0_STOP, SHUTDOWN, CAPTURE3 --
+  and **the ACK**: the timer, stopped at 1, starts again from the
+  DISABLED event that END_DISABLE gives a received frame, the driver
+  writes CC1 = 1 + 192 - 40 - 23 and PPI gives COMPARE1 to TXEN, so the
+  ACK's first bit is 22 + 129 + 40 + 1 = 192 us after the frame's last:
+  aTurnaroundTime, twelve symbols, exact on NHW's times (EVENT_LAT 23
+  in the driver against the chain's 22 is the driver's own microsecond).
+  *RNG* through Zephyr's entropy driver (CSMA-CA's backoffs, the
+  client's datagram lengths, the sequence numbers), RTC1 the system
+  clock; the open-source service layer's timer is a k_timer, its timer
+  coordinator and FEM are empty. *Written and stored, nothing behind
+  them*: TXPOWER, CCACTRL's correlator fields, DFEMODE and the
+  direction-finding registers, the three undocumented registers of
+  the driver's errata workaround (0x74c, 0x584, 0x588: written from
+  FICR words that read 0xffffffff here, so in fact not written). POWER
+  0 then 1 resets the RADIO (stage 4). **Refused, loudly**: MHRMATCHCONF
+  or MHRMATCHMAS written non-zero is logged once -- EVENTS_MHRMATCH is
+  never raised (nrf_802154 on the nRF52 does not use it, NHW's note 14
+  does not model it, and its timing is in a document not fetched); CCA
+  or ED in a mode other than 15 is a plugin error, as an unmodelled
+  MODE is (ignored and logged under a fuzz input); CCM and AAR stay
+  storage (802.15.4 security: a frame that asks for it is not
+  encrypted; the samples use none); Nrf_250Kbit and the Coded PHY stay
+  errors.
+  **Firmware.** build_radio.sh's `echo_server_154` and
+  `echo_client_154` (the samples' directory and `-DEXTRA_CONF_FILE=
+  overlay-802154.conf`), SHA-256 pinned here and in the script and
+  checked by the gate. Machines tests/firmware/link/nrf52840-154-{a,b}
+  .json: stage 4's plus EGU3, the RADIO's `rssi` 40, and FICR DEVICEID
+  words such that the extended address is the reference device's.
+  **The reference.** build_radio_bsim.sh takes sets (`beacon hr hrtifs
+  echo154`; the first three as before) and for `echo154` runs the two
+  nrf52_bsim builds under the 2G4 phy with `-argschannel -at=40` for 6
+  s, keeping each device's Tx dump and its CCA dump
+  (radio-bsim/echo154.d{0,1}.{Tx,CCA}.csv, committed). What can agree,
+  said before measuring: **exact** -- every ACK's first bit 192 us
+  after the last bit of the frame it acknowledges, in the reference and
+  here (12288 ticks); every frame's time on air 32 us times (6 + PHR);
+  every FCS by the check's own CRC, over the reference's frames too;
+  an ACK's bytes given the frame it answers; the frame after a CCA 41
+  us after the CCA's end. **By content, not by time**: the frames
+  themselves. The devices' random numbers are not the reference's
+  (nrf52_bsim's RNG is BabbleSim's generator, the machine's is
+  xorshift32) and they choose the datagram lengths, the first sequence
+  numbers and every backoff, and a processor takes no time there; so
+  the sequence compared is the kinds -- neighbour solicitation and
+  advertisement, router solicitation, each datagram and its echo, the
+  ACKs -- with their addressing, IPHC and UDP headers field for field
+  and the payload a prefix of the sample's text, lengths and sequence
+  numbers masked. No tolerance in microseconds is asserted anywhere
+  but one that is a derived bound (if one is needed it is derived
+  where it is asserted).
+  **The check**, its own: `link-154` (tests/firmware/link_154_check.py,
+  gate/io.py; link-radio stays under its time): the pair's consoles;
+  the air from the link logs and the pcap decoded by the file's own
+  802.15.4, 6LoWPAN and UDP (RFC 4944, 6282) -- every datagram echoed
+  byte for byte, every ACK request acknowledged 192 us after, every
+  data frame after an idle CCA; the reference; a jammer (a scripted
+  peer's BLE-mode and 15.4-mode frames over the client's: no echo
+  while it jams, retransmissions, CRC errors) and a CCA-busy case (the
+  peer holds a long frame on channel 26: the client's CCA is busy, it
+  backs off and sends after); `late` and `early` 0; two runs, member
+  order and slices identical; each member replayed; cuts restored with
+  the end snapshot equal to the uncut run's byte for byte; a scaffolded
+  nRF52840 machine running the server. Unit tests in lua_plugin.zig
+  (a known 802.15.4 frame's bits and FCS, the ACK's 192 us through EGU,
+  TIMER and PPI, CCA idle and busy against a frame on air, ED,
+  FRAMESTART and BCMATCH order with BCC moved, a collision across
+  modes, a snapshot mid-frame) and linkset.zig (mode 4's arrival, the
+  second pcap). **Out of scope:** TCP, security (CCM), OpenThread,
+  enhanced ACKs and CSL beyond what the samples send, antenna
+  diversity, FEM, coexistence, the nRF53's radio, energy by distance or
+  bandwidth, MHRMATCH. **Staging**, each its own commit: this design;
+  the model with EGU and its unit tests; the link's mode 4 and second
+  pcap; images, machines and reference; the check; docs.
+
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.
   M10f chose IR inference over it on purpose, so this is new: values
