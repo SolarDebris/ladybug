@@ -138,13 +138,17 @@ M31 ST-6).
                  linked over Ethernet to the AN385 lwIP echo client -- it
                  connects, gets its address, answers ARP, a ping and a TCP
                  echo, is refused a scan, the soft-AP, promiscuous mode,
-                 ESP-NOW and modem sleep with a line each, disconnects and
-                 stops; the exchange frame for frame against
-                 link-openeth's pair; link logs, the pcap and states
-                 identical across runs, member order and three slices;
-                 each member replayed alone; the set cut four times (in
-                 the exchange, in the disconnection) and restored as the
-                 uncut run. No QEMU reference: the fork has no Wi-Fi
+                 ESP-NOW, modem sleep and the soft-AP's interface with a
+                 line each, reads its state back, disconnects, cannot
+                 transmit, stops and deinitialises; the exchange frame for
+                 frame against link-openeth's pair; link logs, the pcap
+                 and states identical across runs, member order and three
+                 slices; each member replayed alone; the set cut five
+                 times (in the exchange, in the disconnection, at the
+                 deinitialisation) and restored as the uncut run; the
+                 application by name and, as a stripped image, by
+                 address; a stub that is not whole refused. No QEMU
+                 reference: the fork has no Wi-Fi
                  (skipped without the images; ~2 min)
 """
 

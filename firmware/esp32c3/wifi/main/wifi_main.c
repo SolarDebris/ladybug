@@ -12,8 +12,12 @@
  *
  * When the first TCP connection has closed it asks for what a station on
  * real hardware could also have -- a scan, the soft-AP, promiscuous mode,
- * ESP-NOW, modem sleep -- printing what each call returned, then leaves
- * the access point and stops Wi-Fi. Nothing it prints itself tells the time.
+ * ESP-NOW, modem sleep, the soft-AP's address -- printing what each call
+ * returned, reads back its mode, power save, configuration and RSSI, leaves
+ * the access point, tries to transmit (as esp_netif's driver does, through
+ * esp_private/wifi.h's calls) when it has left and when it has stopped,
+ * stops Wi-Fi, changes its address, tries to start in WIFI_MODE_NULL and
+ * deinitialises. Nothing it prints itself tells the time.
  */
 #include <stdio.h>
 #include <string.h>
@@ -24,6 +28,7 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "esp_private/wifi.h"
 #include "esp_now.h"
 #include "nvs_flash.h"
 #include "lwip/sockets.h"
@@ -171,10 +176,40 @@ void app_main(void)
     printf("wifi: promiscuous %s\n", esp_err_to_name(esp_wifi_set_promiscuous(true)));
     printf("wifi: esp-now %s\n", esp_err_to_name(esp_now_init()));
     printf("wifi: modem sleep %s\n", esp_err_to_name(esp_wifi_set_ps(WIFI_PS_MAX_MODEM)));
+    printf("wifi: soft-AP mac %s\n", esp_err_to_name(esp_wifi_get_mac(WIFI_IF_AP, m)));
+    /* What the station has, read back. */
+    wifi_mode_t mode = WIFI_MODE_MAX;
+    wifi_ps_type_t ps = WIFI_PS_MAX_MODEM;
+    wifi_config_t back = { 0 };
+    int rssi = 0;
+    r = esp_wifi_get_mode(&mode);
+    printf("wifi: mode %d (%s)\n", (int) mode, esp_err_to_name(r));
+    r = esp_wifi_get_ps(&ps);
+    printf("wifi: ps %d (%s)\n", (int) ps, esp_err_to_name(r));
+    r = esp_wifi_get_config(WIFI_IF_STA, &back);
+    printf("wifi: config %s, %s (%s)\n", (char *) back.sta.ssid,
+           memcmp(&back, &wifi_config, sizeof(back)) == 0 ? "as set" : "not as set", esp_err_to_name(r));
+    r = esp_wifi_sta_get_rssi(&rssi);
+    printf("wifi: rssi %d (%s)\n", rssi, esp_err_to_name(r));
     s_leaving = true;
     printf("wifi: disconnect %s\n", esp_err_to_name(esp_wifi_disconnect()));
     xEventGroupWaitBits(s_events, LEFT_BIT, pdFALSE, pdFALSE, portMAX_DELAY);
+    /* A frame from a station that has left, then from one that has stopped. */
+    static uint8_t frame[42] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x52, 0x54, 0x00, 0x12, 0x34, 0x56, 0x88, 0xb5 };
+    printf("wifi: tx when left %s\n", esp_err_to_name(esp_wifi_internal_tx(WIFI_IF_STA, frame, sizeof(frame))));
+    printf("wifi: tx by ref when left %s\n",
+           esp_err_to_name(esp_wifi_internal_tx_by_ref(WIFI_IF_STA, frame, sizeof(frame), NULL)));
     printf("wifi: stop %s\n", esp_err_to_name(esp_wifi_stop()));
     xEventGroupWaitBits(s_events, STOPPED_BIT, pdFALSE, pdFALSE, portMAX_DELAY);
+    printf("wifi: tx when stopped %s\n", esp_err_to_name(esp_wifi_internal_tx(WIFI_IF_STA, frame, sizeof(frame))));
+    static const uint8_t other[6] = { 0x02, 0x00, 0x5e, 0x10, 0x20, 0x30 };
+    r = esp_wifi_set_mac(WIFI_IF_STA, other);
+    memset(m, 0, sizeof(m));
+    esp_wifi_get_mac(WIFI_IF_STA, m);
+    printf("wifi: set mac %02x:%02x:%02x:%02x:%02x:%02x (%s)\n", m[0], m[1], m[2], m[3], m[4], m[5], esp_err_to_name(r));
+    printf("wifi: mode null %s\n", esp_err_to_name(esp_wifi_set_mode(WIFI_MODE_NULL)));
+    printf("wifi: start in mode null %s\n", esp_err_to_name(esp_wifi_start()));
+    printf("wifi: deinit %s\n", esp_err_to_name(esp_wifi_deinit()));
+    printf("wifi: mode after deinit %s\n", esp_err_to_name(esp_wifi_get_mode(&mode)));
     printf("wifi: done\n");
 }

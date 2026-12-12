@@ -20,7 +20,8 @@ four lines echoed over TCP, FIN, SYS_EXIT).
   pair      the C3 and the client on an Ethernet link to 1150 ms: the C3's
             console whole -- started, connected to its SSID, the address
             from esp_netif, ready, the connection, 32 bytes echoed, the
-            five refusals' results, disconnected, stopped, done --, the
+            six refusals' results, its state read back,
+            disconnected, stopped, deinitialised, done --, the
             client's console and its SYS_EXIT 0; on the wire the client's
             ARP request answered, the echo request and reply, the TCP
             handshake, four lines each way and both FINs, every frame in
@@ -100,7 +101,10 @@ END = "1150ms"
 # through the stub's task), "wifi: stopped" still to come. The run being
 # deterministic, the time holds until the image or the client changes; the
 # snap part checks the console at the cut says so.
-LEAVING_NS = 1_100_050_000
+LEAVING_NS = 1_100_400_000
+# In its deinitialisation or just before: Wi-Fi stopped, "wifi: done" still
+# to come.
+ENDING_NS = 1_100_800_000
 
 check = lc.check
 run = lc.run
@@ -125,10 +129,23 @@ ESP_CONSOLE = ("wifi: start\r\n"
                "wifi: promiscuous ESP_ERR_NOT_SUPPORTED\r\n"
                "wifi: esp-now ESP_ERR_NOT_SUPPORTED\r\n"
                "wifi: modem sleep ESP_ERR_NOT_SUPPORTED\r\n"
+               "wifi: soft-AP mac ESP_ERR_WIFI_IF\r\n"
+               "wifi: mode 1 (ESP_OK)\r\n"
+               "wifi: ps 0 (ESP_OK)\r\n"
+               "wifi: config ladybug, as set (ESP_OK)\r\n"
+               "wifi: rssi -40 (ESP_OK)\r\n"
                "wifi: disconnected from ladybug, reason 8\r\n"
                "wifi: disconnect ESP_OK\r\n"
+               "wifi: tx when left ESP_ERR_WIFI_NOT_ASSOC\r\n"
+               "wifi: tx by ref when left ESP_ERR_WIFI_NOT_ASSOC\r\n"
                "wifi: stopped\r\n"
                "wifi: stop ESP_OK\r\n"
+               "wifi: tx when stopped ESP_ERR_WIFI_NOT_STARTED\r\n"
+               "wifi: set mac 02:00:5e:10:20:30 (ESP_OK)\r\n"
+               "wifi: mode null ESP_OK\r\n"
+               "wifi: start in mode null ESP_ERR_WIFI_MODE\r\n"
+               "wifi: deinit ESP_OK\r\n"
+               "wifi: mode after deinit ESP_ERR_WIFI_NOT_INIT\r\n"
                "wifi: done\r\n"
                "I (1139) main_task: Returned from app_main()\r\n")
 
@@ -136,7 +153,8 @@ REFUSALS = [("esp_wifi_scan_start", "scans and their results"),
             ("esp_wifi_set_mode", "the soft-AP"),
             ("esp_wifi_set_promiscuous", "promiscuous mode"),
             ("esp_now_init", "ESP-NOW"),
-            ("esp_wifi_set_ps", "modem sleep")]
+            ("esp_wifi_set_ps", "modem sleep"),
+            ("esp_wifi_get_mac", "the soft-AP's interface")]
 
 
 def link_spec(order=("esp", "b")) -> dict:
@@ -204,7 +222,8 @@ def part_pair(lb, work):
     app = ce[at:] if at >= 0 else ""
     n = next((i for i, (x, y) in enumerate(zip(app, ESP_CONSOLE)) if x != y), min(len(app), len(ESP_CONSOLE)))
     check(app == ESP_CONSOLE, "the station's console, whole: started, connected to its SSID, the address from esp_netif, "
-          "ready, a connection, 32 bytes echoed, five refusals, disconnected, stopped, done"
+          "ready, a connection, 32 bytes echoed, six refusals, its state read back, disconnected, no transmission when "
+          "left or stopped, stopped, its address changed, no start in WIFI_MODE_NULL, deinitialised, done"
           + ("" if app == ESP_CONSOLE else f" -- differs at byte {n}: {ESP_CONSOLE[max(0, n - 60):n + 60]!r} vs "
              f"{app[max(0, n - 60):n + 60]!r}"))
     check(not mem["esp"]["stopped"], f"the C3 runs on to the set's end: {mem['esp']['emu']['stop']}")
@@ -246,7 +265,8 @@ def part_refuse(first):
     print("refuse")
     lines = refusal_lines(first[2])
     ok = len(lines) == len(REFUSALS) and all(
-        l.startswith(f"hle: esp_wifi: {fn}: not modelled by the Wi-Fi stub ({what}") and "ESP_ERR_NOT_SUPPORTED" in l
+        l.startswith(f"hle: esp_wifi: {fn}: not modelled by the Wi-Fi stub ({what}")
+        and ("ESP_ERR_WIFI_IF" if fn == "esp_wifi_get_mac" else "ESP_ERR_NOT_SUPPORTED") in l
         for l, (fn, what) in zip(lines, REFUSALS))
     check(ok, f"a line on stderr for each refused call, in the application's order, naming the function and what is "
           f"not modelled: {lines}")
@@ -349,11 +369,12 @@ def part_snap(lb, work, first):
     # After the echo request (the reply being made), in the second line's
     # echo, after the client's FIN; and where the application leaves the
     # access point.
-    cuts = [grid(fl[1]), fl[len(fl) // 2], grid(fl[-3]), grid(LEAVING_NS)]
+    cuts = [grid(fl[1]), fl[len(fl) // 2], grid(fl[-3]), grid(LEAVING_NS), grid(ENDING_NS)]
     if cuts[1] % q == 0:
         cuts[1] += 1
-    check(cuts[0] < cuts[1] < cuts[2] < cuts[3] < end,
-          f"four cuts, three in the exchange (the second off the {q} ns grid) and one in the disconnection: {cuts} of {end} ns")
+    check(cuts[0] < cuts[1] < cuts[2] < cuts[3] < cuts[4] < end,
+          f"five cuts, three in the exchange (the second off the {q} ns grid), one in the disconnection and one at the "
+          f"deinitialisation: {cuts} of {end} ns")
     for i, t in enumerate(cuts):
         snap = os.path.join(work, f"cut{i}.lblink")
         r1, js1, _ = link_run(lb, work, f"save{i}", "--snapshot-out", snap, end=t)
@@ -363,8 +384,12 @@ def part_snap(lb, work, first):
             continue
         if i == 3:
             c = {m["name"]: m for m in js1["members"]}["esp"]["emu"]["console"]
-            check("wifi: modem sleep ESP_ERR_NOT_SUPPORTED\r\n" in c and "wifi: stopped" not in c,
-                  f"cut 3 is in the station's leaving: the refusals printed, not yet stopped ({c[-60:]!r})")
+            check("wifi: rssi -40 (ESP_OK)\r\n" in c and "wifi: stopped" not in c,
+                  f"cut 3 is in the station's leaving: its state read back, not yet stopped ({c[-60:]!r})")
+        if i == 4:
+            c = {m["name"]: m for m in js1["members"]}["esp"]["emu"]["console"]
+            check("wifi: stop ESP_OK\r\n" in c and "wifi: done" not in c,
+                  f"cut 4 is at the station's deinitialisation: stopped, not yet done ({c[-60:]!r})")
         r2, js2, d2 = link_run(lb, work, f"rest{i}", "--restore", snap)
         if not check(r2.returncode == 0 and js2 is not None and js2.get("restored_ns") == t,
                      f"cut {i}: restored (exit {r2.returncode})" + ("" if r2.returncode == 0 else " " + r2.stderr.decode()[-300:])):
@@ -449,6 +474,14 @@ def part_stripped(lb, work):
     diff = [k for k in ("console", "retired", "state_hash") if j1.get(k) != j2.get(k)] + (["hle"] if calls1 != calls2 else [])
     check(not diff and j1.get("state_hash"), f"by address it is the same run: console, instructions, state hash and "
           f"every handler's calls{(' -- differ: ' + ', '.join(diff)) if diff else ''}")
+    # The task's body named only as a callee, not as a function to replace:
+    # the libraries' own ppTask would be the task. esp_wifi_init says so.
+    m4 = json.loads(json.dumps(m))
+    m4["hle"][0]["functions"] = [f for f in m4["hle"][0]["functions"] if not f.endswith("=ppTask")]
+    r4, _ = solo(lb, d, "notask.json", m4)
+    err = r4.stderr.decode(errors="replace")
+    check(r4.returncode == 3 and "ppTask (0x" in err and "has no handler installed" in err,
+          f"ppTask not replaced ends the run at esp_wifi_init, by name (exit {r4.returncode}): {err[-260:]!r}")
     # One callee left out: the run ends where the stub first needs it.
     del m["hle"][0]["args"]["symbols"]["esp_event_post"]
     r3, _ = solo(lb, d, "nocallee.json", m)

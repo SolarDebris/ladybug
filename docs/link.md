@@ -196,7 +196,10 @@ whose ESP-IDF application uses Wi-Fi: Espressif's Wi-Fi libraries are
 replaced at their API by high-level handlers, and the station's frames --
 Ethernet II at that API -- leave and arrive by the packet port of
 plugins/lib/esp_wifi_port.lua, a `"wake"` end like open_eth's
-(docs/hle.md, "The ESP Wi-Fi stub"). Its end is `"esp:wifi"`:
+(docs/hle.md, "The ESP Wi-Fi stub"). Its end is `"esp:wifi"`; its
+address is by default machines/esp32c3-openeth.json's, 52:54:00:12:34:56,
+so two of these (or one of each) on a link need a `"mac"` of their own in
+the port's args:
 
 ```json
   "members": { "esp": { "machine": "machines/esp32c3-wifi.json", "image": "wifi/flash.bin" }, ... },
@@ -213,7 +216,10 @@ There is no QEMU pair to compare this with (the fork has no Wi-Fi); the
 gate's `link-wifi` check runs the AN385 client against the station
 (firmware/esp32c3/wifi: ESP-IDF's station example with openeth's
 servers), lays the exchange beside link-openeth's frame for frame, and
-cuts and restores the set mid-exchange and in the disconnection.
+cuts and restores the set mid-exchange and in the disconnection. The
+application is ESP-IDF's station example with a static address, those
+servers and a list of refused calls added, built with
+`CONFIG_ESP_TASK_WDT_INIT=n` (`firmware/build_esp32c3.sh wifi`).
 
 `"pcap"` (relative to the link file) writes every frame as it left, its
 departure in set time as a nanosecond pcap, in departure order.

@@ -614,7 +614,7 @@ pub const Hle = struct {
         if (!lua.pushJsonArgs(L, lib.args_json)) c.lua_createtable(L, 0, 0);
         c.lua_setglobal(L, "args");
         // `call`: one table per library, its methods closures over it.
-        c.lua_createtable(L, 0, 24);
+        c.lua_createtable(L, 0, 25);
         const methods = [_]struct { [*:0]const u8, c.lua_CFunction }{
             .{ "arg", apiArg },
             .{ "ret", apiRet },
@@ -637,6 +637,7 @@ pub const Hle = struct {
             .{ "jump", apiJump },
             .{ "io_read", apiIoRead },
             .{ "io_write", apiIoWrite },
+            .{ "handled", apiHandled },
         };
         for (methods) |m| {
             c.lua_pushlightuserdata(L, lib);
@@ -869,7 +870,10 @@ pub const Hle = struct {
         const addr: u64 = @bitCast(c.luaL_checkinteger(L, 2));
         const size = ioSize(L, "io_read") orelse return 0;
         const endian: std.builtin.Endian = if (lv.h.live_abi.big_endian) .big else .little;
-        const v = lv.h.s.sys.space.load(addr, size, endian) catch |e| return raise(L, "call:io_read: 0x{x}: {t}", .{ addr, e });
+        // The access is this instruction's: the MMIO log and report, an
+        // access hook and a watchpoint see it from the replaced function's
+        // entry, not from address 0.
+        const v = lv.h.s.sys.space.access(.read, addr, size, 0, .{ .endian = endian, .pc = lv.cx.pc }) catch |e| return raise(L, "call:io_read: 0x{x}: {t}", .{ addr, e });
         c.lua_pushinteger(L, @bitCast(v));
         return 1;
     }
@@ -882,8 +886,26 @@ pub const Hle = struct {
         const size = ioSize(L, "io_write") orelse return 0;
         const v: u64 = @bitCast(c.luaL_checkinteger(L, 4));
         const endian: std.builtin.Endian = if (lv.h.live_abi.big_endian) .big else .little;
-        lv.h.s.sys.space.store(addr, size, endian, v & emu_space.sizeMask(size)) catch |e| return raise(L, "call:io_write: 0x{x}: {t}", .{ addr, e });
+        _ = lv.h.s.sys.space.access(.write, addr, size, v & emu_space.sizeMask(size), .{ .endian = endian, .pc = lv.cx.pc }) catch |e| return raise(L, "call:io_write: 0x{x}: {t}", .{ addr, e });
         return 0;
+    }
+
+    /// `call:handled(addr)`: is a handler installed at `addr` (any
+    /// library's)? For a library whose handlers hand one another to the
+    /// guest by address -- a task's body, an interrupt's handler -- and
+    /// must not find the function it replaced there instead.
+    fn apiHandled(L0: ?*State) callconv(.c) c_int {
+        const L = L0.?;
+        const h = libOf(L).hle;
+        var addr: u64 = @bitCast(c.luaL_checkinteger(L, 2));
+        // As addFunc: the Thumb bit (and MIPS16's) is not the address.
+        if (std.mem.startsWith(u8, h.s.traceArch().arch, "arm") or std.mem.eql(u8, h.s.traceArch().arch, "mips32")) addr &= ~@as(u64, 1);
+        var found = false;
+        for (h.funcs.items) |f| {
+            if (f.addr == addr) found = true;
+        }
+        c.lua_pushboolean(L, @intFromBool(found));
+        return 1;
     }
 };
 
@@ -1053,6 +1075,7 @@ test "call:jump calls into the guest and comes back to the hook; call:io_read an
     // entry -- and is run again when G returns there (ra == pc); it then
     // writes the result to plugins/lib/esp_wifi_port.lua's MODE register,
     // reads it back through the bus and returns that plus 100 to main.
+    // An access hook sees both from F's entry; call:handled knows F.
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1071,6 +1094,7 @@ test "call:jump calls into the guest and comes back to the hook; call:io_read an
         \\    call:set_reg("lr", call.pc | 1)
         \\    call:jump(0x120)
         \\  else
+        \\    assert(call:handled(0x110) and call:handled(0x111) and not call:handled(0x120))
         \\    call:io_write(PORT + 0x10, 4, call:arg(1))
         \\    call:set_reg("r0", call:io_read(PORT + 0x10, 4) + 100)
         \\    call:jump(call:u32(SAVE) & ~1)
@@ -1109,7 +1133,23 @@ test "call:jump calls into the guest and comes back to the hook; call:io_read an
     };
     try h.install();
     try core.attach();
+    // Every access to the port's MODE register, and where it came from.
+    const Seen = struct {
+        var pcs: [4]u64 = undefined;
+        var n: usize = 0;
+        fn f(_: ?*anyopaque, a: emu_space.Access) ?u64 {
+            if (a.phase == .before and n < pcs.len) {
+                pcs[n] = a.pc;
+                n += 1;
+            }
+            return null;
+        }
+    };
+    Seen.n = 0;
+    try s.sys.space.addHook(.{ .func = Seen.f, .lo = 0x4000_0010, .hi = 0x4000_0014, .ranged = true });
     _ = try s.run(6);
+    // The write and the read, both from F's entry (not from address 0).
+    try testing.expectEqualSlices(u64, &.{ 0x110, 0x110 }, Seen.pcs[0..Seen.n]);
     const cx = instrument.Ctx{ .s = s, .core = &core, .pc = 0 };
     try testing.expectEqual(@as(u64, 106), cx.reg("r0").?);
     try testing.expectEqual(@as(u64, 0x104), s.programCounter() & ~@as(u64, 1));

@@ -98,8 +98,9 @@ exit 3).
 | `call:icount()` | instructions retired |
 | `call:symbol(name)` | a symbol's address, or nil |
 | `call:reg(name)`, `call:set_reg(name, v)` | any register by its trace name |
-| `call:io_read(addr, size)`, `call:io_write(addr, size, v)` | a load or store as the guest's own would be at this instruction, devices included: a device's `read` or `write` runs, with its side effects (`call:read` and `call:write` never reach one). `size` 1, 2, 4 or 8 |
-| `call:jump(addr)` | when the handler returns, go on at `addr` and not at the caller, with the registers as the handler left them ("Calling the guest", below) |
+| `call:io_read(addr, size)`, `call:io_write(addr, size, v)` | a load or store as the guest's own would be at this instruction, devices included: a device's `read` or `write` runs, with its side effects (`call:read` and `call:write` never reach one), and the MMIO log and report, access hooks and watchpoints see it from the replaced function's entry (`call.pc`). `size` 1, 2, 4 or 8 |
+| `call:jump(addr)` | when the handler returns, go on at `addr` and not at the caller, with the registers as the handler left them: the pc is set and nothing else ("Calling the guest", below) |
+| `call:handled(addr)` | whether a handler (any library's) is installed at `addr`: for a library that hands a replaced function's address to the guest -- a task's body -- and must not find the original there |
 | `call:log(s)` | a line on stderr |
 | `call:stop()` | end the run after this call (`stop: requested`) |
 
@@ -134,8 +135,23 @@ function): what it needs later -- the caller's return address first of all
 -- it pushes on the guest's stack, moving the stack pointer down at its
 first run and back at its last, as a compiled function's frame.
 plugins/hle/esp_wifi.lua's `stepped` does this for RISC-V; its header says
-how. This works where a return is a jump to the link register (RISC-V,
-ARM, AArch64, MIPS, Xtensa CALL0), not for Xtensa's windowed calls.
+how. A stepped handler's `calls` in `emu --json` counts every entry, the
+returns of its callees included (`esp_wifi_init`: 3 for one call).
+
+`call:jump` sets the pc and nothing else: it does no interworking, and it
+refuses nothing. **RISC-V is where this is used and tested** (the ESP
+Wi-Fi stub, RV32). Elsewhere the handler has to do what a compiled call
+would, and only the Cortex-M case below has a test (hle.zig's):
+
+| | |
+|---|---|
+| RISC-V, AArch64 | as above: the link register is `call.pc` |
+| ARM, M profile | `call.pc` and `call.ra` have bit 0 cleared; a link register must carry it: `call:set_reg("lr", call.pc | 1)`, or the callee's `bx lr` leaves Thumb state and faults. `call:jump` takes the address with bit 0 cleared |
+| ARM, A and R profiles | `call:jump` does not change the T bit (a normal return does, from lr's bit 0): the callee must be in the instruction set the replaced function was entered in, and lr must have bit 0 set for a Thumb one. Not tested |
+| MIPS | position-independent callees read their own address from `t9`: set it to the callee as well; a MIPS16 or microMIPS callee is not reachable (the ISA bit is not set). Not tested |
+| Xtensa CALL0 | `a0` as the link register. Not tested |
+| Xtensa, windowed | no form: a callee's `retw` rotates the window by the size in its return address's top bits and the caller's registers are not the handler's to set up. A tail call with nothing changed does work |
+| x86 | the return address is on the stack, not in a register: a tail call is `call:jump` with the stack as it is; a call that comes back pushes `call.pc`. Not tested |
 
 ## The calling conventions
 
@@ -209,7 +225,18 @@ gets its address and exchanges frames -- on the ESP32-C3:
 eFuse that says the chip is calibrated, as a production chip's: with the
 fork's blank one ESP-IDF's start-up calibrates the ADC itself as soon as
 esp_wifi is linked, on a SAR ADC nobody models). Give it your application's
-ELF as `"symbols"`.
+ELF as `"symbols"`. The station's address is the port's `args.mac`, by
+default 52:54:00:12:34:56 -- the same as `machines/esp32c3-openeth.json`'s
+MAC and the fork's: two such machines on one link need a different
+`"mac"` each.
+
+The gate's application (firmware/esp32c3/wifi, `build_esp32c3.sh wifi`) is
+ESP-IDF's examples/wifi/getting_started/station with a static address in
+place of DHCP, firmware/esp32c3/openeth's TCP echo and UDP pong servers,
+and after the first connection a list of calls that the stub refuses or
+that only read state back, each result printed. It is built with
+`CONFIG_ESP_TASK_WDT_INIT=n`, as the other ESP32-C3 images are: the task
+watchdog's timer group is not what this is about.
 
 **There is no reference for this.** Espressif's QEMU fork has no Wi-Fi
 device, so nothing here is compared with QEMU, instruction for instruction
@@ -228,8 +255,15 @@ Two halves:
   received, the packet port (`"net"`: a linked set's Ethernet end, a
   socket, a TAP or a pcap, docs/devices.md) and the interrupt. Its
   registers are in its header; only the handlers use them. It sits on the
-  first page of the libraries' MAC registers, which nothing else touches
-  once they are replaced, on ETS_WIFI_MAC_INTR_SOURCE.
+  first page of the libraries' MAC registers, on ETS_WIFI_MAC_INTR_SOURCE.
+  That page is the real MAC's: a function of the libraries that is not
+  replaced and that the application reaches would write there too. The
+  port's commands therefore carry a key -- a write to its command
+  register without it is refused with a line on stderr ("wifi_port:
+  0x... written to CMD is not a command") -- but its other registers are
+  not guarded: such a write can change a word the handlers keep there
+  (the task's handle, the receive callback). No function the gate's
+  application reaches does.
 - **`plugins/hle/esp_wifi.lua`**, the handlers. They keep no state: it is
   in the port or on the guest's stack, so a snapshot holds the station.
 
@@ -238,10 +272,11 @@ What an application sees:
 | | |
 |---|---|
 | `esp_wifi_init` | ESP_OK. The stub's task is created (the guest's `xTaskCreatePinnedToCore`: "wifi", priority 23, its body the libraries' `ppTask`, replaced) and its interrupt allocated (`esp_intr_alloc` on source 0, its handler the libraries' `wDev_ProcessFiq`, replaced). Nothing the open wrapper does for the libraries runs: no PHY power-up or RF calibration, no supplicant, no coexistence, no NVS key read or written, no esp_timer of theirs. The application's own `nvs_flash_init` runs as it is, on the flash model |
-| `esp_wifi_start`, `esp_wifi_connect`, `esp_wifi_disconnect`, `esp_wifi_stop` | ESP_OK (or the state's error: `ESP_ERR_WIFI_NOT_INIT`, `_NOT_STARTED`, `ESP_ERR_WIFI_SSID` with no SSID configured), and `WIFI_EVENT_STA_START`, `STA_CONNECTED` (the configured SSID, the port's BSSID and channel, WPA2-PSK if a password is configured and open if not, aid 1), `STA_DISCONNECTED` (reason 8, ASSOC_LEAVE; also from a stop while connected), `STA_STOP`: queued in the port by the call and posted by the stub's task with the guest's `esp_event_post`, a few hundred instructions later. Any SSID is there and any password is right; association takes no time of its own |
+| `esp_wifi_start`, `esp_wifi_connect`, `esp_wifi_disconnect`, `esp_wifi_stop` | ESP_OK (or the state's error: `ESP_ERR_WIFI_NOT_INIT`, `_NOT_STARTED`, `ESP_ERR_WIFI_SSID` with no SSID configured, `ESP_ERR_WIFI_MODE` from a start in `WIFI_MODE_NULL` -- the stub's choice, the libraries' was not looked up), and `WIFI_EVENT_STA_START`, `STA_CONNECTED` (the configured SSID, the port's BSSID and channel, WPA2-PSK if a password is configured and open if not, aid 1), `STA_DISCONNECTED` (reason 8, ASSOC_LEAVE; also from a stop while connected), `STA_STOP`: queued in the port by the call and posted by the stub's task with the guest's `esp_event_post`, a few hundred instructions later. Any SSID is there and any password is right; association takes no time of its own |
 | after `STA_CONNECTED` | ESP-IDF's own code, unreplaced: wifi_default.c registers the receive callback, esp_netif brings the interface up and posts `IP_EVENT_STA_GOT_IP` -- at once with a static address, after its DHCP client's exchange over the port otherwise |
-| frames | Ethernet II, as they are at this API (the libraries make 802.11 of them below it). `esp_wifi_internal_tx` sends the buffer as it is, at that instruction; `ESP_ERR_WIFI_NOT_CONNECT` unless connected. A frame that arrives while connected, for the station's address or a group's, wakes the task, which allocates a buffer with the guest's `malloc`, has the port copy the frame in and calls the registered callback; lwIP gives the buffer back through `esp_wifi_internal_free_rx_buffer`, which is the guest's `free`. A frame that arrives when the station is not connected is not heard; 32 are queued, then the newest is lost |
-| `set_mode`/`get_mode`, `set_config`/`get_config`, `get_mac`/`set_mac`, `sta_get_ap_info`, `sta_get_rssi`, `set_ps(WIFI_PS_NONE)` | the station's (`WIFI_MODE_STA`, `WIFI_IF_STA`); the access point is the port's `args` (`bssid`, `channel`, `rssi`) |
+| frames | Ethernet II, as they are at this API (the libraries make 802.11 of them below it). `esp_wifi_internal_tx` sends the buffer as it is (14 to 1514 bytes), at that instruction; `ESP_ERR_WIFI_NOT_STARTED` unless started and `ESP_ERR_WIFI_NOT_ASSOC` unless connected, esp_private/wifi.h's. A frame that arrives while connected, for the station's address or a group's, wakes the task, which allocates a buffer with the guest's `malloc`, has the port copy the frame in and calls the registered callback; lwIP gives the buffer back through `esp_wifi_internal_free_rx_buffer`, which is the guest's `free`. A frame that arrives when the station is not connected is not heard; 32 are queued, then the newest is lost. A frame that is queued and then cannot be handed over -- no callback registered, the guest's `malloc` returning NULL -- is dropped with a line on stderr (`hle: esp_wifi: a received frame of N bytes is dropped: ...`) |
+| `set_mode`/`get_mode`, `set_config`/`get_config`, `get_mac`/`set_mac`, `sta_get_ap_info`, `sta_get_rssi`, `set_ps(WIFI_PS_NONE)`/`get_ps` | the station's (`WIFI_MODE_STA`, `WIFI_IF_STA`; `WIFI_MODE_NULL` is accepted while not started, and nothing starts in it); the access point is the port's `args` (`bssid`, `channel`, `rssi`) |
+| `esp_wifi_deinit` | the interrupt freed (`esp_intr_free`), the task deleted (`vTaskDelete`), the port's state forgotten but for the address; `ESP_ERR_WIFI_NOT_STOPPED` while started |
 | `set_storage`, `restore`, `set_protocol`, `set_bandwidth`, `set_max_tx_power`, `set_country`, `set_country_code`, `set_inactive_time` | ESP_OK and nothing else |
 
 **Refused.** The soft-AP (`WIFI_MODE_AP`, `WIFI_MODE_APSTA`, NAN,
@@ -270,10 +305,20 @@ calls -- `xTaskCreatePinnedToCore`, `vTaskDelete`,
 `"symbols"` ELF. A stripped image has to name each replaced function as
 `0xADDR=HANDLER` in `"functions"` and each of those callees in
 `"args": { "symbols": { "malloc": "0x4038e052", ... } }`; a callee that is
-missing ends the run at the first call that needs it, by name. The
+missing ends the run at the first call that needs it, by name.
+`esp_wifi_init` also checks that the stub is whole and ends the run if it
+is not: `ppTask` and `wDev_ProcessFiq` -- which it gives the guest by
+address -- must have their handlers installed (`"0xADDR=ppTask"` in
+`"functions"`; naming them in `args.symbols` alone would run the
+libraries' own), and so must each of `esp_wifi_start`, `_stop`,
+`_connect`, `_disconnect`, `_deinit`, `_set_mode`, `_set_config`,
+`_get_mac` and the four `esp_wifi_internal_` frame functions whose address
+it can find. A function the application does not link has no symbol and
+needs none. The
 structures the stub reads and writes (`wifi_config_t`'s 184 bytes,
 `wifi_ap_record_t`, the events' data) are ESP-IDF v5.5's; `args.config_size`
-is the first of them.
+is the first of them (33 to 1024; anything else is refused when the
+library loads).
 
 **Not done:** the ESP32 and the ESP32-S3 (their windowed calls cannot be
 called into as above), and everything refused.

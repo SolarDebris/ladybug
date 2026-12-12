@@ -13,8 +13,13 @@
 --     "net": { "wake": true },
 --     "args": { "mac": "52:54:00:12:34:56", "poll": 0 } }
 --
--- on the ESP32-C3: the first page of the libraries' MAC registers (nothing
--- else touches it once they are replaced) and ETS_WIFI_MAC_INTR_SOURCE.
+-- on the ESP32-C3: the first page of the libraries' MAC registers and
+-- ETS_WIFI_MAC_INTR_SOURCE. The page is the real MAC's: a function of the
+-- libraries that the handlers do not replace, if the application reaches
+-- one, writes there too. A command therefore carries a key (CMD, below): a
+-- write without it is refused with a line and counted. The other
+-- registers have no such guard; they only hold words until a command or a
+-- handler uses them.
 --
 -- args: mac (the station's address; default 52:54:00:12:34:56), bssid (the
 -- access point's, default 02:00:00:00:00:01), channel (default 1), rssi
@@ -27,12 +32,14 @@
 --   0x00 ID        r   0x69666957 ("WiFi")
 --   0x04 STATE     r   bit 0 initialised, 1 started, 2 connected, 3 the
 --                      interrupt line
---   0x08 CMD       w   1 INIT, 2 DEINIT (everything forgotten), 3 START
---                      (queues WIFI_EVENT_STA_START), 4 STOP (queues
+--   0x08 CMD       w   0x57460000 ("WF", the key) plus 1 INIT, 2 DEINIT
+--                      (everything forgotten), 3 START (queues
+--                      WIFI_EVENT_STA_START), 4 STOP (queues
 --                      STA_DISCONNECTED if connected, then STA_STOP),
 --                      5 CONNECT (queues STA_CONNECTED), 6 DISCONNECT
 --                      (queues STA_DISCONNECTED), 7 ACK (the line down
---                      until the next event or frame)
+--                      until the next event or frame). Anything else is
+--                      not a command: logged, counted, nothing done
 --   0x0c EVENT     r   the oldest queued event's id plus one, taken from
 --                      the queue; 0 when there is none
 --   0x10 MODE, 0x14 TASK, 0x18 RXCB, 0x1c INTR, 0x38 CFG_SIZE
@@ -44,14 +51,22 @@
 --                      (no padding to Ethernet's 60: an 802.11 frame has
 --                      no minimum, and no end of a ladybug link pads);
 --                      r: 0 sent, 1 not connected, 2 the buffer is not
---                      memory, 3 longer than 1514 or shorter than 14
+--                      memory, 3 longer than 1514 or shorter than 14,
+--                      4 not started
 --   0x28 RX_LEN    r   the oldest received frame's length; 0: none
 --   0x2c RX_ADDR   w   copy that frame to this address and drop it from
---                      the queue (0: only drop it); r: the bytes copied
+--                      the queue; r: the bytes copied. Address 0, a frame
+--                      longer than RX_MAX or an address that is not
+--                      memory: dropped without a copy and counted
+--   0x58 RX_MAX    rw  the most RX_ADDR may copy: the buffer's size
 --   0x30 CFG_PUT   w   keep CFG_SIZE bytes of guest memory from this
 --                      address (the station's wifi_config_t)
 --   0x34 CFG_GET   w   write them back to this address; r: 1 if the last
 --                      CFG_PUT or CFG_GET found memory there
+--   0x54 CFG_WORD  w   an offset into the kept configuration; r: the four
+--                      bytes there, little-endian (zeros past its end or
+--                      with none kept) -- the handlers read the SSID so,
+--                      with no guest memory to borrow
 --   0x3c MAC_LO, 0x40 MAC_HI
 --                  rw  the station's address, bytes 0-3 and 4-5
 --   0x44 BSSID_LO, 0x48 BSSID_HI, 0x4c CHANNEL, 0x50 RSSI
@@ -64,14 +79,15 @@
 --
 -- Frames are Ethernet II, as they are at esp_wifi_internal_tx and the
 -- receive callback. One that arrives while connected, for the station's
--- address or a group address, is queued (32; then it is dropped and
--- counted) and the interrupt raised; any other is dropped and counted: a
--- station that is not associated hears nothing. Leaving the access point
--- empties the queue.
+-- address or a group address, of 14 to 1514 bytes, is queued (32; then it
+-- is dropped and counted) and the interrupt raised; any other is dropped
+-- and counted: a station that is not associated hears nothing. Leaving the
+-- access point empties the queue.
 
 local wp = {}
 
 local ID = 0x69666957
+local CMD_KEY = 0x57460000
 local CMD_INIT, CMD_DEINIT, CMD_START, CMD_STOP, CMD_CONNECT, CMD_DISCONNECT, CMD_ACK = 1, 2, 3, 4, 5, 6, 7
 local EV_STA_START, EV_STA_STOP, EV_STA_CONNECTED, EV_STA_DISCONNECTED = 2, 3, 4, 5
 local K_POLL, K_WAKE = 0, 15
@@ -93,7 +109,7 @@ local function clear(self)
   self.mode, self.task, self.rxcb, self.intr = 0, 0, 0, 0
   self.cfg, self.cfg_ok = "", 0
   self.events, self.rxq = {}, {}
-  self.tx_addr, self.tx_status, self.rx_copied = 0, 0, 0
+  self.tx_addr, self.tx_status, self.rx_copied, self.rx_max, self.cfg_off = 0, 0, 0, 0, 0
   self.line = false
 end
 
@@ -115,7 +131,14 @@ local function leave(self, dev)
   event(self, dev, EV_STA_DISCONNECTED)
 end
 
-local function command(self, dev, c)
+local function command(self, dev, v)
+  local c = v - CMD_KEY
+  if c < CMD_INIT or c > CMD_ACK then
+    self.stray = self.stray + 1
+    dev:log(string.format("wifi_port: 0x%08x written to CMD is not a command of the Wi-Fi stub's (an unreplaced " ..
+                          "function of the Wi-Fi libraries writing its MAC's register?): ignored", v))
+    return
+  end
   if c == CMD_INIT then
     self.inited = true
   elseif c == CMD_DEINIT then
@@ -155,7 +178,7 @@ local function receive(self, dev, f)
     self.unheard = self.unheard + 1
     return
   end
-  if #f < FRAME_MIN then
+  if #f < FRAME_MIN or #f > FRAME_MAX then
     self.filtered = self.filtered + 1
     return
   end
@@ -183,6 +206,7 @@ local function arrivals(self, dev)
 end
 
 local function transmit(self, dev, len)
+  if not self.started then self.tx_status = 4; return end
   if not self.connected then self.tx_status = 1; return end
   if len < FRAME_MIN or len > FRAME_MAX then self.tx_status = 3; return end
   local data = dev:mem_read(self.tx_addr, len)
@@ -204,7 +228,7 @@ function wp.create(dev, args)
               bssid = parse_mac(args.bssid or "02:00:00:00:00:01", "bssid"),
               channel = math.tointeger(args.channel) or 1, rssi = math.tointeger(args.rssi) or -40,
               poll = math.tointeger(args.poll) or 20000, cfg_size = 0,
-              rx_frames = 0, tx_frames = 0, unheard = 0, filtered = 0, overrun = 0 }
+              rx_frames = 0, tx_frames = 0, unheard = 0, filtered = 0, overrun = 0, undelivered = 0, stray = 0 }
   s.mac0 = s.mac
   clear(s)
   arm_poll(s, dev)
@@ -254,6 +278,11 @@ function wp.read(self, dev, offset, size)
   if offset == 0x48 then return hi(self.bssid) end
   if offset == 0x4c then return self.channel end
   if offset == 0x50 then return self.rssi & 0xffffffff end
+  if offset == 0x54 then
+    local w = self.cfg:sub(self.cfg_off + 1, self.cfg_off + 4)
+    return (string.unpack("<I4", w .. string.rep("\0", 4 - #w)))
+  end
+  if offset == 0x58 then return self.rx_max end
   return 0
 end
 
@@ -271,7 +300,11 @@ function wp.write(self, dev, offset, size, value)
   elseif offset == 0x2c then
     local f = table.remove(self.rxq, 1)
     self.rx_copied = 0
-    if f and v ~= 0 and dev:mem_write(v, f) then self.rx_copied = #f end
+    if f and v ~= 0 and #f <= self.rx_max and dev:mem_write(v, f) then
+      self.rx_copied = #f
+    elseif f then
+      self.undelivered = self.undelivered + 1
+    end
   elseif offset == 0x30 then
     local data = self.cfg_size > 0 and dev:mem_read(v, self.cfg_size) or nil
     self.cfg_ok = data and 1 or 0
@@ -286,6 +319,8 @@ function wp.write(self, dev, offset, size, value)
   elseif offset == 0x40 then
     local m = self.mac
     self.mac = { m[1], m[2], m[3], m[4], v & 0xff, (v >> 8) & 0xff }
+  elseif offset == 0x54 then self.cfg_off = v
+  elseif offset == 0x58 then self.rx_max = v
   end
 end
 

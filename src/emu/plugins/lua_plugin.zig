@@ -6313,6 +6313,9 @@ const WifiPortBench = struct {
     const TX_LEN = base + 0x24;
     const RX_LEN = base + 0x28;
     const RX_ADDR = base + 0x2c;
+    const RX_MAX = base + 0x58;
+    /// What a command carries: the page is the real MAC's.
+    const KEY = 0x5746_0000;
 
     fn init(self: *WifiPortBench) !void {
         self.* = .{ .ts = try TestSys.init(
@@ -6360,44 +6363,51 @@ test "wifi_port: the station's state -- commands in order, their events, the lin
     // With "poll": 0 and nothing on its port it arms no timer.
     try testing.expect(ts.sys.nextDeadline() == null);
     // Nothing starts before INIT, nothing connects before START.
-    try ts.store(W.CMD, 3);
-    try ts.store(W.CMD, 5);
+    try ts.store(W.CMD, W.KEY | 3);
+    try ts.store(W.CMD, W.KEY | 5);
     try testing.expectEqual(0, try ts.load(W.STATE));
     try testing.expectEqual(0, try ts.load(W.EVENT));
-    try ts.store(W.CMD, 1); // INIT
-    try ts.store(W.CMD, 5); // CONNECT, not started
+    // A write without the key is nobody's command (an unreplaced function
+    // of the libraries would write its MAC's register so): nothing happens.
+    try ts.store(W.CMD, 1);
+    try ts.store(W.CMD, 0x8000_0001);
+    try ts.store(W.CMD, W.KEY | 8);
+    try ts.store(W.CMD, W.KEY);
+    try testing.expectEqual(0, try ts.load(W.STATE));
+    try ts.store(W.CMD, W.KEY | 1); // INIT
+    try ts.store(W.CMD, W.KEY | 5); // CONNECT, not started
     try testing.expectEqual(1, try ts.load(W.STATE));
     try testing.expect(!IrqLevels.level[5]);
     // START: WIFI_EVENT_STA_START (2) queued, the line up until ACK.
-    try ts.store(W.CMD, 3);
+    try ts.store(W.CMD, W.KEY | 3);
     try testing.expectEqual(1 | 2 | 8, try ts.load(W.STATE));
     try testing.expect(IrqLevels.level[5]);
-    try ts.store(W.CMD, 3); // again: nothing more
-    try ts.store(W.CMD, 7); // ACK
+    try ts.store(W.CMD, W.KEY | 3); // again: nothing more
+    try ts.store(W.CMD, W.KEY | 7); // ACK
     try testing.expect(!IrqLevels.level[5]);
     try testing.expectEqual(2 + 1, try ts.load(W.EVENT));
     try testing.expectEqual(0, try ts.load(W.EVENT));
     // CONNECT: STA_CONNECTED (4); again changes nothing.
-    try ts.store(W.CMD, 5);
-    try ts.store(W.CMD, 5);
+    try ts.store(W.CMD, W.KEY | 5);
+    try ts.store(W.CMD, W.KEY | 5);
     try testing.expectEqual(1 | 2 | 4 | 8, try ts.load(W.STATE));
     try testing.expectEqual(4 + 1, try ts.load(W.EVENT));
     try testing.expectEqual(0, try ts.load(W.EVENT));
     // The event taken, the line stays up until it is acknowledged.
     try testing.expect(IrqLevels.level[5]);
-    try ts.store(W.CMD, 7);
+    try ts.store(W.CMD, W.KEY | 7);
     // STOP while connected: STA_DISCONNECTED (5), then STA_STOP (3).
-    try ts.store(W.CMD, 4);
+    try ts.store(W.CMD, W.KEY | 4);
     try testing.expectEqual(1 | 8, try ts.load(W.STATE));
     try testing.expectEqual(5 + 1, try ts.load(W.EVENT));
     try testing.expectEqual(3 + 1, try ts.load(W.EVENT));
     try testing.expectEqual(0, try ts.load(W.EVENT));
-    try ts.store(W.CMD, 7);
+    try ts.store(W.CMD, W.KEY | 7);
     // DISCONNECT: STA_DISCONNECTED once, and only when connected.
-    try ts.store(W.CMD, 3);
-    try ts.store(W.CMD, 5);
-    try ts.store(W.CMD, 6);
-    try ts.store(W.CMD, 6);
+    try ts.store(W.CMD, W.KEY | 3);
+    try ts.store(W.CMD, W.KEY | 5);
+    try ts.store(W.CMD, W.KEY | 6);
+    try ts.store(W.CMD, W.KEY | 6);
     try testing.expectEqual(2 + 1, try ts.load(W.EVENT));
     try testing.expectEqual(4 + 1, try ts.load(W.EVENT));
     try testing.expectEqual(5 + 1, try ts.load(W.EVENT));
@@ -6424,6 +6434,8 @@ test "wifi_port: the station's state -- commands in order, their events, the lin
     // not memory.
     try ts.store(r + 0x34, 0x2000_0400);
     try testing.expectEqual(0, try ts.load(r + 0x34));
+    try ts.store(r + 0x54, 0);
+    try testing.expectEqual(0, try ts.load(r + 0x54));
     try ts.store(r + 0x38, 184);
     var cfg: [184]u8 = undefined;
     for (&cfg, 0..) |*x, i| x.* = @truncate(i * 7 + 1);
@@ -6438,12 +6450,19 @@ test "wifi_port: the station's state -- commands in order, their events, the lin
     try ts.sys.space.readBytes(0x2000_0400, &back);
     try testing.expectEqualSlices(u8, &cfg, back[0..184]);
     try testing.expectEqual(0, back[184]);
+    // CFG_WORD: the kept bytes a word at a time, zeros past the end.
+    try ts.store(r + 0x54, 32);
+    try testing.expectEqual(std.mem.readInt(u32, cfg[32..36], .little), try ts.load(r + 0x54));
+    try ts.store(r + 0x54, 182);
+    try testing.expectEqual(std.mem.readInt(u16, cfg[182..184], .little), try ts.load(r + 0x54));
+    try ts.store(r + 0x54, 184);
+    try testing.expectEqual(0, try ts.load(r + 0x54));
     // A snapshot holds all of it: the state, a queued event, the line.
-    try ts.store(W.CMD, 5);
+    try ts.store(W.CMD, W.KEY | 5);
     var snap = try ts.sys.saveDevices(testing.allocator);
     defer snap.deinit();
     try testing.expectEqual(4 + 1, try ts.load(W.EVENT));
-    try ts.store(W.CMD, 2); // DEINIT: everything but the address forgotten
+    try ts.store(W.CMD, W.KEY | 2); // DEINIT: everything but the address forgotten
     try testing.expectEqual(0, try ts.load(W.STATE));
     try testing.expect(!IrqLevels.level[5]);
     try testing.expectEqual(0, try ts.load(r + 0x14));
@@ -6478,21 +6497,23 @@ test "wifi_port: frames -- sent from guest memory as they are, heard only while 
     var out: [42]u8 = undefined;
     for (&out, 0..) |*x, i| x.* = @truncate(i + 0x40);
     try ts.sys.space.writeBytes(0x2000_0100, &out);
-    try ts.store(W.CMD, 1);
-    try ts.store(W.CMD, 3);
-    try ts.store(W.CMD, 7);
+    try ts.store(W.CMD, W.KEY | 1);
+    try ts.store(W.CMD, W.KEY | 3);
+    try ts.store(W.CMD, W.KEY | 7);
     // Not connected: nothing is sent (status 1), nothing is heard.
     try ts.store(W.TX_ADDR, 0x2000_0100);
     try ts.store(W.TX_LEN, 42);
     try testing.expectEqual(1, try ts.load(W.TX_LEN));
+    try ts.store(W.RX_MAX, 1514);
+    try testing.expectEqual(1514, try ts.load(W.RX_MAX));
     try testing.expectEqual(@as(usize, 0), b.n);
     try b.arrive(100, &mine);
     b.at(100);
     try testing.expectEqual(@as(usize, 0), b.port.timed.items.len);
     try testing.expectEqual(0, try ts.load(W.RX_LEN));
     try testing.expect(!IrqLevels.level[5]);
-    try ts.store(W.CMD, 5);
-    try ts.store(W.CMD, 7);
+    try ts.store(W.CMD, W.KEY | 5);
+    try ts.store(W.CMD, W.KEY | 7);
     try testing.expectEqual(2 + 1, try ts.load(W.EVENT));
     try testing.expectEqual(4 + 1, try ts.load(W.EVENT));
     // Connected: 42 bytes go out as 42 (no padding to Ethernet's 60).
@@ -6513,6 +6534,10 @@ test "wifi_port: frames -- sent from guest memory as they are, heard only while 
     // and a multicast are queued in order and raise the line. Timer 15 is
     // re-armed for a frame still to come.
     try b.arrive(200, &other);
+    var big = [_]u8{0xa5} ** 1515; // longer than a frame
+    big[0..6].* = W.mac;
+    try b.arrive(200, &big);
+    try b.arrive(200, mine[0..13]);
     try b.arrive(200, &mine);
     try b.arrive(200, &bcast);
     try b.arrive(300, &mcast);
@@ -6520,7 +6545,7 @@ test "wifi_port: frames -- sent from guest memory as they are, heard only while 
     try testing.expectEqual(300, ts.sys.nextDeadline().?);
     try testing.expect(IrqLevels.level[5]);
     try testing.expectEqual(100, try ts.load(W.RX_LEN));
-    try ts.store(W.CMD, 7);
+    try ts.store(W.CMD, W.KEY | 7);
     try testing.expect(!IrqLevels.level[5]);
     b.at(300);
     try testing.expect(IrqLevels.level[5]);
@@ -6548,6 +6573,18 @@ test "wifi_port: frames -- sent from guest memory as they are, heard only while 
         try testing.expectEqual(0, try ts.load(W.RX_ADDR));
         if (round == 0) try ts.sys.restoreDevices(&snap);
     }
+    // A frame longer than RX_MAX (the buffer was allocated for another)
+    // is dropped, not copied past the buffer's end.
+    try ts.sys.space.writeBytes(0x2000_0200, &([_]u8{0xee} ** 100));
+    try b.arrive(350, &mine);
+    b.at(350);
+    try ts.store(W.RX_MAX, 99);
+    try ts.store(W.RX_ADDR, 0x2000_0200);
+    try testing.expectEqual(0, try ts.load(W.RX_ADDR));
+    try testing.expectEqual(0, try ts.load(W.RX_LEN));
+    try ts.sys.space.readBytes(0x2000_0200, &ram);
+    try testing.expectEqualSlices(u8, &([_]u8{0xee} ** 100), &ram);
+    try ts.store(W.RX_MAX, 100);
     // 32 are kept, the 33rd is lost; leaving the access point empties
     // the queue and queues STA_DISCONNECTED.
     for (0..33) |i| {
@@ -6566,12 +6603,16 @@ test "wifi_port: frames -- sent from guest memory as they are, heard only while 
     try testing.expectEqual(@as(usize, 32), kept);
     try ts.sys.restoreDevices(&snap2);
     try testing.expectEqual(100, try ts.load(W.RX_LEN));
-    try ts.store(W.CMD, 6);
+    try ts.store(W.CMD, W.KEY | 6);
     try testing.expectEqual(0, try ts.load(W.RX_LEN));
     try testing.expectEqual(5 + 1, try ts.load(W.EVENT));
     try ts.store(W.TX_ADDR, 0x2000_0100);
     try ts.store(W.TX_LEN, 42);
     try testing.expectEqual(1, try ts.load(W.TX_LEN));
+    // Stopped: status 4.
+    try ts.store(W.CMD, W.KEY | 4);
+    try ts.store(W.TX_LEN, 42);
+    try testing.expectEqual(4, try ts.load(W.TX_LEN));
 }
 
 /// PLAN.md M33 FT-12 stage 6: plugins/lib/opencores_eth.lua's `open_eth`

@@ -71,7 +71,7 @@ FUZZ_SHA=77f9790a0d41eaad2ef5321cda12cc554986bab465b0ce1d4655f9d63b93cc28
 # M33 FT-12's Ethernet app (build_openeth).
 OPENETH_SHA=6ee40901aa54f78b99bc23fb8c0753caaf04614bdc800edadbf49dda2006b4fb
 # M33 FT-12's Wi-Fi station app (build_wifi).
-WIFI_SHA=c262c113c9e12536428a2dc9ab0e2922e418907a2a0c8bbe56eaa67271d7b00e
+WIFI_SHA=befd0e0c068d5e98a3a9a1e09c21d61a41566f1b203c7b6a75f9040da9029e4f
 
 say() { printf '==> %s\n' "$*"; }
 
