@@ -13034,8 +13034,8 @@ and are kept, so they have gaps.
   four CSVs of one second (100 KB; `build_radio_bsim.sh echo154`
   regenerates them); the gate's `link-154` (85 assertions as handed in
   -- the 62 first written here was a miscount -- and 118 after
-  *Proofreading, stage 5*; 75 s on the ReleaseFast build, which the
-  gate gives it: the Debug build takes
+  *Proofreading, stage 5*; 75 to 80 s on the ReleaseFast build, which
+  the gate gives it: the Debug build takes
   minutes a second of traffic); docs/link.md and docs/model-library.md.
   **Where it is not the design**, each found by running it.
   (1) *One capture a link, not two.* A link's snapshot holds one
@@ -13177,8 +13177,8 @@ and are kept, so they have gaps.
   (`args.log`), every assessment's start, end and answer, every TXEN,
   and every 802.15.4 frame that came with whether its SFD was taken;
   the check runs the pair on copies of the machine files that ask, shows
-  that run's arrivals, pcap, consoles, clocks and states are the plain
-  run's, and asserts against the air, in the echo, both jam runs, hold,
+  that run's arrivals, pcap, consoles, clocks and register hashes are
+  the plain run's, and asserts against the air, in the echo, both jam runs, hold,
   address and the scaffolded pair: every assessment 128 us to the tick
   and busy exactly when one of its samples (0, 32, 64, 96 us) is inside
   another end's frame heard over the threshold (145 in the plain
@@ -13233,12 +13233,63 @@ and are kept, so they have gaps.
   52811 have two. The manifest's entries are a family's; the entry and
   docs/model-library.md say so. Not split: the manifest keys an entry
   by family, and a part there is a change to the library's matching.
-  14 *CCACTRL is the one CCASTART read* (NHW puts the threshold in its
-  request to the medium), and a CCAMODE over 4 is a plugin error where
+  14 *CCACTRL's threshold is the one CCASTART read* (NHW puts it in its
+  request to the medium; the mode it reads again at the end, and so
+  does the model since the second proofreading), and a CCAMODE over 4 is a plugin error where
   it was taken for energy detection (NHW: "not yet implemented"). Unit
   tests: CarrierAndEd, CarrierOrEd and EdModeTest1 over both kinds of
   frame and both sides of the threshold, ED on a BLE frame's energy,
   the threshold raised mid-assessment, mode 5 refused.
+  *Proofreading, stage 5, the second round (2026-12-12).* Eleven
+  findings on caf3907..8ef4b04. Nothing of stage 4 moved: the model's
+  changes are a log line's place, a newline, and CCAMODE's reading in
+  802.15.4; link-radio, the traces and the snapshots are as they were.
+  1 *"Missed" was the model's word.* A model that dropped an SFD while
+  in RX and logged it missed passed. The check takes the word only
+  where the member's own log and frames show it could not take the
+  frame between 104 us after its first bit and its SFD: an assessment
+  (from the ramp-up before it: the driver assesses by RXEN with
+  RXREADY_CCASTART), its own transmission (TXEN to 40 us after the
+  frame), the reception of a frame whose SFD it had taken, or nothing
+  done yet. And for every SFD in the logs, not only the frames that
+  wanted an acknowledgement, so the rule is exercised: 5 missed in the
+  plain second, 6 and 7 in the jam runs, each explained. The
+  proofreader's mutant (one SFD dropped in RX, logged missed) fails.
+  2 *"Gave the reception up" had no bound.* It is the first assessment
+  in the frame, and within 469 us of the first bit: BCMATCH (whose
+  handler marks the PSDU as being received, after which nrf_802154
+  refuses the request) is 160 + 96 + 22 us in, the assessment a 40 us
+  ramp-up after RXEN, and the driver's code between -- which nothing
+  derives -- is given aTurnaroundTime's 151 us, the one bound on the
+  driver's code the check has. The scaffolded pair's case is at 312.3.
+  3 *A BLE frame's first 17.4 us are not energy.* The link gives a
+  frame that is not 802.15.4 at its address, and the model has it a
+  receive chain later (49.4 us after the first bit at 1 Mb/s); an
+  assessment's last sample is 32 us before its end. Not fixed in the
+  model: energy from the first bit wants the link to give BLE frames
+  earlier, which moves every arrival of stage 4's link logs. It is
+  under "Not modelled" in docs/link.md and nrf.lua, held by a unit test
+  (the last sample 2 and 16 us into a BLE frame: idle; 26: busy), and
+  the check's rule is "a sample inside a frame the radio has by the
+  assessment's end".
+  4 *"The logging run is the plain run" compared register hashes, not
+  RAM.* The assertion, the check's head and item 6 above say so. Not
+  compared: two machine files' snapshots are not comparable byte for
+  byte, and nothing here reads RAM out of a link snapshot.
+  5 The clock test's `nextDeadline().?` panicked on the unfixed code;
+  it is an expectEqual on the optional.
+  6 *CCAMODE is read at the end*, as NHW_RADIO.c's
+  CCA_handle_end_response reads it; the threshold stays CCASTART's.
+  Where an assessment ends early is still what CCASTART saw (NHW's
+  request). Unit test: begun as Ed over a BLE frame, made CarrierMode
+  while it runs: idle.
+  7 The check compared the level with `>`; the model and the phy use
+  `>=`. 8 An enable by the DISABLED_TXEN shortcut is logged as a TXEN
+  (the line is in the enable now; unit test). 9 A TXEN in a run's last
+  41 us is not held to a frame. 10 The flags-0 unit test asserts the
+  ADDRESS tick, not only a log line. 11 A stray newline in rd_refuse's
+  log line; the times in this text; the 52832 out of the offset's
+  comment (it has no 802.15.4).
   **The gate** (--only, Debug and ReleaseFast of this code, the
   reference a ReleaseFast build of the base): unit every test passed;
   fmt; corpus 128 of 128; trace 128 identical, 0 differ; snapshot 128
@@ -13246,7 +13297,11 @@ and are kept, so they have gaps.
   175 passed; io 7 of 7; fuzz-bus 23 of 23; link-uart, link-snap,
   link-peer, link-radio (347 s) and link-154 (79 s) all passed; 0
   failed, 0 skipped -- as handed in at caf3907, and the same again
-  after the proofreading.
+  after the proofreading. After its second round, --only unit, fmt,
+  library, link-radio, link-154, trace, snapshot, python: every test;
+  71 passed; link-radio (362 s) and link-154 (83 s, 124 assertions)
+  all passed; 128 identical; 128 restore exactly; 175 passed; 0 failed,
+  0 skipped.
 
 - **FT-13. Symbolic execution on the IR** (L). "Which input passes this
   check", and the multi-block MMIO waits inference cannot explain.

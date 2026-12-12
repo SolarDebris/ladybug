@@ -1379,7 +1379,13 @@ end
 -- FRAMESTART at the PHR's end (it is at the SFD's, with ADDRESS, as the
 -- reference model's: what FRAMESTART_BCSTART counts from on the part was
 -- not established, and nrf_802154 starts the counter from ADDRESS);
--- CCASTART and EDSTART outside RxIdle (ignored, logged once).
+-- CCASTART and EDSTART outside RxIdle (ignored, logged once); the energy
+-- of a frame that is not 802.15.4 before the link gives it, which is at
+-- its ADDRESS and a receive chain later (49.4 us after the first bit at
+-- 1 Mb/s, 29 at 2): a CCA or ED whose last sample is in such a frame's
+-- first 17.4 us (none at 2 Mb/s) ends before the frame is known and
+-- does not find it. An 802.15.4 frame is given 24 us after its first
+-- bit, before any sample's assessment can end.
 -- Where this is not nrf_hw_models (M33 FT-12, the second proofreading):
 -- the ramp-up at 2 Mb/s while the hardware's TIFS is in use is Zephyr's
 -- measured 144.9 and 144.8 us (radio_nrf52840.h), NHW_RADIO_timings.c
@@ -1413,8 +1419,8 @@ local RD_NOTICE = 24000
 local RD_SYNCMAX = 64000
 local RD_SYMBOL = 16000                     -- an 802.15.4 symbol
 -- ED, the LQI and CCACTRL.CCAEDTHRES are dBm + this (the Product
--- Specification's ED_RSSIOFFS, negated): 92 on the nRF52840, 52832 and
--- 52820, 93 on the nRF52833 and 5340 -- hal_nordic's
+-- Specification's ED_RSSIOFFS, negated): 92 on the nRF52840 and 52820,
+-- 93 on the nRF52833 and 5340 -- hal_nordic's
 -- nrf_802154_nrfx_addons.h, which is what the firmware converts with;
 -- nrf_hw_models' nrf52_bsim is a 52833. args.ed_rssioffs says another.
 local RD_EDOFFS = 92
@@ -1826,7 +1832,7 @@ end
 -- here, saying why.
 local function rd_refuse(self, dev, msg, what)
   if dev:fuzz_active() then
-    if not self.refused then self.refused = true; dev:log(msg .. ": " .. what .. " is ignored (a fuzz input is given)\n") end
+    if not self.refused then self.refused = true; dev:log(msg .. ": " .. what .. " is ignored (a fuzz input is given)") end
     return
   end
   error(msg, 0)
@@ -1841,6 +1847,7 @@ local function rd_enable(self, dev, t, tx, short)
     return
   end
   self.mode = m
+  if tx and self.logtag then rd_say(self, dev, "txen %d", t) end
   local rate = RD_RATE[m]
   local fast = rd_reg(self, 0x650) & 1 ~= 0
   local tifs = rd_hwtifs(self)
@@ -1898,14 +1905,14 @@ local function rd_measure(self, dev, t, ed)
     if h[3] == c.mhz then rd_sample(self, c, h[1], h[2], h[4], t) end
   end
 end
--- A CCA's answer by CCACTRL.CCAMODE (NHW_RADIO.c's CCA_handle_end_response),
--- the register as CCASTART read it: the threshold is in the request to
--- the medium there, and a write while the assessment runs changes the
--- next one.
+-- A CCA's answer (NHW_RADIO.c's CCA_handle_end_response): the threshold
+-- is CCACTRL's as CCASTART read it (it is in the request to the medium
+-- there, and a write while the assessment runs changes the next one);
+-- CCAMODE is read again here, at the end, as NHW reads it -- but for
+-- where the assessment ends early, which the request decided.
 local function rd_busy(self, c)
-  local ctl = c.ctl
-  local over = c.energy and rd_over(self, ctl)
-  local m = ctl & 7
+  local over = c.energy and rd_over(self, c.ctl)
+  local m = rd_reg(self, 0x66c) & 7
   if m == 1 then return c.carrier end
   if m == 2 then return c.carrier and over end
   if m == 3 then return c.carrier or over end
@@ -1921,7 +1928,6 @@ rd_task = function(self, dev, off, t)
     if self.cca then return end
     if st == RD.DISABLED or st == RD.TXIDLE or st == RD.RXIDLE then
       if off == 0x004 then self.tifs_arm = false end
-      if self.logtag and off == 0x000 then rd_say(self, dev, "txen %d", t) end
       rd_enable(self, dev, t, off == 0x000, false)
     end
   elseif off == 0x008 then                                       -- START
