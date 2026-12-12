@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -93,6 +94,140 @@ def injection_run(d):
                 expect_stop="stop: bkpt 0x00 at pc=0x00000058")
 
 
+# A model that folds the machine clock it sees at every write
+# (`dev:icount()`) into a word the guest reads back at the end.
+CLOCK_LUA = """\
+local m = {}
+function m.create(dev, args) return { h = 0 } end
+function m.read(self, dev, off, size) return self.h end
+function m.write(self, dev, off, size, value)
+  self.h = (self.h * 31 + dev:icount()) & 0xffffffff
+end
+return { name = "clock", models = { fold = m } }
+"""
+CLOCK_DEV = 0x40001000
+CLOCK_N = 20480
+
+
+def clock_runs(d):
+    """A loop that calls a function 20,480 times, the callee writing a
+    model's register: the write is in the tail of the caller's trace, after
+    the block boundary the trace swallowed. The model folds `dev:icount()`
+    at each write into a word the guest reads into a register at the end
+    (so the state hash holds it). The clock a model sees in a guest's write
+    is the same whatever ran the instructions -- the blocks one by one,
+    joined traces, a run that writes a trace, a run restored half way
+    (PLAN.md M33 FT-12, the second proofreading, (b): a joined tail saw it
+    one instruction early on Cortex-M, and on RISC-V, where the trace told
+    the engine nothing, as its head began). One run on Cortex-M, and on
+    RV32 without a timebase (one clock a block) and with (QEMU's -icount:
+    the clock at the instruction)."""
+    with open(os.path.join(d, "clock.lua"), "w") as fh:
+        fh.write(CLOCK_LUA)
+    dev = {"name": "clk", "plugin": "clock.lua", "model": "fold", "base": hex(CLOCK_DEV), "size": "0x100"}
+    out = []
+
+    # Thumb, on the micro:bit's memory map.
+    code, f, pool = 0x40, 0x68, 0x70
+    off = (f - (0x46 + 4)) >> 1  # bl f, at 0x46
+    prog = [
+        (0x40, 0x4C00 | (pool - ((0x40 + 4) & ~3)) // 4),      # ldr r4, =n
+        (0x42, 0x4E00 | (pool + 4 - ((0x42 + 4) & ~3)) // 4),  # ldr r6, =dev
+        (0x44, 0x2000),                                        # loop: movs r0, #0
+        (0x46, 0xF000 | (off >> 11) & 0x3ff),                  # bl f
+        (0x48, 0xF800 | off & 0x7ff),
+        (0x4a, 0x182D),                                        # adds r5, r5, r0
+        (0x4c, 0x3C01),                                        # subs r4, #1
+        (0x4e, 0xD100 | ((0x44 - (0x4e + 4)) // 2) & 0xff),    # bne loop
+        (0x50, 0x6830),                                        # ldr r0, [r6]
+        (0x52, 0xBE00),                                        # bkpt 0
+        (f, 0x6034),                                           # f: str r4, [r6]
+        (f + 2, 0x4770),                                       # bx lr
+    ]
+    img = bytearray(pool + 8)
+    struct.pack_into("<II", img, 0, 0x20004000, code | 1)
+    for at, hw in prog:
+        struct.pack_into("<H", img, at, hw)
+    struct.pack_into("<II", img, pool, CLOCK_N, CLOCK_DEV)
+    image = os.path.join(d, "clock-thumb.bin")
+    with open(image, "wb") as fh:
+        fh.write(img)
+    with open(os.path.join(REPO, "machines", "microbit.json")) as fh:
+        m = json.load(fh)
+    m["peripherals"] = [dev]
+    m["unmapped"] = "fault"
+    machine = os.path.join(d, "clock-thumb.json")
+    with open(machine, "w") as fh:
+        json.dump(m, fh)
+    out.append(dict(name="clock/thumb", machine=machine, image=image, max_insns=None, clock=True,
+                    expect_stop="stop: bkpt 0x00 at pc=0x00000052"))
+
+    # RV32I, on the virt board's RAM.
+    def i(op, rd, f3, rs1, imm):
+        return (imm & 0xfff) << 20 | rs1 << 15 | f3 << 12 | rd << 7 | op
+
+    def b(f3, rs1, rs2, o):
+        return ((o >> 12 & 1) << 31 | (o >> 5 & 0x3f) << 25 | rs2 << 20 | rs1 << 15 | f3 << 12 |
+                (o >> 1 & 0xf) << 8 | (o >> 11 & 1) << 7 | 0x63)
+
+    def jal(rd, o):
+        return (o >> 20 & 1) << 31 | (o >> 1 & 0x3ff) << 21 | (o >> 11 & 1) << 20 | (o >> 12 & 0xff) << 12 | rd << 7 | 0x6f
+
+    t0, t1, a0, s1, ra = 5, 6, 10, 9, 1
+    words = [
+        (CLOCK_N >> 12) << 12 | t0 << 7 | 0x37,      # 00: lui t0, n >> 12
+        (CLOCK_DEV >> 12) << 12 | t1 << 7 | 0x37,    # 04: lui t1, dev >> 12
+        i(0x13, a0, 0, 0, 0),                        # 08: loop: li a0, 0
+        jal(ra, 0x24 - 0x0c),                        # 0c: jal f
+        s1 << 15 | a0 << 20 | s1 << 7 | 0x33,        # 10: add s1, s1, a0
+        i(0x13, t0, 0, t0, -1),                      # 14: addi t0, t0, -1
+        b(1, t0, 0, 0x08 - 0x18),                    # 18: bnez t0, loop
+        i(0x03, a0, 2, t1, 0),                       # 1c: lw a0, 0(t1)
+        0x00100073,                                  # 20: ebreak
+        t0 << 20 | t1 << 15 | 2 << 12 | 0x23,        # 24: f: sw t0, 0(t1)
+        i(0x67, 0, 0, ra, 0),                        # 28: ret
+    ]
+    image = os.path.join(d, "clock-rv32.bin")
+    with open(image, "wb") as fh:
+        fh.write(struct.pack(f"<{len(words)}I", *words))
+    with open(os.path.join(REPO, "machines", "riscv-virt-bare.json")) as fh:
+        m = json.load(fh)
+    m["peripherals"] = [dev]
+    for name, timed in (("clock/rv32-icount", True), ("clock/rv32", False)):
+        if not timed:
+            del m["timebase"]
+        machine = os.path.join(d, name.replace("/", "-") + ".json")
+        with open(machine, "w") as fh:
+            json.dump(m, fh)
+        out.append(dict(name=name, machine=machine, image=image, max_insns=None, clock=True, extra=["--base", "0x80000000"]))
+    return out
+
+
+def clock_check(lb, run, timeout) -> list[str]:
+    """What is wrong with a `clock_runs` run, nothing if nothing: every
+    way of running it leaves the state the blocks one by one leave."""
+    d = os.path.dirname(run["machine"])
+    snap = os.path.join(d, "clock.lbsnap")
+    warm = ["--trace-warmup", "0"]
+    off = one(lb, run, ["--no-trace-opt"], timeout)
+    bad = []
+    want = run.get("expect_stop")
+    if want is not None and off[1] != want:
+        bad.append(f"the blocks one by one: {off[1]}, not {want}")
+    stats = subprocess.run([lb, "emu", "--machine", run["machine"], "--engine-stats"] + run.get("extra", []) + warm + [run["image"]],
+                           capture_output=True, text=True, errors="replace", timeout=timeout).stderr
+    built = re.search(r"(\d+) trace\(s\) built, (\d+) trace run\(s\)", stats)
+    if built is None or int(built.group(1)) == 0 or int(built.group(2)) < CLOCK_N // 2:
+        bad.append(f"no trace was built: the run checks nothing ({[l for l in stats.splitlines() if 'trace' in l]})")
+    one(lb, run, warm + ["--snapshot-at", f"insn={CLOCK_N * 3}", "--snapshot-out", snap], timeout)
+    for label, extra in (("joined traces", warm), ("a run that writes its trace", warm + ["--trace-out", os.path.join(d, "clock.trace")]),
+                         ("restored half way", warm + ["--restore", snap])):
+        got = one(lb, run, extra, timeout)
+        if got[0] != off[0] or got[2] != off[2] or (label != "restored half way" and got[1] != off[1]):
+            bad.append(f"{label}: {got[0]}  {got[1]} -- the blocks one by one: {off[0]}  {off[1]}")
+    return bad
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("ladybug")
@@ -102,13 +237,23 @@ def main(argv=None) -> int:
     lb = os.path.abspath(a.ladybug)
 
     tmp = tempfile.TemporaryDirectory()
-    runs = tracecheck.runs() + [injection_run(tmp.name)]
+    runs = tracecheck.runs() + [injection_run(tmp.name)] + clock_runs(tmp.name)
     if a.only:
         parts = [p for p in a.only.split(",") if p]
         runs = [r for r in runs if any(p in r["name"] for p in parts)]
     same = 0
     bad = []
     for r in runs:
+        if r.get("clock"):
+            wrong = clock_check(lb, r, a.timeout)
+            if wrong:
+                bad.append(r["name"])
+                print(f"DIFFER {r['name']}: the clock a model sees in a guest's write")
+                for w in wrong:
+                    print(f"   {w}")
+            else:
+                same += 1
+            continue
         on = one(lb, r, [], a.timeout)
         off = one(lb, r, ["--no-trace-opt"], a.timeout)
         if on is None or off is None:

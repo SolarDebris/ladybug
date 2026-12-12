@@ -3326,11 +3326,10 @@ pub fn Hart(comptime xlen: u8) type {
                 return 0;
             }
 
-            fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-                _ = ctx;
-                _ = args;
-                return 0;
-            }
+            /// A joined trace's swallowed block boundary: the engine's clock
+            /// brought up to it, for a device the rest of the trace reaches on
+            /// a machine without a timebase (PLAN.md M33 FT-12).
+            const hClockSync = mix.hClockSync;
 
             /// mstatus.FS = Dirty (QEMU's mark_fs_dirty, riscv_cpu_check_fflags).
             fn hFsDirty(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {

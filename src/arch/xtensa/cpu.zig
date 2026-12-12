@@ -1408,11 +1408,10 @@ pub fn Core(comptime cfg: Config) type {
                 return tie.helper(&self.regs.tie[0], args[0], a.at(args, 1), a.at(args, 2), a.at(args, 3));
             }
 
-            fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-                _ = ctx;
-                _ = args;
-                return 0;
-            }
+            /// A joined trace's swallowed block boundary: the engine's clock
+            /// brought up to it, for a device the rest of the trace reaches on
+            /// a machine without a timebase (PLAN.md M33 FT-12).
+            const hClockSync = mix.hClockSync;
 
             pub const helper_table = blk: {
                 const impl = .{

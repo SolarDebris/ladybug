@@ -2444,11 +2444,10 @@ pub const Cpu = struct {
         if (ltr) s.tr = seg else s.ldtr = seg;
     }
 
-    fn hClockSync(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
-        _ = ctx;
-        _ = args;
-        return 0;
-    }
+    /// A joined trace's swallowed block boundary: the engine's clock
+    /// brought up to it, for a device the rest of the trace reaches on
+    /// a machine without a timebase (PLAN.md M33 FT-12).
+    const hClockSync = mix.hClockSync;
 
     fn hSse(ctx: ?*anyopaque, args: []const u64) interp.HelperError!u64 {
         const self = from(ctx);
