@@ -12130,6 +12130,24 @@ and are kept, so they have gaps.
   inside the block the cut falls in, not the traces'. At 61441..61445
   it restores exactly. The runs snapshot at 61441 and say why; nobody
   has looked further.
+  6. *Found writing the HR_BUSY assertion, not fixed:*
+  link_snap_check.py's `summary` (which link-radio's comparisons use
+  too) takes a member's instruction count from `emu["instructions"]`;
+  the key is `retired`, so that field is None on both sides of every
+  comparison and compares nothing. The state hashes and clocks beside
+  it are compared.
+  *Their gate (2026-12-11).* Rebased onto 97f4f42; Debug and ReleaseFast
+  of this code against the g36 reference, `--only`, scratch on a tmpfs,
+  no other gate running: unit, fmt, corpus (128), trace, trace-opt1 and
+  trace-defer (128 identical each), determinism, optcheck, snapshot
+  (128 restore exactly), snaptree, revcheck, replay, tracejoin (156:
+  the corpus, the injection and 27 `clock/` runs), jit (256), fuzz
+  (18), fuzz-boot, fuzz-bus (23), library (71), python (174), io (7),
+  link-uart, link-eth, link-can, link-snap, link-peer, link-radio,
+  x86-fuzz, x86-seabios, the three esp hellos and the kernel
+  fingerprints malta, malta-le, riscv, riscv64, x86, xtensa, rv32-smp,
+  a64-smp and a32-smp (20000000 instructions agree, each): 0 failed, 0
+  skipped. No trace and no fingerprint moved.
   *Their gate (2026-12-11).* Debug and ReleaseFast of this code against
   the g34 reference, `--only`, scratch on a tmpfs, no other gate
   running: unit, fmt, corpus (127), trace, trace-opt1 and trace-defer

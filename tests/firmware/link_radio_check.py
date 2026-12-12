@@ -846,20 +846,22 @@ def part_hr(lb, work):
     snap = os.path.join(work, "hr-cut0.lblink")
     if os.path.exists(snap):
         ends = []
+        busy = None
         for tag, extra in (("busy", ()), ("busyrest", ("--restore", snap))):
             r3, js3, d3 = run_light(p, lb, work, tag, *extra, *end_snapshot(os.path.join(work, f"{p.name}-{tag}")), end=HR_BUSY)
             ran = r3.returncode in (0, 1) and js3 is not None
             if check(ran, f"{tag}: runs to {HR_BUSY} ns (exit {r3.returncode}){'' if ran else ' ' + r3.stderr.decode()[-200:]}"):
                 ends.append(outputs(p, js3, d3, False))
+                busy = busy or js3
         # Member a is at work at HR_BUSY: a run that ends 2 us sooner has
         # retired fewer instructions in it (asleep, it retires none).
         r4, js4, _ = run_light(p, lb, work, "busyback", end=HR_BUSY - HR_BUSY_BACK)
-        if check(r4.returncode in (0, 1) and js4 is not None and len(ends) > 0, f"busyback: runs to {HR_BUSY - HR_BUSY_BACK} ns"):
+        if check(r4.returncode in (0, 1) and js4 is not None and busy is not None, f"busyback: runs to {HR_BUSY - HR_BUSY_BACK} ns"):
             def retired(js):
-                return next(m["emu"].get("instructions") for m in js["members"] if m["name"] == "a")
+                return next(m["emu"].get("retired") for m in js["members"] if m["name"] == "a")
 
-            now, back = ends[0]["summary"]["members"][0]["retired"], retired(js4)
-            check(ends[0]["summary"]["members"][0]["name"] == "a" and now is not None and back is not None and now > back,
+            now, back = retired(busy), retired(js4)
+            check(now is not None and back is not None and now > back,
                   f"member a is at work at {HR_BUSY} ns: {now} instructions retired, {back} at {HR_BUSY_BACK} ns before "
                   f"(HR_BUSY is this build's; after a rebuild, an instant inside a burst of a's work)")
         if len(ends) == 2:
