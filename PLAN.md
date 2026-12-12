@@ -10641,6 +10641,11 @@ and are kept, so they have gaps.
   a separate `trace` against b9b103e's ReleaseFast: 127 identical and
   that one run differing, so no older trace moved. The corpus is 128
   runs; link-radio passed (310 s), every kernel fingerprint agreeing.
+  The full gate on ab310b0 (stage 6 merged: open_eth and the Wi-Fi
+  stub, 2026-12-12): 172 jobs, 0 failed, 0 skipped, wall 5684 s,
+  against fc5ec40's ReleaseFast; trace 128 identical, hle 19,
+  link-openeth, link-wifi and esp32c3-openeth-kernel passed, every
+  kernel fingerprint agreeing.
 
   *Design (2026-12-10, for review).* **A linked set.** One process, one
   unchanged `Session` per member, and a coordinator (src/core/linkset.zig)
